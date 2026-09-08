@@ -1,0 +1,5 @@
+# PROTO TYPE
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfvars

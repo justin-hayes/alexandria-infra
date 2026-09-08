@@ -1,0 +1,22 @@
+# PROTO TYPE — throwaway skeleton, not production
+---
+- name: Deploy k3s cluster
+  hosts: k3s_cluster
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Node prereqs (sysctl forwarding, etc.)
+      ansible.builtin.include_role:
+        name: k3s.orchestration.prereq
+
+  tasks:
+    - name: Install k3s server on master
+      ansible.builtin.include_role:
+        name: k3s.orchestration.k3s_server
+      when: inventory_hostname in groups['server']
+
+    - name: Install k3s agent on workers
+      ansible.builtin.include_role:
+        name: k3s.orchestration.k3s_agent
+      when: inventory_hostname in groups['agent']
