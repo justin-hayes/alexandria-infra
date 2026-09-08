@@ -1,0 +1,75 @@
+# PROTO TYPE — throwaway skeleton, not production
+variable "proxmox_endpoint" {
+  description = "PVE endpoint, e.g. https://pve:8006/"
+  type        = string
+}
+
+variable "proxmox_node" {
+  description = "PVE node name hosting the VMs"
+  type        = string
+  default     = "pve"
+}
+
+variable "template_vm_id" {
+  description = "Proxmox template to clone from (9000 debian-13-cloud)"
+  type        = number
+  default     = 9000
+}
+
+variable "datastore_id" {
+  description = "Datastore for disks + cloud-init drive"
+  type        = string
+  default     = "local-lvm"
+}
+
+variable "ssh_public_key" {
+  description = "Public key seeded into nodes via cloud-init"
+  type        = string
+}
+
+variable "ci_user" {
+  description = "Cloud-init user"
+  type        = string
+  default     = "justin"
+}
+
+# Sizing (decided: 4c / 8GB / 32G for all three nodes)
+variable "node_cores" {
+  type    = number
+  default = 4
+}
+
+variable "node_memory" {
+  type    = number
+  default = 8192
+}
+
+# Networking (decided: static /24 on 192.168.0.0/24, gateway .1)
+variable "node_gateway" {
+  type    = string
+  default = "192.168.0.1"
+}
+
+variable "node_subnet" {
+  type    = string
+  default = "24"
+}
+
+variable "dns_servers" {
+  type    = list(string)
+  default = ["1.1.1.1", "8.8.8.8"]
+}
+
+# Nodes: name -> last octet of IP. node01 is the k3s master.
+variable "nodes" {
+  type = map(object({
+    name   = string
+    ipv4   = string
+    role   = string  # "master" | "worker"
+  }))
+  default = {
+    node01 = { name = "node01", ipv4 = "192.168.0.10", role = "master" }
+    node02 = { name = "node02", ipv4 = "192.168.0.11", role = "worker" }
+    node03 = { name = "node03", ipv4 = "192.168.0.12", role = "worker" }
+  }
+}
