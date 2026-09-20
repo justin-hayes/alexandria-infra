@@ -178,7 +178,9 @@ class JITControllerTests(unittest.TestCase):
     def test_verifier_runs_ci_checks_as_runner_without_unprivileged_become(self) -> None:
         verify_playbook = VERIFY_PLAYBOOK.read_text()
         self.assertNotIn("become_user: runner", verify_playbook)
-        self.assertGreaterEqual(verify_playbook.count("runuser --user runner --"), 2)
+        self.assertIn("runuser --user runner --", verify_playbook)
+        self.assertIn("Runner.Listener", verify_playbook)
+        self.assertNotIn("Request one short-lived configuration", verify_playbook)
 
     def test_jit_request_uses_pinned_default_ssh_port(self) -> None:
         request_template = REQUEST_TEMPLATE.read_text()

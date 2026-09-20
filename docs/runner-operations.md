@@ -56,7 +56,6 @@ Run the host-bound checks after deployment:
 
 ```bash
 ansible-playbook -i inventory.yml --ask-vault-pass playbooks/verify-runner.yml
-sudo -u runner /usr/local/bin/request-jit-config
 sudo -u runner docker buildx version
 sudo -u runner git --version
 ```
@@ -64,8 +63,9 @@ sudo -u runner git --version
 The verification playbook checks the active firewall and unattended-upgrade
 timer on both VMs, the forced-command restrictions on `services01`, the active
 one-job service and Docker access on `ci01`, and the absence of the App private
-key on `ci01`. The direct JIT request must return one encoded configuration and
-must not print an App key or installation token.
+key on `ci01`. The runner listener must be connected. The running one-job
+service owns JIT configuration requests; do not make a second direct request
+while it is active.
 
 From the control machine, test the restricted identity with its dedicated key
 and pinned host key. A shell or command other than `request-jit` must fail;
