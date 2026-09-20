@@ -249,6 +249,7 @@ class JITControllerTests(unittest.TestCase):
         self.assertIn("groups: docker", playbook)
         self.assertIn("--jitconfig", loop)
         self.assertIn("--once", loop)
+        self.assertNotIn("config.sh", loop)
         self.assertIn("ALEXANDRIA_RETRY_MAX_DELAY", loop)
         self.assertIn("User=runner", service)
         self.assertIn("SupplementaryGroups=docker", service)
@@ -287,12 +288,6 @@ class JITControllerTests(unittest.TestCase):
             )
             (bin_directory / "jq").chmod(0o755)
 
-            config_script = runner_directory / "config.sh"
-            config_script.write_text(
-                "#!/bin/sh\n"
-                "touch .runner .credentials .credentials_rsaparams .service\n"
-            )
-            config_script.chmod(0o755)
             run_script = runner_directory / "run.sh"
             run_script.write_text(
                 "#!/bin/sh\n"
@@ -336,8 +331,6 @@ class JITControllerTests(unittest.TestCase):
             self.assertEqual(request_count.read_text(), "2")
             self.assertEqual(run_count.read_text(), "2")
             self.assertFalse(active_marker.exists())
-            for filename in (".runner", ".credentials", ".credentials_rsaparams", ".service"):
-                self.assertFalse((runner_directory / filename).exists())
 
 if __name__ == "__main__":
     unittest.main()

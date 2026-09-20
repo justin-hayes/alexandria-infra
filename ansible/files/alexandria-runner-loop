@@ -40,15 +40,8 @@ run_one_job() {
         return 1
     fi
 
-    if ! "$runner_directory/config.sh" --jitconfig "$jit_config" --unattended; then
-        printf '%s\n' 'unable to configure the JIT runner' >&2
-        cleanup_runner_config
-        return 1
-    fi
-
-    # --once prevents a runner from accepting a second job if the JIT
-    # registration is not marked ephemeral by the service response.
-    if "$runner_directory/run.sh" --once; then
+    # The JIT payload configures and starts the runner in one invocation.
+    if "$runner_directory/run.sh" --jitconfig "$jit_config" --once; then
         exit_status=0
     else
         exit_status=$?
