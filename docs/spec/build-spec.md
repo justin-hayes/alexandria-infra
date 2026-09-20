@@ -48,13 +48,15 @@ tofu apply
 
 > **TLS note:** the bpg provider verifies the PVE TLS cert by default. For the homelab's self-signed cert, set `PROXMOX_VE_INSECURE=true` (skips verification) or point the provider at the PVE CA via `PROXMOX_VE_CA_FILE` if you prefer to trust rather than disable verification. This is intentionally an env var, not committed config.
 
-Produces three VMs cloned from template `9000 debian-13-cloud` on `local-lvm`:
+The cluster portion produces three VMs cloned from template `9000 debian-13-cloud` on `local-lvm`:
 
 | name   | role   | ipv4           | cores | ram  | disk |
 |--------|--------|----------------|-------|------|------|
 | node01 | master | 192.168.0.10/24 | 4     | 8 GB | 32 G |
 | node02 | worker | 192.168.0.11/24 | 4     | 8 GB | 32 G |
 | node03 | worker | 192.168.0.12/24 | 4     | 8 GB | 32 G |
+
+The same configuration also creates `ci01` (`192.168.0.13/24`) and `services01` (`192.168.0.14/24`) as 4-core, 8 GB, 60 GB Standalone VMs. They are managed separately from the k3s inventory.
 
 Cloud-init seeds hostname, user `justin`, SSH key, static IP, DNS. Serial device + qemu-guest-agent already present.
 
@@ -65,6 +67,8 @@ cd ansible
 ansible-galaxy collection install -r requirements.yml
 ansible-playbook -i inventory.yml playbooks/site.yml
 ```
+
+The playbook applies the Standalone VM baseline first: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and unattended security updates.
 
 Master installs first (`k3s_server`), workers join (`k3s_agent`) over TCP 6443. kubeconfig is written to `~/.kube/config` (context `k3s-ansible`, server `https://192.168.0.10:6443`).
 

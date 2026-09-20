@@ -22,7 +22,7 @@ variable "datastore_id" {
 }
 
 variable "ssh_public_key" {
-  description = "Public key seeded into nodes via cloud-init"
+  description = "Public key seeded into VMs via cloud-init"
   type        = string
 }
 
@@ -70,5 +70,42 @@ variable "nodes" {
     node01 = { name = "node01", ipv4 = "192.168.0.10", role = "master" }
     node02 = { name = "node02", ipv4 = "192.168.0.11", role = "worker" }
     node03 = { name = "node03", ipv4 = "192.168.0.12", role = "worker" }
+  }
+}
+
+variable "standalone_gateway" {
+  type    = string
+  default = "192.168.0.1"
+}
+
+variable "standalone_subnet" {
+  type    = string
+  default = "24"
+}
+
+variable "standalone_vms" {
+  description = "Standalone VMs managed independently from the k3s nodes"
+  type = map(object({
+    name      = string
+    ipv4      = string
+    cores     = number
+    memory    = number
+    disk_size = number
+  }))
+  default = {
+    ci01 = {
+      name      = "ci01"
+      ipv4      = "192.168.0.13"
+      cores     = 4
+      memory    = 8192
+      disk_size = 60
+    }
+    services01 = {
+      name      = "services01"
+      ipv4      = "192.168.0.14"
+      cores     = 4
+      memory    = 8192
+      disk_size = 60
+    }
   }
 }

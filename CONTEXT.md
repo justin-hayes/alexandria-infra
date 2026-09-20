@@ -8,6 +8,10 @@ Infrastructure-as-code definitions for the homelab: a Proxmox server and a Synol
 A VM that belongs to the k3s cluster. All nodes share one configuration (4 cores / 8 GB RAM / 32 GB disk) and a static IP from the cluster range (`192.168.0.10`–`.12`).
 _Avoid_: machine, host
 
+**Standalone VM**:
+A VM managed independently from the k3s cluster. Standalone VMs use the same Template but do not join the k3s inventory or cluster.
+_Examples_: `ci01`, `services01`
+
 **Master**:
 The node running the k3s server (single control plane, embedded SQLite). One per cluster.
 _Avoid_: control plane (reserve for the concept), server
@@ -16,7 +20,7 @@ _Avoid_: control plane (reserve for the concept), server
 A node running the k3s agent. Two per cluster.
 
 **Template**:
-The Proxmox VM template (`debian-13-cloud`, VMID 9000) that every cluster node is cloned from. Cloud-init wired, Debian 13 (trixie).
+The Proxmox VM template (`debian-13-cloud`, VMID 9000) that every VM is cloned from. Cloud-init wired, Debian 13 (trixie).
 _Avoid_: base image, golden image
 
 **Cloud-init**:

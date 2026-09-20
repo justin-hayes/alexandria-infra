@@ -22,6 +22,11 @@ variable "memory" {
   type = number
 }
 
+variable "disk_size" {
+  type    = number
+  default = null
+}
+
 variable "ipv4" {
   type = string
 }

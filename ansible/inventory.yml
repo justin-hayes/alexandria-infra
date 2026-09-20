@@ -2,6 +2,13 @@
 # Two hosts in `agent` = the workers.
 all:
   children:
+    standalone:
+      hosts:
+        192.168.0.13:   # ci01
+        192.168.0.14:   # services01
+      vars:
+        ansible_user: justin
+        lan_cidr: 192.168.0.0/24
     k3s_cluster:
       children:
         server:
