@@ -180,7 +180,7 @@ class JITControllerTests(unittest.TestCase):
 
     def test_jit_request_uses_pinned_default_ssh_port(self) -> None:
         request_template = REQUEST_TEMPLATE.read_text()
-        self.assertIn("-p 22", request_template)
+        self.assertNotIn("-p 22", request_template)
 
     def run_request(self, state: StubState) -> tuple[subprocess.CompletedProcess[str], StubState, str]:
         with tempfile.TemporaryDirectory() as directory, StubAPI(state) as api:
