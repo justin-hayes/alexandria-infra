@@ -9,6 +9,7 @@ Currently provisions a 3-node k3s cluster (1 master + 2 workers) and two hardene
 - `tofu/` — OpenTofu (bpg/proxmox): VMs cloned from template `9000`, cloud-init static IPs, sizing
 - `ansible/` — hardens Standalone VMs and uses k3s-io/k3s-ansible to install the cluster
 - `ansible/files/` — systemd-managed JIT controller and restricted SSH boundary
+- `scripts/setup-github-runner.sh` — rerunnable wizard for GitHub and Vault setup
 - `tests/` — process-boundary tests using a stubbed GitHub API
 - `docs/spec/` — build runbook (validated end-to-end)
 - `docs/research/` — research findings behind the chosen approach
@@ -19,3 +20,16 @@ Currently provisions a 3-node k3s cluster (1 master + 2 workers) and two hardene
 - ✅ 3-node k3s cluster provisioned and verified (`kubectl get nodes` → 3 Ready)
 - ⬜ Synology NAS integration (out of scope for the cluster effort)
 - ⬜ GitHub App IDs, runner-group policy, and vault values (operator setup)
+
+## GitHub runner setup
+
+Run the operator wizard after the Standalone VMs exist. It creates or verifies
+the restricted GitHub App and `homelab-ci` runner group, generates the revocable
+CI SSH key, and stores the resulting values in an encrypted Ansible Vault:
+
+```bash
+./scripts/setup-github-runner.sh
+```
+
+Use `./scripts/setup-github-runner.sh --dry-run` to walk the prompts without
+opening a browser, calling GitHub, generating keys, or writing files.

@@ -62,14 +62,21 @@ Cloud-init seeds hostname, user `justin`, SSH key, static IP, DNS. Serial device
 
 ## 2. Configure the JIT credential boundary
 
-Create the GitHub App, install it into the `Logotheke` organization with only
-`Self-hosted runners: write`, and create the restricted `homelab-ci` runner
-group. The group should allow only the intended private repositories. Record
-the App installation ID and runner group ID in the encrypted Ansible vault.
+Run `./scripts/setup-github-runner.sh` from the repository root. The wizard
+guides creation or verification of the GitHub App, installs it into the
+`Logotheke` organization with only `Self-hosted runners: write`, and creates or
+reconciles the restricted `homelab-ci` runner group. The group allows only the
+selected private repositories. The wizard captures the App installation ID and
+runner group ID, generates the independently revocable CI SSH key, and writes
+all values to an encrypted Ansible Vault without committing plaintext secrets.
 
-Generate a dedicated SSH key for `ci01` and obtain the `services01` host key.
-Copy the vault template, fill in the App key, IDs, SSH key pair, and pinned
-host key, then encrypt it before running Ansible:
+Use `./scripts/setup-github-runner.sh --dry-run` to verify the prompt flow
+without browser, GitHub, key-generation, or filesystem side effects. If the
+wizard is interrupted, rerun it: resource reconciliation is idempotent and an
+existing encrypted vault is not replaced until the new one encrypts
+successfully.
+
+The equivalent manual recovery procedure is:
 
 ```
 cp ansible/group_vars/all/vault.yml.example ansible/group_vars/all/vault.yml
