@@ -1,9 +1,9 @@
-module "node" {
-  source = "./modules/node"
+module "vm" {
+  source = "./modules/vm"
 
   for_each = var.nodes
 
-  node_name    = var.proxmox_node
+  proxmox_node = var.proxmox_node
   vm_name      = each.value.name
   template_id  = var.template_vm_id
   datastore_id = var.datastore_id
@@ -14,4 +14,9 @@ module "node" {
   dns_servers  = var.dns_servers
   ci_user      = var.ci_user
   ssh_key      = var.ssh_public_key
+}
+
+moved {
+  from = module.node
+  to   = module.vm
 }

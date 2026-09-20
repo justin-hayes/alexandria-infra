@@ -62,9 +62,9 @@ variable "dns_servers" {
 # Nodes: name -> last octet of IP. node01 is the k3s master.
 variable "nodes" {
   type = map(object({
-    name   = string
-    ipv4   = string
-    role   = string  # "master" | "worker"
+    name = string
+    ipv4 = string
+    role = string # "master" | "worker"
   }))
   default = {
     node01 = { name = "node01", ipv4 = "192.168.0.10", role = "master" }
