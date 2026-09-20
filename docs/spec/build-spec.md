@@ -83,7 +83,7 @@ successfully.
 The equivalent manual recovery procedure is:
 
 ```
-cp ansible/group_vars/all/vault.yml.example ansible/group_vars/all/vault.yml
+cp ansible/vault.yml.example ansible/group_vars/all/vault.yml
 $EDITOR ansible/group_vars/all/vault.yml
 ansible-vault encrypt ansible/group_vars/all/vault.yml
 ```

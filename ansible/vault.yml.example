@@ -1,4 +1,4 @@
-# Copy to vault.yml, replace every placeholder, then encrypt it:
+# Copy to group_vars/all/vault.yml, replace every placeholder, then encrypt it:
 #   ansible-vault encrypt ansible/group_vars/all/vault.yml
 # The encrypted vault.yml is intentionally not committed by this repository.
 

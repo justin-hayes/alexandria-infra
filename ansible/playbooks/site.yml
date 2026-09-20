@@ -65,7 +65,7 @@
           - vault_github_installation_id is defined
           - vault_ci_jit_ssh_public_key is defined
         fail_msg: >-
-          Copy group_vars/all/vault.yml.example to vault.yml, fill it in, and
+          Copy vault.yml.example to group_vars/all/vault.yml, fill it in, and
           encrypt it with ansible-vault before configuring services01.
 
     - name: Install controller runtime dependencies
