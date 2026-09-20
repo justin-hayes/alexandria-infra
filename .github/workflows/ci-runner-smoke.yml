@@ -1,0 +1,20 @@
+name: CI runner smoke test
+
+on:
+  workflow_dispatch:
+
+jobs:
+  docker-build:
+    runs-on: [self-hosted, linux, x64, docker]
+    container:
+      image: python:3.13-slim
+      volumes:
+        - /var/run/docker.sock:/var/run/docker.sock
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Docker CLI in the language container
+        run: |
+          apt-get update
+          apt-get install --yes --no-install-recommends docker.io docker-buildx
+      - name: Build a Docker image through the rootful host daemon
+        run: docker buildx build --load --tag alexandria-runner-smoke:latest tests/fixtures/docker-smoke
