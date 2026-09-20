@@ -1,0 +1,217 @@
+from __future__ import annotations
+
+import base64
+import json
+import os
+import socket
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import unittest
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+
+from cryptography.hazmat.primitives.asymmetric import rsa
+from cryptography.hazmat.primitives import serialization
+
+
+CONTROLLER = Path(__file__).parents[1] / "ansible/files/alexandria-jit-controller"
+SSH_WRAPPER = Path(__file__).parents[1] / "ansible/files/alexandria-jit-ssh"
+PLAYBOOK = Path(__file__).parents[1] / "ansible/playbooks/site.yml"
+
+
+class StubState:
+    def __init__(self, token_status: int = 200, jit_status: int = 200, malformed: bool = False):
+        self.token_status = token_status
+        self.jit_status = jit_status
+        self.malformed = malformed
+        self.token_calls = 0
+        self.jit_calls = 0
+        self.body: dict[str, object] | None = None
+        self.error_message = "do-not-log-this-permission-response"
+        self.token_authorization: str | None = None
+        self.jit_authorization: str | None = None
+
+
+class StubHandler(BaseHTTPRequestHandler):
+    state: StubState
+
+    def do_POST(self) -> None:  # noqa: N802
+        if self.path.startswith("/app/installations/"):
+            self.state.token_calls += 1
+            self.state.token_authorization = self.headers.get("Authorization")
+            status = self.state.token_status
+            payload: object = {"token": "short-lived-token"}
+        elif self.path.startswith("/orgs/"):
+            self.state.jit_calls += 1
+            self.state.jit_authorization = self.headers.get("Authorization")
+            length = int(self.headers.get("Content-Length", "0"))
+            self.state.body = json.loads(self.rfile.read(length))
+            status = self.state.jit_status
+            payload = {"encoded_jit_config": "short-lived-runner-config"}
+        else:
+            status = 404
+            payload = {"message": "not found"}
+        if status >= 400:
+            payload = {"message": self.state.error_message}
+        if self.state.malformed:
+            raw = b"not-json"
+        else:
+            raw = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(raw)))
+        self.end_headers()
+        self.wfile.write(raw)
+
+    def log_message(self, *_args: object) -> None:
+        return
+
+
+class StubAPI:
+    def __init__(self, state: StubState):
+        self.state = state
+        handler = type("BoundStubHandler", (StubHandler,), {"state": state})
+        self.server = HTTPServer(("127.0.0.1", 0), handler)
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+
+    @property
+    def url(self) -> str:
+        return f"http://127.0.0.1:{self.server.server_port}"
+
+    def __enter__(self) -> "StubAPI":
+        self.thread.start()
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        self.server.shutdown()
+        self.thread.join()
+        self.server.server_close()
+
+
+class ControllerProcess:
+    def __init__(self, api_url: str, state_dir: Path):
+        key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+        key_path = state_dir / "app.pem"
+        key_path.write_bytes(
+            key.private_bytes(
+                serialization.Encoding.PEM,
+                serialization.PrivateFormat.TraditionalOpenSSL,
+                serialization.NoEncryption(),
+            )
+        )
+        self.socket_path = state_dir / "controller.sock"
+        self.env = {
+            **os.environ,
+            "GITHUB_APP_ID": "1234",
+            "GITHUB_INSTALLATION_ID": "5678",
+            "GITHUB_ORGANIZATION": "Logotheke",
+            "GITHUB_RUNNER_GROUP_ID": "42",
+            "GITHUB_RUNNER_NAME": "ci01",
+            "GITHUB_RUNNER_LABELS": "self-hosted,linux,x64,docker",
+            "GITHUB_PRIVATE_KEY": str(key_path),
+            "GITHUB_API_URL": api_url,
+            "JIT_SOCKET": str(self.socket_path),
+            "JIT_RETRY_ATTEMPTS": "3",
+            "JIT_RETRY_DELAY": "0.01",
+        }
+        self.process = subprocess.Popen(
+            [sys.executable, str(CONTROLLER), "--serve"],
+            env=self.env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(100):
+            if self.socket_path.exists():
+                return
+            if self.process.poll() is not None:
+                raise AssertionError("controller exited before creating its socket")
+            time.sleep(0.01)
+        raise AssertionError("controller did not create its socket")
+
+    def request(self) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(CONTROLLER), "--request"],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def close(self) -> tuple[str, str]:
+        self.process.terminate()
+        return self.process.communicate(timeout=5)
+
+
+class JITControllerTests(unittest.TestCase):
+    def test_forced_command_rejects_shell_and_disables_forwarding(self) -> None:
+        result = subprocess.run(
+            ["sh", str(SSH_WRAPPER)],
+            env={**os.environ, "SSH_ORIGINAL_COMMAND": "sh"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only permits request-jit", result.stderr)
+        playbook = PLAYBOOK.read_text()
+        for option in ("no-pty", "no-agent-forwarding", "no-port-forwarding", "no-X11-forwarding"):
+            self.assertIn(option, playbook)
+
+    def run_request(self, state: StubState) -> tuple[subprocess.CompletedProcess[str], StubState, str]:
+        with tempfile.TemporaryDirectory() as directory, StubAPI(state) as api:
+            controller = ControllerProcess(api.url, Path(directory))
+            try:
+                result = controller.request()
+            finally:
+                _, daemon_stderr = controller.close()
+            return result, state, daemon_stderr
+
+    def test_success_returns_jit_config_and_requested_policy(self) -> None:
+        result, state, _ = self.run_request(StubState())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["encoded_jit_config"], "short-lived-runner-config")
+        self.assertEqual(state.body, {
+            "name": "ci01",
+            "runner_group_id": 42,
+            "labels": ["self-hosted", "linux", "x64", "docker"],
+        })
+        self.assertEqual(state.token_calls, 1)
+        self.assertEqual(state.jit_calls, 1)
+        self.assertTrue(state.token_authorization.startswith("Bearer ey"))
+        jwt_parts = state.token_authorization.removeprefix("Bearer ").split(".")
+        claims = json.loads(base64.urlsafe_b64decode(jwt_parts[1] + "=="))
+        self.assertEqual(claims["iss"], 1234)
+        self.assertLess(claims["iat"], claims["exp"])
+        self.assertEqual(state.jit_authorization, "Bearer short-lived-token")
+
+    def test_permission_denial_is_not_retried_or_leaked(self) -> None:
+        state = StubState(token_status=403)
+        result, state, daemon_stderr = self.run_request(state)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(state.token_calls, 1)
+        self.assertNotIn(state.error_message, result.stderr)
+        self.assertNotIn("short-lived-token", result.stderr)
+        self.assertNotIn(state.error_message, daemon_stderr)
+
+    def test_malformed_response_fails_without_output(self) -> None:
+        result, state, daemon_stderr = self.run_request(StubState(malformed=True))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(state.token_calls, 1)
+        self.assertEqual(result.stderr, "JIT request failed\n")
+        self.assertNotIn("not-json", daemon_stderr)
+
+    def test_upstream_failure_retries_three_times(self) -> None:
+        state = StubState(token_status=503)
+        result, state, _ = self.run_request(state)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(state.token_calls, 3)
+        self.assertIn("JIT request failed", result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

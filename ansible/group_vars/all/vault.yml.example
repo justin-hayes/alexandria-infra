@@ -1,0 +1,23 @@
+# Copy to vault.yml, replace every placeholder, then encrypt it:
+#   ansible-vault encrypt ansible/group_vars/all/vault.yml
+# The encrypted vault.yml is intentionally not committed by this repository.
+
+vault_github_app_id: "123456"
+vault_github_installation_id: "12345678"
+vault_github_runner_group_id: "12345678"
+vault_github_app_private_key: |
+  -----BEGIN PRIVATE KEY-----
+  replace-with-the-downloaded-github-app-key
+  -----END PRIVATE KEY-----
+
+# Generate this key for the ci01 -> services01 boundary. Keep the private key
+# here, and put only the public half in authorized_keys on services01.
+vault_ci_jit_ssh_private_key: |
+  -----BEGIN OPENSSH PRIVATE KEY-----
+  replace-with-a-dedicated-key-for-ci01
+  -----END OPENSSH PRIVATE KEY-----
+vault_ci_jit_ssh_public_key: ssh-ed25519 AAAA... ci01-jit
+
+# One line from services01's ssh_host_ed25519_key.pub. Pinning it prevents a
+# replacement or an attacker from silently changing the SSH endpoint.
+vault_ci_jit_controller_host_key: "[192.168.0.14]:22 ssh-ed25519 AAAA..."

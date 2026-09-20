@@ -1,0 +1,262 @@
+#!/usr/bin/env python3
+"""Serve short-lived GitHub Actions runner configurations over a local socket."""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import os
+import signal
+import socket
+import sys
+import time
+from http.client import HTTPException
+from pathlib import Path
+from typing import Any
+from urllib.error import HTTPError, URLError
+from urllib.request import Request, urlopen
+
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding
+
+
+LOG = logging.getLogger("alexandria-jit")
+MAX_MESSAGE_BYTES = 64 * 1024
+
+
+class ControllerError(Exception):
+    """An expected, non-secret controller failure."""
+
+
+def required_env(name: str) -> str:
+    value = os.environ.get(name)
+    if not value:
+        raise ControllerError(f"missing configuration: {name}")
+    return value
+
+
+def int_env(name: str) -> int:
+    try:
+        return int(required_env(name))
+    except ValueError as error:
+        raise ControllerError(f"invalid configuration: {name}") from error
+
+
+def config() -> dict[str, Any]:
+    labels = [label for label in required_env("GITHUB_RUNNER_LABELS").split(",") if label]
+    if not labels:
+        raise ControllerError("invalid configuration: GITHUB_RUNNER_LABELS")
+
+    return {
+        "app_id": int_env("GITHUB_APP_ID"),
+        "installation_id": int_env("GITHUB_INSTALLATION_ID"),
+        "organization": required_env("GITHUB_ORGANIZATION"),
+        "runner_group_id": int_env("GITHUB_RUNNER_GROUP_ID"),
+        "runner_name": required_env("GITHUB_RUNNER_NAME"),
+        "labels": labels,
+        "private_key": Path(required_env("GITHUB_PRIVATE_KEY")),
+        "api_url": os.environ.get("GITHUB_API_URL", "https://api.github.com").rstrip("/"),
+        "socket": Path(os.environ.get("JIT_SOCKET", "/run/alexandria-jit/controller.sock")),
+        "retry_attempts": max(1, int(os.environ.get("JIT_RETRY_ATTEMPTS", "3"))),
+        "retry_delay": max(0.0, float(os.environ.get("JIT_RETRY_DELAY", "2"))),
+    }
+
+
+def b64url(value: bytes) -> str:
+    return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+
+def app_jwt(settings: dict[str, Any]) -> str:
+    try:
+        private_key = serialization.load_pem_private_key(
+            settings["private_key"].read_bytes(), password=None
+        )
+    except (OSError, ValueError) as error:
+        raise ControllerError("unable to load GitHub App private key") from error
+
+    now = int(time.time())
+    header = b64url(json.dumps({"alg": "RS256", "typ": "JWT"}, separators=(",", ":")).encode())
+    claims = b64url(
+        json.dumps(
+            {"iat": now - 60, "exp": now + 540, "iss": settings["app_id"]},
+            separators=(",", ":"),
+        ).encode()
+    )
+    unsigned = f"{header}.{claims}".encode("ascii")
+    try:
+        signature = private_key.sign(unsigned, padding.PKCS1v15(), hashes.SHA256())
+    except (TypeError, ValueError) as error:
+        raise ControllerError("unable to sign GitHub App request") from error
+    return f"{header}.{claims}.{b64url(signature)}"
+
+
+def request_json(
+    settings: dict[str, Any], method: str, path: str, token: str | None, body: dict[str, Any] | None
+) -> dict[str, Any]:
+    data = None if body is None else json.dumps(body, separators=(",", ":")).encode("utf-8")
+    request = Request(f"{settings['api_url']}{path}", data=data, method=method)
+    request.add_header("Accept", "application/vnd.github+json")
+    request.add_header("X-GitHub-Api-Version", "2022-11-28")
+    if token:
+        request.add_header("Authorization", f"Bearer {token}")
+    elif method == "POST":
+        request.add_header("Authorization", f"Bearer {app_jwt(settings)}")
+    if data is not None:
+        request.add_header("Content-Type", "application/json")
+
+    attempts = settings["retry_attempts"]
+    for attempt in range(1, attempts + 1):
+        try:
+            with urlopen(request, timeout=15) as response:
+                payload = json.loads(response.read())
+            if not isinstance(payload, dict):
+                raise ControllerError("GitHub returned a malformed response")
+            return payload
+        except HTTPError as error:
+            retryable = error.code >= 500
+            LOG.warning("GitHub API request failed with HTTP %s", error.code)
+            if not retryable or attempt == attempts:
+                raise ControllerError("GitHub API request failed") from error
+        except (URLError, TimeoutError, HTTPException, OSError) as error:
+            LOG.warning("GitHub API request could not be completed")
+            if attempt == attempts:
+                raise ControllerError("GitHub API request failed") from error
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise ControllerError("GitHub returned a malformed response") from error
+        time.sleep(settings["retry_delay"] * attempt)
+
+    raise ControllerError("GitHub API request failed")
+
+
+def generate_jit_config(settings: dict[str, Any]) -> str:
+    token_response = request_json(
+        settings,
+        "POST",
+        f"/app/installations/{settings['installation_id']}/access_tokens",
+        None,
+        None,
+    )
+    token = token_response.get("token")
+    if not isinstance(token, str) or not token:
+        raise ControllerError("GitHub returned a malformed access token response")
+
+    jit_response = request_json(
+        settings,
+        "POST",
+        f"/orgs/{settings['organization']}/actions/runners/generate-jitconfig",
+        token,
+        {
+            "name": settings["runner_name"],
+            "runner_group_id": settings["runner_group_id"],
+            "labels": settings["labels"],
+        },
+    )
+    encoded = jit_response.get("encoded_jit_config")
+    if not isinstance(encoded, str) or not encoded:
+        raise ControllerError("GitHub returned a malformed runner configuration")
+    return encoded
+
+
+def response(ok: bool, **values: str) -> bytes:
+    return (json.dumps({"ok": ok, **values}, separators=(",", ":")) + "\n").encode("utf-8")
+
+
+def serve(settings: dict[str, Any]) -> None:
+    socket_path: Path = settings["socket"]
+    socket_path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        socket_path.unlink()
+    except FileNotFoundError:
+        pass
+
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(str(socket_path))
+    socket_path.chmod(0o660)
+    server.listen(4)
+    stopping = False
+
+    def stop(_signum: int, _frame: Any) -> None:
+        nonlocal stopping
+        stopping = True
+        server.close()
+
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    LOG.info("JIT controller ready")
+    try:
+        while not stopping:
+            try:
+                connection, _ = server.accept()
+            except OSError:
+                if stopping:
+                    break
+                raise
+            with connection:
+                connection.settimeout(20)
+                command = connection.recv(MAX_MESSAGE_BYTES)
+                if command.strip() != b"request-jit":
+                    connection.sendall(response(False, error="invalid request"))
+                    continue
+                try:
+                    connection.sendall(response(True, encoded_jit_config=generate_jit_config(settings)))
+                except ControllerError as error:
+                    LOG.error("JIT request failed: %s", error)
+                    connection.sendall(response(False, error="JIT request failed"))
+    finally:
+        server.close()
+        try:
+            socket_path.unlink()
+        except FileNotFoundError:
+            pass
+
+
+def request(settings: dict[str, Any]) -> int:
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        client.settimeout(30)
+        client.connect(str(settings["socket"]))
+        client.sendall(b"request-jit\n")
+        chunks: list[bytes] = []
+        while True:
+            chunk = client.recv(MAX_MESSAGE_BYTES)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            if sum(map(len, chunks)) > MAX_MESSAGE_BYTES:
+                raise ControllerError("controller returned an oversized response")
+    except (OSError, ControllerError) as error:
+        print(str(error), file=sys.stderr)
+        return 1
+    finally:
+        client.close()
+
+    try:
+        payload = json.loads(b"".join(chunks))
+    except json.JSONDecodeError:
+        print("controller returned a malformed response", file=sys.stderr)
+        return 1
+    if not isinstance(payload, dict) or payload.get("ok") is not True:
+        print("JIT request failed", file=sys.stderr)
+        return 1
+    print(json.dumps(payload, separators=(",", ":")))
+    return 0
+
+
+def main() -> int:
+    logging.basicConfig(level=logging.INFO, format="%(name)s: %(message)s")
+    try:
+        settings = config()
+        if len(sys.argv) != 2 or sys.argv[1] not in {"--serve", "--request"}:
+            raise ControllerError("usage: alexandria-jit-controller --serve|--request")
+        if sys.argv[1] == "--serve":
+            serve(settings)
+            return 0
+        return request(settings)
+    except ControllerError as error:
+        LOG.error("%s", error)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

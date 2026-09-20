@@ -1,0 +1,9 @@
+#!/bin/sh
+set -eu
+
+if [ "${SSH_ORIGINAL_COMMAND:-}" != "request-jit" ]; then
+    printf '%s\n' 'This SSH key only permits request-jit.' >&2
+    exit 1
+fi
+
+exec /usr/local/libexec/alexandria-jit-controller --request

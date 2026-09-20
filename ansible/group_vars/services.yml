@@ -1,0 +1,11 @@
+github_app_id: "{{ vault_github_app_id }}"
+github_installation_id: "{{ vault_github_installation_id }}"
+github_organization: Logotheke
+github_runner_group_id: "{{ vault_github_runner_group_id }}"
+github_runner_name: ci01
+github_runner_labels:
+  - self-hosted
+  - linux
+  - x64
+  - docker
+github_api_url: https://api.github.com
