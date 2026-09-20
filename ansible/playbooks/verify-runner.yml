@@ -9,7 +9,12 @@
       ansible.builtin.command: ufw status
       register: firewall_status
       changed_when: false
-      failed_when: "'Status: active' not in firewall_status.stdout"
+      failed_when: >-
+        'Status: active' not in firewall_status.stdout or
+        'Default: deny (incoming)' not in firewall_status.stdout or
+        'Default: allow (outgoing)' not in firewall_status.stdout or
+        '22/tcp' not in firewall_status.stdout or
+        lan_cidr not in firewall_status.stdout
 
     - name: Check unattended upgrades are enabled
       ansible.builtin.command: systemctl is-enabled apt-daily-upgrade.timer
@@ -69,6 +74,7 @@
         - docker --version
         - docker buildx version
         - git --version
+      become_user: runner
       changed_when: false
 
     - name: Confirm the App private key is not on ci01
