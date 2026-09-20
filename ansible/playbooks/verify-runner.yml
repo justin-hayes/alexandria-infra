@@ -68,12 +68,11 @@
       failed_when: "'docker' not in runner_identity.stdout"
 
     - name: Check required runner commands
-      ansible.builtin.command: "{{ item }}"
+      ansible.builtin.command: "runuser --user runner -- {{ item }}"
       loop:
         - docker --version
         - docker buildx version
         - git --version
-      become_user: runner
       changed_when: false
 
     - name: Confirm the App private key is not on ci01
@@ -83,8 +82,7 @@
       failed_when: app_key.stat.exists
 
     - name: Request one short-lived configuration
-      ansible.builtin.command: /usr/local/bin/request-jit-config
-      become_user: runner
+      ansible.builtin.command: runuser --user runner -- /usr/local/bin/request-jit-config
       register: jit_request
       changed_when: false
       no_log: true
