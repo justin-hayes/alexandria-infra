@@ -1,4 +1,3 @@
-# PROTO TYPE — throwaway skeleton, not production
 output "nodes" {
   value = {
     for k, v in module.node : k => {

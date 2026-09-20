@@ -1,4 +1,3 @@
-# PROTO TYPE — throwaway skeleton, not production
 # One host in `server` = single control plane (embedded SQLite).
 # Two hosts in `agent` = the workers.
 all:

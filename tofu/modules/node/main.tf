@@ -1,4 +1,3 @@
-# PROTO TYPE — throwaway skeleton, not production
 resource "proxmox_virtual_environment_vm" "node" {
   name      = var.vm_name
   node_name = var.node_name

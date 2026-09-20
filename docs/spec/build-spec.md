@@ -1,13 +1,37 @@
-# Build spec (PROTO TYPE outline)
+# Build spec
 
-Runbook from an empty checkout to a working 3-node k3s cluster.
+Runbook from an empty checkout to a working 3-node k3s cluster. **Validated** — executed end-to-end against the homelab (PVE 9.2.10, template `9000 debian-13-cloud`, Debian 13).
 
 ## 0. Prereqs on the control machine
 
 - `tofu` (OpenTofu 1.6+) or `terraform` (1.5+)
 - `ansible` (8.0+ / ansible-core 2.15+) + `netaddr` Python package
-- Proxmox API token with VM-create/clone rights on the target node
+- `kubectl`
+- Proxmox API token with the permissions below
 - SSH key matching the cloud-init key (user `justin`)
+
+### Proxmox API token permissions
+
+Create the token with privilege separation (`pveum token add justin@pam!terraform --privsep 1`), then grant it (to the **token**, not the user):
+
+```bash
+pveum aclmod / --token 'justin@pam!terraform' --role PVEVMAdmin
+pveum aclmod /storage/local-lvm --token 'justin@pam!terraform' --role PVEDatastoreUser
+pveum aclmod /sdn/zones/localnetwork --token 'justin@pam!terraform' --role PVENetworkUser
+```
+
+- `PVEVMAdmin` — VM.Clone, VM.Config.*, VM.PowerMgmt, VM.Audit
+- `PVEDatastoreUser` — Datastore.AllocateSpace + Audit (VM disks + cloud-init drive on `local-lvm`)
+- `PVENetworkUser` — SDN.Use (attach VMs to `vmbr0`)
+
+### SSH agent (passphrase-protected keys)
+
+Ansible runs non-interactively, so a passphrase key must be in the agent:
+
+```bash
+eval "$(ssh-agent -s)"
+ssh-add ~/.ssh/id_ed25519     # enter passphrase once
+```
 
 ## 1. Create the VMs (tofu)
 
@@ -48,6 +72,7 @@ Master installs first (`k3s_server`), workers join (`k3s_agent`) over TCP 6443. 
 
 ```
 kubectl get nodes   # expect 3 Ready; node01 + node02 + node03
+kubectl get pods -A # kube-system Running
 ```
 
 ## Teardown / rollback
@@ -55,7 +80,9 @@ kubectl get nodes   # expect 3 Ready; node01 + node02 + node03
 - VMs: `tofu destroy`
 - Cluster: `ansible-playbook playbooks/reset.yml` (k3s-uninstall on all nodes)
 
-## Open knobs to pin before this is a locked spec
+## Pinned parameters (decided)
 
-- ~~k3s version pin (which `vX.Y.Z+k3s1`) and k3s-ansible collection tag/commit~~ — **pinned: `v1.36.4+k3s1`** (current stable) + a matching k3s-ansible release tag in `requirements.yml`.
-- ~~Cluster token: auto-generate (simplest) vs vaulted `token` var (reproducible)~~ — **auto-generate**. Token omitted from the inventory; the first server generates it, k3s-ansible propagates it to workers, and it's recoverable at `/var/lib/rancher/k3s/server/token`.
+- k3s version: `v1.36.4+k3s1`; k3s-ansible collection pinned to `1.2.2` in `requirements.yml`.
+- Cluster token: **auto-generated** by the first server, propagated by k3s-ansible, recoverable at `/var/lib/rancher/k3s/server/token` on the master.
+- Networking: static IPs via cloud-init; api_endpoint = raw master IP `192.168.0.10`; router config stays out of this repo.
+- Sizing: 4 cores / 8 GB RAM / 32 GB disk, identical on all three nodes.

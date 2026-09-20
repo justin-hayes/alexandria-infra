@@ -1,4 +1,3 @@
-# PROTO TYPE — throwaway skeleton, not production
 # Copy to terraform.tfvars and fill in. terraform.tfvars is gitignored.
 proxmox_endpoint = "https://pve:8006/"
 proxmox_node     = "pve"

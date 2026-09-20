@@ -1,4 +1,3 @@
-# PROTO TYPE — throwaway skeleton, not production
 variable "node_name" {
   type = string
 }

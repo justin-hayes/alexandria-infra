@@ -1,4 +1,3 @@
-# PROTO TYPE — throwaway skeleton, not production
 variable "proxmox_endpoint" {
   description = "PVE endpoint, e.g. https://pve:8006/"
   type        = string

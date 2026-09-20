@@ -1,4 +1,3 @@
-# PROTO TYPE — throwaway skeleton, not production
 module "node" {
   source = "./modules/node"
 

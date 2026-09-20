@@ -1,4 +1,3 @@
-# PROTO TYPE
 .terraform/
 *.tfstate
 *.tfstate.*
