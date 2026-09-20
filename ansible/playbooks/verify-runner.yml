@@ -11,8 +11,7 @@
       changed_when: false
       failed_when: >-
         'Status: active' not in firewall_status.stdout or
-        'Default: deny (incoming)' not in firewall_status.stdout or
-        'Default: allow (outgoing)' not in firewall_status.stdout or
+         'Default: deny (incoming), allow (outgoing)' not in firewall_status.stdout or
         '22/tcp' not in firewall_status.stdout or
         lan_cidr not in firewall_status.stdout
 
