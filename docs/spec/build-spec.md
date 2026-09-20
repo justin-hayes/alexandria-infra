@@ -113,7 +113,8 @@ sudo -u runner /usr/local/bin/request-jit-config
 The SSH key must not open a shell or permit forwarding. A normal shell request
 and each forwarding mode should be rejected by `services01`. The controller
 logs only status and generic failure messages; it never logs the App key,
-installation token, or encoded runner configuration.
+installation token, or encoded runner configuration. The CI request command
+retries unavailable `services01` with bounded backoff and then fails.
 
 To rotate the independently revocable CI key, install a new private/public
 pair in the vault and reapply the playbook. To revoke it immediately, remove

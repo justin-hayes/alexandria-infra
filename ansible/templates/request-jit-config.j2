@@ -1,11 +1,22 @@
 #!/bin/sh
 set -eu
 
-exec ssh \
-    -i /etc/alexandria-jit/controller_ed25519 \
-    -o BatchMode=yes \
-    -o IdentitiesOnly=yes \
-    -o StrictHostKeyChecking=yes \
-    -o UserKnownHostsFile=/etc/alexandria-jit/known_hosts \
-    "{{ ci_jit_controller_user }}@{{ ci_jit_controller_host }}" \
-    request-jit
+attempt=1
+while :; do
+    if ssh \
+        -i /etc/alexandria-jit/controller_ed25519 \
+        -o BatchMode=yes \
+        -o IdentitiesOnly=yes \
+        -o StrictHostKeyChecking=yes \
+        -o UserKnownHostsFile=/etc/alexandria-jit/known_hosts \
+        "{{ ci_jit_controller_user }}@{{ ci_jit_controller_host }}" \
+        request-jit; then
+        exit 0
+    fi
+
+    if [ "$attempt" -ge 3 ]; then
+        exit 1
+    fi
+    sleep "$((attempt * 2))"
+    attempt=$((attempt + 1))
+done

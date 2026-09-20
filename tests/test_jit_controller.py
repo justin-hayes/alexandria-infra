@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import socket
@@ -17,6 +18,8 @@ from cryptography.hazmat.primitives import serialization
 
 
 CONTROLLER = Path(__file__).parents[1] / "ansible/files/alexandria-jit-controller"
+SSH_WRAPPER = Path(__file__).parents[1] / "ansible/files/alexandria-jit-ssh"
+PLAYBOOK = Path(__file__).parents[1] / "ansible/playbooks/site.yml"
 
 
 class StubState:
@@ -28,6 +31,8 @@ class StubState:
         self.jit_calls = 0
         self.body: dict[str, object] | None = None
         self.error_message = "do-not-log-this-permission-response"
+        self.token_authorization: str | None = None
+        self.jit_authorization: str | None = None
 
 
 class StubHandler(BaseHTTPRequestHandler):
@@ -36,10 +41,12 @@ class StubHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         if self.path.startswith("/app/installations/"):
             self.state.token_calls += 1
+            self.state.token_authorization = self.headers.get("Authorization")
             status = self.state.token_status
             payload: object = {"token": "short-lived-token"}
         elif self.path.startswith("/orgs/"):
             self.state.jit_calls += 1
+            self.state.jit_authorization = self.headers.get("Authorization")
             length = int(self.headers.get("Content-Length", "0"))
             self.state.body = json.loads(self.rfile.read(length))
             status = self.state.jit_status
@@ -134,22 +141,37 @@ class ControllerProcess:
             check=False,
         )
 
-    def close(self) -> None:
+    def close(self) -> tuple[str, str]:
         self.process.terminate()
-        self.process.communicate(timeout=5)
+        return self.process.communicate(timeout=5)
 
 
 class JITControllerTests(unittest.TestCase):
-    def run_request(self, state: StubState) -> tuple[subprocess.CompletedProcess[str], StubState]:
+    def test_forced_command_rejects_shell_and_disables_forwarding(self) -> None:
+        result = subprocess.run(
+            ["sh", str(SSH_WRAPPER)],
+            env={**os.environ, "SSH_ORIGINAL_COMMAND": "sh"},
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("only permits request-jit", result.stderr)
+        playbook = PLAYBOOK.read_text()
+        for option in ("no-pty", "no-agent-forwarding", "no-port-forwarding", "no-X11-forwarding"):
+            self.assertIn(option, playbook)
+
+    def run_request(self, state: StubState) -> tuple[subprocess.CompletedProcess[str], StubState, str]:
         with tempfile.TemporaryDirectory() as directory, StubAPI(state) as api:
             controller = ControllerProcess(api.url, Path(directory))
             try:
-                return controller.request(), state
+                result = controller.request()
             finally:
-                controller.close()
+                _, daemon_stderr = controller.close()
+            return result, state, daemon_stderr
 
     def test_success_returns_jit_config_and_requested_policy(self) -> None:
-        result, state = self.run_request(StubState())
+        result, state, _ = self.run_request(StubState())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["encoded_jit_config"], "short-lived-runner-config")
         self.assertEqual(state.body, {
@@ -159,25 +181,33 @@ class JITControllerTests(unittest.TestCase):
         })
         self.assertEqual(state.token_calls, 1)
         self.assertEqual(state.jit_calls, 1)
+        self.assertTrue(state.token_authorization.startswith("Bearer ey"))
+        jwt_parts = state.token_authorization.removeprefix("Bearer ").split(".")
+        claims = json.loads(base64.urlsafe_b64decode(jwt_parts[1] + "=="))
+        self.assertEqual(claims["iss"], 1234)
+        self.assertLess(claims["iat"], claims["exp"])
+        self.assertEqual(state.jit_authorization, "Bearer short-lived-token")
 
     def test_permission_denial_is_not_retried_or_leaked(self) -> None:
         state = StubState(token_status=403)
-        result, state = self.run_request(state)
+        result, state, daemon_stderr = self.run_request(state)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(state.token_calls, 1)
         self.assertNotIn(state.error_message, result.stderr)
         self.assertNotIn("short-lived-token", result.stderr)
+        self.assertNotIn(state.error_message, daemon_stderr)
 
     def test_malformed_response_fails_without_output(self) -> None:
-        result, state = self.run_request(StubState(malformed=True))
+        result, state, daemon_stderr = self.run_request(StubState(malformed=True))
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
         self.assertEqual(state.token_calls, 1)
         self.assertEqual(result.stderr, "JIT request failed\n")
+        self.assertNotIn("not-json", daemon_stderr)
 
     def test_upstream_failure_retries_three_times(self) -> None:
         state = StubState(token_status=503)
-        result, state = self.run_request(state)
+        result, state, _ = self.run_request(state)
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(state.token_calls, 3)
         self.assertIn("JIT request failed", result.stderr)
