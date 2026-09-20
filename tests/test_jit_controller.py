@@ -172,6 +172,11 @@ class JITControllerTests(unittest.TestCase):
         self.assertIn("ansible.builtin.command: ufw status verbose", verify_playbook)
         self.assertIn("Default: deny (incoming), allow (outgoing)", verify_playbook)
 
+    def test_verifier_runs_ci_checks_as_runner_without_unprivileged_become(self) -> None:
+        verify_playbook = VERIFY_PLAYBOOK.read_text()
+        self.assertNotIn("become_user: runner", verify_playbook)
+        self.assertGreaterEqual(verify_playbook.count("runuser --user runner --"), 2)
+
     def run_request(self, state: StubState) -> tuple[subprocess.CompletedProcess[str], StubState, str]:
         with tempfile.TemporaryDirectory() as directory, StubAPI(state) as api:
             controller = ControllerProcess(api.url, Path(directory))
