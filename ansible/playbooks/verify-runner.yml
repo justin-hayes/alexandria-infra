@@ -61,6 +61,12 @@
       failed_when: runner_service.status.ActiveState != 'active'
       changed_when: false
 
+    - name: Check the runner listener is connected
+      ansible.builtin.command: pgrep -u runner -f /opt/actions-runner/bin/Runner.Listener
+      register: runner_listener
+      changed_when: false
+      failed_when: runner_listener.rc != 0
+
     - name: Check runner user and Docker access
       ansible.builtin.command: id runner
       register: runner_identity
@@ -80,10 +86,3 @@
         path: /etc/alexandria-jit/github-app.pem
       register: app_key
       failed_when: app_key.stat.exists
-
-    - name: Request one short-lived configuration
-      ansible.builtin.command: runuser --user runner -- /usr/local/bin/request-jit-config
-      register: jit_request
-      changed_when: false
-      no_log: true
-      failed_when: jit_request.rc != 0 or 'encoded_jit_config' not in jit_request.stdout
