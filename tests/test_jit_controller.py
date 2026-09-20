@@ -24,6 +24,7 @@ RUNNER_LOOP = Path(__file__).parents[1] / "ansible/files/alexandria-runner-loop"
 RUNNER_SERVICE = Path(__file__).parents[1] / "ansible/files/alexandria-runner.service"
 PLAYBOOK = Path(__file__).parents[1] / "ansible/playbooks/site.yml"
 VERIFY_PLAYBOOK = Path(__file__).parents[1] / "ansible/playbooks/verify-runner.yml"
+REQUEST_TEMPLATE = Path(__file__).parents[1] / "ansible/templates/request-jit-config.j2"
 
 
 class StubState:
@@ -176,6 +177,10 @@ class JITControllerTests(unittest.TestCase):
         verify_playbook = VERIFY_PLAYBOOK.read_text()
         self.assertNotIn("become_user: runner", verify_playbook)
         self.assertGreaterEqual(verify_playbook.count("runuser --user runner --"), 2)
+
+    def test_jit_request_uses_pinned_default_ssh_port(self) -> None:
+        request_template = REQUEST_TEMPLATE.read_text()
+        self.assertIn("-p 22", request_template)
 
     def run_request(self, state: StubState) -> tuple[subprocess.CompletedProcess[str], StubState, str]:
         with tempfile.TemporaryDirectory() as directory, StubAPI(state) as api:
