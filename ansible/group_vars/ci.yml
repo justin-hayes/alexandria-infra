@@ -1,2 +1,10 @@
 ci_jit_controller_host: 192.168.0.14
 ci_jit_controller_user: alexandria-jit
+
+# Keep the runner application version and release digest together. Updating
+# either value is an explicit runner image update.
+github_actions_runner_version: "2.337.0"
+github_actions_runner_checksum: "sha256:70920811a4f8ad4328818682bca5c6469c1c942fab52448868071d0063816613"
+ci_runner_directory: /opt/actions-runner
+ci_runner_retry_initial_delay: 10
+ci_runner_retry_max_delay: 300

@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+runner_directory="${ALEXANDRIA_RUNNER_DIRECTORY:-/opt/actions-runner}"
+initial_delay="${ALEXANDRIA_RETRY_INITIAL_DELAY:-10}"
+max_delay="${ALEXANDRIA_RETRY_MAX_DELAY:-300}"
+
+cleanup_runner_config() {
+    # The JIT response creates short-lived credentials in these files. Keep
+    # the runner binaries, but never carry a registration into the next job.
+    rm -f \
+        "$runner_directory/.runner" \
+        "$runner_directory/.credentials" \
+        "$runner_directory/.credentials_rsaparams" \
+        "$runner_directory/.service"
+    rm -rf "$runner_directory/_diag"
+}
+
+run_one_job() {
+    local jit_config
+    local exit_status
+
+    if ! jit_config="$(/usr/local/bin/request-jit-config | jq -er '.encoded_jit_config')"; then
+        printf '%s\n' 'unable to obtain a JIT runner configuration' >&2
+        return 1
+    fi
+
+    cleanup_runner_config
+    if ! "$runner_directory/config.sh" --jitconfig "$jit_config" --unattended; then
+        printf '%s\n' 'unable to configure the JIT runner' >&2
+        cleanup_runner_config
+        return 1
+    fi
+
+    # --once prevents a runner from accepting a second job if the JIT
+    # registration is not marked ephemeral by the service response.
+    if "$runner_directory/run.sh" --once; then
+        exit_status=0
+    else
+        exit_status=$?
+    fi
+    cleanup_runner_config
+    return "$exit_status"
+}
+
+delay="$initial_delay"
+while true; do
+    if run_one_job; then
+        delay="$initial_delay"
+        continue
+    fi
+
+    printf 'runner bootstrap failed; retrying in %s seconds\n' "$delay" >&2
+    sleep "$delay"
+    if [ "$delay" -lt "$max_delay" ]; then
+        delay=$((delay * 2))
+        if [ "$delay" -gt "$max_delay" ]; then
+            delay="$max_delay"
+        fi
+    fi
+done

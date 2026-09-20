@@ -8,7 +8,7 @@ Currently provisions a 3-node k3s cluster (1 master + 2 workers) and two hardene
 
 - `tofu/` — OpenTofu (bpg/proxmox): VMs cloned from template `9000`, cloud-init static IPs, sizing
 - `ansible/` — hardens Standalone VMs and uses k3s-io/k3s-ansible to install the cluster
-- `ansible/files/` — systemd-managed JIT controller and restricted SSH boundary
+- `ansible/files/` — systemd-managed JIT controller, restricted SSH boundary, and one-job runner loop
 - `scripts/setup-github-runner.sh` — rerunnable wizard for GitHub and Vault setup
 - `tests/` — process-boundary tests using a stubbed GitHub API
 - `docs/spec/` — build runbook (validated end-to-end)

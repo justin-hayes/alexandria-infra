@@ -194,12 +194,25 @@
           Fill in and encrypt the CI SSH key and services01 host key in
           group_vars/all/vault.yml.
 
-    - name: Install the SSH client
+    - name: Install CI runner host dependencies
       ansible.builtin.apt:
-        name: openssh-client
+        name:
+          - ca-certificates
+          - curl
+          - docker-buildx
+          - docker.io
+          - git
+          - jq
+          - openssh-client
         state: present
         update_cache: true
         cache_valid_time: 3600
+
+    - name: Enable the rootful Docker daemon
+      ansible.builtin.systemd_service:
+        name: docker.service
+        enabled: true
+        state: started
 
     - name: Create the disposable runner identity
       ansible.builtin.user:
@@ -208,6 +221,49 @@
         create_home: true
         home: /var/lib/runner
         shell: /bin/sh
+        groups: docker
+        append: true
+
+    - name: Create the runner application directory
+      ansible.builtin.file:
+        path: "{{ ci_runner_directory }}"
+        state: directory
+        owner: runner
+        group: runner
+        mode: "0755"
+
+    - name: Download the pinned GitHub Actions runner
+      ansible.builtin.get_url:
+        url: "https://github.com/actions/runner/releases/download/v{{ github_actions_runner_version }}/actions-runner-linux-x64-{{ github_actions_runner_version }}.tar.gz"
+        dest: "/var/cache/actions-runner-{{ github_actions_runner_version }}.tar.gz"
+        checksum: "{{ github_actions_runner_checksum }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Extract the pinned GitHub Actions runner
+      ansible.builtin.unarchive:
+        src: "/var/cache/actions-runner-{{ github_actions_runner_version }}.tar.gz"
+        dest: "{{ ci_runner_directory }}"
+        remote_src: true
+        owner: runner
+        group: runner
+        mode: "u=rwX,g=rX,o=rX"
+
+    - name: Install GitHub Actions runner dependencies
+      ansible.builtin.command:
+        cmd: ./bin/installdependencies.sh
+        chdir: "{{ ci_runner_directory }}"
+      changed_when: false
+
+    - name: Install the one-job runner loop
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/alexandria-runner-loop"
+        dest: /usr/local/libexec/alexandria-runner-loop
+        owner: root
+        group: root
+        mode: "0755"
+      notify: Restart one-job runner
 
     - name: Create CI JIT configuration directory
       ansible.builtin.file:
@@ -216,6 +272,24 @@
         owner: runner
         group: runner
         mode: "0700"
+
+    - name: Install runner configuration
+      ansible.builtin.template:
+        src: ../templates/runner.env.j2
+        dest: /etc/alexandria-jit/runner.env
+        owner: root
+        group: runner
+        mode: "0640"
+      notify: Restart one-job runner
+
+    - name: Install the one-job runner service
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/alexandria-runner.service"
+        dest: /etc/systemd/system/alexandria-runner.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart one-job runner
 
     - name: Install the CI side of the dedicated SSH key
       ansible.builtin.copy:
@@ -242,6 +316,20 @@
         owner: root
         group: root
         mode: "0755"
+
+    - name: Enable and start the one-job runner
+      ansible.builtin.systemd_service:
+        name: alexandria-runner.service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Restart one-job runner
+      ansible.builtin.systemd_service:
+        name: alexandria-runner.service
+        daemon_reload: true
+        state: restarted
 
 - name: Deploy k3s cluster
   hosts: k3s_cluster

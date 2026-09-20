@@ -19,6 +19,8 @@ from cryptography.hazmat.primitives import serialization
 
 CONTROLLER = Path(__file__).parents[1] / "ansible/files/alexandria-jit-controller"
 SSH_WRAPPER = Path(__file__).parents[1] / "ansible/files/alexandria-jit-ssh"
+RUNNER_LOOP = Path(__file__).parents[1] / "ansible/files/alexandria-runner-loop"
+RUNNER_SERVICE = Path(__file__).parents[1] / "ansible/files/alexandria-runner.service"
 PLAYBOOK = Path(__file__).parents[1] / "ansible/playbooks/site.yml"
 
 
@@ -212,6 +214,21 @@ class JITControllerTests(unittest.TestCase):
         self.assertEqual(state.token_calls, 3)
         self.assertIn("JIT request failed", result.stderr)
 
+    def test_ci_host_runs_one_non_root_docker_capable_job_at_a_time(self) -> None:
+        playbook = PLAYBOOK.read_text()
+        loop = RUNNER_LOOP.read_text()
+        service = RUNNER_SERVICE.read_text()
+
+        for package in ("docker.io", "docker-buildx", "git", "jq"):
+            self.assertIn(f"          - {package}", playbook)
+        self.assertIn("name: runner", playbook)
+        self.assertIn("groups: docker", playbook)
+        self.assertIn("--jitconfig", loop)
+        self.assertIn("--once", loop)
+        self.assertIn("ALEXANDRIA_RETRY_MAX_DELAY", loop)
+        self.assertIn("User=runner", service)
+        self.assertIn("SupplementaryGroups=docker", service)
+        self.assertIn("Restart=always", service)
 
 if __name__ == "__main__":
     unittest.main()

@@ -99,7 +99,9 @@ ansible-galaxy collection install -r requirements.yml
 ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml
 ```
 
-The playbook applies the Standalone VM baseline first: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and unattended security updates. It then enables the JIT controller on `services01` and installs `/usr/local/bin/request-jit-config` on `ci01` for the runner account.
+The playbook applies the Standalone VM baseline first: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and unattended security updates. It then enables the JIT controller on `services01` and installs the CI host on `ci01`: rootful Docker, buildx, git, the pinned Actions runner application, and `/usr/local/bin/request-jit-config` for the runner account. The runner application is owned and executed by the non-root `runner` user, which belongs to the `docker` group. Docker group membership is intentionally root-equivalent because jobs can control the rootful daemon; the VM is the security boundary and must not host unrelated workloads.
+
+`alexandria-runner.service` runs a single synchronous loop as `runner`. Each iteration requests one JIT configuration through the forced SSH command, configures the runner with `--jitconfig`, runs exactly one job with `--once`, removes the local registration files, and requests a replacement. Controller or GitHub failures use bounded exponential backoff, capped at five minutes. The service has one process and does not start a second runner while a job is active.
 
 Master installs first (`k3s_server`), workers join (`k3s_agent`) over TCP 6443. kubeconfig is written to `~/.kube/config` (context `k3s-ansible`, server `https://192.168.0.10:6443`).
 
@@ -122,6 +124,8 @@ and each forwarding mode should be rejected by `services01`. The controller
 logs only status and generic failure messages; it never logs the App key,
 installation token, or encoded runner configuration. The CI request command
 retries unavailable `services01` with bounded backoff and then fails.
+
+The optional `CI runner smoke test` workflow demonstrates the expected private-repository contract: it selects the `homelab-ci` labels, runs inside a per-job Python container, installs only the Docker CLI in that container, and builds `tests/fixtures/docker-smoke` through the rootful host daemon. Keep this workflow restricted to repositories allowed by the `homelab-ci` runner group.
 
 To rotate the independently revocable CI key, install a new private/public
 pair in the vault and reapply the playbook. To revoke it immediately, remove
