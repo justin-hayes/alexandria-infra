@@ -6,7 +6,7 @@
 
   tasks:
     - name: Check the firewall is enabled
-      ansible.builtin.command: ufw status
+      ansible.builtin.command: ufw status verbose
       register: firewall_status
       changed_when: false
       failed_when: >-

@@ -23,6 +23,7 @@ SSH_WRAPPER = Path(__file__).parents[1] / "ansible/files/alexandria-jit-ssh"
 RUNNER_LOOP = Path(__file__).parents[1] / "ansible/files/alexandria-runner-loop"
 RUNNER_SERVICE = Path(__file__).parents[1] / "ansible/files/alexandria-runner.service"
 PLAYBOOK = Path(__file__).parents[1] / "ansible/playbooks/site.yml"
+VERIFY_PLAYBOOK = Path(__file__).parents[1] / "ansible/playbooks/verify-runner.yml"
 
 
 class StubState:
@@ -165,6 +166,10 @@ class JITControllerTests(unittest.TestCase):
         playbook = PLAYBOOK.read_text()
         for option in ("no-pty", "no-agent-forwarding", "no-port-forwarding", "no-X11-forwarding"):
             self.assertIn(option, playbook)
+
+    def test_verifier_requests_verbose_firewall_status(self) -> None:
+        verify_playbook = VERIFY_PLAYBOOK.read_text()
+        self.assertIn("ansible.builtin.command: ufw status verbose", verify_playbook)
 
     def run_request(self, state: StubState) -> tuple[subprocess.CompletedProcess[str], StubState, str]:
         with tempfile.TemporaryDirectory() as directory, StubAPI(state) as api:
