@@ -1,4 +1,4 @@
-variable "node_name" {
+variable "proxmox_node" {
   type = string
 }
 

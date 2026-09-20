@@ -1,10 +1,10 @@
-resource "proxmox_virtual_environment_vm" "node" {
+resource "proxmox_virtual_environment_vm" "vm" {
   name      = var.vm_name
-  node_name = var.node_name
+  node_name = var.proxmox_node
 
   clone {
     vm_id = var.template_id
-    full  = true   # independent disk; template 9000 debian-13-cloud
+    full  = true # independent disk; template 9000 debian-13-cloud
   }
 
   cpu {
@@ -20,7 +20,7 @@ resource "proxmox_virtual_environment_vm" "node" {
   # disk { datastore_id = var.datastore_id, interface = "scsi0", size = 32 }
 
   serial_device {
-    device = "socket"   # required for Debian 12+/cloud-image resizes
+    device = "socket" # required for Debian 12+/cloud-image resizes
   }
 
   initialization {
@@ -32,7 +32,7 @@ resource "proxmox_virtual_environment_vm" "node" {
 
     ip_config {
       ipv4 {
-        address = var.ipv4   # static, e.g. 192.168.0.10/24
+        address = var.ipv4 # static, e.g. 192.168.0.10/24
         gateway = var.gateway
       }
     }
@@ -46,4 +46,9 @@ resource "proxmox_virtual_environment_vm" "node" {
 
 output "vm_name" {
   value = var.vm_name
+}
+
+moved {
+  from = proxmox_virtual_environment_vm.node
+  to   = proxmox_virtual_environment_vm.vm
 }
