@@ -1,0 +1,22 @@
+[Unit]
+Description=Alexandria GitHub Actions JIT controller
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=alexandria-jit
+Group=alexandria-jit
+EnvironmentFile=/etc/alexandria-jit/controller.env
+ExecStart=/usr/local/libexec/alexandria-jit-controller --serve
+Restart=always
+RestartSec=5s
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectHome=true
+ProtectSystem=strict
+RuntimeDirectory=alexandria-jit
+RuntimeDirectoryMode=0750
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,11 @@
+#!/bin/sh
+set -eu
+
+exec ssh \
+    -i /etc/alexandria-jit/controller_ed25519 \
+    -o BatchMode=yes \
+    -o IdentitiesOnly=yes \
+    -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile=/etc/alexandria-jit/known_hosts \
+    "{{ ci_jit_controller_user }}@{{ ci_jit_controller_host }}" \
+    request-jit

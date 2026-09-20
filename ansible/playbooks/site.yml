@@ -51,6 +51,198 @@
         enabled: true
         state: started
 
+- name: Configure the trusted JIT controller
+  hosts: services
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Require controller credentials and the revocable CI key
+      ansible.builtin.assert:
+        that:
+          - vault_github_app_private_key is defined
+          - vault_github_app_id is defined
+          - vault_github_installation_id is defined
+          - vault_github_runner_group_id is defined
+          - vault_ci_jit_ssh_public_key is defined
+        fail_msg: >-
+          Copy group_vars/all/vault.yml.example to vault.yml, fill it in, and
+          encrypt it with ansible-vault before configuring services01.
+
+    - name: Install controller runtime dependencies
+      ansible.builtin.apt:
+        name:
+          - openssh-server
+          - python3
+          - python3-cryptography
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create the controller identity
+      ansible.builtin.user:
+        name: alexandria-jit
+        system: true
+        create_home: true
+        home: /var/lib/alexandria-jit
+        shell: /bin/sh
+        password_lock: true
+
+    - name: Create controller directories
+      ansible.builtin.file:
+        path: "{{ item.path }}"
+        state: directory
+        owner: "{{ item.owner }}"
+        group: "{{ item.group }}"
+        mode: "{{ item.mode }}"
+      loop:
+        - path: /etc/alexandria-jit
+          owner: root
+          group: alexandria-jit
+          mode: "0750"
+        - path: /var/lib/alexandria-jit/.ssh
+          owner: alexandria-jit
+          group: alexandria-jit
+          mode: "0700"
+
+    - name: Install the controller script
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/alexandria-jit-controller"
+        dest: /usr/local/libexec/alexandria-jit-controller
+        owner: root
+        group: root
+        mode: "0755"
+      notify: Restart JIT controller
+
+    - name: Install the restricted SSH wrapper
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/alexandria-jit-ssh"
+        dest: /usr/local/libexec/alexandria-jit-ssh
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the GitHub App key for the controller identity
+      ansible.builtin.copy:
+        content: "{{ github_app_private_key }}"
+        dest: /etc/alexandria-jit/github-app.pem
+        owner: alexandria-jit
+        group: alexandria-jit
+        mode: "0600"
+      no_log: true
+
+    - name: Install non-secret controller configuration
+      ansible.builtin.template:
+        src: ../templates/controller.env.j2
+        dest: /etc/alexandria-jit/controller.env
+        owner: root
+        group: alexandria-jit
+        mode: "0640"
+      notify: Restart JIT controller
+
+    - name: Install the systemd unit
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/alexandria-jit-controller.service"
+        dest: /etc/systemd/system/alexandria-jit-controller.service
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Restart JIT controller
+
+    - name: Install the single-purpose CI authorized key
+      ansible.builtin.copy:
+        content: "command=\"/usr/local/libexec/alexandria-jit-ssh\",no-pty,no-agent-forwarding,no-port-forwarding,no-X11-forwarding {{ ci_jit_ssh_public_key }}\n"
+        dest: /var/lib/alexandria-jit/.ssh/authorized_keys
+        owner: alexandria-jit
+        group: alexandria-jit
+        mode: "0600"
+      no_log: true
+      notify: Restart SSH
+
+    - name: Enable and start the JIT controller
+      ansible.builtin.systemd_service:
+        name: alexandria-jit-controller.service
+        daemon_reload: true
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Restart JIT controller
+      ansible.builtin.systemd_service:
+        name: alexandria-jit-controller.service
+        daemon_reload: true
+        state: restarted
+
+    - name: Restart SSH
+      ansible.builtin.systemd_service:
+        name: ssh.service
+        state: restarted
+
+- name: Configure the CI-side JIT client
+  hosts: ci
+  become: true
+  gather_facts: true
+
+  tasks:
+    - name: Require the independently revocable CI key and pinned host key
+      ansible.builtin.assert:
+        that:
+          - vault_ci_jit_ssh_private_key is defined
+          - vault_ci_jit_ssh_public_key is defined
+          - vault_ci_jit_controller_host_key is defined
+        fail_msg: >-
+          Fill in and encrypt the CI SSH key and services01 host key in
+          group_vars/all/vault.yml.
+
+    - name: Install the SSH client
+      ansible.builtin.apt:
+        name: openssh-client
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+
+    - name: Create the disposable runner identity
+      ansible.builtin.user:
+        name: runner
+        system: true
+        create_home: true
+        home: /var/lib/runner
+        shell: /bin/sh
+
+    - name: Create CI JIT configuration directory
+      ansible.builtin.file:
+        path: /etc/alexandria-jit
+        state: directory
+        owner: runner
+        group: runner
+        mode: "0700"
+
+    - name: Install the CI side of the dedicated SSH key
+      ansible.builtin.copy:
+        content: "{{ ci_jit_ssh_private_key }}"
+        dest: /etc/alexandria-jit/controller_ed25519
+        owner: runner
+        group: runner
+        mode: "0600"
+      no_log: true
+
+    - name: Pin the services01 SSH host key
+      ansible.builtin.copy:
+        content: "{{ ci_jit_controller_host_key }}\n"
+        dest: /etc/alexandria-jit/known_hosts
+        owner: runner
+        group: runner
+        mode: "0600"
+      no_log: true
+
+    - name: Install the JIT request command
+      ansible.builtin.template:
+        src: ../templates/request-jit-config.j2
+        dest: /usr/local/bin/request-jit-config
+        owner: root
+        group: root
+        mode: "0755"
+
 - name: Deploy k3s cluster
   hosts: k3s_cluster
   become: true

@@ -60,24 +60,66 @@ The same configuration also creates `ci01` (`192.168.0.13/24`) and `services01` 
 
 Cloud-init seeds hostname, user `justin`, SSH key, static IP, DNS. Serial device + qemu-guest-agent already present.
 
-## 2. Install k3s (ansible)
+## 2. Configure the JIT credential boundary
+
+Create the GitHub App, install it into the `Logotheke` organization with only
+`Self-hosted runners: write`, and create the restricted `homelab-ci` runner
+group. The group should allow only the intended private repositories. Record
+the App installation ID and runner group ID in the encrypted Ansible vault.
+
+Generate a dedicated SSH key for `ci01` and obtain the `services01` host key.
+Copy the vault template, fill in the App key, IDs, SSH key pair, and pinned
+host key, then encrypt it before running Ansible:
+
+```
+cp ansible/group_vars/all/vault.yml.example ansible/group_vars/all/vault.yml
+$EDITOR ansible/group_vars/all/vault.yml
+ansible-vault encrypt ansible/group_vars/all/vault.yml
+```
+
+The App private key is installed as mode `0600` for the `alexandria-jit`
+service identity. `services01` runs the bare controller under systemd and
+keeps its Unix socket private. The CI public key is installed as one forced
+SSH command with PTY, agent forwarding, port forwarding, and X11 forwarding
+disabled. Removing that one line from `authorized_keys` revokes CI access
+without rotating the GitHub App key.
+
+## 3. Install k3s (ansible)
 
 ```
 cd ansible
 ansible-galaxy collection install -r requirements.yml
-ansible-playbook -i inventory.yml playbooks/site.yml
+ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml
 ```
 
-The playbook applies the Standalone VM baseline first: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and unattended security updates.
+The playbook applies the Standalone VM baseline first: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and unattended security updates. It then enables the JIT controller on `services01` and installs `/usr/local/bin/request-jit-config` on `ci01` for the runner account.
 
 Master installs first (`k3s_server`), workers join (`k3s_agent`) over TCP 6443. kubeconfig is written to `~/.kube/config` (context `k3s-ansible`, server `https://192.168.0.10:6443`).
 
-## 3. Verify
+## 4. Verify
 
 ```
 kubectl get nodes   # expect 3 Ready; node01 + node02 + node03
 kubectl get pods -A # kube-system Running
 ```
+
+Request a configuration as the `runner` user and verify that only the
+short-lived encoded value is returned:
+
+```
+sudo -u runner /usr/local/bin/request-jit-config
+```
+
+The SSH key must not open a shell or permit forwarding. A normal shell request
+and each forwarding mode should be rejected by `services01`. The controller
+logs only status and generic failure messages; it never logs the App key,
+installation token, or encoded runner configuration.
+
+To rotate the independently revocable CI key, install a new private/public
+pair in the vault and reapply the playbook. To revoke it immediately, remove
+the public key from `services01`'s
+`/var/lib/alexandria-jit/.ssh/authorized_keys`; the GitHub App credential is not
+affected. Rotate the App key by replacing the vault value and reapplying.
 
 ## Teardown / rollback
 
