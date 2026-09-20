@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 #
-# Guided setup for the Logotheke GitHub App, runner group, and Ansible Vault.
+# Guided setup for the mouseion GitHub App and Ansible Vault.
 # Generated from the /wizard skill template.
 #
 # Everything above the "STAGES" marker is the wizard library: do not hand-edit
@@ -158,7 +158,7 @@ finish() {
 }
 
 # --------------------------------------------------------------------------
-# STAGES: the Logotheke runner setup procedure.
+# STAGES: the mouseion runner setup procedure.
 # --------------------------------------------------------------------------
 
 TOTAL_STAGES=7
@@ -179,8 +179,7 @@ esac
 
 ROOT_DIR=$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 VAULT_PATH="$ROOT_DIR/ansible/group_vars/all/vault.yml"
-ORG="Logotheke"
-RUNNER_GROUP="homelab-ci"
+REPOSITORY="justin-hayes/mouseion"
 if (( DRY_RUN )); then
   TMP_DIR=""
   PLAIN_VAULT=""
@@ -232,11 +231,10 @@ ask() {
   local key="$1" prompt="$2" current input
   if (( DRY_RUN )); then
     case "$key" in
-      APP_SLUG) input="logotheke-ci" ;;
+      APP_SLUG) input="mouseion-ci" ;;
       APP_ID) input="123456" ;;
       APP_INSTALLATION_ID) input="12345678" ;;
       APP_KEY_PATH) input="$TMP_DIR/app.pem" ;;
-      REPOSITORIES) input="private-repo" ;;
       CONTROLLER_HOST_KEY) input="[192.168.0.14]:22 ssh-ed25519 AAAA-dry-run" ;;
       *) input="dry-run" ;;
     esac
@@ -271,47 +269,22 @@ validate_id() {
   [[ "$2" =~ ^[0-9]+$ ]] || die "$1 must be a numeric GitHub identifier"
 }
 
-reconcile_runner_group() {
-  local repo_names=() repo repo_id repo_ids_csv="" group_id response
-  IFS=',' read -r -a repo_names <<< "$REPOSITORIES"
-  ((${#repo_names[@]} > 0)) || die "at least one private repository is required"
-
-  for repo in "${repo_names[@]}"; do
-    repo="${repo#"${repo%%[![:space:]]*}"}"
-    repo="${repo%"${repo##*[![:space:]]}"}"
-    [[ "$repo" =~ ^[A-Za-z0-9_.-]+$ ]] || die "invalid repository name: $repo"
-    if (( DRY_RUN )); then
-      repo_id="12345"
-    else
-      repo_id=$(gh api "repos/$ORG/$repo" --jq 'if .private == true then .id else empty end') || die "could not read $ORG/$repo"
-      [[ -n "$repo_id" ]] || die "$ORG/$repo is not private; refusing to add it to $RUNNER_GROUP"
-    fi
-    [[ "$repo_id" =~ ^[0-9]+$ ]] || die "invalid repository identifier returned for $repo"
-    [[ -z "$repo_ids_csv" ]] || repo_ids_csv+=","
-    repo_ids_csv+="$repo_id"
-  done
-
+validate_repository() {
   if (( DRY_RUN )); then
-    RUNNER_GROUP_ID="67890"
-    note "dry-run: would create or update $RUNNER_GROUP with selected private repositories"
+    note "dry-run: would verify that $REPOSITORY is private and administrable"
     return 0
   fi
 
-  group_id=$(gh api "orgs/$ORG/actions/runner-groups?per_page=100" \
-    --paginate --slurp \
-    --jq 'first(.[].runner_groups[] | select(.name == "homelab-ci") | .id) // empty')
-  response=$(printf '{"name":"%s","visibility":"selected","selected_repository_ids":[%s]}' \
-    "$RUNNER_GROUP" "$repo_ids_csv")
-  if [[ -n "$group_id" ]]; then
-    gh api --method PATCH "orgs/$ORG/actions/runner-groups/$group_id" --input - <<< "$response" >/dev/null \
-      || die "could not reconcile the $RUNNER_GROUP runner group"
-    RUNNER_GROUP_ID="$group_id"
-    note "updated existing $RUNNER_GROUP runner group $RUNNER_GROUP_ID"
-  else
-    RUNNER_GROUP_ID=$(gh api --method POST "orgs/$ORG/actions/runner-groups" --input - <<< "$response" --jq .id) \
-      || die "could not create the $RUNNER_GROUP runner group"
-    note "created $RUNNER_GROUP runner group $RUNNER_GROUP_ID"
-  fi
+  local full_name private admin
+  full_name=$(gh api "repos/$REPOSITORY" --jq .full_name) \
+    || die "could not read $REPOSITORY"
+  private=$(gh api "repos/$REPOSITORY" --jq .private) \
+    || die "could not inspect the visibility of $REPOSITORY"
+  admin=$(gh api "repos/$REPOSITORY" --jq .permissions.admin) \
+    || die "could not inspect administration access for $REPOSITORY"
+  [[ "$full_name" == "$REPOSITORY" && "$private" == true ]] || \
+    die "$REPOSITORY is not private; refusing to use a self-hosted runner"
+  [[ "$admin" == true ]] || die "the authenticated account is not an administrator of $REPOSITORY"
 }
 
 write_vault() {
@@ -332,7 +305,6 @@ write_vault() {
   {
     printf 'vault_github_app_id: "%s"\n' "$APP_ID"
     printf 'vault_github_installation_id: "%s"\n' "$APP_INSTALLATION_ID"
-    printf 'vault_github_runner_group_id: "%s"\n' "$RUNNER_GROUP_ID"
     printf 'vault_github_app_private_key: |\n'
     while IFS= read -r line; do printf '  %s\n' "$line"; done <<< "$APP_PRIVATE_KEY"
     printf 'vault_ci_jit_ssh_private_key: |\n'
@@ -349,10 +321,10 @@ write_vault() {
   note "installed encrypted Ansible Vault at $VAULT_PATH"
 }
 
-banner "Logotheke runner setup"
+banner "mouseion runner setup"
 
 stage "Prerequisites and recovery"
-say "This checks the local tools and the GitHub permission needed to reconcile runner groups."
+say "This checks the local tools and access to the private mouseion repository."
 if (( DRY_RUN )); then
   note "dry-run: GitHub credentials and local files are not required"
 else
@@ -360,9 +332,6 @@ else
     command -v "$command_name" >/dev/null 2>&1 || die "missing required command: $command_name"
   done
   gh auth status >/dev/null 2>&1 || die "authenticate first with gh auth login"
-  gh api "orgs/$ORG" --jq .login >/dev/null || die "the authenticated account cannot access the $ORG organization"
-  gh api "orgs/$ORG/actions/runner-groups?per_page=1" >/dev/null || \
-    die "runner-group administration is unavailable; run: gh auth refresh -h github.com -s admin:org"
   [[ -d "$ROOT_DIR/ansible/group_vars/all" ]] || die "run this wizard from the repository checkout"
   git -C "$ROOT_DIR" check-ignore -q ansible/group_vars/all/vault.yml || \
     die "ansible/group_vars/all/vault.yml is not ignored; refusing to create a secret file"
@@ -371,8 +340,9 @@ fi
 
 stage "Create or verify the GitHub App"
 say "The App is the only durable GitHub credential used by services01."
-open_url "https://github.com/organizations/$ORG/settings/apps/new"
-step "Create or open the Logotheke App and set only the organization permission: Self-hosted runners: write. Leave repository permissions at No access."
+open_url "https://github.com/settings/apps/new"
+step "Create or open a personal-account App with repository Administration: write and no other repository permissions."
+step "The App must be installable on justin-hayes and restricted to the mouseion repository."
 step "If the App already exists, verify those permissions instead of creating another App."
 step "In the App settings, choose Private keys, click Generate a private key, and save the downloaded PEM file locally."
 pause "After saving the App, continue:"
@@ -382,9 +352,9 @@ ask APP_ID "GitHub App ID (from the App settings page):"
 validate_id "App ID" "$APP_ID"
 
 stage "Install the App and capture its identifier"
-say "Install the verified App into Logotheke; do not grant it access to repositories."
+say "Install the verified App into your personal account with access only to mouseion."
 open_url "https://github.com/apps/$APP_SLUG/installations/new"
-step "Choose only the Logotheke organization. Choose selected repositories only if GitHub requires a repository selection; the runner group remains the scheduling boundary."
+step "Choose the justin-hayes account and select only mouseion."
 pause "After installing the App, continue:"
 ask APP_INSTALLATION_ID "App installation ID (from the installation URL or App settings):"
 validate_id "Installation ID" "$APP_INSTALLATION_ID"
@@ -398,11 +368,10 @@ else
   APP_PRIVATE_KEY=$(< "$APP_KEY_PATH")
 fi
 
-stage "Create or reconcile the runner group"
-say "The wizard makes homelab-ci visible only to selected private repositories and captures its numeric ID."
-step "Enter repository names in Logotheke, separated by commas. The wizard rejects public repositories and updates an existing group instead of creating a duplicate."
-ask REPOSITORIES "Private repository names (comma-separated):"
-reconcile_runner_group
+stage "Verify the repository target"
+say "Repository-scoped runners use the repository's default runner group (ID 1)."
+step "The target is fixed at $REPOSITORY for this v1 deployment."
+validate_repository
 
 stage "Create the independently revocable CI key"
 say "This key is separate from the GitHub App and is the only credential copied to ci01."
@@ -434,7 +403,7 @@ write_vault
 stage "Validate and hand off"
 if (( DRY_RUN )); then
   say "Dry-run completed without opening a browser, calling GitHub, writing the vault, or generating keys."
-  note "The prompt flow captured App ID, installation ID, runner-group ID, App key, CI key pair, and host key inputs."
+  note "The prompt flow captured App ID, installation ID, App key, CI key pair, and host key inputs."
 else
   [[ "$(IFS= read -r line < "$VAULT_PATH" && printf '%s' "$line")" == \$ANSIBLE_VAULT\;* ]] || die "vault validation failed"
   note "The encrypted vault is ignored by git. Run the playbook with: ansible-playbook -i ansible/inventory.yml --ask-vault-pass ansible/playbooks/site.yml"

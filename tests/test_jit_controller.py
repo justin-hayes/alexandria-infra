@@ -32,6 +32,7 @@ class StubState:
         self.malformed = malformed
         self.token_calls = 0
         self.jit_calls = 0
+        self.jit_path: str | None = None
         self.body: dict[str, object] | None = None
         self.error_message = "do-not-log-this-permission-response"
         self.token_authorization: str | None = None
@@ -47,8 +48,9 @@ class StubHandler(BaseHTTPRequestHandler):
             self.state.token_authorization = self.headers.get("Authorization")
             status = self.state.token_status
             payload: object = {"token": "short-lived-token"}
-        elif self.path.startswith("/orgs/"):
+        elif self.path.startswith("/repos/"):
             self.state.jit_calls += 1
+            self.state.jit_path = self.path
             self.state.jit_authorization = self.headers.get("Authorization")
             length = int(self.headers.get("Content-Length", "0"))
             self.state.body = json.loads(self.rfile.read(length))
@@ -110,8 +112,8 @@ class ControllerProcess:
             **os.environ,
             "GITHUB_APP_ID": "1234",
             "GITHUB_INSTALLATION_ID": "5678",
-            "GITHUB_ORGANIZATION": "Logotheke",
-            "GITHUB_RUNNER_GROUP_ID": "42",
+            "GITHUB_REPOSITORY": "justin-hayes/mouseion",
+            "GITHUB_RUNNER_GROUP_ID": "1",
             "GITHUB_RUNNER_NAME": "ci01",
             "GITHUB_RUNNER_LABELS": "self-hosted,linux,x64,docker",
             "GITHUB_PRIVATE_KEY": str(key_path),
@@ -177,9 +179,10 @@ class JITControllerTests(unittest.TestCase):
         result, state, _ = self.run_request(StubState())
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(json.loads(result.stdout)["encoded_jit_config"], "short-lived-runner-config")
+        self.assertEqual(state.jit_path, "/repos/justin-hayes/mouseion/actions/runners/generate-jitconfig")
         self.assertEqual(state.body, {
             "name": "ci01",
-            "runner_group_id": 42,
+            "runner_group_id": 1,
             "labels": ["self-hosted", "linux", "x64", "docker"],
         })
         self.assertEqual(state.token_calls, 1)

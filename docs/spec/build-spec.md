@@ -67,11 +67,11 @@ Cloud-init seeds hostname, user `justin`, SSH key, static IP, DNS. Serial device
 ## 2. Configure the JIT credential boundary
 
 Run `./scripts/setup-github-runner.sh` from the repository root. The wizard
-guides creation or verification of the GitHub App, installs it into the
-`Logotheke` organization with only `Self-hosted runners: write`, and creates or
-reconciles the restricted `homelab-ci` runner group. The group allows only the
-selected private repositories. The wizard captures the App installation ID and
-runner group ID, generates the independently revocable CI SSH key, and writes
+guides creation or verification of a GitHub App, installs it on the
+`justin-hayes` account with access only to the private `mouseion` repository,
+and grants it repository `Administration: write` without contents access. The
+repository's default runner group (ID `1`) is used. The wizard captures the App
+installation ID, generates the independently revocable CI SSH key, and writes
 all values to an encrypted Ansible Vault without committing plaintext secrets.
 
 Use `./scripts/setup-github-runner.sh --dry-run` to verify the prompt flow
@@ -129,7 +129,13 @@ logs only status and generic failure messages; it never logs the App key,
 installation token, or encoded runner configuration. The CI request command
 retries unavailable `services01` with bounded backoff and then fails.
 
-The optional `CI runner smoke test` workflow demonstrates the expected private-repository contract: it selects the `homelab-ci` labels, runs inside a per-job Python container, installs only the Docker CLI in that container, and builds `tests/fixtures/docker-smoke` through the rootful host daemon. Keep this workflow restricted to repositories allowed by the `homelab-ci` runner group.
+The optional smoke workflow in `justin-hayes/mouseion` should demonstrate the
+expected private-repository contract: it selects the `self-hosted`, `linux`,
+`x64`, and `docker` labels, runs inside a per-job Python container, installs
+only the Docker CLI in that container, and builds a small context committed to
+`mouseion` through the rootful host daemon. Repository-scoped runners only
+receive jobs from their registered repository, so this workflow must live in
+`mouseion`, not in this infrastructure repository.
 
 To rotate the independently revocable CI key, install a new private/public
 pair in the vault and reapply the playbook. To revoke it immediately, remove

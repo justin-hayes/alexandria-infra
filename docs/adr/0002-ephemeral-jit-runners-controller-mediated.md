@@ -1,6 +1,6 @@
 # Ephemeral JIT runners with controller-mediated credentials
 
-`ci01` executes untrusted build code, so each self-hosted runner uses a just-in-time (JIT) configuration, executes exactly one job, and exits; this limits registration lifetime but does not clean persistent VM state between jobs. No durable GitHub App private key or long-lived GitHub credential is stored on `ci01`: a bare systemd controller on `services01` holds an Ansible Vault-provisioned App private key and returns short-lived JIT configurations through an SSH forced command, with PTY and forwarding disabled for `ci01`'s authorized key. The App carries only the organization permission **Self-hosted runners: write**, so it cannot read repository code or secrets.
+`ci01` executes untrusted build code, so each self-hosted runner uses a just-in-time (JIT) configuration, executes exactly one job, and exits; this limits registration lifetime but does not clean persistent VM state between jobs. No durable GitHub App private key or long-lived GitHub credential is stored on `ci01`: a bare systemd controller on `services01` holds an Ansible Vault-provisioned App private key and returns short-lived JIT configurations through an SSH forced command, with PTY and forwarding disabled for `ci01`'s authorized key. The v1 runner is scoped to the private repository `justin-hayes/mouseion`; the App is installed on the personal account with repository **Administration: write** and no contents permission.
 
 ## Consequences
 
