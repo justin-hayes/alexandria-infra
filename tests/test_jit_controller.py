@@ -170,6 +170,7 @@ class JITControllerTests(unittest.TestCase):
     def test_verifier_requests_verbose_firewall_status(self) -> None:
         verify_playbook = VERIFY_PLAYBOOK.read_text()
         self.assertIn("ansible.builtin.command: ufw status verbose", verify_playbook)
+        self.assertIn("Default: deny (incoming), allow (outgoing)", verify_playbook)
 
     def run_request(self, state: StubState) -> tuple[subprocess.CompletedProcess[str], StubState, str]:
         with tempfile.TemporaryDirectory() as directory, StubAPI(state) as api:
