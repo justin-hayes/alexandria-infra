@@ -2,6 +2,10 @@
 
 Runbook from an empty checkout to a working 3-node k3s cluster. **Validated** — executed end-to-end against the homelab (PVE 9.2.10, template `9000 debian-13-cloud`, Debian 13).
 
+The complete Standalone VM operating procedure, including runner verification,
+failure recovery, credential rotation, re-cloning, and teardown, is in
+[`docs/runner-operations.md`](../runner-operations.md).
+
 ## 0. Prereqs on the control machine
 
 - `tofu` (OpenTofu 1.6+) or `terraform` (1.5+)

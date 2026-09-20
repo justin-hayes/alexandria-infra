@@ -1,0 +1,86 @@
+---
+- name: Verify Standalone VM baseline
+  hosts: standalone
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Check the firewall is enabled
+      ansible.builtin.command: ufw status
+      register: firewall_status
+      changed_when: false
+      failed_when: "'Status: active' not in firewall_status.stdout"
+
+    - name: Check unattended upgrades are enabled
+      ansible.builtin.command: systemctl is-enabled apt-daily-upgrade.timer
+      register: unattended_timer
+      changed_when: false
+      failed_when: unattended_timer.stdout.strip() not in ['enabled', 'static']
+
+- name: Verify trusted JIT controller
+  hosts: services
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Check the JIT controller is active
+      ansible.builtin.systemd_service:
+        name: alexandria-jit-controller.service
+      register: controller_service
+      failed_when: controller_service.status.ActiveState != 'active'
+      changed_when: false
+
+    - name: Check the forced-command boundary
+      ansible.builtin.slurp:
+        src: /var/lib/alexandria-jit/.ssh/authorized_keys
+      register: authorized_keys
+
+    - name: Assert forwarding and shell access are disabled
+      ansible.builtin.assert:
+        that:
+          - "'command=\"/usr/local/libexec/alexandria-jit-ssh\"' in (authorized_keys.content | b64decode)"
+          - "'no-pty' in (authorized_keys.content | b64decode)"
+          - "'no-agent-forwarding' in (authorized_keys.content | b64decode)"
+          - "'no-port-forwarding' in (authorized_keys.content | b64decode)"
+          - "'no-X11-forwarding' in (authorized_keys.content | b64decode)"
+
+- name: Verify CI runner host
+  hosts: ci
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Check the runner service is active
+      ansible.builtin.systemd_service:
+        name: alexandria-runner.service
+      register: runner_service
+      failed_when: runner_service.status.ActiveState != 'active'
+      changed_when: false
+
+    - name: Check runner user and Docker access
+      ansible.builtin.command: id runner
+      register: runner_identity
+      changed_when: false
+      failed_when: "'docker' not in runner_identity.stdout"
+
+    - name: Check required runner commands
+      ansible.builtin.command: "{{ item }}"
+      loop:
+        - docker --version
+        - docker buildx version
+        - git --version
+      changed_when: false
+
+    - name: Confirm the App private key is not on ci01
+      ansible.builtin.stat:
+        path: /etc/alexandria-jit/github-app.pem
+      register: app_key
+      failed_when: app_key.stat.exists
+
+    - name: Request one short-lived configuration
+      ansible.builtin.command: /usr/local/bin/request-jit-config
+      become_user: runner
+      register: jit_request
+      changed_when: false
+      no_log: true
+      failed_when: jit_request.rc != 0 or 'encoded_jit_config' not in jit_request.stdout

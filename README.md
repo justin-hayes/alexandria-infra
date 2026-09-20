@@ -11,7 +11,8 @@ Currently provisions a 3-node k3s cluster (1 master + 2 workers) and two hardene
 - `ansible/files/` — systemd-managed JIT controller, restricted SSH boundary, and one-job runner loop
 - `scripts/setup-github-runner.sh` — rerunnable wizard for GitHub and Vault setup
 - `tests/` — process-boundary tests using a stubbed GitHub API
-- `docs/spec/` — build runbook (validated end-to-end)
+- `docs/spec/` — infrastructure build runbook
+- `docs/runner-operations.md` — provisioning, verification, recovery, and teardown procedure
 - `docs/research/` — research findings behind the chosen approach
 - `CONTEXT.md` — domain vocabulary
 

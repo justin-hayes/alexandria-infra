@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import signal
 import socket
 import subprocess
 import sys
@@ -229,6 +230,91 @@ class JITControllerTests(unittest.TestCase):
         self.assertIn("User=runner", service)
         self.assertIn("SupplementaryGroups=docker", service)
         self.assertIn("Restart=always", service)
+
+    def test_runner_loop_registers_two_sequential_jobs_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner_directory = root / "runner"
+            bin_directory = root / "bin"
+            runner_directory.mkdir()
+            bin_directory.mkdir()
+
+            request_count = root / "request-count"
+            run_count = root / "run-count"
+            active_marker = root / "active"
+            request_script = root / "request-jit-config"
+            request_script.write_text(
+                "#!/bin/sh\n"
+                f"python3 -c 'from pathlib import Path; p=Path(\"{request_count}\"); p.write_text(str(int(p.read_text() or \"0\") + 1))'\n"
+                "printf '%s\\n' '{\"encoded_jit_config\":\"test-config\"}'\n"
+            )
+            request_script.chmod(0o755)
+            request_result = subprocess.run(
+                [str(request_script)], capture_output=True, text=True, check=False
+            )
+            self.assertEqual(request_result.returncode, 0, request_result.stderr)
+
+            # The test runner only needs jq's public output contract. Keeping
+            # this stub in PATH avoids making the process test depend on the
+            # control machine's package manager.
+            (bin_directory / "jq").write_text(
+                "#!/bin/sh\n"
+                "input=$(cat)\n"
+                "printf '%s\\n' test-config\n"
+            )
+            (bin_directory / "jq").chmod(0o755)
+
+            config_script = runner_directory / "config.sh"
+            config_script.write_text(
+                "#!/bin/sh\n"
+                "touch .runner .credentials .credentials_rsaparams .service\n"
+            )
+            config_script.chmod(0o755)
+            run_script = runner_directory / "run.sh"
+            run_script.write_text(
+                "#!/bin/sh\n"
+                f"if [ -e {active_marker} ]; then exit 99; fi\n"
+                f"touch {active_marker}\n"
+                f"python3 -c 'from pathlib import Path; p=Path(\"{run_count}\"); p.write_text(str(int(p.read_text() or \"0\") + 1))'\n"
+                f"if [ \"$(cat {run_count})\" -ge 2 ]; then rm {active_marker}; kill -TERM \"$PPID\"; exit 0; fi\n"
+                "sleep 0.05\n"
+                f"rm {active_marker}\n"
+            )
+            run_script.chmod(0o755)
+            request_count.write_text("0")
+            run_count.write_text("0")
+
+            env = {
+                **os.environ,
+                "PATH": f"{bin_directory}:{os.environ['PATH']}",
+                "ALEXANDRIA_RUNNER_DIRECTORY": str(runner_directory),
+                "ALEXANDRIA_REQUEST_COMMAND": str(request_script),
+                "ALEXANDRIA_RETRY_INITIAL_DELAY": "0",
+                "ALEXANDRIA_RETRY_MAX_DELAY": "0",
+            }
+            process = subprocess.Popen(
+                ["bash", str(RUNNER_LOOP)],
+                cwd=runner_directory,
+                env=env,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                start_new_session=True,
+            )
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(process.pid, signal.SIGKILL)
+                stdout, stderr = process.communicate()
+                self.fail(f"runner loop did not complete two jobs: {stdout} {stderr}")
+            process.communicate()
+
+            self.assertNotEqual(process.returncode, 0)
+            self.assertEqual(request_count.read_text(), "2")
+            self.assertEqual(run_count.read_text(), "2")
+            self.assertFalse(active_marker.exists())
+            for filename in (".runner", ".credentials", ".credentials_rsaparams", ".service"):
+                self.assertFalse((runner_directory / filename).exists())
 
 if __name__ == "__main__":
     unittest.main()
