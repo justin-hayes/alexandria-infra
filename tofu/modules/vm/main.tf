@@ -16,8 +16,15 @@ resource "proxmox_virtual_environment_vm" "vm" {
     dedicated = var.memory
   }
 
-  # Disk inherited from clone (32G on local-lvm); redeclare only if resizing.
-  # disk { datastore_id = var.datastore_id, interface = "scsi0", size = 32 }
+  dynamic "disk" {
+    for_each = var.disk_size == null ? [] : [var.disk_size]
+
+    content {
+      datastore_id = var.datastore_id
+      interface    = "scsi0"
+      size         = disk.value
+    }
+  }
 
   serial_device {
     device = "socket" # required for Debian 12+/cloud-image resizes

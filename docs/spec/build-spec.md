@@ -48,13 +48,15 @@ tofu apply
 
 > **TLS note:** the bpg provider verifies the PVE TLS cert by default. For the homelab's self-signed cert, set `PROXMOX_VE_INSECURE=true` (skips verification) or point the provider at the PVE CA via `PROXMOX_VE_CA_FILE` if you prefer to trust rather than disable verification. This is intentionally an env var, not committed config.
 
-Produces three VMs cloned from template `9000 debian-13-cloud` on `local-lvm`:
+Produces five VMs cloned from template `9000 debian-13-cloud` on `local-lvm`:
 
 | name   | role   | ipv4           | cores | ram  | disk |
 |--------|--------|----------------|-------|------|------|
 | node01 | master | 192.168.0.10/24 | 4     | 8 GB | 32 G |
 | node02 | worker | 192.168.0.11/24 | 4     | 8 GB | 32 G |
 | node03 | worker | 192.168.0.12/24 | 4     | 8 GB | 32 G |
+| ci01 | standalone | 192.168.0.13/24 | 4     | 8 GB | 60 G |
+| services01 | standalone | 192.168.0.14/24 | 4     | 8 GB | 60 G |
 
 Cloud-init seeds hostname, user `justin`, SSH key, static IP, DNS. Serial device + qemu-guest-agent already present.
 
@@ -65,6 +67,8 @@ cd ansible
 ansible-galaxy collection install -r requirements.yml
 ansible-playbook -i inventory.yml playbooks/site.yml
 ```
+
+The playbook first applies the Standalone VM baseline: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and unattended security updates. Standalone VMs are not included in the k3s inventory groups.
 
 Master installs first (`k3s_server`), workers join (`k3s_agent`) over TCP 6443. kubeconfig is written to `~/.kube/config` (context `k3s-ansible`, server `https://192.168.0.10:6443`).
 
@@ -85,4 +89,4 @@ kubectl get pods -A # kube-system Running
 - k3s version: `v1.36.4+k3s1`; k3s-ansible collection pinned to `1.2.2` in `requirements.yml`.
 - Cluster token: **auto-generated** by the first server, propagated by k3s-ansible, recoverable at `/var/lib/rancher/k3s/server/token` on the master.
 - Networking: static IPs via cloud-init; api_endpoint = raw master IP `192.168.0.10`; router config stays out of this repo.
-- Sizing: 4 cores / 8 GB RAM / 32 GB disk, identical on all three nodes.
+- Sizing: Nodes use 4 cores / 8 GB RAM / 32 GB disk; Standalone VMs use 4 cores / 8 GB RAM / 60 GB disk.
