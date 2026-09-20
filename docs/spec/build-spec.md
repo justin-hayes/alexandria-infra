@@ -15,10 +15,14 @@ Runbook from an empty checkout to a working 3-node k3s cluster.
 cd tofu
 cp terraform.tfvars.example terraform.tfvars   # fill endpoint, node, ssh key
 export PROXMOX_VE_ENDPOINT=... PROXMOX_VE_API_TOKEN=...
+# PVE serves a self-signed cert; skip TLS verification for it (homelab):
+export PROXMOX_VE_INSECURE=true
 tofu init
 tofu plan
 tofu apply
 ```
+
+> **TLS note:** the bpg provider verifies the PVE TLS cert by default. For the homelab's self-signed cert, set `PROXMOX_VE_INSECURE=true` (skips verification) or point the provider at the PVE CA via `PROXMOX_VE_CA_FILE` if you prefer to trust rather than disable verification. This is intentionally an env var, not committed config.
 
 Produces three VMs cloned from template `9000 debian-13-cloud` on `local-lvm`:
 
