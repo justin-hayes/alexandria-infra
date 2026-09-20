@@ -164,6 +164,8 @@ class JITControllerTests(unittest.TestCase):
         )
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("only permits request-jit", result.stderr)
+        wrapper = SSH_WRAPPER.read_text()
+        self.assertIn(". /etc/alexandria-jit/controller.env", wrapper)
         playbook = PLAYBOOK.read_text()
         for option in ("no-pty", "no-agent-forwarding", "no-port-forwarding", "no-X11-forwarding"):
             self.assertIn(option, playbook)
