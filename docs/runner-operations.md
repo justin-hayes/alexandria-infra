@@ -12,9 +12,9 @@ short-lived JIT runner configuration over its restricted SSH key.
    existing `node01`-`node03` Nodes plus `ci01` (`192.168.0.13`, 4 vCPU, 8 GB,
    60 GB) and `services01` (`192.168.0.14`, 4 vCPU, 8 GB, 60 GB).
 2. Run `./scripts/setup-github-runner.sh` and complete the GitHub App,
-   installation, `homelab-ci` runner-group, repository allow-list, and
-   dedicated CI SSH-key prompts. The App permission is only
-   `Self-hosted runners: write`.
+   installation on the `justin-hayes` account for `mouseion`, and dedicated CI
+   SSH-key prompts. The App must have repository `Administration: write` and no
+   contents permission. The repository default runner group (`1`) is used.
 3. Put the generated values in an encrypted
    `ansible/group_vars/all/vault.yml`. Verify that the CI private key and
    `services01` host key are present, but never put the App private key on
@@ -72,13 +72,14 @@ and pinned host key. A shell or command other than `request-jit` must fail;
 PTY, agent forwarding, port forwarding, and X11 forwarding must also be
 rejected. Do not use the management key for these tests.
 
-Dispatch the `CI runner smoke test` workflow from an allowed private repository
-twice, waiting for the first run to finish before dispatching the second. Each
-run must select `self-hosted`, `linux`, `x64`, and `docker`, run in its declared
-Python container, and build `tests/fixtures/docker-smoke`. During each run,
-`ci01` must show one runner process and no more than one active job. After each
-run, the old JIT registration must disappear and a replacement runner must
-become available.
+Dispatch a smoke workflow from `justin-hayes/mouseion` twice, waiting for the
+first run to finish before dispatching the second. The workflow must select
+`self-hosted`, `linux`, `x64`, and `docker`, exercise Docker on `ci01`, and
+perform a small build using a context committed to `mouseion`. The workflow is
+repository-local because this runner cannot accept jobs from this infrastructure
+repository. During each run, `ci01` must show one runner process and no more
+than one active job. After each run, the old JIT registration must disappear
+and a replacement runner must become available.
 
 Record the date, commit, first and second Ansible summaries, workflow run IDs,
 and any observed recovery timings alongside the deployment change. A live
@@ -109,8 +110,9 @@ vault values, and reapply the playbook. Confirm the new key works and the old
 key fails before removing the old private key from the control machine.
 
 To rotate the GitHub App key, replace only `vault_github_app_private_key` and
-reapply the `services` configuration. The App ID, installation, runner group,
-CI key, and `ci01` do not change. The App key is never copied to `ci01`.
+reapply the `services` configuration. The App ID, installation, repository
+target, CI key, and `ci01` do not change. The App key is never copied to
+`ci01`.
 
 For immediate CI-key revocation, remove the matching public-key line from
 `/var/lib/alexandria-jit/.ssh/authorized_keys` on `services01` and restart SSH.
@@ -129,8 +131,8 @@ ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit ci
 ansible-playbook -i inventory.yml --ask-vault-pass playbooks/verify-runner.yml --limit ci
 ```
 
-This replaces only `ci01`; `services01`, its App key, the runner group, and the
-CI SSH key remain unchanged. The second command rebuilds the runner host from
+This replaces only `ci01`; `services01`, its App key, repository registration,
+and the CI SSH key remain unchanged. The second command rebuilds the runner host from
 the Template and returns it to the service.
 
 ## Teardown

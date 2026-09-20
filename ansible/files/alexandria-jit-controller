@@ -51,7 +51,7 @@ def config() -> dict[str, Any]:
     return {
         "app_id": int_env("GITHUB_APP_ID"),
         "installation_id": int_env("GITHUB_INSTALLATION_ID"),
-        "organization": required_env("GITHUB_ORGANIZATION"),
+        "repository": required_env("GITHUB_REPOSITORY"),
         "runner_group_id": int_env("GITHUB_RUNNER_GROUP_ID"),
         "runner_name": required_env("GITHUB_RUNNER_NAME"),
         "labels": labels,
@@ -144,7 +144,7 @@ def generate_jit_config(settings: dict[str, Any]) -> str:
     jit_response = request_json(
         settings,
         "POST",
-        f"/orgs/{settings['organization']}/actions/runners/generate-jitconfig",
+        f"/repos/{settings['repository']}/actions/runners/generate-jitconfig",
         token,
         {
             "name": settings["runner_name"],

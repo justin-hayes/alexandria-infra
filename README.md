@@ -20,13 +20,13 @@ Currently provisions a 3-node k3s cluster (1 master + 2 workers) and two hardene
 
 - ✅ 3-node k3s cluster provisioned and verified (`kubectl get nodes` → 3 Ready)
 - ⬜ Synology NAS integration (out of scope for the cluster effort)
-- ⬜ GitHub App IDs, runner-group policy, and vault values (operator setup)
+- ⬜ GitHub App IDs, repository runner policy, and vault values (operator setup)
 
 ## GitHub runner setup
 
 Run the operator wizard after the Standalone VMs exist. It creates or verifies
-the restricted GitHub App and `homelab-ci` runner group, generates the revocable
-CI SSH key, and stores the resulting values in an encrypted Ansible Vault:
+the restricted GitHub App for `justin-hayes/mouseion`, generates the revocable CI
+SSH key, and stores the resulting values in an encrypted Ansible Vault:
 
 ```bash
 ./scripts/setup-github-runner.sh

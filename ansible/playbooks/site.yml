@@ -63,7 +63,6 @@
           - vault_github_app_private_key is defined
           - vault_github_app_id is defined
           - vault_github_installation_id is defined
-          - vault_github_runner_group_id is defined
           - vault_ci_jit_ssh_public_key is defined
         fail_msg: >-
           Copy group_vars/all/vault.yml.example to vault.yml, fill it in, and

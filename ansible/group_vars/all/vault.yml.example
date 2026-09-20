@@ -4,7 +4,6 @@
 
 vault_github_app_id: "123456"
 vault_github_installation_id: "12345678"
-vault_github_runner_group_id: "12345678"
 vault_github_app_private_key: |
   -----BEGIN PRIVATE KEY-----
   replace-with-the-downloaded-github-app-key
