@@ -6,4 +6,9 @@ if [ "${SSH_ORIGINAL_COMMAND:-}" != "request-jit" ]; then
     exit 1
 fi
 
+# The forced command is not launched by systemd, so load the controller config.
+set -a
+. /etc/alexandria-jit/controller.env
+set +a
+
 exec /usr/local/libexec/alexandria-jit-controller --request
