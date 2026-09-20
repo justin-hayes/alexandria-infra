@@ -5,6 +5,7 @@ attempt=1
 while :; do
     if ssh \
         -i /etc/alexandria-jit/controller_ed25519 \
+        -p 22 \
         -o BatchMode=yes \
         -o IdentitiesOnly=yes \
         -o StrictHostKeyChecking=yes \
