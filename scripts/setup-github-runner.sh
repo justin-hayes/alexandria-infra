@@ -235,7 +235,7 @@ ask() {
       APP_ID) input="123456" ;;
       APP_INSTALLATION_ID) input="12345678" ;;
       APP_KEY_PATH) input="$TMP_DIR/app.pem" ;;
-      CONTROLLER_HOST_KEY) input="[192.168.0.14]:22 ssh-ed25519 AAAA-dry-run" ;;
+      CONTROLLER_HOST_KEY) input="192.168.0.14 ssh-ed25519 AAAA-dry-run" ;;
       *) input="dry-run" ;;
     esac
     printf -v "$key" '%s' "$input"
@@ -385,14 +385,14 @@ else
   CI_SSH_PUBLIC_KEY=$(< "$CI_KEY_PATH.pub")
 fi
 step "On services01, run: sudo cat /etc/ssh/ssh_host_ed25519_key.pub"
-step "Copy it in known_hosts format, for example: [192.168.0.14]:22 ssh-ed25519 AAAA..."
+step "Copy it in known_hosts format, for example: 192.168.0.14 ssh-ed25519 AAAA..."
 ask CONTROLLER_HOST_KEY "Pinned services01 host-key line:"
 if (( DRY_RUN )); then
   [[ "$CONTROLLER_HOST_KEY" == *ssh-ed25519* ]] || die "the dry-run host key fixture is invalid"
 else
-  [[ "$CONTROLLER_HOST_KEY" =~ ^\[192\.168\.0\.14\]:22[[:space:]]ssh-ed25519[[:space:]][A-Za-z0-9+/]+={0,2}([[:space:]].*)?$ ]] || \
-    die "use the known_hosts form [192.168.0.14]:22 ssh-ed25519 BASE64_KEY"
-  ssh-keygen -lf <(printf '%s\n' "${CONTROLLER_HOST_KEY#\[192.168.0.14\]:22 }") >/dev/null 2>&1 || \
+  [[ "$CONTROLLER_HOST_KEY" =~ ^192\.168\.0\.14[[:space:]]ssh-ed25519[[:space:]][A-Za-z0-9+/]+={0,2}([[:space:]].*)?$ ]] || \
+    die "use the known_hosts form 192.168.0.14 ssh-ed25519 BASE64_KEY"
+  ssh-keygen -lf <(printf '%s\n' "${CONTROLLER_HOST_KEY#192.168.0.14 }") >/dev/null 2>&1 || \
     die "the services01 host key is not a valid ssh-ed25519 public key"
 fi
 
