@@ -8,6 +8,12 @@ ci_jit_controller_host_key: "{{ vault_ci_jit_controller_host_key }}"
 kubeconfig_path: "~/.kube/config"
 kube_context: k3s-ansible
 kube_api_endpoint: 192.168.0.10
+lan_cidr: 192.168.0.0/24
+node_ingress_ports:
+  - { port: 6443, proto: tcp }
+  - { port: 10250, proto: tcp }
+  - { port: 4240, proto: tcp }
+  - { port: 8472, proto: udp }
 cilium_version: 1.20.2
 gateway_api_version: v1.6.1
 gateway_api_base_url: "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/{{ gateway_api_version }}/config/crd/standard"

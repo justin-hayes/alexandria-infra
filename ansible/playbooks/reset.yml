@@ -36,3 +36,9 @@
         - /etc/cni/net.d
         - /var/lib/cni
         - /var/lib/kubelet
+        - /var/lib/cilium
+        - /var/run/cilium
+
+    - name: Reboot Nodes to clear kernel datapath state
+      ansible.builtin.reboot:
+        reboot_timeout: 600

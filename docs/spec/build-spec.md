@@ -119,7 +119,7 @@ kubectl get pods -A # kube-system Running
 
 The site playbook also verifies three Ready Nodes, CoreDNS, Cilium, the Cilium
 operator, Hubble Relay, the exact seven standard Gateway API CRDs, absence of
-kube-proxy/Flannel/Traefik/ServiceLB resources, and that an unlabelled
+kube-proxy/Flannel/Traefik/ServiceLB resources, Node-only UDP 8472 ingress, and that an unlabelled
 LoadBalancer Service remains without an allocated address. A shared Gateway
 Service must be named `cilium-gateway-shared`, carry the generated
 `io.cilium.gateway/owning-gateway: shared` identity, and live in
@@ -158,8 +158,10 @@ affected. Rotate the App key by replacing the vault value and reapplying.
 - VMs: `tofu destroy`
 - Cluster rebuild: `ansible-playbook -i inventory.yml playbooks/reset.yml` then
   `ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --forks=1`
-  (workers are removed before the server, residual CNI state is deleted, and
-  the full pinned datapath is recreated).
+  (workers are removed before the server, residual CNI/Cilium state is deleted,
+  Nodes reboot to clear kernel datapath state, and the full pinned datapath is
+  recreated). A forbidden legacy resource is a hard stop: reset and rebuild
+  rather than repairing the live datapath in place.
 
 ## Pinned parameters (decided)
 

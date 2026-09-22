@@ -51,7 +51,6 @@
         enabled: false
       bpf:
         masquerade: true
-      defaultLBServiceIPAM: none
 
   tasks:
     - name: Require the trusted control-machine tools
@@ -147,6 +146,19 @@
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
 
+    - name: Read the cluster Nodes
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Node
+      register: cluster_nodes
+
+    - name: Confirm the complete three-Node cluster is Ready
+      ansible.builtin.assert:
+        that: cluster_nodes.resources | length == 3
+        fail_msg: The bootstrap substrate requires exactly three Nodes.
+
     - name: Wait for CoreDNS, Cilium, operator, and Hubble Relay
       ansible.builtin.command:
         cmd: kubectl --context {{ kube_context }} -n kube-system rollout status {{ item }} --timeout=10m
@@ -208,6 +220,28 @@
       changed_when: false
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Read the installed Gateway API CRD metadata
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: apiextensions.k8s.io/v1
+        kind: CustomResourceDefinition
+        name: "{{ item }}.gateway.networking.k8s.io"
+      register: gateway_crds
+      loop: "{{ gateway_api_crds }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Confirm the exact Gateway API bundle version
+      ansible.builtin.assert:
+        that:
+          - item.resources | length == 1
+          - item.resources[0].metadata.annotations['gateway.networking.k8s.io/bundle-version'] == gateway_api_version
+        fail_msg: A Gateway API CRD is not from the declared standard bundle.
+      loop: "{{ gateway_crds.results }}"
+      loop_control:
+        label: "{{ item.item }}"
 
     - name: Read the installed Gateway API CRDs
       ansible.builtin.command:
@@ -308,7 +342,7 @@
             cmd: >-
               kubectl --context {{ kube_context }} apply --namespace cilium-test
               -f https://raw.githubusercontent.com/cilium/cilium/{{ cilium_version }}/examples/kubernetes/connectivity-check/connectivity-check.yaml
-          changed_when: true
+          changed_when: false
           environment:
             KUBECONFIG: "{{ kubeconfig_path }}"
 
