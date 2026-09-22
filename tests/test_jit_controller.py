@@ -243,7 +243,18 @@ class JITControllerTests(unittest.TestCase):
         loop = RUNNER_LOOP.read_text()
         service = RUNNER_SERVICE.read_text()
 
-        for package in ("docker.io", "docker-buildx", "git", "jq"):
+        for package in (
+            "docker.io",
+            "docker-buildx",
+            "git",
+            "jq",
+            "make",
+            "unzip",
+            "libasound2t64",
+            "libatk-bridge2.0-0t64",
+            "libglib2.0-0t64",
+            "libnss3",
+        ):
             self.assertIn(f"          - {package}", playbook)
         self.assertIn("name: runner", playbook)
         self.assertIn("groups: docker", playbook)
