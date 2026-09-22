@@ -2,3 +2,19 @@ github_app_private_key: "{{ vault_github_app_private_key }}"
 ci_jit_ssh_private_key: "{{ vault_ci_jit_ssh_private_key }}"
 ci_jit_ssh_public_key: "{{ vault_ci_jit_ssh_public_key }}"
 ci_jit_controller_host_key: "{{ vault_ci_jit_controller_host_key }}"
+
+# Bootstrap substrate pins. These values are consumed by the localhost network
+# play after the K3s roles have established the API server.
+kubeconfig_path: "~/.kube/config"
+kube_context: k3s-ansible
+cilium_version: 1.20.2
+gateway_api_version: v1.6.1
+gateway_api_base_url: "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/{{ gateway_api_version }}/config/crd/standard"
+gateway_api_crds:
+  - gatewayclasses
+  - gateways
+  - httproutes
+  - grpcroutes
+  - backendtlspolicies
+  - referencegrants
+  - tlsroutes

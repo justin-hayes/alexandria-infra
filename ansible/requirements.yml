@@ -1,6 +1,8 @@
 collections:
   - name: community.general
     version: 10.0.0
+  - name: kubernetes.core
+    version: 5.1.0
   - name: k3s-io/k3s-ansible
     type: git
     source: https://github.com/k3s-io/k3s-ansible.git

@@ -350,3 +350,6 @@
       ansible.builtin.include_role:
         name: k3s.orchestration.k3s_agent
       when: inventory_hostname in groups['agent']
+
+- name: Install and verify the Cilium bootstrap datapath
+  ansible.builtin.import_playbook: bootstrap-network.yml

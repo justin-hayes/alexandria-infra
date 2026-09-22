@@ -11,6 +11,7 @@ failure recovery, credential rotation, re-cloning, and teardown, is in
 - `tofu` (OpenTofu 1.6+) or `terraform` (1.5+)
 - `ansible` (8.0+ / ansible-core 2.15+) + `netaddr` Python package
 - `kubectl`
+- `helm` (3.x)
 - Proxmox API token with the permissions below
 - SSH key matching the cloud-init key (user `justin`)
 
@@ -100,14 +101,14 @@ without rotating the GitHub App key.
 ```
 cd ansible
 ansible-galaxy collection install -r requirements.yml
-ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml
+ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --forks=1
 ```
 
 The playbook applies the Standalone VM baseline first: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and unattended security updates. It then enables the JIT controller on `services01` and installs the CI host on `ci01`: rootful Docker, buildx, git, the pinned Actions runner application, and `/usr/local/bin/request-jit-config` for the runner account. The runner application is owned and executed by the non-root `runner` user, which belongs to the `docker` group. Docker group membership is intentionally root-equivalent because jobs can control the rootful daemon; the VM is the security boundary and must not host unrelated workloads.
 
 `alexandria-runner.service` runs a single synchronous loop as `runner`. Each iteration requests one JIT configuration through the forced SSH command, configures the runner with `--jitconfig`, runs exactly one job with `--once`, removes the local registration files, and requests a replacement. Controller or GitHub failures use bounded exponential backoff, capped at five minutes. The service has one process and does not start a second runner while a job is active.
 
-Master installs first (`k3s_server`), workers join (`k3s_agent`) over TCP 6443. kubeconfig is written to `~/.kube/config` (context `k3s-ansible`, server `https://192.168.0.10:6443`).
+Master installs first (`k3s_server`), workers join (`k3s_agent`) over TCP 6443. The final localhost play installs the selected Gateway API CRDs and Cilium/Hubble, then verifies the datapath and the restricted LB-IPAM pool. kubeconfig is written to `~/.kube/config` (context `k3s-ansible`, server `https://192.168.0.10:6443`).
 
 ## 4. Verify
 
@@ -115,6 +116,13 @@ Master installs first (`k3s_server`), workers join (`k3s_agent`) over TCP 6443. 
 kubectl get nodes   # expect 3 Ready; node01 + node02 + node03
 kubectl get pods -A # kube-system Running
 ```
+
+The site playbook also verifies three Ready Nodes, CoreDNS, Cilium, the Cilium
+operator, Hubble Relay, the exact seven standard Gateway API CRDs, absence of
+kube-proxy/Flannel/Traefik/ServiceLB resources, and that an unlabelled
+LoadBalancer Service remains without an allocated address. A shared Gateway
+Service must carry the generated `io.cilium.gateway/owning-gateway: shared`
+identity and live in `platform-gateway` to consume the pool.
 
 Request a configuration as the `runner` user and verify that only the
 short-lived encoded value is returned:
@@ -146,7 +154,10 @@ affected. Rotate the App key by replacing the vault value and reapplying.
 ## Teardown / rollback
 
 - VMs: `tofu destroy`
-- Cluster: `ansible-playbook playbooks/reset.yml` (k3s-uninstall on all nodes)
+- Cluster rebuild: `ansible-playbook -i inventory.yml playbooks/reset.yml` then
+  `ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --forks=1`
+  (workers are removed before the server, residual CNI state is deleted, and
+  the full pinned datapath is recreated).
 
 ## Pinned parameters (decided)
 
@@ -154,3 +165,10 @@ affected. Rotate the App key by replacing the vault value and reapplying.
 - Cluster token: **auto-generated** by the first server, propagated by k3s-ansible, recoverable at `/var/lib/rancher/k3s/server/token` on the master.
 - Networking: static IPs via cloud-init; api_endpoint = raw master IP `192.168.0.10`; router config stays out of this repo.
 - Sizing: 4 cores / 8 GB RAM / 32 GB disk, identical on all three nodes.
+- Gateway API: standard CRDs `v1.6.1`, only `GatewayClass`, `Gateway`, `HTTPRoute`,
+  `GRPCRoute`, `BackendTLSPolicy`, `ReferenceGrant`, and `TLSRoute`.
+- Cilium: `1.20.2`, kube-proxy replacement, VXLAN, cluster-pool IPAM, one
+  standalone Envoy per Node, one operator, and one Hubble Relay.
+- LB-IPAM: `192.168.0.240` through `192.168.0.247`, selected only by the
+  `platform-gateway` namespace and generated `shared` Gateway identity; BGP and
+  L2 announcements are disabled.

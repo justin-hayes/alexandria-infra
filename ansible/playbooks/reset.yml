@@ -1,0 +1,38 @@
+---
+- name: Remove K3s agents before rebuilding the datapath
+  hosts: agent
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Run the K3s agent uninstall script when present
+      ansible.builtin.command: /usr/local/bin/k3s-agent-uninstall.sh
+      args:
+        removes: /usr/local/bin/k3s-agent-uninstall.sh
+      changed_when: true
+
+- name: Remove the K3s server before rebuilding the datapath
+  hosts: server
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Run the K3s server uninstall script when present
+      ansible.builtin.command: /usr/local/bin/k3s-uninstall.sh
+      args:
+        removes: /usr/local/bin/k3s-uninstall.sh
+      changed_when: true
+
+- name: Remove residual datapath state from every Node
+  hosts: k3s_cluster
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Remove K3s and CNI state
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/rancher/k3s
+        - /var/lib/rancher/k3s
+        - /etc/cni/net.d
+        - /var/lib/cni
+        - /var/lib/kubelet
