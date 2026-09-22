@@ -345,6 +345,9 @@ to the stable requirement IDs defined here.
   database, role, backup repository, or live application binding beyond the
   admitted platform declaration.
 
+The implementation-ready procedures that satisfy `DATA-01` through `DATA-12`
+and `READY-06` live in [`docs/postgresql/`](../postgresql/README.md).
+
 ### Lifecycle and recovery
 
 - **LIFE-01:** Installation order is external prerequisites; K3s and Gateway
