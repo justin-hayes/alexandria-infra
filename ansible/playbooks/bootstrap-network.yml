@@ -15,7 +15,7 @@
       tlsroutes: gateway.networking.k8s.io_tlsroutes.yaml
     cilium_values:
       kubeProxyReplacement: true
-      k8sServiceHost: "{{ api_endpoint }}"
+      k8sServiceHost: "{{ kube_api_endpoint }}"
       k8sServicePort: 6443
       routingMode: tunnel
       tunnelProtocol: vxlan
@@ -137,6 +137,7 @@
             serviceSelector:
               matchLabels:
                 io.kubernetes.service.namespace: platform-gateway
+                io.kubernetes.service.name: cilium-gateway-shared
                 io.cilium.gateway/owning-gateway: shared
 
     - name: Wait for all Nodes to become Ready
@@ -156,6 +157,19 @@
         - deployment/cilium-operator
         - deployment/hubble-relay
       changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Confirm BGP and L2 announcement resources are absent
+      ansible.builtin.command:
+        cmd: kubectl --context {{ kube_context }} get {{ item }} --all-namespaces --ignore-not-found
+      register: disabled_advertisers
+      changed_when: false
+      failed_when: disabled_advertisers.stdout | trim != ''
+      loop:
+        - ciliumbgppeeringpolicies
+        - ciliumbgpadvertisements
+        - ciliuml2announcementpolicies
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
 
@@ -232,44 +246,84 @@
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
 
-    - name: Create a negative LB-IPAM allocation probe
-      kubernetes.core.k8s:
-        kubeconfig: "{{ kubeconfig_path }}"
-        context: "{{ kube_context }}"
-        state: present
-        definition:
-          apiVersion: v1
-          kind: Service
-          metadata:
-            name: bootstrap-lb-ipam-negative
+    - name: Verify an unauthorized LoadBalancer cannot consume the pool
+      block:
+        - name: Create a negative LB-IPAM allocation probe
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Service
+              metadata:
+                name: bootstrap-lb-ipam-negative
+                namespace: kube-system
+              spec:
+                type: LoadBalancer
+                ports:
+                  - name: probe
+                    port: 80
+
+        - name: Read the negative LB-IPAM allocation probe
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            api_version: v1
+            kind: Service
             namespace: kube-system
-          spec:
-            type: LoadBalancer
-            ports:
-              - name: probe
-                port: 80
+            name: bootstrap-lb-ipam-negative
+          register: negative_probe
+          until: >-
+            negative_probe.resources | length == 1 and
+            (negative_probe.resources[0].status.loadBalancer.ingress | default([]) | length) == 0
+          retries: 12
+          delay: 5
+      always:
+        - name: Remove the negative LB-IPAM allocation probe
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: absent
+            api_version: v1
+            kind: Service
+            namespace: kube-system
+            name: bootstrap-lb-ipam-negative
 
-    - name: Read the negative LB-IPAM allocation probe
-      kubernetes.core.k8s_info:
-        kubeconfig: "{{ kubeconfig_path }}"
-        context: "{{ kube_context }}"
-        api_version: v1
-        kind: Service
-        namespace: kube-system
-        name: bootstrap-lb-ipam-negative
-      register: negative_probe
-      until: >-
-        negative_probe.resources | length == 1 and
-        (negative_probe.resources[0].status.loadBalancer.ingress | default([]) | length) == 0
-      retries: 12
-      delay: 5
+    - name: Verify cross-Node connectivity and service translation
+      block:
+        - name: Create the isolated Cilium connectivity namespace
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Namespace
+              metadata:
+                name: cilium-test
 
-    - name: Remove the negative LB-IPAM allocation probe
-      kubernetes.core.k8s:
-        kubeconfig: "{{ kubeconfig_path }}"
-        context: "{{ kube_context }}"
-        state: absent
-        api_version: v1
-        kind: Service
-        namespace: kube-system
-        name: bootstrap-lb-ipam-negative
+        - name: Deploy the pinned Cilium connectivity checks
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} apply --namespace cilium-test
+              -f https://raw.githubusercontent.com/cilium/cilium/{{ cilium_version }}/examples/kubernetes/connectivity-check/connectivity-check.yaml
+          changed_when: true
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Wait for all Cilium connectivity checks to pass
+          ansible.builtin.command:
+            cmd: kubectl --context {{ kube_context }} -n cilium-test wait --for=condition=Ready pod --all --timeout=15m
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+      always:
+        - name: Remove the isolated Cilium connectivity namespace
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: absent
+            api_version: v1
+            kind: Namespace
+            name: cilium-test

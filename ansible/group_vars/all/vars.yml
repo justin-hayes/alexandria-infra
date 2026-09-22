@@ -7,6 +7,7 @@ ci_jit_controller_host_key: "{{ vault_ci_jit_controller_host_key }}"
 # play after the K3s roles have established the API server.
 kubeconfig_path: "~/.kube/config"
 kube_context: k3s-ansible
+kube_api_endpoint: 192.168.0.10
 cilium_version: 1.20.2
 gateway_api_version: v1.6.1
 gateway_api_base_url: "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/{{ gateway_api_version }}/config/crd/standard"

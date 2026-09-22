@@ -9,7 +9,7 @@ failure recovery, credential rotation, re-cloning, and teardown, is in
 ## 0. Prereqs on the control machine
 
 - `tofu` (OpenTofu 1.6+) or `terraform` (1.5+)
-- `ansible` (8.0+ / ansible-core 2.15+) + `netaddr` Python package
+- `ansible` (8.0+ / ansible-core 2.15+) + `netaddr` and `kubernetes==32.0.1` Python packages
 - `kubectl`
 - `helm` (3.x)
 - Proxmox API token with the permissions below
@@ -121,8 +121,10 @@ The site playbook also verifies three Ready Nodes, CoreDNS, Cilium, the Cilium
 operator, Hubble Relay, the exact seven standard Gateway API CRDs, absence of
 kube-proxy/Flannel/Traefik/ServiceLB resources, and that an unlabelled
 LoadBalancer Service remains without an allocated address. A shared Gateway
-Service must carry the generated `io.cilium.gateway/owning-gateway: shared`
-identity and live in `platform-gateway` to consume the pool.
+Service must be named `cilium-gateway-shared`, carry the generated
+`io.cilium.gateway/owning-gateway: shared` identity, and live in
+`platform-gateway` to consume the pool. The pinned Cilium connectivity checks
+also prove cross-Node routing and service translation before they are removed.
 
 Request a configuration as the `runner` user and verify that only the
 short-lived encoded value is returned:
