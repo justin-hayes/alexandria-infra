@@ -9,7 +9,7 @@ A VM that belongs to the k3s cluster. All nodes share one configuration (4 cores
 _Avoid_: machine, host
 
 **Master**:
-The node running the k3s server (single control plane, embedded SQLite). One per cluster.
+The node running the k3s server (single control plane, embedded SQLite). One per cluster. The Master may also run workloads; **Worker** refers specifically to Nodes running the k3s agent.
 _Avoid_: control plane (reserve for the concept), server
 
 **Worker**:
@@ -33,3 +33,36 @@ The mechanism Proxmox uses to seed a cloned VM with hostname, SSH keys, and netw
 
 **Datastore**:
 `local-lvm` on the Proxmox host — the thin-pool storage where VM disks and cloud-init drives live.
+
+**Bootstrap substrate**:
+The minimum infrastructure capabilities required before in-cluster reconciliation can operate. Its recovery authority remains outside the cluster so it can be restored when cluster applications are unavailable.
+
+**Reconciled platform**:
+Cluster resources managed by in-cluster declarative reconciliation after the Bootstrap substrate passes its handoff checks.
+
+**Desired-state repository**:
+The Git repository that declares the Reconciled platform. Its live revision is the source Argo CD continuously compares with cluster state; Bootstrap substrate resources remain outside its authority.
+
+**Tailnet exposure**:
+Network reachability restricted by Tailscale policy to authorized tailnet principals. It provides network authorization, not application identity or application-level authorization.
+
+**BootstrapReady**:
+A pass/fail verdict that the Bootstrap substrate can safely hand control to the Reconciled platform.
+
+**PlatformReady**:
+A pass/fail verdict that the complete Reconciled platform is healthy and its declared access, security, and recovery boundaries have passed validation.
+
+**MouseionOnboardingReady**:
+A pass/fail verdict that the PlatformReady environment and its declared workload contracts are sufficient to begin deploying Mouseion. It does not mean that Mouseion or PostgreSQL is already deployed.
+
+**Workload**:
+An application deployed onto the Reconciled platform as one independently admitted, operated, and decommissioned unit.
+
+**Workload namespace**:
+The dedicated Kubernetes namespace that forms one Workload's tenancy and lifecycle boundary. Platform-owned guardrails define the boundary; the Workload owns only its admitted application resources inside it.
+
+**Workload admission**:
+The staged process that grants a Workload bounded platform authority, validates it under live conditions, and either accepts it for operation or withdraws that authority. Admission is reversible and does not transfer ownership of platform guardrails to the Workload.
+
+**Break-glass access**:
+Exceptional direct mutation authority used only to recover or diagnose the platform when its normal declarative control path is insufficient. Normal Workload changes flow through the Desired-state repository.
