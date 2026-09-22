@@ -15,6 +15,7 @@ from typing import Iterable
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCAN_ROOTS = (ROOT / "ansible", ROOT / "tofu", ROOT / ".github")
 FIXTURE_ROOT = ROOT / "tests" / "fixtures" / "policies"
+KNOWN_BAD_SECRET_FIXTURES = frozenset({FIXTURE_ROOT / "committed-secret.txt"})
 SECRET_PATTERNS = (
     re.compile(r"(?:gh[pousr]|github_pat|AKIA)[A-Za-z0-9_\-]{12,}"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -71,7 +72,7 @@ def check_secrets(paths: Iterable[Path], skip_fixtures: bool = True) -> list[str
     failures: list[str] = []
     for path in iter_files(paths):
         relative = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
-        if skip_fixtures and FIXTURE_ROOT in path.parents:
+        if skip_fixtures and path in KNOWN_BAD_SECRET_FIXTURES:
             continue
         if relative.as_posix() == "ansible/group_vars/all/vault.yml":
             failures.append(report(path, "vault.yml must not be committed"))
