@@ -1,0 +1,29 @@
+# Pull-request validation
+
+`.github/workflows/validate.yml` is the credential-free gate for Infra pull
+requests. It runs on GitHub-hosted infrastructure with `contents: read` only;
+it does not use environment secrets, cluster access, LAN access, Proxmox
+credentials, or deployment authorities.
+
+The gate performs these checks:
+
+- exact OpenTofu formatting, backend-free initialization, and configuration validation;
+- installation of the pinned Ansible collections and syntax checks for both playbooks;
+- repository policy checks for committed secrets, mutable component references, and ownership overlap;
+- the complete Python test suite, including negative policy fixtures.
+
+Run the local equivalent from the repository root:
+
+```bash
+python3 -m pip install cryptography ansible-core==2.19.2
+ansible-galaxy collection install --requirements-file ansible/requirements.yml
+python3 scripts/validate_repository.py all
+ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/site.yml
+ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/verify-runner.yml
+python3 -m unittest discover -s tests -p 'test_*.py' -v
+(cd tofu && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
+```
+
+The policy fixtures live in `tests/fixtures/policies/`. They are intentionally
+excluded from the repository-wide secret scan so the tests can pass known-bad
+content to each policy check explicitly.
