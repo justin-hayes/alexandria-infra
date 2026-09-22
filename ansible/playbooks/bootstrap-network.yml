@@ -1,0 +1,363 @@
+---
+- name: Install and verify the Cilium bootstrap datapath
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    kubeconfig_path: "{{ lookup('env', 'HOME') }}/.kube/config"
+    gateway_api_crd_files:
+      gatewayclasses: gateway.networking.k8s.io_gatewayclasses.yaml
+      gateways: gateway.networking.k8s.io_gateways.yaml
+      httproutes: gateway.networking.k8s.io_httproutes.yaml
+      grpcroutes: gateway.networking.k8s.io_grpcroutes.yaml
+      backendtlspolicies: gateway.networking.k8s.io_backendtlspolicies.yaml
+      referencegrants: gateway.networking.k8s.io_referencegrants.yaml
+      tlsroutes: gateway.networking.k8s.io_tlsroutes.yaml
+    cilium_values:
+      kubeProxyReplacement: true
+      k8sServiceHost: "{{ kube_api_endpoint }}"
+      k8sServicePort: 6443
+      routingMode: tunnel
+      tunnelProtocol: vxlan
+      autoDirectNodeRoutes: false
+      ipam:
+        mode: cluster-pool
+        operator:
+          clusterPoolIPv4PodCIDRList:
+            - 10.42.0.0/16
+          clusterPoolIPv4MaskSize: 24
+      enableIPv4: true
+      enableIPv6: false
+      l7Proxy: true
+      envoy:
+        enabled: true
+        rollOutPods: true
+      gatewayAPI:
+        enabled: true
+      hubble:
+        enabled: true
+        relay:
+          enabled: true
+        ui:
+          enabled: false
+        metrics:
+          enabled: []
+      operator:
+        replicas: 1
+        rollOutPods: true
+      bgpControlPlane:
+        enabled: false
+      l2announcements:
+        enabled: false
+      bpf:
+        masquerade: true
+
+  tasks:
+    - name: Require the trusted control-machine tools
+      ansible.builtin.command: "{{ item.command }}"
+      loop:
+        - { name: kubectl, command: "kubectl version --client" }
+        - { name: helm, command: "helm version" }
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Wait for the K3s API server
+      ansible.builtin.command:
+        cmd: kubectl --context {{ kube_context }} get --raw=/readyz
+      register: api_ready
+      until: api_ready.rc == 0 and api_ready.stdout == 'ok'
+      retries: 30
+      delay: 10
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Download the selected standard Gateway API CRDs
+      ansible.builtin.get_url:
+        url: "{{ gateway_api_base_url }}/{{ gateway_api_crd_files[item] }}"
+        dest: "/tmp/alexandria-{{ gateway_api_crd_files[item] }}"
+        mode: "0644"
+      loop: "{{ gateway_api_crds }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Apply the selected standard Gateway API CRDs
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        src: "/tmp/alexandria-{{ gateway_api_crd_files[item] }}"
+        state: present
+        apply: true
+        server_side_apply:
+          field_manager: alexandria-infra
+      loop: "{{ gateway_api_crds }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Register the Cilium Helm repository
+      kubernetes.core.helm_repository:
+        name: cilium
+        repo_url: https://helm.cilium.io/
+
+    - name: Install the pinned Cilium and Hubble release
+      kubernetes.core.helm:
+        name: cilium
+        chart_ref: cilium/cilium
+        chart_version: "{{ cilium_version }}"
+        release_namespace: kube-system
+        release_state: present
+        create_namespace: false
+        wait: true
+        wait_timeout: 10m
+        values: "{{ cilium_values }}"
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+
+    - name: Restrict the LB-IPAM pool to the generated shared Gateway service
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        apply: true
+        server_side_apply:
+          field_manager: alexandria-infra
+        definition:
+          apiVersion: cilium.io/v2
+          kind: CiliumLoadBalancerIPPool
+          metadata:
+            name: platform-gateway
+          spec:
+            blocks:
+              - start: 192.168.0.240
+                stop: 192.168.0.247
+            serviceSelector:
+              matchLabels:
+                io.kubernetes.service.namespace: platform-gateway
+                io.kubernetes.service.name: cilium-gateway-shared
+                io.cilium.gateway/owning-gateway: shared
+
+    - name: Wait for all Nodes to become Ready
+      ansible.builtin.command:
+        cmd: kubectl --context {{ kube_context }} wait --for=condition=Ready nodes --all --timeout=10m
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Read the cluster Nodes
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Node
+      register: cluster_nodes
+
+    - name: Confirm the complete three-Node cluster is Ready
+      ansible.builtin.assert:
+        that: cluster_nodes.resources | length == 3
+        fail_msg: The bootstrap substrate requires exactly three Nodes.
+
+    - name: Wait for CoreDNS, Cilium, operator, and Hubble Relay
+      ansible.builtin.command:
+        cmd: kubectl --context {{ kube_context }} -n kube-system rollout status {{ item }} --timeout=10m
+      loop:
+        - deployment/coredns
+        - daemonset/cilium
+        - daemonset/cilium-envoy
+        - deployment/cilium-operator
+        - deployment/hubble-relay
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Confirm BGP and L2 announcement resources are absent
+      ansible.builtin.command:
+        cmd: kubectl --context {{ kube_context }} get {{ item }} --all-namespaces --ignore-not-found
+      register: disabled_advertisers
+      changed_when: false
+      failed_when: disabled_advertisers.stdout | trim != ''
+      loop:
+        - ciliumbgppeeringpolicies
+        - ciliumbgpadvertisements
+        - ciliuml2announcementpolicies
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Read the active Cilium configuration
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: ConfigMap
+        namespace: kube-system
+        name: cilium-config
+      register: cilium_config
+
+    - name: Confirm the active Cilium datapath settings
+      ansible.builtin.assert:
+        that:
+          - cilium_config.resources | length == 1
+          - cilium_config.resources[0].data['kube-proxy-replacement'] == 'true'
+          - cilium_config.resources[0].data['routing-mode'] == 'tunnel'
+          - cilium_config.resources[0].data['tunnel-protocol'] == 'vxlan'
+          - cilium_config.resources[0].data['ipam'] == 'cluster-pool'
+          - cilium_config.resources[0].data['enable-l7-proxy'] == 'true'
+        fail_msg: Cilium is running with a datapath configuration different from the declared pins.
+
+    - name: Confirm Hubble Relay has a ready peer for every Node
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --context {{ kube_context }} -n kube-system get endpointslice
+          -l kubernetes.io/service-name=hubble-peer
+          -o jsonpath='{range .items[*].endpoints[*]}{.conditions.ready}{"\n"}{end}'
+      register: hubble_peers
+      until: >-
+        (hubble_peers.stdout.split() | select('equalto', 'true') | list | length) == 3
+      retries: 30
+      delay: 10
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Read the installed Gateway API CRD metadata
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: apiextensions.k8s.io/v1
+        kind: CustomResourceDefinition
+        name: "{{ item }}.gateway.networking.k8s.io"
+      register: gateway_crds
+      loop: "{{ gateway_api_crds }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Confirm the exact Gateway API bundle version
+      ansible.builtin.assert:
+        that:
+          - item.resources | length == 1
+          - item.resources[0].metadata.annotations['gateway.networking.k8s.io/bundle-version'] == gateway_api_version
+        fail_msg: A Gateway API CRD is not from the declared standard bundle.
+      loop: "{{ gateway_crds.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Read the installed Gateway API CRDs
+      ansible.builtin.command:
+        cmd: kubectl --context {{ kube_context }} get crd {{ item }}.gateway.networking.k8s.io
+      loop: "{{ gateway_api_crds }}"
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Confirm unselected Gateway API CRDs are absent
+      ansible.builtin.command:
+        cmd: kubectl --context {{ kube_context }} get crd {{ item }}.gateway.networking.k8s.io --ignore-not-found
+      register: unselected_gateway_crds
+      changed_when: false
+      failed_when: unselected_gateway_crds.stdout | trim != ''
+      loop:
+        - listenersets
+        - tcproutes
+        - udproutes
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Confirm forbidden bundled datapaths are absent
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --context {{ kube_context }} get {{ item.kind }} {{ item.name }}
+          -n kube-system --ignore-not-found
+      register: forbidden_resources
+      changed_when: false
+      failed_when: forbidden_resources.stdout | trim != ''
+      loop:
+        - { kind: daemonset, name: kube-proxy }
+        - { kind: daemonset, name: kube-flannel-ds }
+        - { kind: daemonset, name: svclb-traefik }
+        - { kind: deployment, name: traefik }
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Verify an unauthorized LoadBalancer cannot consume the pool
+      block:
+        - name: Create a negative LB-IPAM allocation probe
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Service
+              metadata:
+                name: bootstrap-lb-ipam-negative
+                namespace: kube-system
+              spec:
+                type: LoadBalancer
+                ports:
+                  - name: probe
+                    port: 80
+
+        - name: Read the negative LB-IPAM allocation probe
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            api_version: v1
+            kind: Service
+            namespace: kube-system
+            name: bootstrap-lb-ipam-negative
+          register: negative_probe
+          until: >-
+            negative_probe.resources | length == 1 and
+            (negative_probe.resources[0].status.loadBalancer.ingress | default([]) | length) == 0
+          retries: 12
+          delay: 5
+      always:
+        - name: Remove the negative LB-IPAM allocation probe
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: absent
+            api_version: v1
+            kind: Service
+            namespace: kube-system
+            name: bootstrap-lb-ipam-negative
+
+    - name: Verify cross-Node connectivity and service translation
+      block:
+        - name: Create the isolated Cilium connectivity namespace
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Namespace
+              metadata:
+                name: cilium-test
+
+        - name: Deploy the pinned Cilium connectivity checks
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} apply --namespace cilium-test
+              -f https://raw.githubusercontent.com/cilium/cilium/{{ cilium_version }}/examples/kubernetes/connectivity-check/connectivity-check.yaml
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Wait for all Cilium connectivity checks to pass
+          ansible.builtin.command:
+            cmd: kubectl --context {{ kube_context }} -n cilium-test wait --for=condition=Ready pod --all --timeout=15m
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+      always:
+        - name: Remove the isolated Cilium connectivity namespace
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: absent
+            api_version: v1
+            kind: Namespace
+            name: cilium-test

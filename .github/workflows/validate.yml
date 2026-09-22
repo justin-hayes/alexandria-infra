@@ -20,7 +20,7 @@ jobs:
 
       - name: Install test and Ansible dependencies
         run: |
-          python -m pip install --disable-pip-version-check cryptography ansible-core==2.19.2
+          python -m pip install --disable-pip-version-check cryptography kubernetes==32.0.1 ansible-core==2.19.2
           ansible-galaxy collection install --requirements-file ansible/requirements.yml
 
       - name: Run repository policy checks
@@ -29,6 +29,7 @@ jobs:
       - name: Check Ansible syntax
         run: |
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/site.yml
+          ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/reset.yml
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/verify-runner.yml
 
       - name: Run automated tests
