@@ -17,8 +17,15 @@ DEFAULT_SCAN_ROOTS = (ROOT / "ansible", ROOT / "tofu", ROOT / ".github")
 FIXTURE_ROOT = ROOT / "tests" / "fixtures" / "policies"
 SECRET_PATTERNS = (
     re.compile(r"(?:gh[pousr]|github_pat|AKIA)[A-Za-z0-9_\-]{12,}"),
-    re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----"),
+    re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
+    re.compile(
+        r"(?im)^\s*[A-Za-z0-9_.-]*(?:password|secret|token|private[_-]?key|"
+        r"api[_-]?key|access[_-]?key)\s*[:=]\s*[\"']?"
+        r"(?!dry-run|short-lived|replace-with|example|dummy|test)"
+        r"[A-Za-z0-9+/=_-]{20,}[\"']?\s*(?:#.*)?$"
+    ),
 )
+EXACT_COMMIT = re.compile(r"^[0-9a-f]{40}$")
 MUTABLE_VERSION = re.compile(
     r"(?:version|ref|revision|tag)\s*[:=]\s*[\"']?"
     r"(?:latest|stable|main|master|HEAD|\*|[~^><])",
@@ -90,6 +97,20 @@ def check_immutable_references(paths: Iterable[Path]) -> list[str]:
                 failures.append(report(path, f"line {line_number} has a mutable component reference"))
             if path.suffix in {".yml", ".yaml"} and MUTABLE_ACTION.search(line):
                 failures.append(report(path, f"line {line_number} uses an unpinned GitHub Action"))
+        if path.name == "requirements.yml":
+            lines = text.splitlines()
+            for index, line in enumerate(lines):
+                if "type: git" not in line:
+                    continue
+                for offset, candidate in enumerate(lines[index + 1 :], start=index + 2):
+                    if candidate.startswith("  - name:"):
+                        break
+                    match = re.match(r"\s*version:\s*[\"']?([^\s\"']+)", candidate)
+                    if match and not EXACT_COMMIT.fullmatch(match.group(1)):
+                        failures.append(
+                            report(path, f"line {offset} uses a mutable Git dependency reference")
+                        )
+                        break
     return failures
 
 

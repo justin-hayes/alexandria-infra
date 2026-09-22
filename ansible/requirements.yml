@@ -4,6 +4,5 @@ collections:
   - name: k3s-io/k3s-ansible
     type: git
     source: https://github.com/k3s-io/k3s-ansible.git
-    # PIN this to a k3s-ansible release tag or commit for reproducibility.
-    # (This is the collection's own git ref, NOT the k3s version.)
-    version: 1.2.2
+    # This is the collection commit, not the k3s version.
+    version: 165062c410ab8bd194a815d2cbd76f6d83755fd1

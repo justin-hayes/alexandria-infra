@@ -1,2 +1,5 @@
 component:
   version: latest
+source:
+  type: git
+  version: main
