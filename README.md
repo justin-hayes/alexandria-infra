@@ -12,6 +12,7 @@ Currently provisions a 3-node k3s cluster (1 master + 2 workers) and two hardene
 - `scripts/setup-github-runner.sh` — rerunnable wizard for GitHub and Vault setup
 - `tests/` — process-boundary tests using a stubbed GitHub API
 - `docs/spec/` — infrastructure build runbook and the k3s platform implementation specification
+- `docs/platform-repository.md` — the private Desired-state repository and published platform ticket index
 - `docs/runner-operations.md` — provisioning, verification, recovery, and teardown procedure
 - `docs/validation/` — pull-request validation procedure and ownership policy
 - `docs/research/` — research findings behind the chosen approach

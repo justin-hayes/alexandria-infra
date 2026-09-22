@@ -460,6 +460,10 @@ or recovery authorities. All other tickets are agent-ready. The first
 through 19, 21, 22, 24, and 25 there; until then this document is their complete
 handoff.
 
+The tickets are now published in the private repository's [cross-repository
+index](../platform-repository.md). Their native dependency edges are recorded
+there and their bodies retain blockers that belong to Infra or Mouseion.
+
 ## Ticket acceptance contract
 
 Every implementation ticket contains:
