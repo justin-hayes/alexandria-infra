@@ -1,0 +1,12 @@
+{
+  "bootstrap": [
+    "k3s",
+    "gateway-api-crds",
+    "cilium",
+    "argo-cd"
+  ],
+  "reconciled": [
+    "platform-catalog",
+    "workload-boundaries"
+  ]
+}

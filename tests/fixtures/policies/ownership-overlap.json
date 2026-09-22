@@ -1,0 +1,4 @@
+{
+  "bootstrap": ["shared-resource"],
+  "reconciled": ["shared-resource"]
+}
