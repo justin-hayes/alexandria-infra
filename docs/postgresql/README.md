@@ -78,7 +78,34 @@ node01 .10 / node02 .11 / node03 .12 --TCP 5432----+  postgres.mouseion.svc.clus
 | `DATA-10` isolated restore and cutover | [backup-and-recovery B4](backup-and-recovery.md#b4-isolated-restore-and-pitr) | Operator | Restore log, validation rows, cutover diff |
 | `DATA-11` checks and capacity | [backup-and-recovery B3](backup-and-recovery.md#b3-five-minute-checks) | Ansible | Healthchecks.io history and check log |
 | `DATA-12` no deployment by this effort | [Scope](#scope) and every hard stop | Operator | Absence check: no cluster, disk, or export change |
-| `READY-06` onboarding prerequisites | [Scope](#scope); [backup-and-recovery B1](backup-and-recovery.md#b1-pgbackrest-geometry-and-retention) | Operator | This document plus the `MouseionOnboardingReady` checklist |
+| `READY-06` onboarding prerequisites | [Onboarding checklist](#mouseiononboardingready-postgresql-checklist) | Operator | The completed checklist below |
+
+## MouseionOnboardingReady PostgreSQL checklist
+
+`MouseionOnboardingReady` is a pass/fail verdict (`READY-06`, `READY-07`). The
+PostgreSQL portion of it, once the platform reaches `PlatformReady`, is:
+
+- [ ] `PlatformReady` is recorded by the platform verifier; this directory does
+      not produce that verdict.
+- [ ] The Mouseion boundary is admitted with no Mouseion Application
+      (`WORKLOAD-03`).
+- [ ] Exact release metadata is present: chart version and both image digests
+      (`GITOPS-05`).
+- [ ] Values and secret references resolve: the `ExternalSecret` maps the
+      Bitwarden password into `mouseion`, and the public CA is delivered as the
+      client `sslrootcert` input (`DATA-08`, `SECRET-05`).
+- [ ] The PostgreSQL endpoint binding exists: the selectorless `postgres`
+      Service and its single-address EndpointSlice target `192.168.0.14:5432`
+      (`DATA-05`).
+- [ ] Public trust is bound: only the public CA is committed, and the server SAN
+      matches `postgres.mouseion.svc.cluster.local` for `sslmode=verify-full`
+      (`DATA-06`).
+- [ ] Policy is declared: Cilium permits Mouseion egress to `192.168.0.14:5432`
+      only (`DATA-04`, `WORKLOAD-09`).
+- [ ] Exposure is declared: no public application exposure and no live database
+      binding beyond the admitted declaration (`DATA-12`).
+- [ ] These procedures are implementation-ready and traced to `DATA-01` through
+      `DATA-12`.
 
 ## Hard stops and evidence
 

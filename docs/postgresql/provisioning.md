@@ -293,6 +293,9 @@ widen the role.
 Retained evidence: redacted `\du` and schema ownership output, Mouseion's pool
 setting, and the migration log.
 
+Prerequisites: `P5` complete. Rollback: drop the `mouseion` database and role
+and re-run from a clean `P6`; never widen the role to recover.
+
 ## P7: Bitwarden reconciliation
 
 Bitwarden is authoritative for the database password (`DATA-08`). A second
@@ -316,6 +319,9 @@ Stop; never generate a divergent local password. Rotation follows
 
 Retained evidence: the redacted Ansible summary and a successful
 `sslmode=verify-full` login, with the value itself never recorded.
+
+Prerequisites: `P6` ready to consume the value. Rollback: restore the previous
+Bitwarden value and re-run `P6`; keep only one value in Bitwarden throughout.
 
 ## P8: network boundary
 
@@ -345,6 +351,9 @@ cluster policy that permits a namespace other than `mouseion`.
 
 Retained evidence: the sanitized `ufw status` output and the rendered policy
 reference.
+
+Prerequisites: `P5` listening on `192.168.0.14`. Rollback: remove the three
+allow rules and re-run the runner baseline firewall configuration.
 
 ## P9: EndpointSlice contract
 
@@ -407,6 +416,11 @@ validation.
 
 Retained evidence: the rendered Service and EndpointSlice, plus the verified
 `sslmode=verify-full` connection when the platform is admitted.
+
+Prerequisites: an admitted `mouseion` namespace and the platform ticket that
+owns the endpoint. Rollback: revert the EndpointSlice address per
+[backup and recovery B4](backup-and-recovery.md#b4-isolated-restore-and-pitr);
+the Service has no other state.
 
 ## Rollback and rebuild
 

@@ -98,9 +98,11 @@ available.
 1. Prerequisites: full backup within 24 hours, a successful isolated restore
    from the previous drill, and `pg_upgrade --check` passing on a staging copy.
 2. Stop Mouseion and PostgreSQL.
-3. Preferred path: `pg_upgrade --link` from `/srv/pgdata/17/main` into the new
-   encrypted major-version directory, preserving the old cluster until
-   validated.
+3. Preferred path: `pg_upgrade` into the new encrypted major-version directory.
+   Use `--copy` when an independent rollback copy is required, or `--link` when
+   the pre-upgrade full backup plus a verified isolated restore is the rollback
+   path. `--link` shares data files with the old cluster and is **not** itself an
+   independent rollback copy.
 4. Fallback path: restore the latest logical dump into the new cluster, then
    reapply the current Bitwarden password and rerun Mouseion migrations.
 5. Validate with `pgbackrest check`, `pgbackrest verify`, row counts, and a
@@ -110,8 +112,8 @@ Expected observation: the new major version is online, checks and verifications
 pass, and Mouseion is ready.
 
 Hard stop: `pg_upgrade --check` reports an incompatible extension, no
-known-good restore exists, or validation fails. Rebuild and restore rather than
-repair (`LIFE-06`).
+known-good restore or `--copy` rollback copy exists, or validation fails.
+Rebuild and restore rather than repair (`LIFE-06`).
 
 Retained evidence: `pg_upgrade` output, the pre-upgrade backup reference, and
 the validation results.

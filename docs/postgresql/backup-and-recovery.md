@@ -189,10 +189,14 @@ Validation gates (all required before any cutover):
 
 A restored cluster carries the password hash from the backup. Reapply the
 **current** Bitwarden value so Mouseion's ESO-delivered secret matches
-(`DATA-08`):
+(`DATA-08`). Fetch the value transiently into a mode-`0600` file and remove it
+after use:
 
 ```bash
-psql -p 5543 -c "ALTER ROLE mouseion PASSWORD :'pw';"
+# Write the current Bitwarden value into /run/pg-pw via the Ansible path used in
+# provisioning P7. The value never reaches shell history or Ansible output.
+psql -p 5543 -v pw="$(cat /run/pg-pw)" -c "ALTER ROLE mouseion PASSWORD :'pw';"
+shred -u /run/pg-pw
 ```
 
 ### EndpointSlice cutover
@@ -211,8 +215,11 @@ kubectl -n mouseion get endpointslice postgres-1 \
 
 For an in-place rebuild the address stays `192.168.0.14`. For a replacement-VM
 drill, either re-IP the replacement to `192.168.0.14` or cut the slice to the
-replacement's temporary address and record it. Confirm name resolution and a
-verified TLS connection before declaring success:
+replacement's temporary address and record it. A live patch like this is
+emergency repair only: immediately record the new address in the
+`alexandria-platform` desired state, reconcile, and confirm the live object
+matches Git (system invariant). Confirm name resolution and a verified TLS
+connection before declaring success:
 
 ```bash
 getent hosts postgres.mouseion.svc.cluster.local
