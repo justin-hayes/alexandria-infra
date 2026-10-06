@@ -60,6 +60,20 @@ sudo -u runner docker buildx version
 sudo -u runner git --version
 ```
 
+The CI Ansible play installs the Debian 13 system libraries required to launch
+Playwright Chromium and WebKit. If updating or independently checking WebKit's
+requirements, use the Playwright version pinned by Mouseion from its checkout;
+this command installs the OS dependencies and requires administrator privileges:
+
+```bash
+cd e2e
+npx playwright install-deps webkit
+```
+
+The workflow should continue installing browser binaries with its existing
+`npx playwright install chromium webkit` step. Do not add privileged dependency
+installation to the job itself.
+
 The verification playbook checks the active firewall and unattended-upgrade
 timer on both VMs, the forced-command restrictions on `services01`, the active
 one-job service and Docker access on `ci01`, and the absence of the App private
