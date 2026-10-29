@@ -10,6 +10,7 @@ Currently provisions a 3-node k3s cluster (1 master + 2 workers) and two hardene
 - `ansible/` — hardens Standalone VMs and uses k3s-io/k3s-ansible to install the cluster
 - `ansible/files/` — systemd-managed JIT controller, restricted SSH boundary, and one-job runner loop
 - `scripts/setup-github-runner.sh` — rerunnable wizard for GitHub and Vault setup
+- `scripts/setup-bitwarden-authority.sh` — rerunnable wizard for Bitwarden runtime authority setup
 - `tests/` — process-boundary tests using a stubbed GitHub API
 - `docs/spec/` — infrastructure build runbook and the k3s platform implementation specification
 - `docs/platform-repository.md` — the private Desired-state repository and published platform ticket index
@@ -37,3 +38,19 @@ SSH key, and stores the resulting values in an encrypted Ansible Vault:
 
 Use `./scripts/setup-github-runner.sh --dry-run` to walk the prompts without
 opening a browser, calling GitHub, generating keys, or writing files.
+
+## Bitwarden runtime authority
+
+After Bitwarden Secrets Manager is available, run the authority wizard from the
+trusted control machine. It creates or verifies the two project boundaries and
+machine accounts, then stores only their access tokens in a dedicated encrypted
+Ansible Vault:
+
+```bash
+./scripts/setup-bitwarden-authority.sh
+```
+
+Use `./scripts/setup-bitwarden-authority.sh --dry-run` to walk the prompt flow
+without opening a browser, calling Bitwarden, or writing files. The wizard uses
+the official [machine account](https://bitwarden.com/help/machine-accounts/)
+and [access token](https://bitwarden.com/help/access-tokens/) procedures.
