@@ -1,0 +1,132 @@
+# Bitwarden runtime secret authority
+
+Status: established 2026-10-29 by `scripts/setup-bitwarden-authority.sh`.
+
+Hosted Bitwarden Secrets Manager is the sole runtime secret authority
+(`SECRET-01`). This runbook records the non-secret recovery inputs, how to
+verify the boundary, the 90-day token rotation (`SECRET-07`), and the recovery
+exercise. It never records a token or a runtime value.
+
+## Recovery inputs
+
+These identifiers are not secrets. They belong in the encrypted recovery bundle
+as non-secret recovery inputs (`LIFE-07`).
+
+| Input | Value |
+| --- | --- |
+| Region | EU |
+| Web vault | `https://vault.bitwarden.eu` |
+| Organization ID | `ec7302c3-8c90-4f85-9167-b4e800fc3206` |
+| API server URL | `https://vault.bitwarden.eu/api` |
+| Identity server URL | `https://vault.bitwarden.eu/identity` |
+| `alexandria-platform` project ID | `809297cc-559a-41bb-be0e-b4f201360555` |
+| `mouseion` project ID | `e15e2d44-2708-4305-abb4-b4f2013616d0` |
+
+## Boundary
+
+| Project | Machine account | Access | Token name | Canary |
+| --- | --- | --- | --- | --- |
+| `alexandria-platform` | `alexandria-platform` | Can read, this project only | `alexandria-platform-bootstrap` | `platform.canary.value` |
+| `mouseion` | `mouseion` | Can read, this project only | `mouseion-runtime` | `mouseion.canary.value` |
+
+Tokens exist only in `ansible/group_vars/all/bitwarden-vault.yml`, a
+git-ignored Ansible Vault holding `vault_bitwarden_platform_machine_account_token`
+and `vault_bitwarden_mouseion_machine_account_token` (`SECRET-02`). Its
+passphrase stays outside the repository and outside the recovery bundle.
+Canary values are harmless and are never copied out of Bitwarden.
+
+The current tokens were created on 2026-10-29 with a 90-day expiry, so they
+expire around 2027-01-27. Rotate them before that date.
+
+## Verify the boundary
+
+Install the official [Secrets Manager CLI](https://bitwarden.com/help/secrets-manager-cli/)
+(`bws`) and `jq`. From the repository root, define a helper that reads a token
+from the vault without placing it in shell history:
+
+```bash
+bws_as() {
+  local account="$1"; shift
+  BWS_ACCESS_TOKEN="$(ansible-vault view ansible/group_vars/all/bitwarden-vault.yml \
+    | sed -n "/^vault_bitwarden_${account}_machine_account_token:/{n;s/^  //p;}")" \
+    bws --server-url https://vault.bitwarden.eu "$@"
+}
+```
+
+List what each machine account can see. The `jq` filters print only IDs and
+names, never secret values:
+
+```bash
+bws_as platform project list -o json | jq -r '.[] | "\(.id) \(.name)"'
+bws_as platform secret list -o json | jq -r '.[].key'
+bws_as mouseion project list -o json | jq -r '.[] | "\(.id) \(.name)"'
+bws_as mouseion secret list -o json | jq -r '.[].key'
+```
+
+Expected:
+
+- `platform` sees only `809297cc-559a-41bb-be0e-b4f201360555 alexandria-platform`
+  and only the key `platform.canary.value`.
+- `mouseion` sees only `e15e2d44-2708-4305-abb4-b4f2013616d0 mouseion` and only
+  the key `mouseion.canary.value`.
+
+Any additional project or key is a cross-project grant. Remove it in Bitwarden
+before continuing.
+
+## Rotate machine tokens (every 90 days)
+
+Replacement is verified before the old token is revoked (`SECRET-07`). Both
+tokens share an expiry, so rotate them together.
+
+1. In each machine account's **Access tokens** tab, create a new token with a
+   90-day expiry. Suffix the name with the month, for example
+   `alexandria-platform-bootstrap-2027-01`, so it is distinguishable from the
+   token it replaces. Keep the old token active.
+2. Run `./scripts/setup-bitwarden-authority.sh`, skip through stage 2, paste the
+   new tokens in stages 3 and 4, and confirm the vault replacement in stage 5.
+3. Run [Verify the boundary](#verify-the-boundary). Both accounts must list
+   their expected project and canary using the new tokens.
+4. Reconcile every consumer of the tokens. Until the platform reconciles
+   External Secrets, there are none. After that, re-run the Ansible play that
+   owns the token Secrets in `external-secrets`, and confirm that both
+   `ClusterSecretStore` resources and both canaries report healthy in Argo CD
+   (`SECRET-06`).
+5. Revoke the old tokens in each machine account's **Access tokens** tab.
+6. Re-run step 3 to prove the vault does not depend on a revoked token, then
+   update the expiry date in [Boundary](#boundary).
+
+If verification fails at step 3 or 4, do not revoke the old tokens. Restore the
+previous vault file from the recovery bundle, then investigate.
+
+## Recovery exercise
+
+This exercise proves that an operator can restore the authority inputs from
+retained material alone, without creating a second export of runtime values
+(`SECRET-08`).
+
+Inputs: a fresh clone of this repository, the encrypted
+`bitwarden-vault.yml`, the vault passphrase, and the
+[recovery inputs](#recovery-inputs) above. Until the recovery bundle exists
+(#57), take the vault file from the current checkout. After that, take it from
+the bundle.
+
+1. Clone the repository into a scratch directory, for example
+   `~/.cache/scratch/bitwarden-recovery/`.
+2. Copy the encrypted `bitwarden-vault.yml` into
+   `ansible/group_vars/all/` of the fresh clone. Confirm that its first line
+   starts with `$ANSIBLE_VAULT;` and that `git check-ignore` matches it.
+3. From the fresh clone, run [Verify the boundary](#verify-the-boundary). Enter
+   the passphrase when prompted. Both accounts must list exactly their expected
+   project ID, name, and canary key.
+4. Confirm that no file other than the encrypted vault was written, and that no
+   secret value was printed.
+5. Delete the scratch clone.
+6. Record the result below.
+
+## Evidence
+
+| Date | Check | Result |
+| --- | --- | --- |
+| 2026-10-29 | Wizard run; vault starts with `$ANSIBLE_VAULT;1.1;AES256`, mode `0600`, git-ignored | Pass |
+| | Boundary verification | |
+| | Recovery exercise | |

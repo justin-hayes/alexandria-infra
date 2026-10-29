@@ -54,3 +54,5 @@ Use `./scripts/setup-bitwarden-authority.sh --dry-run` to walk the prompt flow
 without opening a browser, calling Bitwarden, or writing files. The wizard uses
 the official [machine account](https://bitwarden.com/help/machine-accounts/)
 and [access token](https://bitwarden.com/help/access-tokens/) procedures.
+Recovery inputs, boundary verification, 90-day rotation, and the recovery
+exercise are in [docs/bitwarden/runtime-authority.md](docs/bitwarden/runtime-authority.md).
