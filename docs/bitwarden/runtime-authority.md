@@ -128,5 +128,5 @@ the bundle.
 | Date | Check | Result |
 | --- | --- | --- |
 | 2026-10-29 | Wizard run; vault starts with `$ANSIBLE_VAULT;1.1;AES256`, mode `0600`, git-ignored | Pass |
-| | Boundary verification | |
-| | Recovery exercise | |
+| 2026-10-29 | Boundary verification; each account sees only its project ID and canary key | Pass |
+| 2026-10-29 | Recovery exercise from a fresh clone of the PR branch; boundary re-verified, worktree clean, clone deleted | Pass |
