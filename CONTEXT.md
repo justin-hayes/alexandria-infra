@@ -20,6 +20,10 @@ A VM managed independently from the k3s cluster. Standalone VMs use the same Tem
 _Examples_: `ci01`, `services01`
 _Avoid_: node, host, server
 
+**Workstation VM**:
+A Standalone VM that exclusively owns a passed-through GPU and is used interactively over a game-streaming protocol, for both gaming and GPU-accelerated desktop work. Not a Node.
+_Avoid_: gaming VM, streaming machine, remote desktop
+
 **Self-hosted runner**:
 An application registered with GitHub Actions to execute jobs on a VM or other machine.
 _Avoid_: private runner, agent, worker
