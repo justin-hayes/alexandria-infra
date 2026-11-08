@@ -38,6 +38,10 @@ The mechanism Proxmox uses to seed a cloned VM with hostname, SSH keys, and netw
 **Datastore**:
 `local-lvm` on the Proxmox host — the thin-pool storage where VM disks and cloud-init drives live.
 
+**Image store**:
+`local` on the Proxmox host — the file-based storage where pinned guest images are staged for import into a VM. It never holds VM disks.
+_Avoid_: ISO storage, template storage
+
 **Bootstrap substrate**:
 The minimum infrastructure capabilities required before in-cluster reconciliation can operate. Its recovery authority remains outside the cluster so it can be restored when cluster applications are unavailable.
 
