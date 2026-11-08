@@ -16,7 +16,7 @@ _Avoid_: control plane (reserve for the concept), server
 A node running the k3s agent. Two per cluster.
 
 **Standalone VM**:
-A VM managed independently from the k3s cluster. Standalone VMs use the same Template but do not join the k3s inventory or cluster. Not a Node.
+A VM managed independently from the k3s cluster. Standalone VMs are usually cloned from the Template, and none join the k3s inventory or cluster. Not a Node.
 _Examples_: `ci01`, `services01`
 _Avoid_: node, host, server
 
