@@ -17,7 +17,7 @@ A node running the k3s agent. Two per cluster.
 
 **Standalone VM**:
 A VM managed independently from the k3s cluster. Standalone VMs use the same Template but do not join the k3s inventory or cluster. Not a Node.
-_Examples_: `ci01`, `services01`, `db01`
+_Examples_: `services01`, `db01`
 _Avoid_: node, host, server
 
 **Database VM**:
@@ -27,10 +27,6 @@ _Avoid_: database server, Postgres host
 **App database**:
 One app's database on the **Database VM**, owned by a login that can reach no other app's database. Development and test databases are not App databases.
 _Avoid_: tenant, instance
-
-**Self-hosted runner**:
-An application registered with GitHub Actions to execute jobs on a VM or other machine.
-_Avoid_: private runner, agent, worker
 
 **Template**:
 The default Proxmox VM template (`debian-13-cloud`, VMID 9000) used for VMs in this repo. Cloud-init wired, Debian 13 (trixie).

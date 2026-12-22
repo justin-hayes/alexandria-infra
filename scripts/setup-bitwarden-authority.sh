@@ -273,7 +273,7 @@ pause "After the token is displayed, continue without closing its one-time revea
 ask_secret MOUSEION_TOKEN "Paste the mouseion access token:"
 
 stage "Encrypt the Ansible Vault inputs"
-say "The tokens will be written to a dedicated encrypted vault file; the existing GitHub runner vault is never modified."
+say "The tokens will be written to a dedicated encrypted vault file; no other Ansible Vault file is modified."
 step "The plaintext temporary file and vault-password file are removed when this run exits."
 step "The encrypted file is replaced only after encryption succeeds."
 write_vault
