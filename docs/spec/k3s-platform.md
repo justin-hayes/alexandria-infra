@@ -43,7 +43,7 @@ to the stable requirement IDs defined here.
 
 - The cluster remains one Master and two Workers on one Proxmox host.
 - The trusted control machine is the recovery authority and can rebuild the
-  Bootstrap substrate without the cluster, Argo CD, or `services01`.
+  Bootstrap substrate without the cluster or Argo CD.
 - Ansible and Argo CD never own the same Kubernetes resource. Ownership overlap
   is a hard validation failure.
 - Git is authoritative for durable desired state. Emergency live repair is
@@ -286,7 +286,7 @@ to the stable requirement IDs defined here.
   `256Mi` memory, and aggregate limits of `500m` CPU and `512Mi` memory.
 - **WORKLOAD-09:** Workload policy grants only reviewed bilateral paths.
   Mouseion paths are Gateway-to-web TCP 8080, web-to-NLP TCP 50051, DNS,
-  web-to-`192.168.0.14:5432`, exact model-download and OPDS endpoints, and an
+  web-to-`192.168.0.15:5432`, exact model-download and OPDS endpoints, and an
   exact optional OpenAI-compatible endpoint. Everything else remains denied.
 - **WORKLOAD-10:** Mouseion uses a platform-owned ServiceAccount with token
   automount disabled and receives no Kubernetes API permission, cluster-scoped

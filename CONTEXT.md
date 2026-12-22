@@ -17,7 +17,7 @@ A node running the k3s agent. Two per cluster.
 
 **Standalone VM**:
 A VM managed independently from the k3s cluster. Standalone VMs use the same Template but do not join the k3s inventory or cluster. Not a Node.
-_Examples_: `services01`, `db01`
+_Examples_: `db01`
 _Avoid_: node, host, server
 
 **Database VM**:
