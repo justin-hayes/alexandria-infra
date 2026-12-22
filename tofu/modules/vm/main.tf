@@ -26,6 +26,18 @@ resource "proxmox_virtual_environment_vm" "vm" {
     }
   }
 
+  dynamic "disk" {
+    for_each = var.data_disk_size == null ? [] : [var.data_disk_size]
+
+    content {
+      datastore_id = var.datastore_id
+      interface    = "scsi1"
+      size         = disk.value
+    }
+  }
+
+  protection = var.protection
+
   serial_device {
     device = "socket" # required for Debian 12+/cloud-image resizes
   }
