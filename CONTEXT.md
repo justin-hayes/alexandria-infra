@@ -17,8 +17,16 @@ A node running the k3s agent. Two per cluster.
 
 **Standalone VM**:
 A VM managed independently from the k3s cluster. Standalone VMs use the same Template but do not join the k3s inventory or cluster. Not a Node.
-_Examples_: `ci01`, `services01`
+_Examples_: `ci01`, `services01`, `db01`
 _Avoid_: node, host, server
+
+**Database VM**:
+The **Standalone VM** `db01`, which runs the shared PostgreSQL server and nothing else. It holds every **App database**.
+_Avoid_: database server, Postgres host
+
+**App database**:
+One app's database on the **Database VM**, owned by a login that can reach no other app's database. Development and test databases are not App databases.
+_Avoid_: tenant, instance
 
 **Self-hosted runner**:
 An application registered with GitHub Actions to execute jobs on a VM or other machine.
@@ -53,7 +61,7 @@ A pass/fail verdict that the Bootstrap substrate can safely hand control to the 
 A pass/fail verdict that the complete Reconciled platform is healthy and its declared access, security, and recovery boundaries have passed validation.
 
 **MouseionOnboardingReady**:
-A pass/fail verdict that the PlatformReady environment and its declared workload contracts are sufficient to begin deploying Mouseion. It does not mean that Mouseion or PostgreSQL is already deployed.
+A pass/fail verdict that the PlatformReady environment and its declared workload contracts are sufficient to begin deploying Mouseion to the cluster. It does not mean that Mouseion already runs there.
 
 **Workload**:
 An application deployed onto the Reconciled platform as one independently admitted, operated, and decommissioned unit.

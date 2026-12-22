@@ -1,431 +1,194 @@
 # PostgreSQL provisioning procedures
 
-These procedures create the single primary PostgreSQL 17 service on
-`services01`. They are **not yet applied** (`DATA-12`). Run each step from the
-trusted control machine with an encrypted Ansible Vault available; never paste a
-secret value into a shell that records history.
-
-Steps `P1` and `P2` require a future Infra change and an explicit maintenance
-decision. Steps `P4` through `P8` are owned by Ansible. Step `P9` is owned by
-the Reconciled platform and is documented here only as a contract.
+Run everything from the trusted control machine. Ansible applies `P2` to `P8`
+through `ansible/playbooks/database.yml`; the settings below are its contract.
 
 ## P0: prerequisites
 
-- `services01` (`192.168.0.14`) exists, is reachable, and the runner baseline is
-  healthy per [runner operations](../runner-operations.md).
-- The trusted control machine holds Ansible Vault and the target kubeconfig.
-- Bitwarden Secrets Manager has the `mouseion` project and a machine account
-  limited to it (`SECRET-01`).
-- OpenTofu state is current and no other change is in flight.
+- Proxmox has at least 4 GiB of RAM and 82 GiB of `local-lvm` space to spare.
+- `192.168.0.15` is unused and outside the router's DHCP range.
+- The Synology share from [B1](backup-and-recovery.md#b1-pgbackrest) exists.
+- Bitwarden's `mouseion` project holds the two passwords from [P7](#p7-passwords).
 
-Expected observation: `ansible -i ansible/inventory.yml services -m ping` returns
-success for all hosts.
+Hard stop: any item is false. Do not create the VM first and resolve it later.
 
-Hard stop: any unreachable host, stale OpenTofu state, or unavailable Bitwarden
-project. Do not improvise a local password or a second secret authority.
+## P1: create the VM
 
-## P1: provision the OpenTofu disk
+OpenTofu owns `db01` (`DATA-01`, `DATA-03`): 2 vCPUs, 4 GiB RAM, a 32 GiB system
+disk on `scsi0`, a 50 GiB data disk on `scsi1`, `192.168.0.15/24`, start on boot,
+and the provider's `protection = true`, which makes Proxmox refuse to remove the
+VM or its disks.
 
-OpenTofu owns one separate destroy-protected 50 GiB `local-lvm` disk on
-`services01` (`DATA-03`). It owns the device and nothing that lives on it.
+Expected observation: `tofu plan` adds only `db01` and changes no other VM.
 
-The intended change extends the `vm` module with an optional second disk
-(`scsi1`) enabled only for `services01`, and enables Proxmox protection so the
-device cannot be removed by an ordinary destroy:
+Hard stop: the plan replaces, changes, or destroys any existing VM.
 
-```hcl
-dynamic "disk" {
-  for_each = var.data_disk_size == null ? [] : [var.data_disk_size]
-
-  content {
-    datastore_id = var.datastore_id
-    interface    = "scsi1"
-    size         = disk.value
-  }
-}
-
-lifecycle {
-  prevent_destroy = true
-}
-```
-
-Set `data_disk_size = 50` for `services01` only. Confirm the plan before apply:
+Then apply the Standalone VM baseline to it:
 
 ```bash
-cd tofu
-tofu fmt -check -recursive
-tofu init -backend=false -input=false
-tofu validate
-tofu plan -out=postgres-disk.tfplan
+cd ansible
+ansible-playbook playbooks/site.yml --limit 192.168.0.15
 ```
 
-Expected observation: the plan adds exactly one 50 GiB disk to the `services01`
-VM and changes nothing on `node01`-`node03`, `ci01`, or the k3s configuration.
+## P2: prepare the data disk
 
-Hard stop: the plan shows a VM replacement, a disk on any other VM, or any
-in-place change to an existing disk. Restore the prior declaration and stop
-(`BOOT-08`).
+The disk is ext4, labelled `pgdata`, mounted at `/srv/pgdata` by UUID with
+`defaults,nodev,nosuid,nofail` (`DATA-03`). It is not encrypted (ADR 0004 §6).
 
-Retained evidence: the saved plan, the applied disk path
-(`/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1` or the PVE equivalent),
-and `lsblk` output showing the new device.
+Ansible formats the disk only when all of these hold: it is the `scsi1` device,
+it is exactly 50 GiB, `wipefs -n` finds no signature, and it is not mounted. If
+it already carries the `pgdata` label, Ansible mounts it and never formats it.
+Anything else is a hard stop.
 
-## P2: guarded LUKS2 initialization
+PostgreSQL's unit gets a drop-in so an absent disk stops the database instead of
+starting an empty one, and so the LAN address exists before it binds:
 
-Ansible owns guarded LUKS2 initialization, the filesystem, and the mount
-(`DATA-03`). The data disk holds `PGDATA` and never uses NFS.
+```ini
+[Unit]
+RequiresMountsFor=/srv/pgdata
+Wants=network-online.target
+After=network-online.target
+```
 
-### Guard checks (all must pass)
+## P3: install PostgreSQL 19
+
+Install `postgresql-19` and `pgbackrest` from the PostgreSQL apt repository
+(`DATA-01`). Generate the `en_US.UTF-8` locale first, because Mouseion's database
+uses it. Stop Debian's automatic cluster creation with `create_main_cluster =
+false` in `/etc/postgresql-common/createcluster.conf`, then:
 
 ```bash
-DEV=/dev/disk/by-id/<the P1 device id>
-ls -l "$DEV"                                  # resolves to a real scsi1 device
-blockdev --getsize64 "$DEV"                   # exactly 53687091200 bytes (50 GiB)
-lsblk -o NAME,SIZE,TYPE,MOUNTPOINTS "$DEV"
-wipefs -n "$DEV"                              # no filesystem, LVM, or RAID signature
-pvs; vgs; lvs                                # device is not in any volume group
-grep -E "crypttab|fstab" /etc/crypttab /etc/fstab || true
+pg_createcluster 19 main --datadir=/srv/pgdata/19/main --locale=en_US.UTF-8
 ```
 
-The guard fails if the device is the OS disk, is already mounted, carries any
-signature, appears in LVM, or is referenced by `fstab` or `crypttab`. Any
-signature means an explicit re-provision decision is required and recorded before
-proceeding.
+Expected observation: `pg_lsclusters` shows `19 main 5432 online` with that data
+directory, and `SHOW data_checksums` is `on`.
 
-### Initialize
-
-Provide the LUKS passphrase from Ansible Vault through a file descriptor, never
-on the command line:
-
-```bash
-cryptsetup luksFormat --type luks2 --cipher aes-xts-plain64 \
-  --key-size 512 --pbkdf argon2id --key-file /run/luks.key "$DEV"
-cryptsetup open --key-file /run/luks.key "$DEV" pgdata
-mkfs.ext4 -L pgdata /dev/mapper/pgdata
-install -d -o postgres -g postgres -m 0700 /srv/pgdata
-```
-
-Persist by UUID, not by device name:
-
-```bash
-cryptsetup luksUUID "$DEV"        # crypttab UUID
-blkid /dev/mapper/pgdata          # filesystem UUID for fstab
-```
-
-`/etc/crypttab`: `pgdata UUID=<luks UUID> /run/luks.key luks,discard`
-`/etc/fstab`: `UUID=<fs UUID> /srv/pgdata ext4 defaults,nodev,nosuid 0 2`
-
-Expected observation: `cryptsetup status pgdata` reports active with LUKS2 and
-argon2id, `findmnt /srv/pgdata` shows the LUKS mapper source, and
-`lsblk -f` shows no NFS mount on `PGDATA`.
-
-Hard stop: the device resolves to the wrong VM, the size differs, a signature
-exists without a recorded decision, or the passphrase file is world-readable.
-Rollback: `umount /srv/pgdata && cryptsetup close pgdata`, revert `fstab` and
-`crypttab`, and only then decide whether to re-format.
-
-Retained evidence: `cryptsetup luksDump` (UUID and parameters), `blkid`, mount
-options, and a sha256 checksum canary: write `/srv/pgdata/canary` containing a
-known string and record its `sha256sum` for later restore comparison.
-
-## P3: install PostgreSQL 17
-
-Ansible owns the PostgreSQL packages and cluster (`DATA-03`).
-
-```bash
-apt-get update
-apt-get install -y postgresql-common
-/usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-apt-get install -y postgresql-17 postgresql-client-17 postgresql-contrib-17
-```
-
-Place the cluster on the encrypted volume and never on the OS disk:
-
-```bash
-pg_dropcluster --stop 17 main 2>/dev/null || true
-pg_createcluster 17 main --datadir=/srv/pgdata/17/main
-sed -i "s/^data_directory.*/data_directory = '\/srv\/pgdata\/17\/main'/" \
-  /etc/postgresql/17/main/postgresql.conf
-pg_ctlcluster 17 main start
-```
-
-Expected observation: `pg_lsclusters` shows `17 main 5432 online` with the
-encrypted data directory, and `sudo -u postgres psql -c 'select version()'`
-reports PostgreSQL 17.x.
-
-Hard stop: the candidate package is not 17.x, the data directory resolves
-outside `/srv/pgdata`, or the cluster cannot start. Do not continue to P4 until
-the cluster is online and pinned.
-
-Retained evidence: installed package versions, `pg_lsclusters`, and the resolved
-`data_directory`.
+Unattended upgrades cover Debian's repositories only, so PostgreSQL changes only
+when an operator [upgrades it](operations.md#minor-upgrade).
 
 ## P4: PKI
 
-Ansible owns a private PostgreSQL CA and one annual server certificate
-(`DATA-06`). The CA private key and server private key never leave Ansible Vault
-and `services01`. **Only the public CA certificate is committed** — to the
-platform desired state, for application trust.
+A private CA signs one server certificate per year (`DATA-06`). Sign on the
+control machine: the CA private key lives in Ansible Vault and never reaches
+`db01`. Commit only the public CA, at `ansible/files/postgresql-ca.crt`.
 
-Certificate requirements:
-
-- Key: EC P-256 or RSA 3072, server key mode `0600`, owner `postgres`.
-- Validity: one year.
-- Subject Alternative Names must cover every name a client uses with
-  `sslmode=verify-full`, at minimum the stable endpoint
-  `postgres.mouseion.svc.cluster.local`, plus `postgres.mouseion.svc`,
-  `postgres.mouseion`, and the IP `192.168.0.14`.
-
-```bash
-openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
-  -keyout /etc/postgresql/17/main/server.key \
-  -subj "/CN=postgres.mouseion.svc.cluster.local" \
-  -addext "subjectAltName=DNS:postgres.mouseion.svc.cluster.local,DNS:postgres.mouseion.svc,DNS:postgres.mouseion,IP:192.168.0.14" \
-  -out /run/server.csr
-openssl x509 -req -in /run/server.csr -CA <ca.crt> -CAkey <ca.key> \
-  -CAcreateserial -days 365 -copy_extensions copy -out server.crt
-chown postgres:postgres server.key server.crt
-chmod 600 server.key && chmod 644 server.crt
-```
-
-Expected observation: `openssl x509 -in server.crt -noout -text` shows the SAN
-set and a `notAfter` one year out; `stat -c '%a %U' server.key` is `600 postgres`.
-
-Hard stop: a SAN is missing, the certificate expires within 30 days, or the
-private key is group- or world-readable. Renew through
-[operations certificate rotation](operations.md#certificate-rotation).
-
-Retained evidence: the public certificate and `openssl` SAN and `notAfter`
-output. Never the CA private key.
+- Key: EC P-256, mode `0600`, owner `postgres`.
+- Subject Alternative Names: `DNS:postgres.infra.justinhayes.me` and
+  `IP:192.168.0.15`.
+- Files: `/etc/postgresql/19/main/server.crt` and `server.key`.
 
 ## P5: server configuration
 
-Ansible owns the server configuration that enforces TLS, SCRAM, loopback and
-`192.168.0.14` listening, exact connectivity, and a 50-connection cap
-(`DATA-04`, `DATA-07`).
-
-`/etc/postgresql/17/main/postgresql.conf`:
+Every network connection requires TLS and SCRAM-SHA-256 (`DATA-04`), and the
+server caps connections at 50 (`DATA-07`). In
+`/etc/postgresql/19/main/conf.d/alexandria.conf`:
 
 ```conf
-listen_addresses = 'localhost,192.168.0.14'
-port = 5432
+listen_addresses = 'localhost,192.168.0.15'
+max_connections = 50
+shared_buffers = 1GB
+effective_cache_size = 3GB
 ssl = on
-ssl_cert_file = '/etc/postgresql/17/main/server.crt'
-ssl_key_file  = '/etc/postgresql/17/main/server.key'
+ssl_cert_file = '/etc/postgresql/19/main/server.crt'
+ssl_key_file = '/etc/postgresql/19/main/server.key'
 ssl_min_protocol_version = 'TLSv1.2'
 password_encryption = 'scram-sha-256'
-max_connections = 50
 wal_level = replica
 archive_mode = on
-archive_command = 'pgbackrest --stanza=mouseion archive-push %p'
+archive_command = 'pgbackrest --stanza=main archive-push %p'
 archive_timeout = 300
 ```
 
-`/etc/postgresql/17/main/pg_hba.conf` admits TCP only from the three Node
-addresses and requires `hostssl` with SCRAM-SHA-256 (PostgreSQL spelling
-`scram-sha-256`). The local `postgres` administrator has no TCP login
-(`DATA-06`):
+`pg_hba.conf` starts with these lines and holds no other rule than the client
+lines from [P8](#p8-client-admission). The `postgres` administrator therefore has
+no TCP login.
 
 ```conf
-local   all   postgres              peer
-local   all   all                   peer
-hostssl mouseion mouseion 192.168.0.10/32 scram-sha-256
-hostssl mouseion mouseion 192.168.0.11/32 scram-sha-256
-hostssl mouseion mouseion 192.168.0.12/32 scram-sha-256
+local   all   postgres   peer
+local   all   all        peer
 ```
 
-Expected observation:
+Expected observation: `ss -ltn` shows port 5432 on loopback and `192.168.0.15`
+only, and `pg_hba_file_rules` reports no error.
 
-```bash
-sudo -u postgres psql -c "show listen_addresses; show ssl; show password_encryption; show max_connections;"
-ss -ltnp | grep 5432        # only 127.0.0.1 and 192.168.0.14
-sudo -u postgres psql -c "select count(*) from pg_hba_file_rules where error is not null;"
-```
+## P6: app databases and logins
 
-`listen_addresses` lists only loopback and `192.168.0.14`; port 5432 binds only
-those two addresses; no `pg_hba` rule has an error; and every non-loopback rule
-is `hostssl` with `scram-sha-256`.
-
-Hard stop: any `host` (non-TLS) rule, any rule for `0.0.0.0/0`, any trust rule,
-or a listener on an unintended address.
-
-Retained evidence: the settings output, the sanitized `pg_hba.conf`, and the
-`pg_hba_file_rules` parity check.
-
-## P6: roles and migrations
-
-Ansible owns one least-privilege login (`DATA-07`). It is never a superuser and
-owns only its database and schema. The server caps connections at 50; the role
-and the application pool each cap at 10.
+Each app gets one login that owns one App database (`DATA-07`). For Mouseion:
 
 ```sql
-CREATE ROLE mouseion LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT
-  NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 10 PASSWORD :'pw';
+CREATE ROLE mouseion LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION
+  NOBYPASSRLS CONNECTION LIMIT 20;
 CREATE DATABASE mouseion OWNER mouseion;
 REVOKE ALL ON DATABASE mouseion FROM PUBLIC;
+
+CREATE ROLE mouseion_readonly LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+  NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 5;
+GRANT pg_read_all_data TO mouseion_readonly;
+GRANT CONNECT ON DATABASE mouseion TO mouseion_readonly;
+ALTER ROLE mouseion_readonly SET default_transaction_read_only = on;
+
 \connect mouseion
-REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 ALTER SCHEMA public OWNER TO mouseion;
 ```
 
-Pass `:'pw'` from a transient, mode-`0600` file fetched from Bitwarden in `P7`;
-prefix the statement with `\set pw` sourced from that file and never from shell
-history. Mouseion applies its current embedded application and River migrations
-at startup as `mouseion`; set the pgx pool `MaxConns=10` in Mouseion's
-configuration.
+Mouseion's pool is capped at 10 in its own configuration. The role allows 20 so
+that a restart, a migration, or an operator command can overlap the running pool.
 
-Expected observation:
+`pg_read_all_data` applies in every database, so the read-only login is contained
+by `CONNECT` and `pg_hba.conf`. Every App database must revoke `PUBLIC`.
 
-```bash
-sudo -u postgres psql -c "\du mouseion"
-sudo -u postgres psql -d mouseion -c "\dn+"
-```
+Hard stop: a login is a superuser, or a migration requires one. Fix the
+migration, not the role. `pgcrypto` is a trusted extension, so the owner can
+create it.
 
-`mouseion` is not superuser, has no role or database creation rights, has
-`Connection limit 10`, owns the `mouseion` database and the `public` schema, and
-owns nothing else.
+## P7: passwords
 
-Hard stop: `mouseion` is a superuser, has `CREATEDB` or `CREATEROLE`, owns
-objects outside its database, or a migration requires superuser. A migration
-that needs elevated rights is a defect in the Mouseion artifact, not a reason to
-widen the role.
+Bitwarden is authoritative (`DATA-08`). The `mouseion` project holds:
 
-Retained evidence: redacted `\du` and schema ownership output, Mouseion's pool
-setting, and the migration log.
+| Bitwarden key | Login |
+| --- | --- |
+| `mouseion.database.password` | `mouseion` |
+| `mouseion.database-readonly.password` | `mouseion_readonly` |
 
-Prerequisites: `P5` complete. Rollback: drop the `mouseion` database and role
-and re-run from a clean `P6`; never widen the role to recover.
+Generate each with `openssl rand -hex 32`, which needs no escaping in a
+connection URL. Ansible reads them with the `mouseion` machine account using
+`no_log: true` and sets the role passwords. dev01's Compose `.env` holds a
+consumed copy of the first until Mouseion runs on the cluster.
 
-## P7: Bitwarden reconciliation
+Hard stop: a key is absent. Never invent a local password.
 
-Bitwarden is authoritative for the database password (`DATA-08`). A second
-authority is forbidden.
+## P8: client admission
 
-1. Store the password once in the Bitwarden `mouseion` project under the secret
-   key that `SECRET-05` maps to `<namespace>.<target-secret>.<key>`.
-2. Ansible fetches it transiently to reconcile the role in `P6`. The task uses
-   `no_log: true`; the value never reaches Ansible output, facts, Git, or
-   OpenTofu state.
-3. ESO reads the same value into the `mouseion` namespace. The public CA from
-   `P4` is delivered as the client `sslrootcert` input.
-
-Expected observation: the Ansible run reports `changed` without printing the
-value, and `grep -R` over the repo and `tofu/terraform.tfstate` finds no copy of
-the password.
-
-Hard stop: the secret key is absent from Bitwarden, or Ansible cannot read it.
-Stop; never generate a divergent local password. Rotation follows
-[operations password rotation](operations.md#password-rotation).
-
-Retained evidence: the redacted Ansible summary and a successful
-`sslmode=verify-full` login, with the value itself never recorded.
-
-Prerequisites: `P6` ready to consume the value. Rollback: restore the previous
-Bitwarden value and re-run `P6`; keep only one value in Bitwarden throughout.
-
-## P8: network boundary
-
-Ansible owns the host firewall; the Reconciled platform owns cluster policy
-(`DATA-04`). Both must permit only the intended path.
-
-On `services01`, admit TCP 5432 only from the three Node addresses. The runner
-baseline already default-denies inbound traffic, so add no inbound rule beyond
-these:
+Admission is one firewall rule and one `pg_hba.conf` line per client, database,
+and login (`DATA-04`). For dev01:
 
 ```bash
-ufw allow from 192.168.0.10 to any port 5432 proto tcp comment 'mouseion web via node01'
-ufw allow from 192.168.0.11 to any port 5432 proto tcp comment 'mouseion web via node02'
-ufw allow from 192.168.0.12 to any port 5432 proto tcp comment 'mouseion web via node03'
-ufw status numbered
+ufw allow from 192.168.0.100 to 192.168.0.15 port 5432 proto tcp comment 'dev01'
 ```
 
-The platform network policy permits only Mouseion egress to `192.168.0.14:5432`
-(`WORKLOAD-09`). It is declared in `alexandria-platform`; do not duplicate or
-override it here.
-
-Expected observation: `ufw status` lists exactly the three allow rules above for
-5432 and a default deny; no rule admits any other source.
-
-Hard stop: any allow from outside the cluster, any `0.0.0.0/0` rule, or a
-cluster policy that permits a namespace other than `mouseion`.
-
-Retained evidence: the sanitized `ufw status` output and the rendered policy
-reference.
-
-Prerequisites: `P5` listening on `192.168.0.14`. Rollback: remove the three
-allow rules and re-run the runner baseline firewall configuration.
-
-## P9: EndpointSlice contract
-
-The stable in-cluster endpoint is `postgres.mouseion.svc.cluster.local`,
-implemented by a platform-owned selectorless Service and EndpointSlice targeting
-`192.168.0.14:5432` (`DATA-05`). The platform (`alexandria-platform`) owns and
-applies these resources; this procedure only fixes the contract and is **not
-applied by this effort** (`DATA-12`).
-
-```yaml
-apiVersion: v1
-kind: Service
-metadata:
-  name: postgres
-  namespace: mouseion
-spec:
-  ports:
-    - name: postgres
-      port: 5432
-      protocol: TCP
-      targetPort: 5432
-  # no selector: the endpoint is external to the cluster
----
-apiVersion: discovery.k8s.io/v1
-kind: EndpointSlice
-metadata:
-  name: postgres-1
-  namespace: mouseion
-  labels:
-    kubernetes.io/service-name: postgres
-addressType: IPv4
-ports:
-  - name: postgres
-    port: 5432
-    protocol: TCP
-endpoints:
-  - addresses:
-      - 192.168.0.14
-    conditions:
-      ready: true
+```conf
+hostssl mouseion mouseion          192.168.0.100/32 scram-sha-256
+hostssl mouseion mouseion_readonly 192.168.0.100/32 scram-sha-256
 ```
 
-- The selectorless Service resolves to exactly one address.
-- The EndpointSlice carries exactly one address at a time. Restore cutover
-  replaces it; it never holds two addresses.
-- The Service is `ClusterIP` only. No `NodePort`, `LoadBalancer`, or selector.
-- The connection reaches `192.168.0.14` while `sslmode=verify-full` verifies the
-  `postgres.mouseion.svc.cluster.local` SAN from `P4`.
+Every client uses `postgres.infra.justinhayes.me` (`DATA-05`). On dev01, Compose's
+`extra_hosts` maps it for Mouseion, and `/etc/hosts` maps it for operator tools.
+Docker rewrites container traffic to dev01's address, so any container on dev01
+can reach the port; the password is what separates them.
 
-Expected observation from a Node or admitted Pod:
+Expected observation from dev01:
 
 ```bash
-getent hosts postgres.mouseion.svc.cluster.local
-psql "host=postgres.mouseion.svc.cluster.local dbname=mouseion sslmode=verify-full" -c 'select 1'
+psql "host=postgres.infra.justinhayes.me dbname=mouseion user=mouseion sslmode=verify-full sslrootcert=postgresql-ca.crt" -c 'select 1'
 ```
 
-Hard stop: Infra owns or edits these resources, a selector appears, or the
-EndpointSlice holds more than one address. Ownership overlap with Ansible fails
-validation.
+The same command fails with `sslmode=disable`, and port 5432 is closed to every
+other LAN address.
 
-Retained evidence: the rendered Service and EndpointSlice, plus the verified
-`sslmode=verify-full` connection when the platform is admitted.
+Hard stop: any `host` rule, `trust` rule, or address range.
 
-Prerequisites: an admitted `mouseion` namespace and the platform ticket that
-owns the endpoint. Rollback: revert the EndpointSlice address per
-[backup and recovery B4](backup-and-recovery.md#b4-isolated-restore-and-pitr);
-the Service has no other state.
+## P9: unattended start
 
-## Rollback and rebuild
-
-Because no step here is applied by this effort, rollback is per step: revert the
-Infra change (`P1`), close and wipe the LUKS device (`P2`), stop and remove the
-cluster (`P3`), or revert the Ansible configuration (`P4`-`P8`). If datastore or
-ownership state becomes ambiguous, rebuild rather than repair (`LIFE-06`), then
-restore per [backup and recovery](backup-and-recovery.md).
+Reboot `db01`. Within five minutes, without anyone logging in, `P8`'s check
+passes from dev01 and the Healthchecks.io check is green (ADR 0004 §6).
