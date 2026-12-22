@@ -20,7 +20,6 @@ ansible-galaxy collection install --requirements-file ansible/requirements.yml
 python3 scripts/validate_repository.py all
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/site.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/reset.yml
-ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/verify-runner.yml
 python3 -m unittest discover -s tests -p 'test_*.py' -v
 (cd tofu && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
 ```

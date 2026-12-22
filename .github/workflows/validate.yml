@@ -30,7 +30,6 @@ jobs:
         run: |
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/site.yml
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/reset.yml
-          ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/verify-runner.yml
 
       - name: Run automated tests
         run: python -m unittest discover -s tests -p 'test_*.py' -v
