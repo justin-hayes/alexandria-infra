@@ -1,5 +1,7 @@
 # One shared PostgreSQL server on a dedicated VM, `db01`
 
+**Status: partly superseded by [ADR 0006](0006-retire-services01.md) §3.** `services01` is no longer the intended home for Garage. The rest of this record stands.
+
 Mouseion's database runs as a superuser-owned Compose container on dev01 with no scheduled backup, and other apps will need PostgreSQL too. We run one PostgreSQL 19 server on a Standalone VM that does nothing else, and move Mouseion to it before Mouseion moves to k3s. This replaces the placement chosen in [#43](https://github.com/justin-hayes/alexandria-infra/issues/43): PostgreSQL 17 on `services01`, for Mouseion alone, reachable only from the Nodes.
 
 ## Decision
