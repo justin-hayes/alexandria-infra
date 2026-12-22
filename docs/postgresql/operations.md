@@ -19,11 +19,23 @@ database for the duration. Finish with
 
 ## Certificate rotation
 
-The check alerts 30 days before expiry (`DATA-06`).
+The check alerts 30 days before expiry (`DATA-06`). Keep the CA directory
+outside the repository; the CA private key is stored in Ansible Vault as
+`vault_postgresql_ca_key` and never reaches `db01`.
 
-1. Sign a new certificate through [P4](provisioning.md#p4-pki).
-2. Install it with Ansible and run `SELECT pg_reload_conf();`.
-3. Verify from dev01:
+1. Issue a new server certificate from the existing CA through
+   [P4](provisioning.md#p4-pki):
+
+   ```bash
+   scripts/issue-postgresql-certificate.sh issue \
+     --ca-dir /path/to/postgresql-ca --out /path/to/postgresql-server
+   ```
+
+   Use `--name` or `--address` only if the Subject Alternative Names change.
+2. Store the new `server.crt` and `server.key` in Ansible Vault as
+   `vault_postgresql_server_cert` and `vault_postgresql_server_key`.
+3. Install it with Ansible and run `SELECT pg_reload_conf();`.
+4. Verify from dev01:
 
    ```bash
    openssl s_client -connect 192.168.0.15:5432 -starttls postgres \
@@ -32,7 +44,10 @@ The check alerts 30 days before expiry (`DATA-06`).
    ```
 
 Clients trust the CA, so they need no change. Replacing the CA itself requires
-giving every client a bundle with both CAs first.
+running `init-ca`, committing the new public `ca.crt` at
+`ansible/files/postgresql-ca.crt`, storing the new `ca.key` in Ansible Vault as
+`vault_postgresql_ca_key`, and giving every client a bundle with both CAs
+first.
 
 ## Password rotation
 
