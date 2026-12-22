@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from docker_harness import (  # noqa: E402
     CLIENT_ADDRESS,
+    NFS_EXPORT_PATH,
     SERVER_ADDRESS,
     DockerHarness,
     ServerImage,
@@ -45,6 +46,11 @@ OTHER_READONLY_PASSWORD = "test-otherapp-ro-pw"
 BWS_TEST_TOKEN = "test-bws-token"
 BWS_CANARY = "test-bws-canary"
 BWS_SERVER_URL = "https://vault.bitwarden.eu"
+BACKUP_CIPHER_PASS = "test-pgbackrest-cipher-pass"
+BACKUP_WRONG_CIPHER = "test-pgbackrest-wrong-cipher-pass"
+BACKUP_MARKER = "pgbackrest-plaintext-marker-6b1d9f"
+PITR_BEFORE = "before-target-row"
+PITR_AFTER = "after-target-row"
 
 
 class DatabasePlaybookTests(unittest.TestCase):
@@ -113,6 +119,9 @@ class DatabasePlaybookTests(unittest.TestCase):
             "postgresql_listen_address": SERVER_ADDRESS,
             "postgresql_clients": clients,
             "postgresql_apps": apps if apps is not None else [],
+            "postgresql_backup_share_server": SERVER_ADDRESS,
+            "postgresql_backup_share_path": NFS_EXPORT_PATH,
+            "vault_pgbackrest_cipher_pass": BACKUP_CIPHER_PASS,
         }
         if include_cert:
             values["vault_postgresql_server_cert"] = self.server_cert
@@ -462,6 +471,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
             uuid_before = harness.exec_in(
                 server,
                 ["blkid", "-p", "-s", "UUID", "-o", "value", disk.device],
@@ -505,6 +515,7 @@ class DatabasePlaybookTests(unittest.TestCase):
 
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
 
             clients = [
                 {
@@ -788,6 +799,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 f"second playbook run must change nothing\n{second.diagnostics()}",
             )
 
+            harness.stop_nfs_share(server)
             self._docker("restart", server, timeout=120)
             self._wait_for_systemd(harness, server)
             self._wait_for_postgres(harness, server)
@@ -956,6 +968,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
 
             secrets = {
                 "mouseion.database.password": MOUSEION_PASSWORD,
@@ -993,6 +1006,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 OTHER_READONLY_PASSWORD,
                 BWS_TEST_TOKEN,
                 BWS_CANARY,
+                BACKUP_CIPHER_PASS,
             ):
                 if secret in output:
                     self.fail("secret value must not appear in -vvv output")
@@ -1279,6 +1293,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 OTHER_READONLY_PASSWORD,
                 BWS_TEST_TOKEN,
                 BWS_CANARY,
+                BACKUP_CIPHER_PASS,
             ):
                 if secret in failed_output:
                     self.fail("secret value must not appear in failure output")
@@ -1300,6 +1315,511 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
             self.assertEqual(still.returncode, 0, still.stdout + still.stderr)
             self.assertEqual(still.stdout.strip(), "1")
+        self.assertEqual(harness.remaining_resources(), [])
+
+
+    def _pgbackrest(
+        self,
+        harness: DockerHarness,
+        server: str,
+        *args: object,
+        timeout: float = 180,
+    ):
+        return harness.exec_in(
+            server,
+            ["sudo", "-u", "postgres", "pgbackrest", *(str(arg) for arg in args)],
+            check=False,
+            timeout=timeout,
+        )
+
+    def _wait_for_scratch_postgres(
+        self,
+        harness: DockerHarness,
+        server: str,
+        port: int,
+        timeout: float = 60.0,
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        last = ""
+        while time.monotonic() < deadline:
+            result = harness.exec_in(
+                server,
+                [
+                    "sudo",
+                    "-u",
+                    "postgres",
+                    "psql",
+                    "-X",
+                    "-p",
+                    str(port),
+                    "-d",
+                    "postgres",
+                    "-Atqc",
+                    "SELECT 'ready|' || pg_is_in_recovery()",
+                ],
+                check=False,
+                timeout=30,
+            )
+            last = (result.stdout + result.stderr).strip()
+            if result.returncode == 0 and result.stdout.strip() == "ready|false":
+                return
+            time.sleep(0.5)
+        log = harness.exec_in(
+            server,
+            ["tail", "-n", "40", "/var/log/postgresql/postgresql-19-scratch.log"],
+            check=False,
+        ).stdout
+        self.fail(
+            f"scratch PostgreSQL on port {port} did not finish recovery: {last}\n{log}"
+        )
+
+    def _force_wal_archive(self, harness: DockerHarness, server: str) -> None:
+        before = self._psql_value(
+            harness,
+            server,
+            "SELECT coalesce(last_archived_wal, '') FROM pg_stat_archiver",
+        )
+        switched = self._psql_value(harness, server, "SELECT pg_switch_wal()")
+        self.assertTrue(switched, "pg_switch_wal returned no WAL position")
+        deadline = time.monotonic() + 60.0
+        last_state = ""
+        while time.monotonic() < deadline:
+            state = self._psql_value(
+                harness,
+                server,
+                "SELECT coalesce(last_archived_wal, '') || '|' || "
+                "coalesce(last_failed_wal, '') || '|' || "
+                "(SELECT count(*) FROM pg_ls_archive_statusdir() "
+                "WHERE name LIKE '%.ready') FROM pg_stat_archiver",
+            )
+            last_state = state
+            archived, _, rest = state.partition("|")
+            _, _, ready = rest.partition("|")
+            if archived and archived != before and ready == "0":
+                return
+            time.sleep(0.25)
+        pg_log = harness.exec_in(
+            server,
+            ["tail", "-n", "30", "/var/log/postgresql/postgresql-19-main.log"],
+            check=False,
+        ).stdout
+        self.fail(
+            f"WAL segment was not archived in time (state {last_state!r})\n{pg_log}"
+        )
+
+    def test_missing_backup_share_and_cipher_variables_are_named(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            base = self._database_vars("/dev/does-not-exist")
+            missing = dict(base)
+            missing.pop("postgresql_backup_share_server")
+            missing["postgresql_backup_share_path"] = ""
+            missing.pop("vault_pgbackrest_cipher_pass")
+            result = self._run_database(harness, server, missing)
+            self.assertNotEqual(result.returncode, 0, result.diagnostics())
+            output = result.stdout + result.stderr
+            for name in (
+                "postgresql_backup_share_server",
+                "postgresql_backup_share_path",
+                "vault_pgbackrest_cipher_pass",
+            ):
+                self.assertIn(name, output)
+            self.assertNotIn(BACKUP_CIPHER_PASS, output)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_pgbackrest_backup_encryption_point_in_time_restore_and_share_boot(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            share = harness.start_nfs_share(server)
+            self.assertEqual(share, (SERVER_ADDRESS, NFS_EXPORT_PATH))
+
+            extra_vars = self._database_vars(disk.device)
+            first = self._run_database(
+                harness,
+                server,
+                extra_vars,
+                verbosity=3,
+            )
+            self.assertEqual(first.returncode, 0, first.diagnostics())
+            output = first.stdout + first.stderr
+            self.assertNotIn(
+                BACKUP_CIPHER_PASS,
+                output,
+                "backup cipher passphrase must not appear in playbook output",
+            )
+            self.assertGreater(first.changed, 0, first.diagnostics())
+            self.assertEqual(first.failed, 0, first.diagnostics())
+
+            second = self._run_database(harness, server, extra_vars)
+            self.assertEqual(second.returncode, 0, second.diagnostics())
+            self.assertIn(server, second.recap, second.diagnostics())
+            self.assertEqual(second.failed, 0, second.diagnostics())
+            self.assertEqual(
+                second.changed,
+                0,
+                f"second database playbook run must change nothing\n{second.diagnostics()}",
+            )
+
+            mount = harness.exec_in(
+                server,
+                ["findmnt", "-n", "-o", "SOURCE,FSTYPE,OPTIONS", "/srv/pgbackrest"],
+            ).stdout
+            self.assertIn(f"{SERVER_ADDRESS}:{NFS_EXPORT_PATH}", mount)
+            self.assertIn("nfs4", mount)
+            for option in ("vers=4.1", "noatime"):
+                self.assertIn(option, mount)
+
+            for timer in ("pgbackrest-full.timer", "pgbackrest-diff.timer"):
+                active = harness.exec_in(
+                    server, ["systemctl", "is-active", timer], check=False
+                )
+                self.assertEqual(active.stdout.strip(), "active", timer)
+                enabled = harness.exec_in(
+                    server, ["systemctl", "is-enabled", timer], check=False
+                )
+                self.assertEqual(enabled.stdout.strip(), "enabled", timer)
+
+            no_backup = self._pgbackrest(
+                harness, server, "--stanza=main", "--output=json", "info"
+            )
+            self.assertEqual(no_backup.returncode, 0, no_backup.stdout + no_backup.stderr)
+            no_backup_data = json.loads(no_backup.stdout)
+            self.assertEqual(
+                no_backup_data[0].get("backup", []),
+                [],
+                "playbook must not automatically take the first full backup",
+            )
+
+            self._psql_value(
+                harness,
+                server,
+                "CREATE TABLE backup_probe(marker text); "
+                f"INSERT INTO backup_probe VALUES ('{BACKUP_MARKER}')",
+            )
+
+            full_start = harness.exec_in(
+                server,
+                ["systemctl", "start", "pgbackrest-full.service"],
+                check=False,
+                timeout=180,
+            )
+            self.assertEqual(
+                full_start.returncode,
+                0,
+                full_start.stdout + full_start.stderr,
+            )
+            check = self._pgbackrest(harness, server, "--stanza=main", "check")
+            self.assertEqual(check.returncode, 0, check.stdout + check.stderr)
+            info = self._pgbackrest(
+                harness, server, "--stanza=main", "--output=json", "info"
+            )
+            self.assertEqual(info.returncode, 0, info.stdout + info.stderr)
+            info_data = json.loads(info.stdout)
+            backups = info_data[0].get("backup", [])
+            self.assertTrue(backups, info.stdout)
+            self.assertIn("full", {backup.get("type") for backup in backups}, info.stdout)
+
+            marker_scan = harness.exec_in(
+                server,
+                [
+                    "python3",
+                    "-c",
+                    (
+                        "import pathlib, sys\n"
+                        "root = pathlib.Path('/srv/pgbackrest')\n"
+                        "needle = sys.argv[1].encode()\n"
+                        "for path in root.rglob('*'):\n"
+                        "    if path.is_file() and needle in path.read_bytes():\n"
+                        "        print(path)\n"
+                        "        raise SystemExit(1)\n"
+                    ),
+                    BACKUP_MARKER,
+                ],
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(
+                marker_scan.returncode,
+                0,
+                f"plaintext marker found in backup share: {marker_scan.stdout}{marker_scan.stderr}",
+            )
+
+            wrong_dir = "/srv/pgdata/19/wrongkey"
+            harness.exec_in(
+                server,
+                [
+                    "install",
+                    "-d",
+                    "-o",
+                    "postgres",
+                    "-g",
+                    "postgres",
+                    "-m",
+                    "0700",
+                    wrong_dir,
+                ],
+            )
+            wrong_key = self._pgbackrest(
+                harness,
+                server,
+                "--stanza=main",
+                f"--pg1-path={wrong_dir}",
+                "--archive-mode=off",
+                f"--repo1-cipher-pass={BACKUP_WRONG_CIPHER}",
+                "restore",
+            )
+            self.assertNotEqual(
+                wrong_key.returncode,
+                0,
+                "restore with the wrong cipher key must fail: " + wrong_key.stdout,
+            )
+            self.assertEqual(
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", f'test -z "$(ls -A {wrong_dir})"'],
+                    check=False,
+                ).returncode,
+                0,
+            )
+
+            # Point-in-time restore (B4).
+            self._psql_value(
+                harness,
+                server,
+                "CREATE TABLE pitr_probe(id text); "
+                f"INSERT INTO pitr_probe VALUES ('{PITR_BEFORE}')",
+            )
+            time.sleep(2)
+            target = self._psql_value(
+                harness,
+                server,
+                "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', "
+                "'YYYY-MM-DD HH24:MI:SS') || '+00'",
+            )
+            time.sleep(2)
+            self._psql_value(
+                harness,
+                server,
+                f"INSERT INTO pitr_probe VALUES ('{PITR_AFTER}')",
+            )
+            self._force_wal_archive(harness, server)
+
+            harness.exec_in(server, ["systemctl", "stop", "postgresql@19-main.service"])
+            deadline = time.monotonic() + 30.0
+            while time.monotonic() < deadline:
+                ready = harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "find /srv/pgdata/19/main/pg_wal/archive_status "
+                        "-name '*.ready' -print 2>/dev/null",
+                    ],
+                    check=False,
+                ).stdout.strip()
+                if not ready:
+                    break
+                time.sleep(0.25)
+            else:
+                self.fail("live PostgreSQL still had ready WAL after stopping")
+
+            repo_list_script = (
+                "import pathlib\n"
+                "root = pathlib.Path('/srv/pgbackrest/pgbackrest')\n"
+                "for path in sorted(root.rglob('*')):\n"
+                "    print(path.relative_to(root))\n"
+            )
+            repo_before = harness.exec_in(
+                server, ["python3", "-c", repo_list_script], timeout=120
+            ).stdout
+
+            scratch_dir = "/srv/pgdata/19/scratch"
+            create = harness.exec_in(
+                server,
+                [
+                    "pg_createcluster",
+                    "19",
+                    "scratch",
+                    f"--datadir={scratch_dir}",
+                    "--port=5543",
+                ],
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(create.returncode, 0, create.stdout + create.stderr)
+            try:
+                restore = self._pgbackrest(
+                    harness,
+                    server,
+                    "--stanza=main",
+                    f"--pg1-path={scratch_dir}",
+                    "--delta",
+                    "--archive-mode=off",
+                    "--type=time",
+                    f"--target={target}",
+                    "--target-action=promote",
+                    "restore",
+                )
+                self.assertEqual(restore.returncode, 0, restore.stdout + restore.stderr)
+                repo_after = harness.exec_in(
+                    server, ["python3", "-c", repo_list_script], timeout=120
+                ).stdout
+                self.assertEqual(
+                    repo_after,
+                    repo_before,
+                    "scratch restore must not add files to the backup repository",
+                )
+                start_scratch = harness.exec_in(
+                    server, ["pg_ctlcluster", "19", "scratch", "start"], check=False
+                )
+                self.assertEqual(
+                    start_scratch.returncode,
+                    0,
+                    start_scratch.stdout + start_scratch.stderr,
+                )
+                self._wait_for_scratch_postgres(harness, server, 5543)
+                scratch_probe = harness.exec_in(
+                    server,
+                    [
+                        "sudo",
+                        "-u",
+                        "postgres",
+                        "psql",
+                        "-X",
+                        "-p",
+                        "5543",
+                        "-d",
+                        "postgres",
+                        "-Atqc",
+                        "SELECT pg_is_in_recovery() || '|' || "
+                        "coalesce((SELECT string_agg(id, ',' ORDER BY id) "
+                        "FROM pitr_probe), '')",
+                    ],
+                ).stdout.strip()
+                self.assertEqual(scratch_probe, f"false|{PITR_BEFORE}")
+                amcheck = harness.exec_in(
+                    server,
+                    [
+                        "sudo",
+                        "-u",
+                        "postgres",
+                        "/usr/lib/postgresql/19/bin/pg_amcheck",
+                        "--port=5543",
+                        "--all",
+                        "--install-missing",
+                    ],
+                    check=False,
+                    timeout=120,
+                )
+                self.assertEqual(amcheck.returncode, 0, amcheck.stdout + amcheck.stderr)
+            finally:
+                harness.exec_in(
+                    server,
+                    ["pg_dropcluster", "--stop", "19", "scratch"],
+                    check=False,
+                )
+
+            harness.exec_in(server, ["systemctl", "start", "postgresql@19-main.service"])
+            self._wait_for_postgres(harness, server)
+
+            unmount = harness.exec_in(server, ["umount", "/srv/pgbackrest"], check=False)
+            self.assertEqual(unmount.returncode, 0, unmount.stdout + unmount.stderr)
+            mountpoint = harness.exec_in(
+                server,
+                ["sh", "-c", "findmnt -n -o TARGET --mountpoint /srv/pgbackrest"],
+                check=False,
+            )
+            self.assertNotEqual(mountpoint.returncode, 0)
+            meta = harness.exec_in(
+                server, ["stat", "-c", "%U:%G %a", "/srv/pgbackrest"]
+            ).stdout.strip()
+            self.assertEqual(meta, "root:root 0")
+            self.assertEqual(
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", "find /srv/pgbackrest -mindepth 1 -print"],
+                ).stdout,
+                "",
+            )
+            share_files = harness.exec_in(
+                server,
+                ["sh", "-c", "find /srv/nfs-share -mindepth 1 -print | sort"],
+            ).stdout
+            unmounted_backup = harness.exec_in(
+                server,
+                ["systemctl", "start", "pgbackrest-full.service"],
+                check=False,
+                timeout=180,
+            )
+            self.assertNotEqual(
+                unmounted_backup.returncode,
+                0,
+                "backup with the share unmounted must fail",
+            )
+            self.assertEqual(
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", "find /srv/pgbackrest -mindepth 1 -print"],
+                ).stdout,
+                "",
+            )
+            self.assertEqual(
+                harness.exec_in(
+                    server, ["stat", "-c", "%U:%G %a", "/srv/pgbackrest"]
+                ).stdout.strip(),
+                "root:root 0",
+            )
+            self.assertEqual(
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", "find /srv/nfs-share -mindepth 1 -print | sort"],
+                ).stdout,
+                share_files,
+            )
+            system_repos = harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "find / -xdev -name backup.info -print 2>/dev/null; "
+                    "find /srv -path /srv/nfs-share -prune -o "
+                    "-path /srv/pgdata -prune -o -name backup.info -print",
+                ],
+                check=False,
+            ).stdout.strip()
+            self.assertEqual(
+                system_repos,
+                "",
+                "unmounted backup must not create a repository on the system disk",
+            )
+
+            harness.stop_nfs_share(server)
+            self.assertFalse(
+                harness.tcp_connect(server, "127.0.0.1", 2049, timeout=1.0),
+                "NFS server must be stopped before the boot-unavailable check",
+            )
+            self._docker("restart", server, timeout=120)
+            self._wait_for_systemd(harness, server)
+            self._wait_for_postgres(harness, server)
+            active = harness.exec_in(
+                server, ["systemctl", "is-active", "postgresql@19-main.service"], check=False
+            )
+            self.assertEqual(active.stdout.strip(), "active", active.stdout + active.stderr)
+            still_unmounted = harness.exec_in(
+                server,
+                ["sh", "-c", "findmnt -n -o TARGET --mountpoint /srv/pgbackrest"],
+                check=False,
+            )
+            self.assertNotEqual(still_unmounted.returncode, 0)
+            nfs_active = harness.exec_in(
+                server, ["systemctl", "is-active", "nfs-ganesha.service"], check=False
+            )
+            self.assertNotEqual(nfs_active.stdout.strip(), "active")
         self.assertEqual(harness.remaining_resources(), [])
 
 
