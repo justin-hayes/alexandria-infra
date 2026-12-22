@@ -11,6 +11,39 @@
     postgresql_data_size_bytes: "53687091200"
     postgresql_client_ipv4_regex: >-
       ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/32)?$
+    postgresql_scram_check_script: |
+      import base64
+      import hashlib
+      import hmac
+      import json
+      import sys
+
+      def b64(value):
+          return base64.b64decode(value + "=" * (-len(value) % 4))
+
+      data = json.load(sys.stdin)
+      ok = False
+      try:
+          scheme, params, keys = data["verifier"].split("$")
+          iterations_text, salt_text = params.split(":")
+          stored_text, server_text = keys.split(":")
+          salted = hashlib.pbkdf2_hmac(
+              "sha256",
+              data["password"].encode("utf-8"),
+              b64(salt_text),
+              int(iterations_text),
+          )
+          client_key = hmac.new(salted, b"Client Key", hashlib.sha256).digest()
+          stored_key = hashlib.sha256(client_key).digest()
+          server_key = hmac.new(salted, b"Server Key", hashlib.sha256).digest()
+          ok = (
+              scheme == "SCRAM-SHA-256"
+              and b64(stored_text) == stored_key
+              and b64(server_text) == server_key
+          )
+      except Exception:
+          ok = False
+      raise SystemExit(0 if ok else 1)
 
   pre_tasks:
     - name: Find missing required certificate vault variables
@@ -67,6 +100,201 @@
       loop: "{{ postgresql_clients }}"
       loop_control:
         label: "{{ item.name }}"
+
+    - name: Require a valid PostgreSQL app list
+      ansible.builtin.assert:
+        that:
+          - postgresql_apps is defined
+          - postgresql_apps is not string
+          - postgresql_apps is sequence
+        fail_msg: "postgresql_apps must be a list of App database entries (it may be empty)"
+
+    - name: Validate PostgreSQL app entries
+      ansible.builtin.assert:
+        that:
+          - item.name is defined and item.name is string
+          - item.name is match('^[a-z0-9][a-z0-9_.-]*$')
+          - item.database is defined and item.database is string
+          - item.database is match('^[a-z_][a-z0-9_]*$')
+          - item.database is not match('^pg_')
+          - item.login is defined and item.login is string
+          - item.login is match('^[a-z_][a-z0-9_]*$')
+          - item.login is not match('^pg_')
+          - item.login != 'postgres'
+          - item.password_key is defined and item.password_key is string
+          - item.password_key | trim | length > 0
+          - item.connection_limit is defined and (item.connection_limit | string) is match('^[1-9][0-9]*$')
+          - item.read_only is defined and item.read_only is mapping
+          - item.read_only.login is defined and item.read_only.login is string
+          - item.read_only.login is match('^[a-z_][a-z0-9_]*$')
+          - item.read_only.login is not match('^pg_')
+          - item.read_only.login != 'postgres'
+          - item.read_only.login != item.login
+          - item.read_only.password_key is defined and item.read_only.password_key is string
+          - item.read_only.password_key | trim | length > 0
+          - >-
+            item.read_only.connection_limit is defined and
+            (item.read_only.connection_limit | string) is match('^[1-9][0-9]*$')
+        fail_msg: >-
+          postgresql_apps entries must name an app, database, owner login,
+          password key, connection limit, and read_only login, password key,
+          and connection limit; identifiers must be safe PostgreSQL names and
+          the postgres administrator is never an app login
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        label: "{{ item.name | default('app') }}"
+
+    - name: Initialize app role specifications and Bitwarden password facts
+      ansible.builtin.set_fact:
+        postgresql_app_role_specs: []
+        postgresql_bws_secrets: {}
+        postgresql_bws_rc: 0
+        postgresql_missing_bws_keys: []
+      no_log: true
+
+    - name: Build app role specifications
+      ansible.builtin.set_fact:
+        postgresql_app_role_specs: >-
+          {{ postgresql_app_role_specs + [
+            {
+              'login': item.login,
+              'connection_limit': item.connection_limit | int,
+              'password_key': item.password_key
+            },
+            {
+              'login': item.read_only.login,
+              'connection_limit': item.read_only.connection_limit | int,
+              'password_key': item.read_only.password_key
+            }
+          ] }}
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Require unique app names, databases, and logins
+      ansible.builtin.assert:
+        that:
+          - >-
+            postgresql_apps | map(attribute='name') | list | unique | length
+            == postgresql_apps | length
+          - >-
+            postgresql_apps | map(attribute='database') | list | unique | length
+            == postgresql_apps | length
+          - >-
+            postgresql_app_role_specs | map(attribute='login') | list | unique | length
+            == postgresql_app_role_specs | length
+        fail_msg: >-
+          postgresql_apps entries must have unique names, databases, and logins
+          across owners and read-only logins
+
+    - name: Check whether the Bitwarden machine account token is set
+      ansible.builtin.set_fact:
+        postgresql_bws_token_set: >-
+          {{ 'vault_bitwarden_mouseion_machine_account_token' in vars and
+             (vars['vault_bitwarden_mouseion_machine_account_token'] | string | length) > 0 }}
+      when: postgresql_app_role_specs | length > 0
+      no_log: true
+
+    - name: Require the Bitwarden machine account token
+      ansible.builtin.fail:
+        msg: >-
+          Missing required Ansible Vault variable
+          vault_bitwarden_mouseion_machine_account_token
+      when:
+        - postgresql_app_role_specs | length > 0
+        - not (postgresql_bws_token_set | default(false) | bool)
+
+    - name: Require the Bitwarden CLI command and server URL
+      ansible.builtin.assert:
+        that:
+          - >-
+            postgresql_bws_command is defined and
+            postgresql_bws_command is string and
+            postgresql_bws_command | trim | length > 0
+          - >-
+            postgresql_bws_server_url is defined and
+            postgresql_bws_server_url is string and
+            postgresql_bws_server_url | trim | length > 0
+        fail_msg: "postgresql_bws_command and postgresql_bws_server_url must be non-empty"
+      when: postgresql_app_role_specs | length > 0
+
+    - name: Fetch Bitwarden secrets on the control machine
+      ansible.builtin.command:
+        argv:
+          - /bin/sh
+          - -c
+          - |
+            set -eu
+            IFS= read -r BWS_ACCESS_TOKEN
+            export BWS_ACCESS_TOKEN
+            exec "$@"
+          - bws-wrapper
+          - "{{ postgresql_bws_command }}"
+          - --server-url
+          - "{{ postgresql_bws_server_url }}"
+          - secret
+          - list
+          - -o
+          - json
+        stdin: "{{ vault_bitwarden_mouseion_machine_account_token }}"
+      delegate_to: localhost
+      become: false
+      vars:
+        ansible_connection: local
+        ansible_python_interpreter: "{{ ansible_playbook_python }}"
+      register: postgresql_bws_result
+      changed_when: false
+      failed_when: false
+      when: postgresql_app_role_specs | length > 0
+      no_log: true
+
+    - name: Record whether the Bitwarden query succeeded
+      ansible.builtin.set_fact:
+        postgresql_bws_rc: "{{ postgresql_bws_result.rc | default(1) }}"
+      when: postgresql_app_role_specs | length > 0
+
+    - name: Fail when the Bitwarden query fails
+      ansible.builtin.fail:
+        msg: >-
+          Bitwarden secret list command failed with exit code
+          {{ postgresql_bws_rc }}
+      when:
+        - postgresql_app_role_specs | length > 0
+        - postgresql_bws_rc | int != 0
+
+    - name: Index Bitwarden secrets by key
+      ansible.builtin.set_fact:
+        postgresql_bws_secrets: >-
+          {{ postgresql_bws_result.stdout | from_json | items2dict(key_name='key', value_name='value') }}
+      when:
+        - postgresql_app_role_specs | length > 0
+        - postgresql_bws_rc | int == 0
+      no_log: true
+
+    - name: Identify missing Bitwarden keys
+      ansible.builtin.set_fact:
+        postgresql_missing_bws_keys: >-
+          {{ postgresql_missing_bws_keys + ([item.password_key] if (
+            item.password_key not in postgresql_bws_secrets or
+            (postgresql_bws_secrets[item.password_key] | default('') | string | length) == 0
+          ) else []) }}
+      loop: "{{ postgresql_app_role_specs }}"
+      loop_control:
+        label: "{{ item.login }}"
+      when:
+        - postgresql_app_role_specs | length > 0
+        - postgresql_bws_rc | int == 0
+      no_log: true
+
+    - name: Fail when required Bitwarden keys are missing
+      ansible.builtin.fail:
+        msg: >-
+          Missing required Bitwarden key(s):
+          {{ postgresql_missing_bws_keys | unique | join(', ') }}
+      when:
+        - postgresql_app_role_specs | length > 0
+        - postgresql_bws_rc | int == 0
+        - postgresql_missing_bws_keys | default([]) | length > 0
 
   tasks:
     - name: Inspect the data device path
@@ -456,6 +684,437 @@
         name: "{{ postgresql_service }}"
         enabled: true
         state: started
+
+    - name: Read existing app role attributes
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - >-
+            SELECT rolcanlogin || '|' || rolsuper || '|' || rolcreatedb || '|' ||
+            rolcreaterole || '|' || rolreplication || '|' || rolbypassrls || '|' ||
+            rolconnlimit FROM pg_roles WHERE rolname = '{{ role_spec.login }}'
+      become_user: postgres
+      register: postgresql_role_states
+      changed_when: false
+      loop: "{{ postgresql_app_role_specs }}"
+      loop_control:
+        loop_var: role_spec
+        label: "{{ role_spec.login }}"
+
+    - name: Refuse pre-existing superuser app logins
+      ansible.builtin.fail:
+        msg: >-
+          App login {{ role_state.role_spec.login }} is a superuser; refusing to
+          continue. App logins must be NOSUPERUSER and migrations must not need
+          a superuser.
+      loop: "{{ postgresql_role_states.results }}"
+      loop_control:
+        loop_var: role_state
+        label: "{{ role_state.role_spec.login }}"
+      when:
+        - role_state.stdout | trim != ''
+        - role_state.stdout.split('|')[1] | trim == 'true'
+
+    - name: Create missing app roles
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            CREATE ROLE "{{ role_state.role_spec.login }}" LOGIN NOSUPERUSER
+            NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+            CONNECTION LIMIT {{ role_state.role_spec.connection_limit | int }}
+      become_user: postgres
+      loop: "{{ postgresql_role_states.results }}"
+      loop_control:
+        loop_var: role_state
+        label: "{{ role_state.role_spec.login }}"
+      when: role_state.stdout | trim == ''
+
+    - name: Reconcile app role attributes and connection limits
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            ALTER ROLE "{{ role_state.role_spec.login }}" LOGIN NOSUPERUSER
+            NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS
+            CONNECTION LIMIT {{ role_state.role_spec.connection_limit | int }}
+      become_user: postgres
+      loop: "{{ postgresql_role_states.results }}"
+      loop_control:
+        loop_var: role_state
+        label: "{{ role_state.role_spec.login }}"
+      when:
+        - role_state.stdout | trim != ''
+        - >-
+          role_state.stdout | trim !=
+          ('true|false|false|false|false|false|' ~ (role_state.role_spec.connection_limit | int))
+
+    - name: Read existing app database owners
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - >-
+            SELECT coalesce(pg_get_userbyid(datdba), '') FROM pg_database
+            WHERE datname = '{{ app.database }}'
+      become_user: postgres
+      register: postgresql_database_states
+      changed_when: false
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        loop_var: app
+        label: "{{ app.database }}"
+
+    - name: Create missing app databases
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            CREATE DATABASE "{{ db_state.app.database }}"
+            OWNER "{{ db_state.app.login }}"
+      become_user: postgres
+      loop: "{{ postgresql_database_states.results }}"
+      loop_control:
+        loop_var: db_state
+        label: "{{ db_state.app.database }}"
+      when: db_state.stdout | trim == ''
+
+    - name: Reconcile app database ownership
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            ALTER DATABASE "{{ db_state.app.database }}"
+            OWNER TO "{{ db_state.app.login }}"
+      become_user: postgres
+      loop: "{{ postgresql_database_states.results }}"
+      loop_control:
+        loop_var: db_state
+        label: "{{ db_state.app.database }}"
+      when:
+        - db_state.stdout | trim != ''
+        - db_state.stdout | trim != db_state.app.login
+
+    - name: Read whether PUBLIC retains privileges on app databases
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - >-
+            SELECT CASE WHEN d.datacl IS NULL OR EXISTS (
+              SELECT 1 FROM aclexplode(d.datacl) a WHERE a.grantee = 0
+            ) THEN 'needs_revoke' ELSE 'ok' END
+            FROM pg_database d WHERE d.datname = '{{ app.database }}'
+      become_user: postgres
+      register: postgresql_database_public_states
+      changed_when: false
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        loop_var: app
+        label: "{{ app.database }}"
+
+    - name: Revoke PUBLIC privileges on app databases
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            REVOKE ALL ON DATABASE "{{ public_state.app.database }}" FROM PUBLIC
+      become_user: postgres
+      loop: "{{ postgresql_database_public_states.results }}"
+      loop_control:
+        loop_var: public_state
+        label: "{{ public_state.app.database }}"
+      when: public_state.stdout | trim == 'needs_revoke'
+
+    - name: Read read-only login CONNECT grants
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - >-
+            SELECT CASE WHEN EXISTS (
+              SELECT 1 FROM pg_database d
+              CROSS JOIN LATERAL aclexplode(
+                coalesce(d.datacl, acldefault('d', d.datdba))
+              ) a
+              WHERE d.datname = '{{ app.database }}'
+              AND a.grantee = r.oid AND a.privilege_type = 'CONNECT'
+            ) THEN 'ok' ELSE 'needs_grant' END
+            FROM pg_roles r WHERE r.rolname = '{{ app.read_only.login }}'
+      become_user: postgres
+      register: postgresql_database_readonly_connect_states
+      changed_when: false
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        loop_var: app
+        label: "{{ app.database }}"
+
+    - name: Grant read-only logins CONNECT on their own app databases
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            GRANT CONNECT ON DATABASE "{{ connect_state.app.database }}"
+            TO "{{ connect_state.app.read_only.login }}"
+      become_user: postgres
+      loop: "{{ postgresql_database_readonly_connect_states.results }}"
+      loop_control:
+        loop_var: connect_state
+        label: "{{ connect_state.app.database }}"
+      when: connect_state.stdout | trim == 'needs_grant'
+
+    - name: Read read-only login role memberships
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - >-
+            SELECT CASE WHEN EXISTS (
+              SELECT 1 FROM pg_auth_members m
+              JOIN pg_roles granted ON granted.oid = m.roleid
+              JOIN pg_roles member ON member.oid = m.member
+              WHERE granted.rolname = 'pg_read_all_data'
+              AND member.rolname = '{{ app.read_only.login }}'
+            ) THEN 'ok' ELSE 'needs_grant' END
+      become_user: postgres
+      register: postgresql_readonly_membership_states
+      changed_when: false
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        loop_var: app
+        label: "{{ app.read_only.login }}"
+
+    - name: Grant pg_read_all_data to read-only logins
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            GRANT pg_read_all_data TO "{{ membership_state.app.read_only.login }}"
+      become_user: postgres
+      loop: "{{ postgresql_readonly_membership_states.results }}"
+      loop_control:
+        loop_var: membership_state
+        label: "{{ membership_state.app.read_only.login }}"
+      when: membership_state.stdout | trim == 'needs_grant'
+
+    - name: Read read-only login transaction settings
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - >-
+            SELECT CASE WHEN 'default_transaction_read_only=on' =
+              ANY(coalesce(rolconfig, ARRAY[]::text[]))
+            THEN 'ok' ELSE 'needs_set' END
+            FROM pg_roles WHERE rolname = '{{ app.read_only.login }}'
+      become_user: postgres
+      register: postgresql_readonly_setting_states
+      changed_when: false
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        loop_var: app
+        label: "{{ app.read_only.login }}"
+
+    - name: Force read-only transactions for read-only logins
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            ALTER ROLE "{{ setting_state.app.read_only.login }}"
+            SET default_transaction_read_only = on
+      become_user: postgres
+      loop: "{{ postgresql_readonly_setting_states.results }}"
+      loop_control:
+        loop_var: setting_state
+        label: "{{ setting_state.app.read_only.login }}"
+      when: setting_state.stdout | trim == 'needs_set'
+
+    - name: Read app public schema ownership
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - "{{ app.database }}"
+          - -Atc
+          - >-
+            SELECT pg_get_userbyid(nspowner) FROM pg_namespace
+            WHERE nspname = 'public'
+      become_user: postgres
+      register: postgresql_schema_owner_states
+      changed_when: false
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        loop_var: app
+        label: "{{ app.database }}"
+
+    - name: Assign public schema ownership to each app login
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - "{{ schema_state.app.database }}"
+          - -c
+          - >-
+            ALTER SCHEMA public OWNER TO "{{ schema_state.app.login }}"
+      become_user: postgres
+      loop: "{{ postgresql_schema_owner_states.results }}"
+      loop_control:
+        loop_var: schema_state
+        label: "{{ schema_state.app.database }}"
+      when: schema_state.stdout | trim != schema_state.app.login
+
+    - name: Read stored app role password verifiers
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - >-
+            SELECT coalesce(rolpassword, '') FROM pg_authid
+            WHERE rolname = '{{ role_spec.login }}'
+      become_user: postgres
+      register: postgresql_role_password_hashes
+      changed_when: false
+      loop: "{{ postgresql_app_role_specs }}"
+      loop_control:
+        loop_var: role_spec
+        label: "{{ role_spec.login }}"
+      no_log: true
+
+    - name: Check app role passwords against Bitwarden values
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ postgresql_scram_check_script }}"
+        stdin: >-
+          {{ {
+            'password': postgresql_bws_secrets[password_state.role_spec.password_key],
+            'verifier': password_state.stdout | trim
+          } | to_json }}
+      register: postgresql_role_password_checks
+      changed_when: false
+      failed_when: false
+      loop: "{{ postgresql_role_password_hashes.results }}"
+      loop_control:
+        loop_var: password_state
+        label: "{{ password_state.role_spec.login }}"
+      when:
+        - postgresql_app_role_specs | length > 0
+        - postgresql_bws_rc | int == 0
+      no_log: true
+
+    - name: Set app role passwords from Bitwarden
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -q
+        stdin: >-
+          ALTER ROLE "{{ password_check.password_state.role_spec.login }}" PASSWORD
+          '{{ postgresql_bws_secrets[password_check.password_state.role_spec.password_key] | replace("'", "''") }}';
+      become_user: postgres
+      loop: "{{ postgresql_role_password_checks.results }}"
+      loop_control:
+        loop_var: password_check
+        label: "{{ password_check.password_state.role_spec.login }}"
+      when:
+        - postgresql_bws_rc | int == 0
+        - (password_check.rc | default(1)) != 0
+      no_log: true
 
     - name: Allow exactly the listed PostgreSQL clients through the firewall
       community.general.ufw:

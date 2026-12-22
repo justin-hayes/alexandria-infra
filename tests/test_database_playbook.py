@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -29,6 +30,21 @@ TEST_LOGIN = "pgtest"
 TEST_PASSWORD = "pgtest-password"
 READONLY_LOGIN = "pgtest_ro"
 READONLY_PASSWORD = "pgtest-ro-password"
+
+MOUSEION_DB = "mouseion"
+MOUSEION_LOGIN = "mouseion"
+MOUSEION_READONLY_LOGIN = "mouseion_readonly"
+MOUSEION_PASSWORD = "test-mouseion-pw"
+MOUSEION_READONLY_PASSWORD = "test-mouseion-ro-pw"
+OTHER_APP = "otherapp"
+OTHER_DB = "otherapp"
+OTHER_LOGIN = "otherapp"
+OTHER_READONLY_LOGIN = "otherapp_readonly"
+OTHER_PASSWORD = "test-otherapp-pw"
+OTHER_READONLY_PASSWORD = "test-otherapp-ro-pw"
+BWS_TEST_TOKEN = "test-bws-token"
+BWS_CANARY = "test-bws-canary"
+BWS_SERVER_URL = "https://vault.bitwarden.eu"
 
 
 class DatabasePlaybookTests(unittest.TestCase):
@@ -79,6 +95,7 @@ class DatabasePlaybookTests(unittest.TestCase):
         data_device: str,
         *,
         clients: list[dict[str, str]] | None = None,
+        apps: list[dict[str, object]] | None = None,
         include_cert: bool = True,
         include_key: bool = True,
     ) -> dict[str, object]:
@@ -95,6 +112,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             "postgresql_data_device": data_device,
             "postgresql_listen_address": SERVER_ADDRESS,
             "postgresql_clients": clients,
+            "postgresql_apps": apps if apps is not None else [],
         }
         if include_cert:
             values["vault_postgresql_server_cert"] = self.server_cert
@@ -109,6 +127,8 @@ class DatabasePlaybookTests(unittest.TestCase):
         extra_vars: dict[str, object],
         *,
         timeout: float = 900,
+        verbosity: int = 0,
+        extra_env: dict[str, str] | None = None,
     ):
         return harness.run_playbook(
             "ansible/playbooks/database.yml",
@@ -116,6 +136,8 @@ class DatabasePlaybookTests(unittest.TestCase):
             limit=server,
             extra_vars=extra_vars,
             timeout=timeout,
+            verbosity=verbosity,
+            extra_env=extra_env,
         )
 
     def _run_baseline(self, harness: DockerHarness, server: str):
@@ -167,10 +189,17 @@ class DatabasePlaybookTests(unittest.TestCase):
             time.sleep(0.5)
         self.fail(f"PostgreSQL in {server} did not become ready: {last}")
 
-    def _psql_value(self, harness: DockerHarness, server: str, sql: str) -> str:
+    def _psql_value(
+        self,
+        harness: DockerHarness,
+        server: str,
+        sql: str,
+        *,
+        dbname: str = "postgres",
+    ) -> str:
         result = harness.exec_in(
             server,
-            ["sudo", "-u", "postgres", "psql", "-Atqc", sql],
+            ["sudo", "-u", "postgres", "psql", "-X", "-d", dbname, "-Atqc", sql],
         )
         return result.stdout.strip()
 
@@ -182,7 +211,15 @@ class DatabasePlaybookTests(unittest.TestCase):
                 "-c",
                 "export DEBIAN_FRONTEND=noninteractive; "
                 "apt-get update -qq && "
-                "apt-get install -y -qq --no-install-recommends postgresql-client ca-certificates",
+                "apt-get install -y -qq --no-install-recommends ca-certificates curl && "
+                "install -d /etc/apt/keyrings && "
+                "curl -fsSL https://www.postgresql.org/media/keys/ACCC4CF8.asc "
+                "-o /etc/apt/keyrings/pgdg.asc && "
+                "printf 'deb [signed-by=/etc/apt/keyrings/pgdg.asc] "
+                "https://apt.postgresql.org/pub/repos/apt trixie-pgdg main\\n' "
+                "> /etc/apt/sources.list.d/pgdg.list && "
+                "apt-get update -qq && "
+                "apt-get install -y -qq --no-install-recommends postgresql-client-19",
             ],
             timeout=600,
         )
@@ -203,6 +240,7 @@ class DatabasePlaybookTests(unittest.TestCase):
         dbname: str,
         password: str,
         sslmode: str = "verify-full",
+        sql: str = "SELECT 1",
     ) -> subprocess.CompletedProcess[str]:
         connection = (
             f"host={CERT_NAME} port=5432 dbname={dbname} user={user} "
@@ -210,7 +248,7 @@ class DatabasePlaybookTests(unittest.TestCase):
         )
         return harness.exec_in(
             client,
-            ["psql", connection, "-Atqc", "SELECT 1"],
+            ["psql", connection, "-Atqc", sql],
             check=False,
             timeout=30,
             env={"PGPASSWORD": password, "PGCONNECT_TIMEOUT": "5"},
@@ -789,6 +827,479 @@ class DatabasePlaybookTests(unittest.TestCase):
             self.assertEqual(pg_version.stdout.strip(), "")
             self.assertFalse(harness.tcp_connect(server, "127.0.0.1", 5432, timeout=1.0))
             self.assertFalse(harness.tcp_connect(allowed, SERVER_ADDRESS, 5432, timeout=2.0))
+        self.assertEqual(harness.remaining_resources(), [])
+
+
+    def _write_bws_stub(
+        self,
+        harness: DockerHarness,
+        secrets: dict[str, str],
+    ) -> tuple[Path, Path]:
+        directory = harness.work_dir / "bws-stub"
+        directory.mkdir(parents=True, exist_ok=True)
+        stub = directory / "bws"
+        secrets_file = directory / "secrets.json"
+        secrets_file.write_text(
+            json.dumps([{"key": key, "value": value} for key, value in secrets.items()]),
+            encoding="utf-8",
+        )
+        stub.write_text(
+            "#!/bin/sh\n"
+            "set -eu\n"
+            '[ "$#" -eq 6 ] || { echo "unexpected bws argument count" >&2; exit 2; }\n'
+            '[ "$1" = "--server-url" ] || { echo "missing --server-url" >&2; exit 2; }\n'
+            '[ "$2" = "$BWS_STUB_SERVER_URL" ] || { echo "unexpected server url" >&2; exit 2; }\n'
+            '[ "$3" = "secret" ] && [ "$4" = "list" ] && [ "$5" = "-o" ] && [ "$6" = "json" ] '
+            '|| { echo "unexpected bws subcommand" >&2; exit 2; }\n'
+            '[ "${BWS_ACCESS_TOKEN:-}" = "$BWS_STUB_TOKEN" ] '
+            '|| { echo "unexpected access token" >&2; exit 2; }\n'
+            'cat "$BWS_STUB_SECRETS_FILE"\n',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        return stub, secrets_file
+
+    def _app_extra_vars(self, data_device: str, stub: Path) -> dict[str, object]:
+        clients = [
+            {
+                "name": "dev01",
+                "address": CLIENT_ADDRESS,
+                "database": MOUSEION_DB,
+                "login": MOUSEION_LOGIN,
+            },
+            {
+                "name": "dev01",
+                "address": CLIENT_ADDRESS,
+                "database": MOUSEION_DB,
+                "login": MOUSEION_READONLY_LOGIN,
+            },
+            {
+                "name": "dev01",
+                "address": CLIENT_ADDRESS,
+                "database": OTHER_DB,
+                "login": OTHER_LOGIN,
+            },
+            {
+                "name": "dev01",
+                "address": CLIENT_ADDRESS,
+                "database": OTHER_DB,
+                "login": OTHER_READONLY_LOGIN,
+            },
+        ]
+        apps = [
+            {
+                "name": MOUSEION_DB,
+                "database": MOUSEION_DB,
+                "login": MOUSEION_LOGIN,
+                "password_key": "mouseion.database.password",
+                "connection_limit": 20,
+                "read_only": {
+                    "login": MOUSEION_READONLY_LOGIN,
+                    "password_key": "mouseion.database-readonly.password",
+                    "connection_limit": 5,
+                },
+            },
+            {
+                "name": OTHER_APP,
+                "database": OTHER_DB,
+                "login": OTHER_LOGIN,
+                "password_key": "otherapp.database.password",
+                "connection_limit": 6,
+                "read_only": {
+                    "login": OTHER_READONLY_LOGIN,
+                    "password_key": "otherapp.database-readonly.password",
+                    "connection_limit": 2,
+                },
+            },
+        ]
+        extra_vars = self._database_vars(data_device, clients=clients, apps=apps)
+        extra_vars.update(
+            {
+                "postgresql_bws_command": str(stub),
+                "postgresql_bws_server_url": BWS_SERVER_URL,
+                "vault_bitwarden_mouseion_machine_account_token": BWS_TEST_TOKEN,
+            }
+        )
+        return extra_vars
+
+    def _wait_for_role_connection_counts(
+        self,
+        harness: DockerHarness,
+        server: str,
+        expected: str,
+        timeout: float = 45.0,
+    ) -> str:
+        deadline = time.monotonic() + timeout
+        counts = ""
+        while time.monotonic() < deadline:
+            counts = self._psql_value(
+                harness,
+                server,
+                "SELECT count(*) FILTER (WHERE usename = 'mouseion') || '|' || "
+                "count(*) FILTER (WHERE usename = 'mouseion_readonly') "
+                "FROM pg_stat_activity",
+            )
+            if counts == expected:
+                return counts
+            time.sleep(0.25)
+        return counts
+
+    def test_mouseion_app_database_logins_and_passwords(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            client = harness.start_client(
+                "allowed",
+                address=CLIENT_ADDRESS,
+                extra_args=("--add-host", f"{CERT_NAME}:{SERVER_ADDRESS}"),
+            )
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+
+            secrets = {
+                "mouseion.database.password": MOUSEION_PASSWORD,
+                "mouseion.database-readonly.password": MOUSEION_READONLY_PASSWORD,
+                "otherapp.database.password": OTHER_PASSWORD,
+                "otherapp.database-readonly.password": OTHER_READONLY_PASSWORD,
+                "mouseion.canary.value": BWS_CANARY,
+            }
+            stub, secrets_file = self._write_bws_stub(harness, secrets)
+            extra_vars = self._app_extra_vars(disk.device, stub)
+            extra_env = {
+                "BWS_STUB_SECRETS_FILE": str(secrets_file),
+                "BWS_STUB_TOKEN": BWS_TEST_TOKEN,
+                "BWS_STUB_SERVER_URL": BWS_SERVER_URL,
+            }
+
+            first = self._run_database(
+                harness,
+                server,
+                extra_vars,
+                verbosity=3,
+                extra_env=extra_env,
+            )
+            self.assertEqual(first.returncode, 0, first.diagnostics())
+            self.assertIn(server, first.recap, first.diagnostics())
+            self.assertGreater(first.ok, 0, first.diagnostics())
+            self.assertGreater(first.changed, 0, first.diagnostics())
+            self.assertEqual(first.failed, 0, first.diagnostics())
+            self.assertEqual(first.unreachable, 0, first.diagnostics())
+            output = first.stdout + first.stderr
+            for secret in (
+                MOUSEION_PASSWORD,
+                MOUSEION_READONLY_PASSWORD,
+                OTHER_PASSWORD,
+                OTHER_READONLY_PASSWORD,
+                BWS_TEST_TOKEN,
+                BWS_CANARY,
+            ):
+                if secret in output:
+                    self.fail("secret value must not appear in -vvv output")
+
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'mouseion'",
+                ),
+                MOUSEION_LOGIN,
+            )
+            owner_state = self._psql_value(
+                harness,
+                server,
+                "SELECT rolcanlogin || '|' || rolsuper || '|' || rolcreatedb || '|' || "
+                "rolcreaterole || '|' || rolreplication || '|' || rolbypassrls || '|' || "
+                "rolconnlimit FROM pg_roles WHERE rolname = 'mouseion'",
+            )
+            self.assertEqual(owner_state, "true|false|false|false|false|false|20")
+            readonly_state = self._psql_value(
+                harness,
+                server,
+                "SELECT rolcanlogin || '|' || rolsuper || '|' || rolcreatedb || '|' || "
+                "rolcreaterole || '|' || rolreplication || '|' || rolbypassrls || '|' || "
+                "rolconnlimit FROM pg_roles WHERE rolname = 'mouseion_readonly'",
+            )
+            self.assertEqual(readonly_state, "true|false|false|false|false|false|5")
+            readonly_config = self._psql_value(
+                harness,
+                server,
+                "SELECT coalesce(array_to_string(rolconfig, ','), '') "
+                "FROM pg_roles WHERE rolname = 'mouseion_readonly'",
+            ).split(",")
+            self.assertIn("default_transaction_read_only=on", readonly_config)
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT pg_has_role('mouseion_readonly', 'pg_read_all_data', 'MEMBER')",
+                ),
+                "t",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'",
+                    dbname=MOUSEION_DB,
+                ),
+                MOUSEION_LOGIN,
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_database d CROSS JOIN LATERAL "
+                    "aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a "
+                    "WHERE d.datname = 'mouseion' AND a.grantee = 0",
+                ),
+                "0",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'otherapp'",
+                ),
+                OTHER_LOGIN,
+            )
+
+            self._install_client_tools(harness, client)
+            self._write_ca_to_client(harness, client)
+
+            for user, password, dbname in (
+                (MOUSEION_LOGIN, MOUSEION_PASSWORD, MOUSEION_DB),
+                (MOUSEION_READONLY_LOGIN, MOUSEION_READONLY_PASSWORD, MOUSEION_DB),
+                (OTHER_LOGIN, OTHER_PASSWORD, OTHER_DB),
+            ):
+                connection = self._psql_from_client(
+                    harness,
+                    client,
+                    user=user,
+                    dbname=dbname,
+                    password=password,
+                )
+                self.assertEqual(connection.returncode, 0, connection.stdout + connection.stderr)
+                self.assertEqual(connection.stdout.strip(), "1")
+
+            hold_script = (
+                "#!/bin/sh\n"
+                "set -eu\n"
+                "i=0\n"
+                "while [ \"$i\" -lt 20 ]; do\n"
+                f"  PGPASSWORD='{MOUSEION_PASSWORD}' psql "
+                f"\"host={CERT_NAME} port=5432 dbname={MOUSEION_DB} user={MOUSEION_LOGIN} "
+                "sslmode=verify-full sslrootcert=/tmp/pg-ca.crt\" "
+                "-Atqc 'SELECT pg_sleep(60)' >/dev/null 2>&1 &\n"
+                "  i=$((i+1))\n"
+                "done\n"
+                "i=0\n"
+                "while [ \"$i\" -lt 5 ]; do\n"
+                f"  PGPASSWORD='{MOUSEION_READONLY_PASSWORD}' psql "
+                f"\"host={CERT_NAME} port=5432 dbname={MOUSEION_DB} user={MOUSEION_READONLY_LOGIN} "
+                "sslmode=verify-full sslrootcert=/tmp/pg-ca.crt\" "
+                "-Atqc 'SELECT pg_sleep(60)' >/dev/null 2>&1 &\n"
+                "  i=$((i+1))\n"
+                "done\n"
+                "wait\n"
+            )
+            harness.exec_in(
+                client,
+                ["sh", "-c", "cat > /tmp/hold-connections.sh && chmod 0600 /tmp/hold-connections.sh"],
+                input=hold_script,
+            )
+            harness.exec_detached(client, ["sh", "/tmp/hold-connections.sh"])
+            counts = self._wait_for_role_connection_counts(harness, server, "20|5")
+            self.assertEqual(counts, "20|5", f"held connections were {counts!r}")
+
+            too_many_owner = self._psql_from_client(
+                harness,
+                client,
+                user=MOUSEION_LOGIN,
+                dbname=MOUSEION_DB,
+                password=MOUSEION_PASSWORD,
+            )
+            self.assertNotEqual(
+                too_many_owner.returncode,
+                0,
+                too_many_owner.stdout + too_many_owner.stderr,
+            )
+            self.assertIn(
+                "too many connections",
+                (too_many_owner.stdout + too_many_owner.stderr).lower(),
+            )
+            too_many_readonly = self._psql_from_client(
+                harness,
+                client,
+                user=MOUSEION_READONLY_LOGIN,
+                dbname=MOUSEION_DB,
+                password=MOUSEION_READONLY_PASSWORD,
+            )
+            self.assertNotEqual(
+                too_many_readonly.returncode,
+                0,
+                too_many_readonly.stdout + too_many_readonly.stderr,
+            )
+            self.assertIn(
+                "too many connections",
+                (too_many_readonly.stdout + too_many_readonly.stderr).lower(),
+            )
+            self._psql_value(
+                harness,
+                server,
+                "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity "
+                "WHERE usename IN ('mouseion', 'mouseion_readonly') "
+                "AND pid <> pg_backend_pid()",
+            )
+            counts_after = self._wait_for_role_connection_counts(harness, server, "0|0")
+            self.assertEqual(counts_after, "0|0", f"sessions remained: {counts_after!r}")
+
+            setup = self._psql_from_client(
+                harness,
+                client,
+                user=MOUSEION_LOGIN,
+                dbname=MOUSEION_DB,
+                password=MOUSEION_PASSWORD,
+                sql="CREATE TABLE app_probe (id integer); INSERT INTO app_probe VALUES (1);",
+            )
+            self.assertEqual(setup.returncode, 0, setup.stdout + setup.stderr)
+            write_attempt = self._psql_from_client(
+                harness,
+                client,
+                user=MOUSEION_READONLY_LOGIN,
+                dbname=MOUSEION_DB,
+                password=MOUSEION_READONLY_PASSWORD,
+                sql="INSERT INTO app_probe VALUES (2)",
+            )
+            self.assertNotEqual(
+                write_attempt.returncode,
+                0,
+                write_attempt.stdout + write_attempt.stderr,
+            )
+            self.assertIn(
+                "read-only",
+                (write_attempt.stdout + write_attempt.stderr).lower(),
+            )
+            dump = harness.exec_in(
+                client,
+                [
+                    "/usr/lib/postgresql/19/bin/pg_dump",
+                    f"host={CERT_NAME} port=5432 dbname={MOUSEION_DB} "
+                    f"user={MOUSEION_READONLY_LOGIN} sslmode=verify-full "
+                    "sslrootcert=/tmp/pg-ca.crt",
+                ],
+                check=False,
+                timeout=120,
+                env={"PGPASSWORD": MOUSEION_READONLY_PASSWORD, "PGCONNECT_TIMEOUT": "5"},
+            )
+            self.assertEqual(dump.returncode, 0, dump.stdout + dump.stderr)
+            self.assertIn("app_probe", dump.stdout)
+
+            cross_app = self._psql_from_client(
+                harness,
+                client,
+                user=MOUSEION_READONLY_LOGIN,
+                dbname=OTHER_DB,
+                password=MOUSEION_READONLY_PASSWORD,
+            )
+            self.assertNotEqual(
+                cross_app.returncode,
+                0,
+                cross_app.stdout + cross_app.stderr,
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT has_database_privilege('mouseion_readonly', 'otherapp', 'CONNECT')",
+                ),
+                "f",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT has_database_privilege('mouseion_readonly', 'mouseion', 'CONNECT')",
+                ),
+                "t",
+            )
+
+            second = self._run_database(harness, server, extra_vars, extra_env=extra_env)
+            self.assertEqual(second.returncode, 0, second.diagnostics())
+            self.assertIn(server, second.recap, second.diagnostics())
+            self.assertGreater(second.ok, 0, second.diagnostics())
+            self.assertEqual(second.failed, 0, second.diagnostics())
+            self.assertEqual(second.unreachable, 0, second.diagnostics())
+            self.assertEqual(
+                second.changed,
+                0,
+                f"second playbook run must change nothing\n{second.diagnostics()}",
+            )
+            for user, password in (
+                (MOUSEION_LOGIN, MOUSEION_PASSWORD),
+                (MOUSEION_READONLY_LOGIN, MOUSEION_READONLY_PASSWORD),
+            ):
+                again = self._psql_from_client(
+                    harness,
+                    client,
+                    user=user,
+                    dbname=MOUSEION_DB,
+                    password=password,
+                )
+                self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+                self.assertEqual(again.stdout.strip(), "1")
+
+            self._psql_value(
+                harness,
+                server,
+                "ALTER ROLE mouseion CONNECTION LIMIT 19",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT rolconnlimit FROM pg_roles WHERE rolname = 'mouseion'",
+                ),
+                "19",
+            )
+            missing = dict(secrets)
+            missing.pop("mouseion.database-readonly.password")
+            secrets_file.write_text(
+                json.dumps([{"key": key, "value": value} for key, value in missing.items()]),
+                encoding="utf-8",
+            )
+            failed = self._run_database(harness, server, extra_vars, extra_env=extra_env)
+            self.assertNotEqual(failed.returncode, 0, failed.diagnostics())
+            failed_output = failed.stdout + failed.stderr
+            self.assertIn("mouseion.database-readonly.password", failed_output)
+            for secret in (
+                MOUSEION_PASSWORD,
+                MOUSEION_READONLY_PASSWORD,
+                OTHER_PASSWORD,
+                OTHER_READONLY_PASSWORD,
+                BWS_TEST_TOKEN,
+                BWS_CANARY,
+            ):
+                if secret in failed_output:
+                    self.fail("secret value must not appear in failure output")
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT rolconnlimit FROM pg_roles WHERE rolname = 'mouseion'",
+                ),
+                "19",
+                "a missing Bitwarden key must fail before any login changes",
+            )
+            still = self._psql_from_client(
+                harness,
+                client,
+                user=MOUSEION_LOGIN,
+                dbname=MOUSEION_DB,
+                password=MOUSEION_PASSWORD,
+            )
+            self.assertEqual(still.returncode, 0, still.stdout + still.stderr)
+            self.assertEqual(still.stdout.strip(), "1")
         self.assertEqual(harness.remaining_resources(), [])
 
 
