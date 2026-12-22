@@ -63,6 +63,24 @@
           {{ postgresql_missing_cert_vars | default([]) | join(', ') }}
       when: postgresql_missing_cert_vars | default([]) | length > 0
 
+    - name: Find missing required backup variables
+      ansible.builtin.set_fact:
+        postgresql_missing_backup_vars: >-
+          {{ postgresql_missing_backup_vars | default([]) + [item] }}
+      loop:
+        - postgresql_backup_share_server
+        - postgresql_backup_share_path
+        - vault_pgbackrest_cipher_pass
+      when: item not in vars or (vars[item] | string | trim | length) == 0
+      no_log: true
+
+    - name: Require backup share and pgBackRest cipher settings
+      ansible.builtin.fail:
+        msg: >-
+          Missing required backup variables:
+          {{ postgresql_missing_backup_vars | default([]) | join(', ') }}
+      when: postgresql_missing_backup_vars | default([]) | length > 0
+
     - name: Require a non-empty PostgreSQL client list
       ansible.builtin.assert:
         that:
@@ -426,6 +444,7 @@
           - e2fsprogs
           - iproute2
           - locales
+          - nfs-common
         state: present
         update_cache: true
         cache_valid_time: 3600
@@ -685,6 +704,182 @@
         name: "{{ postgresql_service }}"
         enabled: true
         state: started
+
+    - name: Apply pending PostgreSQL configuration handlers before pgBackRest stanza creation
+      ansible.builtin.meta: flush_handlers
+
+    - name: Check whether /srv/pgbackrest is mounted
+      ansible.builtin.command:
+        argv:
+          - findmnt
+          - -n
+          - -o
+          - TARGET
+          - --mountpoint
+          - /srv/pgbackrest
+      register: postgresql_pgbackrest_mount_check
+      changed_when: false
+      failed_when: false
+
+    - name: Protect the pgBackRest mountpoint with mode 0000 before mounting
+      ansible.builtin.file:
+        path: /srv/pgbackrest
+        state: directory
+        owner: root
+        group: root
+        mode: "0000"
+      when: postgresql_pgbackrest_mount_check.rc != 0
+
+    - name: Mount the pgBackRest NFS share
+      ansible.posix.mount:
+        path: /srv/pgbackrest
+        src: "{{ postgresql_backup_share_server }}:{{ postgresql_backup_share_path }}"
+        fstype: nfs4
+        opts: vers=4.1,_netdev,hard,noatime,nofail
+        state: mounted
+      register: postgresql_pgbackrest_mount
+
+    - name: Reload systemd after configuring the pgBackRest mount
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: postgresql_pgbackrest_mount.changed
+
+    - name: Ensure the pgBackRest configuration directory exists
+      ansible.builtin.file:
+        path: /etc/pgbackrest
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write the pgBackRest configuration
+      ansible.builtin.copy:
+        dest: /etc/pgbackrest/pgbackrest.conf
+        owner: postgres
+        group: postgres
+        mode: "0600"
+        content: |
+          [global]
+          repo1-path=/srv/pgbackrest/pgbackrest
+          repo1-cipher-type=aes-256-cbc
+          repo1-cipher-pass={{ vault_pgbackrest_cipher_pass }}
+          repo1-retention-full=4
+          compress-type=zst
+          process-max=2
+          start-fast=y
+
+          [main]
+          pg1-path=/srv/pgdata/19/main
+      no_log: true
+
+    - name: Write the pgBackRest full backup service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-full.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=pgBackRest full backup for PostgreSQL stanza main
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          Group=postgres
+          ExecStart=/usr/bin/pgbackrest --stanza=main --type=full backup
+      register: postgresql_pgbackrest_full_service_unit
+
+    - name: Write the pgBackRest full backup timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-full.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Weekly pgBackRest full backup (Sunday 02:00)
+
+          [Timer]
+          OnCalendar=Sun *-*-* 02:00:00
+          Persistent=false
+          Unit=pgbackrest-full.service
+
+          [Install]
+          WantedBy=timers.target
+      register: postgresql_pgbackrest_full_timer_unit
+
+    - name: Write the pgBackRest differential backup service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-diff.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=pgBackRest differential backup for PostgreSQL stanza main
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          Group=postgres
+          ExecStart=/usr/bin/pgbackrest --stanza=main --type=diff backup
+      register: postgresql_pgbackrest_diff_service_unit
+
+    - name: Write the pgBackRest differential backup timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/pgbackrest-diff.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Daily pgBackRest differential backup (Mon-Sat 02:00)
+
+          [Timer]
+          OnCalendar=Mon..Sat *-*-* 02:00:00
+          Persistent=false
+          Unit=pgbackrest-diff.service
+
+          [Install]
+          WantedBy=timers.target
+      register: postgresql_pgbackrest_diff_timer_unit
+
+    - name: Reload systemd for pgBackRest units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: >-
+        postgresql_pgbackrest_full_service_unit.changed or
+        postgresql_pgbackrest_full_timer_unit.changed or
+        postgresql_pgbackrest_diff_service_unit.changed or
+        postgresql_pgbackrest_diff_timer_unit.changed
+
+    - name: Enable and start pgBackRest backup timers
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+        state: started
+      loop:
+        - pgbackrest-full.timer
+        - pgbackrest-diff.timer
+
+    - name: Create the pgBackRest stanza
+      ansible.builtin.command:
+        argv:
+          - pgbackrest
+          - --stanza=main
+          - stanza-create
+        creates: /srv/pgbackrest/pgbackrest/backup/main/backup.info
+      become_user: postgres
+      register: postgresql_pgbackrest_stanza_create
+
+    - name: Check the pgBackRest stanza
+      ansible.builtin.command:
+        argv:
+          - pgbackrest
+          - --stanza=main
+          - check
+      become_user: postgres
+      changed_when: false
 
     - name: Read existing app role attributes
       ansible.builtin.command:

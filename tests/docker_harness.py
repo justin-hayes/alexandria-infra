@@ -42,6 +42,13 @@ server_address=SERVER_ADDRESS, hostname="standalone-vm", repo_root=None)``
       ``subprocess.CompletedProcess``.
     - ``exec_detached(container, command)`` starts a background process in a
       container.
+    - ``start_nfs_share(server="server", export_path="/srv/nfs-share")``
+      configures NFS-Ganesha inside the server container to export
+      ``export_path`` (on the non-overlay ``/srv`` Docker volume) and returns
+      ``(server_address, export_path)`` for playbook backup-share variables.
+    - ``stop_nfs_share(server="server")`` unmounts ``/srv/pgbackrest`` if
+      mounted and disables/stops NFS-Ganesha so the next container boot has no
+      backup share.
     - ``run_playbook(playbook, groups=None, extra_vars=None, limit=None,
       timeout=600, extra_env=None, verbosity=0)`` writes a temporary inventory
       using the ``community.docker.docker`` connection, includes
@@ -103,7 +110,43 @@ SERVER_PACKAGES = (
     "sudo",
     "openssh-server",
     "util-linux",
+    "nfs-common",
+    "nfs-ganesha",
+    "nfs-ganesha-vfs",
 )
+NFS_EXPORT_PATH = "/srv/nfs-share"
+_NFS_GANESHA_CONFIG = """\
+NFS_CORE_PARAM {{
+    Enable_NLM = false;
+    Enable_RQUOTA = false;
+    Protocols = 4;
+    NFS_Port = 2049;
+    Bind_addr = 0.0.0.0;
+}}
+NFSv4 {{
+    Grace_Period = 5;
+    Lease_Lifetime = 10;
+}}
+EXPORT {{
+    Export_Id = 1;
+    Path = {path};
+    Pseudo = {path};
+    Access_Type = RW;
+    Squash = No_Root_Squash;
+    SecType = sys;
+    FSAL {{
+        Name = VFS;
+    }}
+}}
+LOG {{
+    Default_Level = INFO;
+    Facility {{
+        name = FILE;
+        destination = "/var/log/ganesha/ganesha.log";
+        enable = active;
+    }}
+}}
+"""
 LABEL_KEY = "alexandria.harness"
 _LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 _RECAP_RE = re.compile(
@@ -246,7 +289,11 @@ class ServerImage:
             "apt-get update -qq; "
             "apt-get install -y -qq --no-install-recommends "
             + " ".join(SERVER_PACKAGES)
-            + "; rm -rf /var/lib/apt/lists/*"
+            + "; rm -rf /var/lib/apt/lists/*; "
+            "rm -f /etc/systemd/system/multi-user.target.wants/nfs-ganesha.service "
+            "/etc/systemd/system/nfs-ganesha.service.wants/nfs-ganesha-lock.service "
+            "/etc/systemd/system/nfs-server.service.wants/nfs-ganesha-lock.service "
+            "/etc/systemd/system/multi-user.target.wants/rpcbind.service"
         )
         try:
             result = _run(
@@ -695,6 +742,77 @@ class DockerHarness:
                 f"{' '.join(str(part) for part in command)}\n{_output(result)}"
             )
 
+    def start_nfs_share(
+        self,
+        server: str = "server",
+        *,
+        export_path: str = NFS_EXPORT_PATH,
+    ) -> tuple[str, str]:
+        """Export ``export_path`` via NFSv4.1 from inside the server container."""
+        if server not in self._containers:
+            raise RuntimeError(f"container {server!r} is not a container in this harness")
+        address = self._container_addresses[server]
+        self.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                (
+                    f"mkdir -p {export_path} /var/lib/nfs/ganesha /var/log/ganesha /run/ganesha && "
+                    f"chmod 0777 {export_path} && "
+                    f"case \"$(findmnt -n -o FSTYPE --target {export_path})\" in "
+                    "overlay|overlay2) echo 'NFS export must not be on overlayfs' >&2; exit 1;; esac"
+                ),
+            ],
+        )
+        config = _NFS_GANESHA_CONFIG.format(path=export_path)
+        self.exec_in(
+            server,
+            ["sh", "-c", "cat > /etc/ganesha/ganesha.conf"],
+            input=config,
+        )
+        self.exec_in(server, ["systemctl", "daemon-reload"])
+        self.exec_in(server, ["systemctl", "enable", "nfs-ganesha.service"])
+        self.exec_in(server, ["systemctl", "restart", "nfs-ganesha.service"])
+        self.wait_for_local_port(server, 2049, timeout=30.0)
+        return address, export_path
+
+    def stop_nfs_share(self, server: str = "server") -> None:
+        """Unmount the pgBackRest mountpoint and stop/disable NFS-Ganesha."""
+        if server not in self._containers:
+            raise RuntimeError(f"container {server!r} is not a container in this harness")
+        self._unmount_pgbackrest(server)
+        self.exec_in(
+            server,
+            ["systemctl", "disable", "--now", "nfs-ganesha.service"],
+        )
+
+    def _unmount_pgbackrest(self, container: str) -> None:
+        result = _run(
+            [
+                "docker",
+                "exec",
+                container,
+                "sh",
+                "-c",
+                "if mountpoint -q /srv/pgbackrest 2>/dev/null; then "
+                "timeout 10 umount /srv/pgbackrest || "
+                "timeout 5 umount -l /srv/pgbackrest; fi",
+            ],
+            timeout=40,
+        )
+        stderr = result.stderr or ""
+        ignored = (
+            "No such container" in stderr
+            or "is not running" in stderr
+            or "cannot exec in a stopped container" in stderr
+            or "container state improper" in stderr
+        )
+        if result.returncode != 0 and not ignored:
+            raise RuntimeError(
+                f"failed to unmount /srv/pgbackrest in {container}: {_output(result)}"
+            )
+
     def wait_for_local_port(self, container: str, port: int, timeout: float = 30.0) -> None:
         result = self.exec_in(
             container,
@@ -966,6 +1084,10 @@ class DockerHarness:
         self._cleaned = True
         errors: list[str] = []
         for container in reversed(self._containers):
+            try:
+                self._unmount_pgbackrest(container)
+            except Exception as error:  # noqa: BLE001 - continue cleanup and report
+                errors.append(str(error))
             result = _run(["docker", "rm", "-f", container], timeout=60)
             if result.returncode != 0 and "No such container" not in (result.stderr or ""):
                 errors.append(f"remove container {container}: {_output(result)}")
