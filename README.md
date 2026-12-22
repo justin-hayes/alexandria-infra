@@ -2,7 +2,7 @@
 
 Infrastructure-as-code for the homelab: a Proxmox server + Synology NAS.
 
-Currently provisions a 3-node k3s cluster (1 master + 2 workers) and one hardened Standalone VM (`services01`) cloned from a Proxmox template. See [`docs/spec/build-spec.md`](docs/spec/build-spec.md) for the runbook.
+Currently provisions a 3-node k3s cluster (1 master + 2 workers) cloned from a Proxmox template. See [`docs/spec/build-spec.md`](docs/spec/build-spec.md) for the runbook.
 
 ## Layout
 

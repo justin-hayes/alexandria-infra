@@ -95,13 +95,6 @@ variable "standalone_vms" {
     protection     = optional(bool, false)
   }))
   default = {
-    services01 = {
-      name      = "services01"
-      ipv4      = "192.168.0.14"
-      cores     = 4
-      memory    = 8192
-      disk_size = 60
-    }
     db01 = {
       name           = "db01"
       ipv4           = "192.168.0.15"

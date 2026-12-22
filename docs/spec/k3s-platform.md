@@ -43,7 +43,7 @@ to the stable requirement IDs defined here.
 
 - The cluster remains one Master and two Workers on one Proxmox host.
 - The trusted control machine is the recovery authority and can rebuild the
-  Bootstrap substrate without the cluster, Argo CD, or `services01`.
+  Bootstrap substrate without the cluster or Argo CD.
 - Ansible and Argo CD never own the same Kubernetes resource. Ownership overlap
   is a hard validation failure.
 - Git is authoritative for durable desired state. Emergency live repair is
@@ -212,15 +212,21 @@ to the stable requirement IDs defined here.
   trusted Let's Encrypt wildcard certificate for
   `*.apps.justinhayes.me`. TCP 80 and HTTP-01 are unavailable.
 - **EDGE-07:** A namespaced ACME Issuer and explicit Certificate use DNS-01
-  against a dedicated Route 53 `apps.justinhayes.me` zone delegated from
-  Hover. Staging succeeds before production; private keys rotate on renewal.
-- **EDGE-08:** OpenTofu owns the Route 53 zone and a TXT-only IAM policy. The
-  runtime access key is issued outside OpenTofu, stored in Bitwarden, and
-  delivered by an explicit `ExternalSecret`. The certificate Secret is
-  rebuildable and is not backed up.
-- **EDGE-09:** The one-time Hover delegation is a documented manual step.
-  AWS and Tailscale administration credentials remain outside both the cluster
-  and OpenTofu state.
+  against the public `justinhayes.me` zone at deSEC. Argo CD installs the
+  solver, a pinned and source-reviewed `su541/cert-manager-desec-webhook`, whose
+  Secret access is limited to the deSEC token. Validation starts only after both
+  deSEC nameservers return the challenge record. Staging succeeds before
+  production; private keys rotate on renewal.
+- **EDGE-08:** OpenTofu owns only the runtime token's policies: deny writes by
+  default and allow only the `_acme-challenge.apps` TXT RRset in
+  `justinhayes.me`. It never owns the zone or its site and mail records, so
+  platform teardown cannot remove them. The runtime token is created outside
+  OpenTofu without domain or token management permissions, stored in Bitwarden,
+  and delivered by an explicit `ExternalSecret`; OpenTofu receives only its
+  non-secret ID. The certificate Secret is rebuildable and is not backed up.
+- **EDGE-09:** Hover remains the registrar and names deSEC's nameservers for
+  `justinhayes.me`, a documented manual step. deSEC and Tailscale administration
+  credentials remain outside both the cluster and OpenTofu state.
 
 ### Operator access
 
@@ -286,7 +292,7 @@ to the stable requirement IDs defined here.
   `256Mi` memory, and aggregate limits of `500m` CPU and `512Mi` memory.
 - **WORKLOAD-09:** Workload policy grants only reviewed bilateral paths.
   Mouseion paths are Gateway-to-web TCP 8080, web-to-NLP TCP 50051, DNS,
-  web-to-`192.168.0.14:5432`, exact model-download and OPDS endpoints, and an
+  web-to-`192.168.0.15:5432`, exact model-download and OPDS endpoints, and an
   exact optional OpenAI-compatible endpoint. Everything else remains denied.
 - **WORKLOAD-10:** Mouseion uses a platform-owned ServiceAccount with token
   automount disabled and receives no Kubernetes API permission, cluster-scoped
@@ -354,8 +360,9 @@ and `READY-06` live in [`docs/postgresql/`](../postgresql/README.md).
 
 - **LIFE-01:** Installation order is external prerequisites; K3s and Gateway
   API CRDs; Cilium/Hubble; Argo CD and staged root handoff; certificate
-  foundation; ESO/stores/canaries; Tailscale Operator; private DNS/Connector;
-  split DNS; Gateway certificate/exposure; access; Workload boundaries.
+  foundation; ESO/stores/canaries; public wildcard certificate; Tailscale
+  Operator; private DNS/Connector; split DNS; Gateway exposure; access; Workload
+  boundaries.
 - **LIFE-02:** One lifecycle transaction changes one component pin or one
   external configuration surface. A reviewed compatibility plan may group only
   an inseparable transition.
@@ -445,10 +452,11 @@ conditions.
 14. Document the deferred PostgreSQL deployment and recovery contract.
 15. Build the encrypted substrate recovery bundle and runbooks after 3, 4, 5,
     6, and 9.
-16. Reconcile the certificate foundation after 5 and 9.
+16. Reconcile the certificate foundation after 9.
 17. Reconcile External Secrets and Bitwarden stores after 3 and 16.
 18. Reconcile the Tailscale Operator after 6 and 17.
-19. Serve private application DNS and route the Gateway VIP after 18.
+19. Serve private application DNS and route the Gateway VIP after 18 and
+    27.
 20. Finalize tailnet split DNS after 19.
 21. Prove the shared Gateway path with platform-smoke after 20.
 22. Establish Argo CD SSO and platform operator authorization after 4, 17, and
@@ -458,12 +466,14 @@ conditions.
     21.
 25. Implement the safe platform readiness verifier after 22, 23, and 24.
 26. Commission the platform and prove clean rebuild recovery after 15 and 25.
+27. Issue the public wildcard certificate after 5 and 17.
 
 Tickets 3 through 6 and 26 require a human because they mutate external account
 or recovery authorities. All other tickets are agent-ready. The first
 `alexandria-platform` ticket creates that repository and publishes tickets 16
 through 19, 21, 22, 24, and 25 there; until then this document is their complete
-handoff.
+handoff. Ticket 27 was split from ticket 16 later, because its DNS token arrives
+through ESO, so its number does not reflect its order.
 
 The tickets are now published in the private repository's [cross-repository
 index](../platform-repository.md). Their native dependency edges are recorded
@@ -495,7 +505,7 @@ all verification or documentation until the end.
 | Desired-state repository and reconciliation | [Choose the desired-state repository and reconciliation model](https://github.com/justin-hayes/alexandria-infra/issues/40) |
 | Secret authority and recovery | [Choose the External Secrets root of trust and recovery model](https://github.com/justin-hayes/alexandria-infra/issues/41) |
 | Cluster networking and Gateway | [Choose the cluster networking and Gateway architecture](https://github.com/justin-hayes/alexandria-infra/issues/44) |
-| Tailnet exposure and public trust | [Choose the Tailscale exposure and certificate trust model](https://github.com/justin-hayes/alexandria-infra/issues/37) |
+| Tailnet exposure and public trust | [Choose the Tailscale exposure and certificate trust model](https://github.com/justin-hayes/alexandria-infra/issues/37); `EDGE-07` through `EDGE-09` replace its Route 53 choice with deSEC, a European provider that can limit a token to one RRset. deSEC hosts all of `justinhayes.me` because Hover cannot create the NS records to delegate `apps` |
 | PostgreSQL placement and contract | [Choose PostgreSQL placement and its infrastructure contract](https://github.com/justin-hayes/alexandria-infra/issues/43), revised by [ADR 0004](../adr/0004-shared-postgresql-on-db01.md) |
 | Lifecycle and readiness | [Define the platform lifecycle and readiness contract](https://github.com/justin-hayes/alexandria-infra/issues/46) |
 | Argo CD access and Git authentication | [Choose Argo CD access and repository authentication](https://github.com/justin-hayes/alexandria-infra/issues/47) |

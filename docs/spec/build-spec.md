@@ -57,8 +57,6 @@ The cluster portion produces three VMs cloned from template `9000 debian-13-clou
 | node02 | worker | 192.168.0.11/24 | 4     | 8 GB | 32 G |
 | node03 | worker | 192.168.0.12/24 | 4     | 8 GB | 32 G |
 
-The same configuration also creates `services01` (`192.168.0.14/24`) as a 4-core, 8 GB, 60 GB Standalone VM. It is managed separately from the k3s inventory.
-
 Cloud-init seeds hostname, user `justin`, SSH key, static IP, DNS. Serial device + qemu-guest-agent already present.
 
 ## 2. Install k3s (ansible)
@@ -69,7 +67,7 @@ ansible-galaxy collection install -r requirements.yml
 ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --forks=1
 ```
 
-The playbook applies the Standalone VM baseline first: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and unattended security updates.
+For any declared Standalone VM, the playbook applies the Standalone VM baseline first: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and unattended security updates.
 
 Master installs first (`k3s_server`), workers join (`k3s_agent`) over TCP 6443. The final localhost play installs the selected Gateway API CRDs and Cilium/Hubble, then verifies the datapath and the restricted LB-IPAM pool. kubeconfig is written to `~/.kube/config` (context `k3s-ansible`, server `https://192.168.0.10:6443`).
 
