@@ -15,7 +15,7 @@ The gate performs these checks:
 Run the local equivalent from the repository root:
 
 ```bash
-python3 -m pip install cryptography kubernetes==32.0.1 ansible-core==2.19.2
+python3 -m pip install kubernetes==32.0.1 ansible-core==2.19.2
 ansible-galaxy collection install --requirements-file ansible/requirements.yml
 python3 scripts/validate_repository.py all
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/site.yml
