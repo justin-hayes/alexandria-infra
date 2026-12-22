@@ -93,13 +93,6 @@ variable "standalone_vms" {
     disk_size = number
   }))
   default = {
-    ci01 = {
-      name      = "ci01"
-      ipv4      = "192.168.0.13"
-      cores     = 4
-      memory    = 8192
-      disk_size = 60
-    }
     services01 = {
       name      = "services01"
       ipv4      = "192.168.0.14"
