@@ -4,9 +4,6 @@ all:
   children:
     standalone:
       children:
-        ci:
-          hosts:
-            192.168.0.13:   # ci01
         services:
           hosts:
             192.168.0.14:   # services01
