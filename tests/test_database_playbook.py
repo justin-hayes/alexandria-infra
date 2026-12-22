@@ -15,9 +15,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from docker_harness import (  # noqa: E402
-    CLIENT_ADDRESS,
     NFS_EXPORT_PATH,
-    SERVER_ADDRESS,
+    NFS_SHARE_DIRECTORY,
     DockerHarness,
     ServerImage,
     require_docker,
@@ -25,7 +24,6 @@ from docker_harness import (  # noqa: E402
 
 
 CERT_NAME = "postgres.infra.justinhayes.me"
-REFUSED_ADDRESS = "172.31.108.21"
 TEST_DB = "pgtestdb"
 TEST_LOGIN = "pgtest"
 TEST_PASSWORD = "pgtest-password"
@@ -77,8 +75,6 @@ class DatabasePlaybookTests(unittest.TestCase):
                 str(server_dir),
                 "--name",
                 CERT_NAME,
-                "--address",
-                SERVER_ADDRESS,
             ],
         )
         for command in commands:
@@ -98,6 +94,7 @@ class DatabasePlaybookTests(unittest.TestCase):
 
     def _database_vars(
         self,
+        harness: DockerHarness,
         data_device: str,
         *,
         clients: list[dict[str, str]] | None = None,
@@ -109,17 +106,17 @@ class DatabasePlaybookTests(unittest.TestCase):
             clients = [
                 {
                     "name": "testclient",
-                    "address": CLIENT_ADDRESS,
+                    "address": harness.client_address,
                     "database": TEST_DB,
                     "login": TEST_LOGIN,
                 }
             ]
         values: dict[str, object] = {
             "postgresql_data_device": data_device,
-            "postgresql_listen_address": SERVER_ADDRESS,
+            "postgresql_listen_address": harness.server_address,
             "postgresql_clients": clients,
             "postgresql_apps": apps if apps is not None else [],
-            "postgresql_backup_share_server": SERVER_ADDRESS,
+            "postgresql_backup_share_server": harness.server_address,
             "postgresql_backup_share_path": NFS_EXPORT_PATH,
             "vault_pgbackrest_cipher_pass": BACKUP_CIPHER_PASS,
         }
@@ -291,6 +288,7 @@ class DatabasePlaybookTests(unittest.TestCase):
         with harness:
             server = harness.start_server()
             base = self._database_vars(
+                harness,
                 "/dev/does-not-exist",
                 include_cert=False,
                 include_key=False,
@@ -306,6 +304,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 harness,
                 server,
                 self._database_vars(
+                    harness,
                     "/dev/does-not-exist",
                     include_cert=True,
                     include_key=False,
@@ -329,9 +328,9 @@ class DatabasePlaybookTests(unittest.TestCase):
         with harness:
             server = harness.start_server()
             for address in (
-                "172.31.108.0/24",
+                harness.subnet,
                 "0.0.0.0/0",
-                "172.31.108.*",
+                harness.address(0).removesuffix("0") + "*",
                 "0.0.0.0",
                 "255.255.255.255",
             ):
@@ -339,6 +338,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                     harness,
                     server,
                     self._database_vars(
+                        harness,
                         "/dev/does-not-exist",
                         clients=[
                             {
@@ -358,11 +358,12 @@ class DatabasePlaybookTests(unittest.TestCase):
                 harness,
                 server,
                 self._database_vars(
+                    harness,
                     "/dev/does-not-exist",
                     clients=[
                         {
                             "name": "badadmin",
-                            "address": CLIENT_ADDRESS,
+                            "address": harness.client_address,
                             "database": TEST_DB,
                             "login": "postgres",
                         }
@@ -386,7 +387,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             clients = [
                 {
                     "name": "testclient",
-                    "address": CLIENT_ADDRESS,
+                    "address": harness.client_address,
                     "database": TEST_DB,
                     "login": TEST_LOGIN,
                 }
@@ -397,7 +398,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 result = self._run_database(
                     harness,
                     server,
-                    self._database_vars(wrong_size.device, clients=clients),
+                    self._database_vars(harness, wrong_size.device, clients=clients),
                 )
                 self.assertNotEqual(result.returncode, 0, result.diagnostics())
                 output = result.stdout + result.stderr
@@ -412,7 +413,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 result = self._run_database(
                     harness,
                     server,
-                    self._database_vars(unrecognized.device, clients=clients),
+                    self._database_vars(harness, unrecognized.device, clients=clients),
                 )
                 self.assertNotEqual(result.returncode, 0, result.diagnostics())
                 output = result.stdout + result.stderr
@@ -435,7 +436,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                     result = self._run_database(
                         harness,
                         server,
-                        self._database_vars(mounted_elsewhere.device, clients=clients),
+                        self._database_vars(harness, mounted_elsewhere.device, clients=clients),
                     )
                     self.assertNotEqual(result.returncode, 0, result.diagnostics())
                     output = result.stdout + result.stderr
@@ -478,7 +479,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             ).stdout.strip()
             self.assertTrue(uuid_before)
 
-            result = self._run_database(harness, server, self._database_vars(disk.device))
+            result = self._run_database(harness, server, self._database_vars(harness, disk.device))
             self.assertEqual(result.returncode, 0, result.diagnostics())
             self.assertGreater(result.changed, 0, result.diagnostics())
 
@@ -508,10 +509,10 @@ class DatabasePlaybookTests(unittest.TestCase):
             disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
             allowed = harness.start_client(
                 "allowed",
-                address=CLIENT_ADDRESS,
-                extra_args=("--add-host", f"{CERT_NAME}:{SERVER_ADDRESS}"),
+                address=harness.client_address,
+                extra_args=("--add-host", f"{CERT_NAME}:{harness.server_address}"),
             )
-            refused = harness.start_client("refused", address=REFUSED_ADDRESS)
+            refused = harness.start_client("refused", address=harness.address(21))
 
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
@@ -520,18 +521,18 @@ class DatabasePlaybookTests(unittest.TestCase):
             clients = [
                 {
                     "name": "testclient",
-                    "address": CLIENT_ADDRESS,
+                    "address": harness.client_address,
                     "database": TEST_DB,
                     "login": TEST_LOGIN,
                 },
                 {
                     "name": "testclient",
-                    "address": CLIENT_ADDRESS,
+                    "address": harness.client_address,
                     "database": TEST_DB,
                     "login": READONLY_LOGIN,
                 },
             ]
-            extra_vars = self._database_vars(disk.device, clients=clients)
+            extra_vars = self._database_vars(harness, disk.device, clients=clients)
             first = self._run_database(harness, server, extra_vars)
             self.assertEqual(first.returncode, 0, first.diagnostics())
             self.assertIn(server, first.recap, first.diagnostics())
@@ -621,7 +622,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             self.assertNotEqual(postgres_tcp.returncode, 0, postgres_tcp.stdout + postgres_tcp.stderr)
 
             self.assertFalse(
-                harness.tcp_connect(refused, SERVER_ADDRESS, 5432, timeout=3.0),
+                harness.tcp_connect(refused, harness.server_address, 5432, timeout=3.0),
                 "a client address not in postgresql_clients must not reach port 5432",
             )
 
@@ -661,7 +662,7 @@ class DatabasePlaybookTests(unittest.TestCase):
 
             listen_addresses = self._psql_value(harness, server, "SHOW listen_addresses")
             self.assertIn("localhost", listen_addresses)
-            self.assertIn(SERVER_ADDRESS, listen_addresses)
+            self.assertIn(harness.server_address, listen_addresses)
 
             hba_errors = self._psql_value(
                 harness,
@@ -692,8 +693,8 @@ class DatabasePlaybookTests(unittest.TestCase):
                 self.assertEqual(fields[0], "hostssl", row)
                 self.assertEqual(fields[1], TEST_DB, row)
                 self.assertIn(fields[2], {TEST_LOGIN, READONLY_LOGIN}, row)
-                self.assertIn(fields[3], {CLIENT_ADDRESS, f"{CLIENT_ADDRESS}/32"}, row)
-                if fields[3] == CLIENT_ADDRESS:
+                self.assertIn(fields[3], {harness.client_address, f"{harness.client_address}/32"}, row)
+                if fields[3] == harness.client_address:
                     self.assertEqual(fields[4], "255.255.255.255", row)
                 self.assertEqual(fields[5], "scram-sha-256", row)
             self.assertTrue(
@@ -739,8 +740,8 @@ class DatabasePlaybookTests(unittest.TestCase):
             self.assertNotIn("0.0.0.0", listen_hosts)
             self.assertNotIn("::", listen_hosts)
             self.assertNotIn("*", listen_hosts)
-            self.assertIn(SERVER_ADDRESS, listen_hosts)
-            self.assertTrue(listen_hosts <= {"127.0.0.1", "::1", SERVER_ADDRESS}, listen_hosts)
+            self.assertIn(harness.server_address, listen_hosts)
+            self.assertTrue(listen_hosts <= {"127.0.0.1", "::1", harness.server_address}, listen_hosts)
 
             packages = harness.exec_in(
                 server,
@@ -782,7 +783,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             client_rules = [
                 line
                 for line in ufw_added.splitlines()
-                if CLIENT_ADDRESS in line and "5432" in line
+                if harness.client_address in line and "5432" in line
             ]
             self.assertEqual(len(client_rules), 1, ufw_added)
             self.assertIn("comment 'testclient'", client_rules[0])
@@ -838,7 +839,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
             self.assertEqual(pg_version.stdout.strip(), "")
             self.assertFalse(harness.tcp_connect(server, "127.0.0.1", 5432, timeout=1.0))
-            self.assertFalse(harness.tcp_connect(allowed, SERVER_ADDRESS, 5432, timeout=2.0))
+            self.assertFalse(harness.tcp_connect(allowed, harness.server_address, 5432, timeout=2.0))
         self.assertEqual(harness.remaining_resources(), [])
 
 
@@ -871,29 +872,29 @@ class DatabasePlaybookTests(unittest.TestCase):
         stub.chmod(0o755)
         return stub, secrets_file
 
-    def _app_extra_vars(self, data_device: str, stub: Path) -> dict[str, object]:
+    def _app_extra_vars(self, harness: DockerHarness, data_device: str, stub: Path) -> dict[str, object]:
         clients = [
             {
                 "name": "dev01",
-                "address": CLIENT_ADDRESS,
+                "address": harness.client_address,
                 "database": MOUSEION_DB,
                 "login": MOUSEION_LOGIN,
             },
             {
                 "name": "dev01",
-                "address": CLIENT_ADDRESS,
+                "address": harness.client_address,
                 "database": MOUSEION_DB,
                 "login": MOUSEION_READONLY_LOGIN,
             },
             {
                 "name": "dev01",
-                "address": CLIENT_ADDRESS,
+                "address": harness.client_address,
                 "database": OTHER_DB,
                 "login": OTHER_LOGIN,
             },
             {
                 "name": "dev01",
-                "address": CLIENT_ADDRESS,
+                "address": harness.client_address,
                 "database": OTHER_DB,
                 "login": OTHER_READONLY_LOGIN,
             },
@@ -924,7 +925,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 },
             },
         ]
-        extra_vars = self._database_vars(data_device, clients=clients, apps=apps)
+        extra_vars = self._database_vars(harness, data_device, clients=clients, apps=apps)
         extra_vars.update(
             {
                 "postgresql_bws_command": str(stub),
@@ -963,8 +964,8 @@ class DatabasePlaybookTests(unittest.TestCase):
             disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
             client = harness.start_client(
                 "allowed",
-                address=CLIENT_ADDRESS,
-                extra_args=("--add-host", f"{CERT_NAME}:{SERVER_ADDRESS}"),
+                address=harness.client_address,
+                extra_args=("--add-host", f"{CERT_NAME}:{harness.server_address}"),
             )
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
@@ -978,7 +979,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 "mouseion.canary.value": BWS_CANARY,
             }
             stub, secrets_file = self._write_bws_stub(harness, secrets)
-            extra_vars = self._app_extra_vars(disk.device, stub)
+            extra_vars = self._app_extra_vars(harness, disk.device, stub)
             extra_env = {
                 "BWS_STUB_SECRETS_FILE": str(secrets_file),
                 "BWS_STUB_TOKEN": BWS_TEST_TOKEN,
@@ -1411,7 +1412,7 @@ class DatabasePlaybookTests(unittest.TestCase):
         harness = DockerHarness(image=self.image.name)
         with harness:
             server = harness.start_server()
-            base = self._database_vars("/dev/does-not-exist")
+            base = self._database_vars(harness, "/dev/does-not-exist")
             missing = dict(base)
             missing.pop("postgresql_backup_share_server")
             missing["postgresql_backup_share_path"] = ""
@@ -1436,9 +1437,9 @@ class DatabasePlaybookTests(unittest.TestCase):
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
             share = harness.start_nfs_share(server)
-            self.assertEqual(share, (SERVER_ADDRESS, NFS_EXPORT_PATH))
+            self.assertEqual(share, (harness.server_address, NFS_EXPORT_PATH))
 
-            extra_vars = self._database_vars(disk.device)
+            extra_vars = self._database_vars(harness, disk.device)
             first = self._run_database(
                 harness,
                 server,
@@ -1469,7 +1470,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 server,
                 ["findmnt", "-n", "-o", "SOURCE,FSTYPE,OPTIONS", "/srv/pgbackrest"],
             ).stdout
-            self.assertIn(f"{SERVER_ADDRESS}:{NFS_EXPORT_PATH}", mount)
+            self.assertIn(f"{harness.server_address}:{NFS_EXPORT_PATH}", mount)
             self.assertIn("nfs4", mount)
             for option in ("vers=4.1", "noatime"):
                 self.assertIn(option, mount)
@@ -1748,7 +1749,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
             share_files = harness.exec_in(
                 server,
-                ["sh", "-c", "find /srv/nfs-share -mindepth 1 -print | sort"],
+                ["sh", "-c", f"find {NFS_SHARE_DIRECTORY} -mindepth 1 -print | sort"],
             ).stdout
             unmounted_backup = harness.exec_in(
                 server,
@@ -1777,7 +1778,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             self.assertEqual(
                 harness.exec_in(
                     server,
-                    ["sh", "-c", "find /srv/nfs-share -mindepth 1 -print | sort"],
+                    ["sh", "-c", f"find {NFS_SHARE_DIRECTORY} -mindepth 1 -print | sort"],
                 ).stdout,
                 share_files,
             )
@@ -1787,7 +1788,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                     "sh",
                     "-c",
                     "find / -xdev -name backup.info -print 2>/dev/null; "
-                    "find /srv -path /srv/nfs-share -prune -o "
+                    f"find /srv -path {NFS_SHARE_DIRECTORY} -prune -o "
                     "-path /srv/pgdata -prune -o -name backup.info -print",
                 ],
                 check=False,
@@ -1817,7 +1818,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
             self.assertNotEqual(still_unmounted.returncode, 0)
             nfs_active = harness.exec_in(
-                server, ["systemctl", "is-active", "nfs-ganesha.service"], check=False
+                server, ["systemctl", "is-active", "nfs-server.service"], check=False
             )
             self.assertNotEqual(nfs_active.stdout.strip(), "active")
         self.assertEqual(harness.remaining_resources(), [])
