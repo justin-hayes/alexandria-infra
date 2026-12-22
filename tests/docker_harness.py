@@ -20,11 +20,13 @@ Public API
     ``close()``. Share one image across test classes/methods with
     ``unittest.TestCase.addClassCleanup(image.close)``.
 
-``DockerHarness(label=None, image=None, work_dir=None, subnet=SUBNET,
-server_address=SERVER_ADDRESS, hostname="standalone-vm", repo_root=None)``
+``DockerHarness(label=None, image=None, work_dir=None, subnet=None,
+hostname="standalone-vm", repo_root=None)``
     Context manager owning one unique run label, scratch directory, Docker
-    bridge network (default ``172.31.108.0/24``), ``/srv`` volume, containers
-    and loop devices. If ``image`` is omitted the harness builds and removes its
+    bridge network, ``/srv`` volume, containers and loop devices. The network is
+    created on entry from the first free ``/24`` of ``172.31.0.0/16``. Read
+    ``subnet``, ``server_address``, ``client_address`` or ``address(host)`` from
+    the entered harness; never hard-code an address. If ``image`` is omitted the harness builds and removes its
     own ``ServerImage``. ``lan_cidr`` defaults to the network subnet and is
     passed to playbooks as an extra-vars override.
 
@@ -36,19 +38,22 @@ server_address=SERVER_ADDRESS, hostname="standalone-vm", repo_root=None)``
       returns the container name.
     - ``start_client(name="client", address=None, image=None, extra_args=())``
       starts a non-privileged client container on the same network with a fixed
-      address (defaults to the next free address from ``172.31.108.20``).
+      address (defaults to the next free address from ``client_address``).
     - ``exec_in(container, command, check=True, timeout=120, input=None,
       env=None)`` runs ``command`` in a container and returns the
       ``subprocess.CompletedProcess``.
     - ``exec_detached(container, command)`` starts a background process in a
       container.
-    - ``start_nfs_share(server="server", export_path="/srv/nfs-share")``
-      configures NFS-Ganesha inside the server container to export
-      ``export_path`` (on the non-overlay ``/srv`` Docker volume) and returns
-      ``(server_address, export_path)`` for playbook backup-share variables.
+    - ``start_nfs_share(server="server")`` starts the kernel NFS server inside
+      the server container, stores the share in ``NFS_SHARE_DIRECTORY`` (on the
+      non-overlay ``/srv`` Docker volume), and returns ``(server_address,
+      NFS_EXPORT_PATH)`` for playbook backup-share variables. The kernel server
+      is required: the Linux 7.0 client asks for directory delegations, and
+      NFS-Ganesha 6.5 answers in a way that makes directory access fail with
+      ``Remote I/O error``.
     - ``stop_nfs_share(server="server")`` unmounts ``/srv/pgbackrest`` if
-      mounted and disables/stops NFS-Ganesha so the next container boot has no
-      backup share.
+      mounted and disables/stops the NFS server so the next container boot has
+      no backup share. Call it before restarting or stopping the container.
     - ``run_playbook(playbook, groups=None, extra_vars=None, limit=None,
       timeout=600, extra_env=None, verbosity=0)`` writes a temporary inventory
       using the ``community.docker.docker`` connection, includes
@@ -71,8 +76,10 @@ server_address=SERVER_ADDRESS, hostname="standalone-vm", repo_root=None)``
     - ``remaining_resources()`` lists labeled containers, networks, volumes,
       tracked images, loop devices and the work directory still present for
       this harness; it is also used after ``with`` exits to verify cleanup.
-    - ``cleanup()`` removes containers, loop devices, networks, volumes, an
-      owned image and the temporary directory in that order (idempotent).
+    - ``cleanup()`` releases NFS mounts and the NFS server, then removes
+      containers, loop devices, networks, volumes, an owned image and the
+      temporary directory in that order. It is idempotent, attempts every step
+      even when one fails, and can be called again to retry.
 
 PlaybookResult exposes ``returncode``, ``stdout``, ``stderr``, ``recap`` and
 summed ``ok``/``changed``/``failed``/``unreachable`` counts, plus
@@ -94,13 +101,15 @@ import unittest
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Mapping, Sequence
+from typing import Any, Callable, Mapping, Sequence
 
 
 ROOT = Path(__file__).resolve().parents[1]
-SUBNET = "172.31.108.0/24"
-SERVER_ADDRESS = "172.31.108.10"
-CLIENT_ADDRESS = "172.31.108.20"
+# Each harness takes the first free /24 of this range, so a network left behind by
+# one run can never make the next one fail with an overlapping address pool.
+SUBNET_POOL = "172.31.0.0/16"
+_SERVER_HOST = 10
+_CLIENT_HOST = 20
 BASE_IMAGE = "debian:trixie"
 SERVER_PACKAGES = (
     "systemd",
@@ -111,43 +120,102 @@ SERVER_PACKAGES = (
     "openssh-server",
     "util-linux",
     "nfs-common",
-    "nfs-ganesha",
-    "nfs-ganesha-vfs",
+    "nfs-kernel-server",
 )
-NFS_EXPORT_PATH = "/srv/nfs-share"
-_NFS_GANESHA_CONFIG = """\
-NFS_CORE_PARAM {{
-    Enable_NLM = false;
-    Enable_RQUOTA = false;
-    Protocols = 4;
-    NFS_Port = 2049;
-    Bind_addr = 0.0.0.0;
-}}
-NFSv4 {{
-    Grace_Period = 5;
-    Lease_Lifetime = 10;
-}}
-EXPORT {{
-    Export_Id = 1;
-    Path = {path};
-    Pseudo = {path};
-    Access_Type = RW;
-    Squash = No_Root_Squash;
-    SecType = sys;
-    FSAL {{
-        Name = VFS;
-    }}
-}}
-LOG {{
-    Default_Level = INFO;
-    Facility {{
-        name = FILE;
-        destination = "/var/log/ganesha/ganesha.log";
-        enable = active;
-    }}
-}}
+# The kernel NFS server exports NFS_EXPORT_ROOT as the NFSv4 root (fsid=0): the
+# container's own "/" is overlayfs, which nfsd cannot export as a pseudo-root.
+# Clients therefore mount NFS_EXPORT_PATH, stored at NFS_SHARE_DIRECTORY.
+NFS_EXPORT_ROOT = "/srv/nfs-export"
+NFS_EXPORT_PATH = "/nfs-share"
+NFS_SHARE_DIRECTORY = NFS_EXPORT_ROOT + NFS_EXPORT_PATH
+_NFS_SERVER_CONFIG = """\
+[nfsd]
+threads=4
+vers3=n
+grace-time=10
+lease-time=10
+"""
+_NFS_EXPORTS = f"{NFS_EXPORT_ROOT} *(rw,sync,no_subtree_check,no_root_squash,insecure,fsid=0)\n"
+# Runs inside a container that is about to be killed. A process that exits while
+# it holds a hard NFS mount whose server is gone waits for that server forever,
+# and Docker then cannot remove the container. So unmount while the server still
+# runs; if that fails, abort the outstanding requests, and as a last resort shut
+# the NFS client down. Stop nfsd last: its kernel threads outlive the container.
+_NFS_TEARDOWN_SCRIPT = """\
+import os, signal, subprocess, sys
+from pathlib import Path
+
+def mounts():
+    found = []
+    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+        left, _, right = line.partition(" - ")
+        if right.split()[0] in ("nfs", "nfs4"):
+            found.append(left.split()[4])
+    return found
+
+def run(*command, timeout):
+    process = subprocess.Popen(
+        command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+    )
+    try:
+        return process.wait(timeout=timeout) == 0
+    except subprocess.TimeoutExpired:
+        process.kill()  # do not wait: it may be blocked in the kernel
+        return False
+
+def kill_holders(targets):
+    for entry in Path("/proc").iterdir():
+        if not entry.name.isdigit() or int(entry.name) in (1, os.getpid()):
+            continue
+        links = [entry / "cwd", entry / "root"]
+        try:
+            links += (entry / "fd").iterdir()
+        except OSError:
+            pass
+        for link in links:
+            try:
+                path = os.readlink(link)
+            except OSError:
+                continue
+            if any(path == target or path.startswith(target + "/") for target in targets):
+                try:
+                    os.kill(int(entry.name), signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                break
+
+def client_controls():
+    # One MAJOR:MINOR directory per NFS superblock of this network namespace. It
+    # also lists mounts already detached from the tree but still in use.
+    return list(Path("/sys/fs/nfs").glob("*:*/shutdown"))
+
+clean = all([run("umount", target, timeout=10) for target in reversed(mounts())])
+if not clean or mounts() or client_controls():
+    for _ in range(3):
+        targets = mounts()
+        kill_holders(targets)
+        for target in reversed(targets):
+            run("umount", "-i", "-c", "-f", target, timeout=5)
+        if not mounts() and not client_controls():
+            break
+    for control in client_controls():
+        try:
+            control.write_text("1")
+        except OSError:
+            pass
+    for target in reversed(mounts()):
+        run("umount", "-i", "-c", "-l", target, timeout=5)
+
+threads = Path("/proc/fs/nfsd/threads")
+if threads.exists():
+    run("systemctl", "stop", "nfs-server.service", timeout=20)
+if threads.exists() and int(threads.read_text()):
+    threads.write_text("0")
+if mounts():
+    sys.exit("NFS mounts remain: " + ", ".join(mounts()))
 """
 LABEL_KEY = "alexandria.harness"
+_REMOVE_TIMEOUT = 60.0
 _LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 _RECAP_RE = re.compile(
     r"^(?P<host>[^\s:]+)\s*:\s*"
@@ -260,6 +328,41 @@ def require_docker() -> None:
     raise unittest.SkipTest(f"{message}; skipping container harness tests")
 
 
+def _docker_remove(kind: str, name: str, *command: str) -> None:
+    """Remove a Docker resource, retrying while the daemon still holds it."""
+    deadline = time.monotonic() + _REMOVE_TIMEOUT
+    while True:
+        try:
+            result = _run(["docker", *command, name], timeout=60)
+        except subprocess.TimeoutExpired:
+            detail = "docker did not answer within 60s"
+        else:
+            detail = _output(result)
+            if result.returncode == 0 or re.search("no such|not found", detail, re.IGNORECASE):
+                return
+        if time.monotonic() >= deadline:
+            raise RuntimeError(f"remove {kind} {name}: {detail}")
+        time.sleep(1.0)
+
+
+def _networks_in_use() -> list[ipaddress.IPv4Network]:
+    """List the IPv4 networks of Docker and of the host's routes."""
+    listed = _run(["docker", "network", "ls", "-q"], timeout=30, check=True).stdout.split()
+    text = ""
+    for network in listed:  # one at a time: another run may remove its own meanwhile
+        text += _run(
+            ["docker", "network", "inspect", "--format", "{{range .IPAM.Config}}{{.Subnet}} {{end}}", network],
+            timeout=30,
+        ).stdout
+    if shutil.which("ip"):
+        routes = _run(["ip", "-4", "route", "show", "table", "all"], timeout=30).stdout
+        text += " ".join(re.findall(r"^(?:\w+ )?(\d[\d./]+)", routes, re.MULTILINE))
+    return [
+        ipaddress.IPv4Network(item, strict=False)
+        for item in re.findall(r"\b\d+\.\d+\.\d+\.\d+(?:/\d+)?", text)
+    ]
+
+
 class ServerImage:
     """Build and remove one derived Debian 13 image for the harness containers."""
 
@@ -271,7 +374,6 @@ class ServerImage:
         self._build_container = f"{self.label}-build"
         self._pulled_base = False
         self._built = False
-        self._cleaned = False
 
     def build(self) -> str:
         if self._built:
@@ -290,9 +392,7 @@ class ServerImage:
             "apt-get install -y -qq --no-install-recommends "
             + " ".join(SERVER_PACKAGES)
             + "; rm -rf /var/lib/apt/lists/*; "
-            "rm -f /etc/systemd/system/multi-user.target.wants/nfs-ganesha.service "
-            "/etc/systemd/system/nfs-ganesha.service.wants/nfs-ganesha-lock.service "
-            "/etc/systemd/system/nfs-server.service.wants/nfs-ganesha-lock.service "
+            "rm -f /etc/systemd/system/multi-user.target.wants/nfs-server.service "
             "/etc/systemd/system/multi-user.target.wants/rpcbind.service"
         )
         try:
@@ -339,20 +439,19 @@ class ServerImage:
         self.close()
 
     def close(self) -> None:
-        if self._cleaned:
-            return
-        self._cleaned = True
         errors: list[str] = []
         if self._built:
-            result = _run(["docker", "image", "rm", self.name], timeout=120)
-            if result.returncode != 0 and "No such image" not in (result.stderr or ""):
-                errors.append(f"remove image {self.name}: {_output(result)}")
-            self._built = False
+            try:
+                _docker_remove("image", self.name, "image", "rm")
+                self._built = False
+            except RuntimeError as error:
+                errors.append(str(error))
         if self._pulled_base:
-            result = _run(["docker", "image", "rm", self.base_image], timeout=120)
-            if result.returncode != 0 and "No such image" not in (result.stderr or ""):
-                errors.append(f"remove pulled base image {self.base_image}: {_output(result)}")
-            self._pulled_base = False
+            try:
+                _docker_remove("pulled base image", self.base_image, "image", "rm")
+                self._pulled_base = False
+            except RuntimeError as error:
+                errors.append(str(error))
         if errors:
             raise RuntimeError("failed to clean up the server image: " + "; ".join(errors))
 
@@ -444,8 +543,7 @@ class DockerHarness:
         label: str | None = None,
         image: str | None = None,
         work_dir: str | Path | None = None,
-        subnet: str = SUBNET,
-        server_address: str = SERVER_ADDRESS,
+        subnet: str | None = None,
         hostname: str = "standalone-vm",
         repo_root: str | Path | None = None,
     ) -> None:
@@ -453,9 +551,8 @@ class DockerHarness:
         self.label = label or f"ai-harness-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         _validate_label(self.label)
         self.image = image
-        self.subnet = subnet
-        self.lan_cidr = subnet
-        self.server_address = server_address
+        self._requested_subnet = subnet
+        self._subnet: str | None = None
         self.hostname = hostname
         self.repo_root = Path(repo_root).resolve() if repo_root else ROOT
         parent = Path(work_dir) if work_dir is not None else Path(tempfile.gettempdir())
@@ -488,10 +585,37 @@ class DockerHarness:
         elif not _image_exists(self.image):
             self.cleanup()
             raise RuntimeError(f"Docker image {self.image!r} does not exist")
+        try:
+            self._create_network()
+        except BaseException:
+            self.cleanup()
+            raise
         return self
 
     def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
         self.cleanup()
+
+    @property
+    def subnet(self) -> str:
+        if self._subnet is None:
+            raise RuntimeError("enter DockerHarness before using its network")
+        return self._subnet
+
+    @property
+    def lan_cidr(self) -> str:
+        return self.subnet
+
+    def address(self, host: int) -> str:
+        """Return the address with host number ``host`` in this harness's subnet."""
+        return str(ipaddress.ip_network(self.subnet)[host])
+
+    @property
+    def server_address(self) -> str:
+        return self.address(_SERVER_HOST)
+
+    @property
+    def client_address(self) -> str:
+        return self.address(_CLIENT_HOST)
 
     @property
     def server_name(self) -> str | None:
@@ -500,34 +624,46 @@ class DockerHarness:
     def _label_filter(self) -> str:
         return f"label={LABEL_KEY}={self.label}"
 
-    def _ensure_network(self) -> str:
-        if self._networks:
-            return self._networks[0]
+    def _create_network(self) -> None:
         network = f"{self.label}-net"
-        result = _run(
-            [
-                "docker",
-                "network",
-                "create",
-                "--driver",
-                "bridge",
-                "--subnet",
-                self.subnet,
-                "--label",
-                f"{LABEL_KEY}={self.label}",
-                network,
-            ],
-            timeout=60,
-        )
-        if result.returncode != 0:
-            raise RuntimeError(f"failed to create Docker network {network}:\n{_output(result)}")
+        if self._requested_subnet is not None:
+            candidates = [str(ipaddress.ip_network(self._requested_subnet))]
+        else:
+            in_use = _networks_in_use()
+            candidates = [
+                str(candidate)
+                for candidate in ipaddress.ip_network(SUBNET_POOL).subnets(new_prefix=24)
+                if not any(candidate.overlaps(used) for used in in_use)
+            ]
         self._networks.append(network)
-        return network
+        for candidate in candidates:
+            result = _run(
+                [
+                    "docker",
+                    "network",
+                    "create",
+                    "--driver",
+                    "bridge",
+                    "--subnet",
+                    candidate,
+                    "--label",
+                    f"{LABEL_KEY}={self.label}",
+                    network,
+                ],
+                timeout=60,
+            )
+            if result.returncode == 0:
+                self._subnet = candidate
+                return
+            if "overlaps" not in result.stderr:  # else another run took it first
+                raise RuntimeError(f"failed to create Docker network {network}:\n{_output(result)}")
+        raise RuntimeError(f"no free subnet for Docker network {network} (tried {len(candidates)})")
 
     def _ensure_volume(self) -> str:
         if self._volumes:
             return self._volumes[0]
         volume = f"{self.label}-srv"
+        self._volumes.append(volume)
         result = _run(
             [
                 "docker",
@@ -541,7 +677,6 @@ class DockerHarness:
         )
         if result.returncode != 0:
             raise RuntimeError(f"failed to create Docker volume {volume}:\n{_output(result)}")
-        self._volumes.append(volume)
         return volume
 
     def _reserve_address(self, address: str) -> str:
@@ -557,7 +692,7 @@ class DockerHarness:
         hosts = list(network.hosts())
         if not hosts:
             raise RuntimeError(f"network {self.subnet} has no usable host addresses")
-        preferred_from = int(network.network_address) + 20
+        preferred_from = int(network.network_address) + _CLIENT_HOST
         candidates = [str(host) for host in hosts if int(host) >= preferred_from]
         candidates += [str(host) for host in hosts if int(host) < preferred_from]
         for candidate in candidates:
@@ -613,7 +748,7 @@ class DockerHarness:
         if address is None:
             address = self.server_address
         container = f"{self.label}-{name}"
-        network = self._ensure_network()
+        network = self._networks[0]
         volume = self._ensure_volume()
         command = [
             "docker",
@@ -647,10 +782,10 @@ class DockerHarness:
             image,
         ]
         self._reserve_address(address)
+        self._containers.append(container)
         result = _run(command, timeout=120)
         if result.returncode != 0:
             raise RuntimeError(f"failed to start server container {container}:\n{_output(result)}")
-        self._containers.append(container)
         self._container_addresses[container] = address
         self._server_name = container
         self._wait_for_systemd(container)
@@ -674,7 +809,7 @@ class DockerHarness:
         container = f"{self.label}-{name}"
         if container in self._containers:
             raise RuntimeError(f"container {container} is already running")
-        network = self._ensure_network()
+        network = self._networks[0]
         command = [
             "docker",
             "run",
@@ -698,10 +833,10 @@ class DockerHarness:
             "infinity",
         ]
         self._reserve_address(address)
+        self._containers.append(container)
         result = _run(command, timeout=120)
         if result.returncode != 0:
             raise RuntimeError(f"failed to start client container {container}:\n{_output(result)}")
-        self._containers.append(container)
         self._container_addresses[container] = address
         return container
 
@@ -742,76 +877,72 @@ class DockerHarness:
                 f"{' '.join(str(part) for part in command)}\n{_output(result)}"
             )
 
-    def start_nfs_share(
-        self,
-        server: str = "server",
-        *,
-        export_path: str = NFS_EXPORT_PATH,
-    ) -> tuple[str, str]:
-        """Export ``export_path`` via NFSv4.1 from inside the server container."""
+    def start_nfs_share(self, server: str = "server") -> tuple[str, str]:
+        """Export a share via NFSv4 from the kernel NFS server in the server container."""
         if server not in self._containers:
             raise RuntimeError(f"container {server!r} is not a container in this harness")
-        address = self._container_addresses[server]
         self.exec_in(
             server,
             [
                 "sh",
                 "-c",
                 (
-                    f"mkdir -p {export_path} /var/lib/nfs/ganesha /var/log/ganesha /run/ganesha && "
-                    f"chmod 0777 {export_path} && "
-                    f"case \"$(findmnt -n -o FSTYPE --target {export_path})\" in "
+                    f"mkdir -p {NFS_SHARE_DIRECTORY} /etc/nfs.conf.d && "
+                    f"chmod 0777 {NFS_SHARE_DIRECTORY} && "
+                    f"case \"$(findmnt -n -o FSTYPE --target {NFS_SHARE_DIRECTORY})\" in "
                     "overlay|overlay2) echo 'NFS export must not be on overlayfs' >&2; exit 1;; esac"
                 ),
             ],
         )
-        config = _NFS_GANESHA_CONFIG.format(path=export_path)
-        self.exec_in(
-            server,
-            ["sh", "-c", "cat > /etc/ganesha/ganesha.conf"],
-            input=config,
+        for path, content in (
+            ("/etc/nfs.conf.d/harness.conf", _NFS_SERVER_CONFIG),
+            ("/etc/exports", _NFS_EXPORTS),
+        ):
+            self.exec_in(server, ["sh", "-c", f"cat > {path}"], input=content)
+        started = self.exec_in(
+            server, ["systemctl", "enable", "--now", "nfs-server.service"], check=False
         )
-        self.exec_in(server, ["systemctl", "daemon-reload"])
-        self.exec_in(server, ["systemctl", "enable", "nfs-ganesha.service"])
-        self.exec_in(server, ["systemctl", "restart", "nfs-ganesha.service"])
+        threads = self.exec_in(server, ["cat", "/proc/fs/nfsd/threads"], check=False)
+        if started.returncode != 0 or threads.stdout.strip() in ("", "0"):
+            journal = self.exec_in(
+                server,
+                ["journalctl", "--no-pager", "-n", "60", "-u", "nfs*", "-u", "proc-fs-nfsd.mount"],
+                check=False,
+            )
+            raise RuntimeError(
+                f"the NFS server did not start in {server}:\n{_output(started)}\n{_output(journal)}"
+            )
         self.wait_for_local_port(server, 2049, timeout=30.0)
-        return address, export_path
+        return self._container_addresses[server], NFS_EXPORT_PATH
 
     def stop_nfs_share(self, server: str = "server") -> None:
-        """Unmount the pgBackRest mountpoint and stop/disable NFS-Ganesha."""
+        """Unmount the pgBackRest mountpoint, then stop and disable the NFS server."""
         if server not in self._containers:
             raise RuntimeError(f"container {server!r} is not a container in this harness")
-        self._unmount_pgbackrest(server)
+        # A running archive-push keeps the mount busy for a moment. Never detach it
+        # lazily here: stopping the server under a live hard mount wedges its users.
         self.exec_in(
             server,
-            ["systemctl", "disable", "--now", "nfs-ganesha.service"],
-        )
-
-    def _unmount_pgbackrest(self, container: str) -> None:
-        result = _run(
             [
-                "docker",
-                "exec",
-                container,
                 "sh",
                 "-c",
-                "if mountpoint -q /srv/pgbackrest 2>/dev/null; then "
-                "timeout 10 umount /srv/pgbackrest || "
-                "timeout 5 umount -l /srv/pgbackrest; fi",
+                "for _ in $(seq 30); do "
+                "mountpoint -q /srv/pgbackrest || exit 0; "
+                "timeout -k 2 10 umount /srv/pgbackrest && exit 0; sleep 1; "
+                "done; exit 1",
             ],
-            timeout=40,
+            timeout=420,
         )
-        stderr = result.stderr or ""
-        ignored = (
-            "No such container" in stderr
-            or "is not running" in stderr
-            or "cannot exec in a stopped container" in stderr
-            or "container state improper" in stderr
+        self.exec_in(server, ["systemctl", "disable", "--now", "nfs-server.service"])
+
+    def _release_nfs(self, container: str) -> None:
+        """Release every NFS mount and nfsd thread of a container about to be removed."""
+        running = _run(
+            ["docker", "inspect", "--format", "{{.State.Running}}", container], timeout=30
         )
-        if result.returncode != 0 and not ignored:
-            raise RuntimeError(
-                f"failed to unmount /srv/pgbackrest in {container}: {_output(result)}"
-            )
+        if running.stdout.strip() != "true":
+            return
+        self.exec_in(container, ["python3", "-c", _NFS_TEARDOWN_SCRIPT], timeout=120)
 
     def wait_for_local_port(self, container: str, port: int, timeout: float = 30.0) -> None:
         result = self.exec_in(
@@ -1079,48 +1210,31 @@ class DockerHarness:
         return remaining
 
     def cleanup(self) -> None:
+        """Remove everything this harness created; call again to retry after a failure."""
         if self._cleaned:
             return
-        self._cleaned = True
         errors: list[str] = []
+
+        def attempt(step: Callable[..., None], *args: object) -> None:
+            try:
+                step(*args)
+            except Exception as error:  # noqa: BLE001 - continue cleanup and report
+                errors.append(str(error))
+
         for container in reversed(self._containers):
-            try:
-                self._unmount_pgbackrest(container)
-            except Exception as error:  # noqa: BLE001 - continue cleanup and report
-                errors.append(str(error))
-            result = _run(["docker", "rm", "-f", container], timeout=60)
-            if result.returncode != 0 and "No such container" not in (result.stderr or ""):
-                errors.append(f"remove container {container}: {_output(result)}")
+            attempt(self._release_nfs, container)
+            attempt(_docker_remove, "container", container, "rm", "-f", "-v")
         for disk in list(reversed(self._loops)):
-            try:
-                self.detach_loop_disk(disk)
-            except Exception as error:  # noqa: BLE001 - continue cleanup and report
-                errors.append(str(error))
+            attempt(self.detach_loop_disk, disk)
         for network in reversed(self._networks):
-            result = _run(["docker", "network", "rm", network], timeout=60)
-            if (
-                result.returncode != 0
-                and "No such network" not in (result.stderr or "")
-                and "not found" not in (result.stderr or "").lower()
-            ):
-                errors.append(f"remove network {network}: {_output(result)}")
+            attempt(_docker_remove, "network", network, "network", "rm")
         for volume in reversed(self._volumes):
-            result = _run(["docker", "volume", "rm", volume], timeout=60)
-            if (
-                result.returncode != 0
-                and "No such volume" not in (result.stderr or "")
-                and "not found" not in (result.stderr or "").lower()
-            ):
-                errors.append(f"remove volume {volume}: {_output(result)}")
+            attempt(_docker_remove, "volume", volume, "volume", "rm")
         if self._own_image is not None:
-            try:
-                self._own_image.close()
-            except Exception as error:  # noqa: BLE001
-                errors.append(str(error))
-        if self.work_dir.exists():
-            try:
-                shutil.rmtree(self.work_dir)
-            except OSError as error:
-                errors.append(f"remove work directory {self.work_dir}: {error}")
+            attempt(self._own_image.close)
+        # Keep the backing file of a loop device that is still attached.
+        if self.work_dir.exists() and not self._loops:
+            attempt(shutil.rmtree, self.work_dir)
         if errors:
             raise RuntimeError("Docker harness cleanup failed: " + "; ".join(errors))
+        self._cleaned = True

@@ -12,8 +12,6 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from docker_harness import (  # noqa: E402
-    CLIENT_ADDRESS,
-    SERVER_ADDRESS,
     DockerHarness,
     ServerImage,
     require_docker,
@@ -55,7 +53,7 @@ class StandaloneVMBaselineTests(unittest.TestCase):
             )
             harness.wait_for_local_port(server, 22)
             harness.wait_for_local_port(server, 8080)
-            client = harness.start_client("client", address=CLIENT_ADDRESS)
+            client = harness.start_client("client", address=harness.client_address)
 
             first = harness.run_playbook(
                 "ansible/playbooks/site.yml",
@@ -68,11 +66,11 @@ class StandaloneVMBaselineTests(unittest.TestCase):
             self.assertEqual(first.unreachable, 0, first.diagnostics())
 
             self.assertTrue(
-                harness.tcp_connect(client, SERVER_ADDRESS, 22, timeout=5.0),
+                harness.tcp_connect(client, harness.server_address, 22, timeout=5.0),
                 "a client in lan_cidr must reach the server on port 22",
             )
             self.assertFalse(
-                harness.tcp_connect(client, SERVER_ADDRESS, 8080, timeout=2.0),
+                harness.tcp_connect(client, harness.server_address, 8080, timeout=2.0),
                 "a client in lan_cidr must not reach another listening port",
             )
 
@@ -118,7 +116,7 @@ class StandaloneVMBaselineTests(unittest.TestCase):
             with harness:
                 server = harness.start_server()
                 harness.attach_loop_disk(size_gib=50)
-                harness.start_client("client", address=CLIENT_ADDRESS)
+                harness.start_client("client", address=harness.client_address)
                 failing_playbook = harness.work_dir / "failing.yml"
                 failing_playbook.write_text(
                     "---\n"
@@ -146,6 +144,43 @@ class StandaloneVMBaselineTests(unittest.TestCase):
         else:
             self.fail("the deliberate test failure did not propagate")
         self.assertEqual(harness.remaining_resources(), [])
+
+    def test_resources_are_removed_when_the_backup_share_is_wedged(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            address, path = harness.start_nfs_share(server)
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /srv/pgbackrest && "
+                    f"mount -t nfs4 -o vers=4.1,hard,noatime {address}:{path} /srv/pgbackrest && "
+                    "mkdir /srv/pgbackrest/repo && sync /srv/pgbackrest/repo",
+                ],
+            )
+            # Stop only the server threads, so the hard mount has nobody to answer it.
+            harness.exec_in(server, ["sh", "-c", "echo 0 > /proc/fs/nfsd/threads"])
+            harness.exec_detached(
+                server,
+                ["sh", "-c", "cd /srv/pgbackrest && echo data > repo/file && sync repo/file"],
+            )
+            blocked = harness.exec_in(
+                server, ["timeout", "3", "sync", "/srv/pgbackrest/repo"], check=False
+            )
+            self.assertEqual(
+                blocked.returncode,
+                124,
+                f"the share must be wedged before cleanup: {blocked.stdout}{blocked.stderr}",
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_two_harnesses_use_separate_networks(self) -> None:
+        with DockerHarness(image=self.image.name) as first:
+            with DockerHarness(image=self.image.name) as second:
+                self.assertNotEqual(first.subnet, second.subnet)
+        self.assertEqual(first.remaining_resources() + second.remaining_resources(), [])
 
 
 if __name__ == "__main__":
