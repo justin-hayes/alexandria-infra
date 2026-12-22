@@ -20,19 +20,20 @@ REQUIRED_FILES = (
 )
 
 CONTRACT_TERMS = (
-    "LUKS2",
+    "PostgreSQL 19",
     "SCRAM-SHA-256",
     "sslmode=verify-full",
     "pgBackRest",
-    "EndpointSlice",
     "Healthchecks.io",
-    "300 GiB",
+    "100 GiB",
     "15 minutes",
     "eight hours",
-    "four complete chains",
-    "postgres.mouseion.svc.cluster.local",
+    "Four complete chains",
+    "postgres.infra.justinhayes.me",
+    "192.168.0.15",
     "archive_timeout = 300",
-    "CONNECTION LIMIT 10",
+    "--archive-mode=off",
+    "CONNECTION LIMIT 20",
 )
 
 
@@ -57,6 +58,10 @@ class PostgresqlProcedureTests(unittest.TestCase):
     def test_contract_terms_are_present(self) -> None:
         for term in CONTRACT_TERMS:
             self.assertIn(term, self.text, f"procedures must state {term!r}")
+
+    def test_superseded_placement_is_gone(self) -> None:
+        for term in ("services01", "192.168.0.14", "PostgreSQL 17", "LUKS2"):
+            self.assertNotIn(term, self.text, f"{term!r} was superseded by ADR 0004")
 
     def test_procedures_expose_no_secret_material(self) -> None:
         result = subprocess.run(

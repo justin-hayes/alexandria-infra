@@ -22,14 +22,14 @@ to the stable requirement IDs defined here.
   secret delivery, operator access, Workload admission, and recovery procedures.
 - Prepare Mouseion's artifacts and declared Workload boundary for later
   activation.
-- Specify the PostgreSQL infrastructure and recovery contract and write its
-  implementation procedures without deploying it.
+- Specify the PostgreSQL infrastructure and recovery contract. Its deployment
+  is separate work under [ADR 0004](../adr/0004-shared-postgresql-on-db01.md).
 - Prove `BootstrapReady`, `PlatformReady`, and `MouseionOnboardingReady` with
   timestamped evidence.
 
 ## Non-goals
 
-- Deploying Mouseion or PostgreSQL.
+- Deploying Mouseion to the cluster, or deploying PostgreSQL.
 - Public application exposure, router changes, or public application A/AAAA
   records.
 - A highly available Kubernetes control plane, database, or site.
@@ -53,8 +53,9 @@ to the stable requirement IDs defined here.
   and recovery credentials.
 - Tailscale grants network reachability, not application identity or
   authorization.
-- Mouseion and PostgreSQL remain undeployed when this specification reaches its
-  destination.
+- Mouseion remains undeployed on the cluster when this specification reaches its
+  destination. PostgreSQL on `db01` has its own lifecycle and may already serve
+  Mouseion on dev01.
 
 ## Repository ownership
 
@@ -64,7 +65,7 @@ to the stable requirement IDs defined here.
 | `alexandria-platform` | Argo CD configuration below the root Application, platform child Applications, projects, cert-manager, ESO, Tailscale Operator resources, private DNS, Gateway and routes, Workload boundaries, live verifier | K3s, Cilium/Hubble, Gateway API CRDs, Argo CD controllers, root Application, pre-ESO credentials |
 | `mouseion` | Application source, two runtime images, versioned OCI Helm chart, release metadata, runtime health behavior | Homelab-specific values, namespace guardrails, platform credentials, PostgreSQL deployment |
 | Bitwarden Secrets Manager | Runtime platform and Mouseion secret values | Bootstrap-only credentials or a second recovery export |
-| Synology | Encrypted infrastructure recovery bundles and deferred PostgreSQL backup repository | Live PostgreSQL data or a second runtime-secret authority |
+| Synology | Encrypted infrastructure recovery bundles and the PostgreSQL backup repository | Live PostgreSQL data or a second runtime-secret authority |
 
 ## Normative requirements
 
@@ -303,47 +304,48 @@ to the stable requirement IDs defined here.
 
 ### PostgreSQL contract
 
-- **DATA-01:** Deferred PostgreSQL runs as one directly managed PostgreSQL 17
-  primary on `services01`. It shares the Proxmox failure domain and is not HA.
+- **DATA-01:** One directly managed PostgreSQL 19 primary runs on the dedicated
+  Standalone VM `db01`. It shares the Proxmox failure domain and is not HA.
 - **DATA-02:** The service objective is verified restoration within eight hours
   and no more than 15 minutes of committed-data loss, for up to 20 GiB of live
   data while Synology and required hosted authorities remain available.
-- **DATA-03:** OpenTofu will own a separate destroy-protected 50 GiB
-  `local-lvm` disk. Ansible will own guarded LUKS2 initialization, filesystem,
-  PostgreSQL, pgBackRest, TLS, firewall, checks, and recovery. Live `PGDATA`
+- **DATA-03:** OpenTofu owns `db01`, with Proxmox deletion protection, and its
+  separate 50 GiB `local-lvm` data disk. Ansible owns guarded filesystem
+  initialization, PostgreSQL, pgBackRest, TLS, firewall, checks, and recovery.
+  The disk is not encrypted, so the service starts unattended. Live `PGDATA`
   never uses NFS.
-- **DATA-04:** PostgreSQL listens only on loopback and `192.168.0.14`, requires
-  `hostssl`, SCRAM-SHA-256, and `sslmode=verify-full`, and admits TCP 5432 only
-  from the three Node addresses. Cilium permits only Mouseion egress.
-- **DATA-05:** The stable in-cluster endpoint is
-  `postgres.mouseion.svc.cluster.local`, implemented by a platform-owned
-  selectorless Service and EndpointSlice targeting `192.168.0.14:5432`.
+- **DATA-04:** PostgreSQL listens only on loopback and `192.168.0.15` and
+  requires `hostssl`, SCRAM-SHA-256, and `sslmode=verify-full`. The firewall and
+  `pg_hba.conf` admit exact client addresses to exact databases. dev01
+  (`192.168.0.100`) is the first client; admitting the Nodes is separate work.
+- **DATA-05:** Every client uses the stable name
+  `postgres.infra.justinhayes.me`. It has no public DNS record; each client
+  environment maps it to an address. The Reconciled platform owns the in-cluster
+  mapping.
 - **DATA-06:** Ansible owns the private PostgreSQL CA and one-year server
   certificate; only the public CA is committed for application trust. The local
   `postgres` administrator has no TCP login.
-- **DATA-07:** One non-superuser `mouseion` login owns only its database and
-  schema, runs current embedded application and River migrations, and uses at
-  most 10 pgx pool connections. The server caps connections at 50.
-- **DATA-08:** Bitwarden is authoritative for the database password. Ansible
-  fetches it transiently to reconcile the role; ESO reads the same value for
-  Mouseion. Rotation stops Mouseion, updates Bitwarden and PostgreSQL,
-  reconciles ESO, and then validates restart.
-- **DATA-09:** Deferred backups use encrypted pgBackRest to a dedicated 300 GiB
-  Synology NFS export, five-minute archive timeout, weekly full and daily
-  differential backups, four complete chains, and eight weekly encrypted
-  logical dumps with globals.
-- **DATA-10:** Restore always targets isolated encrypted storage and switches
-  the EndpointSlice only after validation. Quarterly PITR and annual timed
-  replacement-VM exercises prove RPO/RTO; restores reapply the current
-  Bitwarden credential.
+- **DATA-07:** Each app has one non-superuser login that owns only its App
+  database. Mouseion's login runs its embedded application and River migrations.
+  Its pool holds at most 10 connections, its role at most 20, and the server at
+  most 50. A separate read-only login serves copies of Mouseion's data.
+- **DATA-08:** Bitwarden is authoritative for database passwords. Ansible fetches
+  them transiently to reconcile roles. Until Mouseion runs on the cluster, dev01
+  holds a consumed copy in Compose's `.env`; afterwards ESO reads the same value.
+- **DATA-09:** Backups use encrypted pgBackRest to a dedicated Synology NFS share
+  with a 100 GiB quota, five-minute archive timeout, weekly full and daily
+  differential backups, four complete chains, and eight weekly encrypted logical
+  dumps with globals.
+- **DATA-10:** Restore always targets a scratch cluster and moves clients only
+  after validation. A successful restore precedes the first cutover. Quarterly
+  PITR and annual timed replacement-VM exercises prove RPO/RTO; restores reapply
+  the current Bitwarden credentials.
 - **DATA-11:** A five-minute systemd check reports disk, mount, PostgreSQL,
   archive, backup, repository, capacity, and TLS state through Healthchecks.io.
   Disk and repository alert at 70 percent and require expansion before 80
   percent.
-- **DATA-12:** This effort writes deployment, rotation, upgrade, backup, and
-  recovery procedures but creates no PostgreSQL disk, package, process,
-  database, role, backup repository, or live application binding beyond the
-  admitted platform declaration.
+- **DATA-12:** This specification deploys no PostgreSQL. Deployment and
+  Mouseion's cutover follow ADR 0004 and do not wait for `PlatformReady`.
 
 The implementation-ready procedures that satisfy `DATA-01` through `DATA-12`
 and `READY-06` live in [`docs/postgresql/`](../postgresql/README.md).
@@ -416,7 +418,7 @@ and `READY-06` live in [`docs/postgresql/`](../postgresql/README.md).
   Mouseion boundary, exact release metadata, values and secret references,
   PostgreSQL endpoint and public trust binding, declared policy and exposure,
   and implementation-ready PostgreSQL procedures. It requires no Mouseion
-  Application and no PostgreSQL deployment.
+  Application on the cluster.
 - **READY-07:** Every hard gate is pass/fail. Warning-only exceptions cannot
   produce a readiness verdict.
 
@@ -494,7 +496,7 @@ all verification or documentation until the end.
 | Secret authority and recovery | [Choose the External Secrets root of trust and recovery model](https://github.com/justin-hayes/alexandria-infra/issues/41) |
 | Cluster networking and Gateway | [Choose the cluster networking and Gateway architecture](https://github.com/justin-hayes/alexandria-infra/issues/44) |
 | Tailnet exposure and public trust | [Choose the Tailscale exposure and certificate trust model](https://github.com/justin-hayes/alexandria-infra/issues/37) |
-| PostgreSQL placement and contract | [Choose PostgreSQL placement and its infrastructure contract](https://github.com/justin-hayes/alexandria-infra/issues/43) |
+| PostgreSQL placement and contract | [Choose PostgreSQL placement and its infrastructure contract](https://github.com/justin-hayes/alexandria-infra/issues/43), revised by [ADR 0004](../adr/0004-shared-postgresql-on-db01.md) |
 | Lifecycle and readiness | [Define the platform lifecycle and readiness contract](https://github.com/justin-hayes/alexandria-infra/issues/46) |
 | Argo CD access and Git authentication | [Choose Argo CD access and repository authentication](https://github.com/justin-hayes/alexandria-infra/issues/47) |
 | Workload namespace and tenancy | [Define workload namespace and tenancy policy](https://github.com/justin-hayes/alexandria-infra/issues/48) |

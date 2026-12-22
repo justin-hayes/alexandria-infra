@@ -1,265 +1,137 @@
 # PostgreSQL backup and recovery procedures
 
-These procedures implement encrypted backup to Synology, the five-minute
-checks, and isolated restore for the deferred PostgreSQL service. They are **not
-yet applied** (`DATA-12`).
+## B1: pgBackRest
 
-## B1: pgBackRest geometry and retention
+Backups go to a dedicated Synology NFS share with a 100 GiB quota, exported only
+to `192.168.0.15` (`DATA-09`). Create the share in DSM, and record its server and
+path in Ansible variables. Mount it at `/srv/pgbackrest` with
+`vers=4.1,_netdev,hard,noatime,nofail`, so PostgreSQL still starts when the
+Synology is down.
 
-Ansible owns the pgBackRest configuration; Synology owns the export (`DATA-09`).
-The export is a dedicated 300 GiB encrypted NFS volume. `PGDATA` is never on
-NFS.
+Before the first mount, make the empty mountpoint `root:root` with mode `0000`.
+Otherwise an absent share would let backups fill the system disk unnoticed.
 
-```bash
-apt-get install -y pgbackrest nfs-common
-install -d -m 0750 /srv/pgbackrest
-```
-
-Mount the export at `/srv/pgbackrest` in `/etc/fstab` with the exact server and
-path fixed at provisioning time and recorded as evidence, not guessed here:
-
-```conf
-<synology-nfs-server>:/<pgbackrest-export>  /srv/pgbackrest  nfs  vers=4.1,_netdev,hard,noatime  0  0
-```
-
-`/etc/pgbackrest/pgbackrest.conf` — the repository cipher key comes from Ansible
-Vault and is never committed:
+`/etc/pgbackrest/pgbackrest.conf`, with the cipher key from Ansible Vault:
 
 ```conf
 [global]
-repo1-type=posix
-repo1-path=/srv/pgbackrest/mouseion
+repo1-path=/srv/pgbackrest/pgbackrest
 repo1-cipher-type=aes-256-cbc
-repo1-cipher-pass=<from Ansible Vault; never committed>
+repo1-cipher-pass=<from Ansible Vault>
 repo1-retention-full=4
-repo1-retention-full-type=count
-repo1-retention-archive-type=full
-repo1-retention-archive=4
 compress-type=zst
 process-max=2
 start-fast=y
-log-level-console=info
 
-[mouseion]
-pg1-path=/srv/pgdata/17/main
-pg1-port=5432
-pg1-user=postgres
+[main]
+pg1-path=/srv/pgdata/19/main
 ```
 
-Initialise the stanza once, then schedule. Weekly full and daily differential
-backups run from systemd timers. `repo1-retention-full=4` with archive retention
-keyed to fulls keeps **four complete chains**.
+Systemd timers run a full backup on Sunday at 02:00 and a differential on every
+other day at 02:00, as `postgres`. Four complete chains give about four weeks of
+point-in-time recovery.
 
 ```bash
-pgbackrest --stanza=mouseion stanza-create
-pgbackrest --stanza=mouseion check
-systemctl enable --now pgbackrest-full.timer pgbackrest-diff.timer
+sudo -u postgres pgbackrest --stanza=main stanza-create
+sudo -u postgres pgbackrest --stanza=main check
+sudo -u postgres pgbackrest --stanza=main --type=full backup
+sudo -u postgres pgbackrest --stanza=main info
 ```
 
-- Full: Sunday 02:00.
-- Differential: Monday-Saturday 02:00.
-- Archive timeout: five minutes, set as `archive_timeout = 300` in `P5`.
-  Because `archive_command` ships each completed WAL segment immediately, the
-  committed-data window is bounded by `archive_timeout` plus the not-yet-
-  archived segment, comfortably inside the 15-minute objective.
+`archive_timeout = 300` closes a WAL segment at least every five minutes while
+there is write activity, which keeps loss inside the 15-minute objective.
 
-Eight weekly encrypted logical dumps with globals are retained alongside the
-repository. Encrypt before the file leaves `services01` using a key held in
-Ansible Vault, and record a sha256 manifest for each dump:
+Keep the cipher key in the recovery bundle as well as in Ansible Vault. Without
+it the backups are unreadable.
+
+Hard stop: `check` fails. Never delete WAL or a backup chain by hand.
+
+## B2: weekly logical dumps
+
+These cover portability, major upgrades, and recovering one app. On Sunday at
+04:00, dump globals and then every App database. Encrypt before writing to
+`/srv/pgbackrest/logical/`, and keep the newest eight sets:
 
 ```bash
-sudo -u postgres pg_dumpall --globals-only | <encrypt> > weekly-globals-<date>.sql.enc
-sudo -u postgres pg_dump -Fc mouseion | <encrypt> > weekly-mouseion-<date>.dump.enc
-sha256sum weekly-*.enc >> weekly-manifest-<date>.sha256
+pg_dumpall --globals-only | openssl enc -aes-256-cbc -pbkdf2 -iter 600000 \
+  -pass file:/etc/alexandria/logical-dump.key -out globals-<date>.sql.enc
+pg_dump -Fc <database> | openssl enc -aes-256-cbc -pbkdf2 -iter 600000 \
+  -pass file:/etc/alexandria/logical-dump.key -out <database>-<date>.dump.enc
 ```
 
-Expected observation: `pgbackrest --stanza=mouseion info` lists four full chains,
-the most recent full and differential within their windows, and archive
-continuity; the export holds at most eight weekly dump pairs.
-
-Hard stop: repository ciphering is off, retention is not count-based, the export
-is used for live data, or `pgbackrest check` fails. Never delete WAL or a chain
-by hand.
-
-Retained evidence: `pgbackrest info` output, the retention listing, and the
-weekly dump manifest.
-
-## B2: backup verification
-
-Weekly, before relying on a chain:
-
-```bash
-pgbackrest --stanza=mouseion check
-pgbackrest --stanza=mouseion verify
-pgbackrest --stanza=mouseion info --output=json
-```
-
-`verify` reads repository checksums and exercises restore paths without touching
-live data. A failed `check` or `verify` is a hard stop for accepting new backups
-until corrected.
-
-Retained evidence: the weekly `info` and `verify` summaries.
+Run with `pipefail` and write to a temporary name first, so a failed dump never
+replaces a good one. Add each file's SHA-256 to the set's manifest.
 
 ## B3: five-minute checks
 
-Ansible installs a systemd timer that runs every five minutes and reports the
-service state to Healthchecks.io (`DATA-11`). The Healthchecks.io ping URL is an
-operational credential held in Ansible Vault and never committed.
+A systemd timer runs every five minutes and reports to one Healthchecks.io check
+(`DATA-11`). It pings success only when every signal passes, and `/fail`
+otherwise. The ping body is empty. The ping URL is in Ansible Vault.
 
-Reported signals:
-
-| Signal | Check |
+| Signal | Fails when |
 | --- | --- |
-| Disk | LUKS device present and `/srv/pgdata` usage |
-| Mount | `/srv/pgdata` mounted from the LUKS mapper, not NFS |
-| PostgreSQL | `pg_isready` on loopback succeeds |
-| Archive | Age of the newest archived WAL is under the five-minute window |
-| Backup | Most recent full and differential are inside their windows |
-| Repository | Synology export reachable and `pgbackrest check` passes |
-| Capacity | Live-data and repository usage against thresholds |
-| TLS | Days until `server.crt` `notAfter` |
+| Mounts | `/srv/pgdata` or `/srv/pgbackrest` is not mounted from its expected source |
+| PostgreSQL | `pg_isready` fails on `192.168.0.15` |
+| Archive | A `.ready` file in `pg_wal/archive_status` is older than 15 minutes |
+| Backup | The last successful backup is older than 26 hours, or the last full older than 8 days |
+| Logical dump | The newest set is older than 8 days |
+| Capacity | `/`, `/srv/pgdata`, or `/srv/pgbackrest` is at least 70 percent full |
+| TLS | The served certificate expires within 30 days |
 
-Thresholds: disk and repository alert at 70 percent and **must be expanded
-before 80 percent**. The check emits one sanitized line per signal and pings
-Healthchecks.io with the aggregate result.
+The archive signal measures waiting WAL, not the age of the last archived
+segment: an idle database archives nothing and is still healthy. Bound each NFS
+access with `timeout`, because a hard mount blocks while the Synology is down.
 
-```bash
-systemctl enable --now postgresql-check.timer
-systemctl list-timers postgresql-check.timer
-journalctl -u postgresql-check.service -n 50
-```
+Set Healthchecks.io to a five-minute period and a ten-minute grace time. Test the
+alert by stopping the timer.
 
-Expected observation: the timer fires every five minutes, the service exits
-zero, and the Healthchecks.io history shows a ping at the five-minute interval.
+## B4: restore
 
-Hard stop: a missing ping, a failed signal, or disk or repository usage at or
-above 80 percent. Expand capacity before accepting new writes.
-
-Retained evidence: the Healthchecks.io history and a sanitized sample of the
-check log.
-
-## B4: isolated restore and PITR
-
-Restore always targets isolated encrypted storage and switches the EndpointSlice
-only after validation (`DATA-10`). Never restore over live `PGDATA`.
-
-### Provision isolated storage
-
-Create or attach a separate encrypted target. On the same VM for a drill, use a
-second LUKS volume mounted at `/srv/pgrestore`; for a replacement-VM exercise,
-build the encrypted replacement VM first per
-[provisioning](provisioning.md#p2-guarded-luks2-initialization).
+Always restore to a scratch cluster first, never over live data (`DATA-10`).
 
 ```bash
-cryptsetup open --key-file /run/luks.key /dev/disk/by-id/<restore-device> pgrestore
-mkfs.ext4 -L pgrestore /dev/mapper/pgrestore
-install -d -o postgres -g postgres -m 0700 /srv/pgrestore
-mount /dev/mapper/pgrestore /srv/pgrestore
+sudo pg_createcluster 19 scratch --datadir=/srv/pgdata/19/scratch --port=5543
+sudo -u postgres pgbackrest --stanza=main --pg1-path=/srv/pgdata/19/scratch \
+  --delta --archive-mode=off --type=time --target="<YYYY-MM-DD HH:MM:SS+00>" \
+  --target-action=promote restore
+sudo pg_ctlcluster 19 scratch start
 ```
 
-### Point-in-time restore
+`--archive-mode=off` is essential: without it, the promoted scratch cluster would
+write its own WAL into the live repository. To restore to the latest archived
+commit, omit `--type`, `--target`, and `--target-action`.
 
-Choose the target as the latest transaction before the failure. `--type=time`
-with `--target-action=promote` restores to an isolated path:
+Validate before using the result:
 
-```bash
-pgbackrest --stanza=mouseion --type=time \
-  --target="<YYYY-MM-DD HH:MM:SS+00>" --target-action=promote \
-  --pg1-path=/srv/pgrestore/17/main restore
-```
+1. `pg_is_in_recovery()` is false, and the newest expected row is present.
+2. `sudo -u postgres /usr/lib/postgresql/19/bin/pg_amcheck --port=5543 --all
+   --install-missing` reports no error.
+3. Row counts per table match expectations for the target time.
+4. Before any app uses the restored data, that app's own check passes. For
+   Mouseion, that is a sign-in, opening a book, and a completed background job.
 
-Start the restored cluster on an isolated, loopback-only port and keep it
-read-only until validated:
+Then choose the path that fits:
 
-```bash
-pg_ctl -D /srv/pgrestore/17/main -o "-p 5543 -c listen_addresses=localhost -c hot_standby=on" start
-psql -p 5543 -d mouseion -c "select pg_is_in_recovery();"
-```
+- **One app lost data:** `pg_dump` its database from the scratch cluster, restore
+  it on the live server under a temporary name, stop the app, and rename. Other
+  apps are unaffected.
+- **The whole server is lost:** rebuild `db01` through
+  [provisioning](provisioning.md), restore into the empty `main` cluster with
+  archiving left on, reapply the current passwords
+  ([P7](provisioning.md#p7-passwords)), and take a full backup.
 
-Validation gates (all required before any cutover):
+Remove the scratch cluster with `pg_dropcluster --stop 19 scratch` afterwards.
 
-1. `pg_is_in_recovery()` and the target time are consistent.
-2. `pgbackrest verify` passes against the restored path.
-3. The `P2` sha256 canary, if present, matches.
-4. Row and table counts and a known application query match expectations.
-5. `pg_controldata` reports a consistent state with no unexpected shutdown
-   ambiguity.
+Hard stop: the scratch cluster would take `/srv/pgdata` past 70 percent, or any
+validation step fails.
 
-### Credential reconciliation
+## B5: recovery exercises
 
-A restored cluster carries the password hash from the backup. Reapply the
-**current** Bitwarden value so Mouseion's ESO-delivered secret matches
-(`DATA-08`). Fetch the value transiently into a mode-`0600` file and remove it
-after use:
-
-```bash
-# Write the current Bitwarden value into /run/pg-pw via the Ansible path used in
-# provisioning P7. The value never reaches shell history or Ansible output.
-psql -p 5543 -v pw="$(cat /run/pg-pw)" -c "ALTER ROLE mouseion PASSWORD :'pw';"
-shred -u /run/pg-pw
-```
-
-### EndpointSlice cutover
-
-Cut over only after every validation gate passes. Snapshot the current endpoint,
-then replace the single address in the `postgres` EndpointSlice with the
-validated restore target.
-
-```bash
-kubectl -n mouseion get endpointslice postgres-1 -o yaml > endpointslice.before.yaml
-kubectl -n mouseion patch endpointslice postgres-1 --type=json \
-  -p='[{"op":"replace","path":"/endpoints/0/addresses/0","value":"192.168.0.14"}]'
-kubectl -n mouseion get endpointslice postgres-1 \
-  -o jsonpath='{.endpoints[*].addresses}'; echo
-```
-
-For an in-place rebuild the address stays `192.168.0.14`. For a replacement-VM
-drill, either re-IP the replacement to `192.168.0.14` or cut the slice to the
-replacement's temporary address and record it. A live patch like this is
-emergency repair only: immediately record the new address in the
-`alexandria-platform` desired state, reconcile, and confirm the live object
-matches Git (system invariant). Confirm name resolution and a verified TLS
-connection before declaring success:
-
-```bash
-getent hosts postgres.mouseion.svc.cluster.local
-psql "host=postgres.mouseion.svc.cluster.local dbname=mouseion sslmode=verify-full" -c 'select 1'
-```
-
-Rollback: restore the previous EndpointSlice from `endpointslice.before.yaml`.
-
-Hard stop: the target path collides with live `PGDATA`; the slice would hold more
-than one address; any validation gate fails; the restored cluster is still in
-recovery; or the password was not reconciled. Ambiguous datastore state triggers
-rebuild, not repair (`LIFE-06`). Give a failed attempt one source-level
-correction or 60 minutes, whichever comes first, then restore the previous
-declaration (`LIFE-05`).
-
-Retained evidence: the restore log, the validation query output, the redacted
-credential reconciliation, and the EndpointSlice before-and-after diff.
-
-## B5: RPO and RTO exercises
-
-The objective is verified restoration within eight hours and no more than 15
-minutes of committed-data loss for up to 20 GiB of live data (`DATA-02`).
-
-- **Quarterly PITR drill**: restore to a chosen point in time in isolated
-  storage, validate, and record the measured data-loss interval and restore
-  duration.
-- **Annual replacement-VM exercise**: rebuild a clean replacement VM, restore
-  from Synology, validate, and time the full path to a served endpoint.
-
-Measure and retain:
-
-| Measurement | Definition | Target |
+| Exercise | When | Passes when |
 | --- | --- | --- |
-| RPO | Last committed transaction time to restored target | <= 15 minutes |
-| RTO | Failure declaration to validated, served restore | <= 8 hours |
+| Scratch restore | Before the first cutover, then quarterly | `B4`'s validation passes |
+| Replacement VM | Annually | A rebuilt VM serves a validated restore within 8 hours |
 
-Each report records date, source revisions, backup chain used, target time,
-validation results, measured RPO and RTO, and the final verdict. Reviewed
-reports live under `docs/evidence/platform/` per `LIFE-04`; secrets, private
-data, and unreviewed raw logs never enter Git.
-
-Hard stop: a measured RPO above 15 minutes, an RTO above eight hours, or any
-failed validation gate. Correct the cause before the next scheduled exercise.
+Both must also show no more than 15 minutes between the last commit and the
+restored state (`DATA-02`). Record the date, backup used, target time, measured
+loss and duration, and verdict under `docs/evidence/`.
