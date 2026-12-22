@@ -9,8 +9,122 @@
     postgresql_data_root: /srv/pgdata
     postgresql_service: postgresql@19-main.service
     postgresql_data_size_bytes: "53687091200"
+    postgresql_default_data_device: /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+    postgresql_ipv4_exact_regex: >-
+      ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$
     postgresql_client_ipv4_regex: >-
       ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/32)?$
+    postgresql_healthchecks_url_regex: >-
+      ^https?://[^/?#@\x00-\x20\x7f]+(/[^?#@\x00-\x20\x7f]*)?$
+    postgresql_hba_reserved_tokens:
+      - all
+      - sameuser
+      - samerole
+      - samereplication
+      - replication
+    postgresql_maintenance_databases:
+      - postgres
+      - template0
+      - template1
+    postgresql_required_vars:
+      - vault_postgresql_server_cert
+      - vault_postgresql_server_key
+      - postgresql_backup_share_server
+      - postgresql_backup_share_path
+      - vault_pgbackrest_cipher_pass
+      - vault_postgresql_logical_dump_key
+    postgresql_mountinfo_at_target_script: |
+      import json
+      import sys
+
+      def unescape(value):
+          return (
+              value.replace("\\040", " ")
+              .replace("\\011", "\t")
+              .replace("\\012", "\n")
+              .replace("\\134", "\\")
+          )
+
+      target = sys.argv[1]
+      found = []
+      with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+          for line in handle:
+              left, separator, right = line.partition(" - ")
+              if not separator:
+                  continue
+              fields = left.split()
+              tail = right.split()
+              if len(fields) < 5 or len(tail) < 2:
+                  continue
+              mount_target = unescape(fields[4])
+              if mount_target == target:
+                  found.append(
+                      {
+                          "target": mount_target,
+                          "device": fields[2],
+                          "fstype": tail[0],
+                          "source": unescape(tail[1]),
+                      }
+                  )
+      print(json.dumps(found))
+    postgresql_mountinfo_by_device_script: |
+      import os
+      import sys
+
+      def unescape(value):
+          return (
+              value.replace("\\040", " ")
+              .replace("\\011", "\t")
+              .replace("\\012", "\n")
+              .replace("\\134", "\\")
+          )
+
+      device = os.stat(sys.argv[1]).st_rdev
+      key = f"{os.major(device)}:{os.minor(device)}"
+      targets = []
+      with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+          for line in handle:
+              left, separator, _right = line.partition(" - ")
+              if not separator:
+                  continue
+              fields = left.split()
+              if len(fields) < 5:
+                  continue
+              if fields[2] == key:
+                  targets.append(unescape(fields[4]))
+      print("\n".join(targets))
+    postgresql_tcp_probe_script: |
+      import socket
+      import sys
+
+      sock = socket.socket()
+      sock.settimeout(3)
+      try:
+          sock.connect((sys.argv[1], int(sys.argv[2])))
+      except OSError:
+          raise SystemExit(1)
+      finally:
+          sock.close()
+    postgresql_repo_state_script: |
+      import os
+      import sys
+
+      repo = sys.argv[1]
+      if not os.path.exists(repo):
+          print("fresh")
+          raise SystemExit(0)
+      if not os.path.isdir(repo):
+          print("ambiguous")
+          raise SystemExit(0)
+      entries = sorted(os.listdir(repo))
+      backup_info = os.path.join(repo, "backup", "main", "backup.info")
+      archive_info = os.path.join(repo, "archive", "main", "archive.info")
+      if os.path.isfile(backup_info) or os.path.isfile(archive_info):
+          print("retained")
+      elif not entries:
+          print("fresh")
+      else:
+          print("ambiguous")
     postgresql_scram_check_script: |
       import base64
       import hashlib
@@ -46,56 +160,20 @@
       raise SystemExit(0 if ok else 1)
 
   pre_tasks:
-    - name: Find missing required certificate vault variables
+    - name: Find missing required PostgreSQL variables
       ansible.builtin.set_fact:
-        postgresql_missing_cert_vars: >-
-          {{ postgresql_missing_cert_vars | default([]) + [item] }}
-      loop:
-        - vault_postgresql_server_cert
-        - vault_postgresql_server_key
-      when: item not in vars or (vars[item] | string | length) == 0
-      no_log: true
-
-    - name: Require PostgreSQL server certificate and key from Ansible Vault
-      ansible.builtin.fail:
-        msg: >-
-          Missing required Ansible Vault variables:
-          {{ postgresql_missing_cert_vars | default([]) | join(', ') }}
-      when: postgresql_missing_cert_vars | default([]) | length > 0
-
-    - name: Find missing required backup variables
-      ansible.builtin.set_fact:
-        postgresql_missing_backup_vars: >-
-          {{ postgresql_missing_backup_vars | default([]) + [item] }}
-      loop:
-        - postgresql_backup_share_server
-        - postgresql_backup_share_path
-        - vault_pgbackrest_cipher_pass
+        postgresql_missing_required_vars: >-
+          {{ postgresql_missing_required_vars | default([]) + [item] }}
+      loop: "{{ postgresql_required_vars }}"
       when: item not in vars or (vars[item] | string | trim | length) == 0
       no_log: true
 
-    - name: Require backup share and pgBackRest cipher settings
+    - name: Require PostgreSQL server, backup, and logical dump settings
       ansible.builtin.fail:
         msg: >-
-          Missing required backup variables:
-          {{ postgresql_missing_backup_vars | default([]) | join(', ') }}
-      when: postgresql_missing_backup_vars | default([]) | length > 0
-
-    - name: Find missing required logical dump variables
-      ansible.builtin.set_fact:
-        postgresql_missing_logical_dump_vars: >-
-          {{ postgresql_missing_logical_dump_vars | default([]) + [item] }}
-      loop:
-        - vault_postgresql_logical_dump_key
-      when: item not in vars or (vars[item] | string | trim | length) == 0
-      no_log: true
-
-    - name: Require the PostgreSQL logical dump encryption key from Ansible Vault
-      ansible.builtin.fail:
-        msg: >-
-          Missing required Ansible Vault variables:
-          {{ postgresql_missing_logical_dump_vars | default([]) | join(', ') }}
-      when: postgresql_missing_logical_dump_vars | default([]) | length > 0
+          Missing required variable(s):
+          {{ postgresql_missing_required_vars | default([]) | unique | join(', ') }}
+      when: postgresql_missing_required_vars | default([]) | length > 0
 
     - name: Require a valid Healthchecks.io ping URL
       ansible.builtin.assert:
@@ -103,10 +181,13 @@
           - postgresql_healthchecks_url is defined
           - postgresql_healthchecks_url is string
           - postgresql_healthchecks_url | trim | length > 0
+          - postgresql_healthchecks_url == postgresql_healthchecks_url | trim
+          - postgresql_healthchecks_url is match(postgresql_healthchecks_url_regex)
         fail_msg: >-
-          Missing required Healthchecks.io ping URL: set
+          Missing or invalid Healthchecks.io ping URL: set
           vault_postgresql_healthchecks_url in Ansible Vault or override
-          postgresql_healthchecks_url
+          postgresql_healthchecks_url with one http(s) URL containing no query,
+          fragment, user info, or whitespace
 
     - name: Require valid healthcheck capacity settings
       ansible.builtin.assert:
@@ -132,6 +213,17 @@
         fail_msg: "postgresql_healthcheck_capacity_paths entries must be absolute paths"
       loop: "{{ postgresql_healthcheck_capacity_paths }}"
 
+    - name: Require a single exact PostgreSQL listen address
+      ansible.builtin.assert:
+        that:
+          - postgresql_listen_address is defined
+          - postgresql_listen_address is string
+          - postgresql_listen_address is match(postgresql_ipv4_exact_regex)
+          - postgresql_listen_address not in ['0.0.0.0', '255.255.255.255']
+        fail_msg: >-
+          postgresql_listen_address must be one exact IPv4 address, not a
+          hostname, list, wildcard, broadcast, or range
+
     - name: Require a non-empty PostgreSQL client list
       ansible.builtin.assert:
         that:
@@ -143,18 +235,25 @@
     - name: Validate PostgreSQL client entries
       ansible.builtin.assert:
         that:
-          - item.name is defined and item.name is match('^[A-Za-z0-9_.-]+$')
+          - item.name is defined and item.name is string
+          - item.name is match('^[A-Za-z0-9_.-]+$')
           - item.address is defined and item.address is string
           - item.address is match(postgresql_client_ipv4_regex)
-          - item.database is defined and item.database is match('^[a-z_][a-z0-9_]*$')
-          - item.login is defined and item.login is match('^[a-z_][a-z0-9_]*$')
-          - item.login | default('') != 'postgres'
+          - item.database is defined and item.database is string
+          - item.database is match('^[a-z_][a-z0-9_]*$')
+          - item.database is not match('^pg_')
+          - item.database not in (postgresql_hba_reserved_tokens + postgresql_maintenance_databases)
+          - item.login is defined and item.login is string
+          - item.login is match('^[a-z_][a-z0-9_]*$')
+          - item.login is not match('^pg_')
+          - item.login not in (postgresql_hba_reserved_tokens + ['postgres'])
           - item.address.split('/')[0] not in ['0.0.0.0', '255.255.255.255']
         fail_msg: >-
           postgresql_clients entries must name a client and use an exact IPv4
-          address (or /32), database, and login; address ranges are refused, as
-          are unspecified and broadcast addresses, and the postgres
-          administrator is never exposed over TCP
+          address (or /32), exact safe database, and exact safe login;
+          address ranges are refused, as are unspecified and broadcast
+          addresses, PostgreSQL HBA reserved tokens and maintenance databases
+          are refused, and the postgres administrator is never exposed over TCP
       loop: "{{ postgresql_clients }}"
       loop_control:
         label: "{{ item.name | default('client') }}"
@@ -186,18 +285,21 @@
           - item.database is defined and item.database is string
           - item.database is match('^[a-z_][a-z0-9_]*$')
           - item.database is not match('^pg_')
+          - item.database not in (postgresql_hba_reserved_tokens + postgresql_maintenance_databases)
           - item.login is defined and item.login is string
           - item.login is match('^[a-z_][a-z0-9_]*$')
           - item.login is not match('^pg_')
-          - item.login != 'postgres'
+          - item.login not in (postgresql_hba_reserved_tokens + ['postgres'])
           - item.password_key is defined and item.password_key is string
           - item.password_key | trim | length > 0
           - item.connection_limit is defined and (item.connection_limit | string) is match('^[1-9][0-9]*$')
+          - item.token_var is defined and item.token_var is string
+          - (item.token_var | default('')) is match('^[a-z_][a-z0-9_]*$')
           - item.read_only is defined and item.read_only is mapping
           - item.read_only.login is defined and item.read_only.login is string
           - item.read_only.login is match('^[a-z_][a-z0-9_]*$')
           - item.read_only.login is not match('^pg_')
-          - item.read_only.login != 'postgres'
+          - item.read_only.login not in (postgresql_hba_reserved_tokens + ['postgres'])
           - item.read_only.login != item.login
           - item.read_only.password_key is defined and item.read_only.password_key is string
           - item.read_only.password_key | trim | length > 0
@@ -206,9 +308,11 @@
             (item.read_only.connection_limit | string) is match('^[1-9][0-9]*$')
         fail_msg: >-
           postgresql_apps entries must name an app, database, owner login,
-          password key, connection limit, and read_only login, password key,
-          and connection limit; identifiers must be safe PostgreSQL names and
-          the postgres administrator is never an app login
+          password key, connection limit, token_var, and read_only login,
+          password key, and connection limit; identifiers must be safe
+          PostgreSQL names, maintenance/template databases and HBA reserved
+          tokens are refused, and the postgres administrator is never an app
+          login
       loop: "{{ postgresql_apps }}"
       loop_control:
         label: "{{ item.name | default('app') }}"
@@ -216,8 +320,8 @@
     - name: Initialize app role specifications and Bitwarden password facts
       ansible.builtin.set_fact:
         postgresql_app_role_specs: []
-        postgresql_bws_secrets: {}
-        postgresql_bws_rc: 0
+        postgresql_app_secret_maps: {}
+        postgresql_missing_bws_token_vars: []
         postgresql_missing_bws_keys: []
       no_log: true
 
@@ -226,21 +330,29 @@
         postgresql_app_role_specs: >-
           {{ postgresql_app_role_specs + [
             {
+              'app_name': item.name,
+              'token_var': item.token_var,
               'login': item.login,
               'connection_limit': item.connection_limit | int,
-              'password_key': item.password_key
+              'password_key': item.password_key,
+              'expected_database': item.database,
+              'desired_membership': ''
             },
             {
+              'app_name': item.name,
+              'token_var': item.token_var,
               'login': item.read_only.login,
               'connection_limit': item.read_only.connection_limit | int,
-              'password_key': item.read_only.password_key
+              'password_key': item.read_only.password_key,
+              'expected_database': '',
+              'desired_membership': 'pg_read_all_data'
             }
           ] }}
       loop: "{{ postgresql_apps }}"
       loop_control:
         label: "{{ item.name }}"
 
-    - name: Require unique app names, databases, and logins
+    - name: Require unique app names, databases, logins, and token variables
       ansible.builtin.assert:
         that:
           - >-
@@ -250,28 +362,14 @@
             postgresql_apps | map(attribute='database') | list | unique | length
             == postgresql_apps | length
           - >-
+            postgresql_apps | map(attribute='token_var') | list | unique | length
+            == postgresql_apps | length
+          - >-
             postgresql_app_role_specs | map(attribute='login') | list | unique | length
             == postgresql_app_role_specs | length
         fail_msg: >-
-          postgresql_apps entries must have unique names, databases, and logins
-          across owners and read-only logins
-
-    - name: Check whether the Bitwarden machine account token is set
-      ansible.builtin.set_fact:
-        postgresql_bws_token_set: >-
-          {{ 'vault_bitwarden_mouseion_machine_account_token' in vars and
-             (vars['vault_bitwarden_mouseion_machine_account_token'] | string | length) > 0 }}
-      when: postgresql_app_role_specs | length > 0
-      no_log: true
-
-    - name: Require the Bitwarden machine account token
-      ansible.builtin.fail:
-        msg: >-
-          Missing required Ansible Vault variable
-          vault_bitwarden_mouseion_machine_account_token
-      when:
-        - postgresql_app_role_specs | length > 0
-        - not (postgresql_bws_token_set | default(false) | bool)
+          postgresql_apps entries must have unique names, databases, token_var
+          values, and logins across owners and read-only logins
 
     - name: Require the Bitwarden CLI command and server URL
       ansible.builtin.assert:
@@ -287,7 +385,24 @@
         fail_msg: "postgresql_bws_command and postgresql_bws_server_url must be non-empty"
       when: postgresql_app_role_specs | length > 0
 
-    - name: Fetch Bitwarden secrets on the control machine
+    - name: Find missing per-app Bitwarden machine-account token variables
+      ansible.builtin.set_fact:
+        postgresql_missing_bws_token_vars: >-
+          {{ postgresql_missing_bws_token_vars + [item.token_var] }}
+      loop: "{{ postgresql_apps }}"
+      when: item.token_var not in vars or (vars[item.token_var] | string | trim | length) == 0
+      no_log: true
+
+    - name: Require each app's Bitwarden machine-account token
+      ansible.builtin.fail:
+        msg: >-
+          Missing required Ansible Vault variable(s):
+          {{ postgresql_missing_bws_token_vars | unique | join(', ') }}
+      when:
+        - postgresql_app_role_specs | length > 0
+        - postgresql_missing_bws_token_vars | length > 0
+
+    - name: Fetch Bitwarden secrets for each app on the control machine
       ansible.builtin.command:
         argv:
           - /bin/sh
@@ -305,55 +420,67 @@
           - list
           - -o
           - json
-        stdin: "{{ vault_bitwarden_mouseion_machine_account_token }}"
+        stdin: "{{ vars[app_item.token_var] }}"
       delegate_to: localhost
       become: false
       vars:
         ansible_connection: local
         ansible_python_interpreter: "{{ ansible_playbook_python }}"
-      register: postgresql_bws_result
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        loop_var: app_item
+        label: "{{ app_item.name }}"
+      register: postgresql_bws_results
       changed_when: false
       failed_when: false
       when: postgresql_app_role_specs | length > 0
       no_log: true
 
-    - name: Record whether the Bitwarden query succeeded
-      ansible.builtin.set_fact:
-        postgresql_bws_rc: "{{ postgresql_bws_result.rc | default(1) }}"
-      when: postgresql_app_role_specs | length > 0
-      no_log: true
-
-    - name: Fail when the Bitwarden query fails
+    - name: Fail when a Bitwarden query fails
       ansible.builtin.fail:
         msg: >-
-          Bitwarden secret list command failed with exit code
-          {{ postgresql_bws_rc }}
+          Bitwarden secret list command failed for app
+          {{ bws_result.app_item.name | default('unknown') }} with exit code
+          {{ bws_result.rc | default('unknown') }}
+      loop: "{{ postgresql_bws_results.results | default([]) }}"
+      loop_control:
+        loop_var: bws_result
+        label: "{{ bws_result.app_item.name | default('app') }}"
       when:
         - postgresql_app_role_specs | length > 0
-        - postgresql_bws_rc | int != 0
+        - (bws_result.rc | default(1)) != 0
 
-    - name: Index Bitwarden secrets by key
+    - name: Index per-app Bitwarden secrets by key
       ansible.builtin.set_fact:
-        postgresql_bws_secrets: >-
-          {{ postgresql_bws_result.stdout | from_json | items2dict(key_name='key', value_name='value') }}
+        postgresql_app_secret_maps: >-
+          {{ postgresql_app_secret_maps | combine({
+            bws_result.app_item.name: (
+              (bws_result.stdout | from_json)
+              | items2dict(key_name='key', value_name='value')
+            )
+          }) }}
+      loop: "{{ postgresql_bws_results.results | default([]) }}"
+      loop_control:
+        loop_var: bws_result
+        label: "{{ bws_result.app_item.name | default('app') }}"
       when:
         - postgresql_app_role_specs | length > 0
-        - postgresql_bws_rc | int == 0
+        - (bws_result.rc | default(1)) == 0
       no_log: true
 
     - name: Identify missing Bitwarden keys
       ansible.builtin.set_fact:
         postgresql_missing_bws_keys: >-
-          {{ postgresql_missing_bws_keys + ([item.password_key] if (
-            item.password_key not in postgresql_bws_secrets or
-            (postgresql_bws_secrets[item.password_key] | default('') | string | length) == 0
+          {{ postgresql_missing_bws_keys + ([item.app_name ~ ':' ~ item.password_key] if (
+            item.app_name not in postgresql_app_secret_maps or
+            item.password_key not in postgresql_app_secret_maps[item.app_name] or
+            (postgresql_app_secret_maps[item.app_name][item.password_key] | default('') | string | length) == 0
           ) else []) }}
       loop: "{{ postgresql_app_role_specs }}"
       loop_control:
         label: "{{ item.login }}"
       when:
         - postgresql_app_role_specs | length > 0
-        - postgresql_bws_rc | int == 0
       no_log: true
 
     - name: Fail when required Bitwarden keys are missing
@@ -363,7 +490,6 @@
           {{ postgresql_missing_bws_keys | unique | join(', ') }}
       when:
         - postgresql_app_role_specs | length > 0
-        - postgresql_bws_rc | int == 0
         - postgresql_missing_bws_keys | default([]) | length > 0
 
   tasks:
@@ -382,6 +508,18 @@
         not postgresql_data_device_stat.stat.exists or
         not (postgresql_data_device_stat.stat.isblk | default(false))
 
+    - name: Require the P2 scsi1 data device identity or a loop test device
+      ansible.builtin.assert:
+        that:
+          - postgresql_data_device is string
+          - >-
+            postgresql_data_device == postgresql_default_data_device or
+            postgresql_data_device is match('^/dev/loop[0-9]+$')
+        fail_msg: >-
+          postgresql_data_device must be the P2 scsi1 by-id device
+          ({{ postgresql_default_data_device }}) or a /dev/loop test device;
+          refusing to treat {{ postgresql_data_device }} as the data disk
+
     - name: Resolve the data device path
       ansible.builtin.command:
         argv:
@@ -390,6 +528,18 @@
           - "{{ postgresql_data_device }}"
       register: postgresql_data_device_resolved
       changed_when: false
+
+    - name: Check whether the data device is a partition
+      ansible.builtin.stat:
+        path: "/sys/class/block/{{ postgresql_data_device_resolved.stdout | trim | basename }}/partition"
+      register: postgresql_data_device_partition
+
+    - name: Refuse a partition as the data device
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} resolves to a
+          partition; the dedicated whole data disk is required
+      when: postgresql_data_device_partition.stat.exists
 
     - name: Read the data device size
       ansible.builtin.command:
@@ -400,13 +550,17 @@
       register: postgresql_data_device_size
       changed_when: false
 
-    - name: Require a 50 GiB data device
-      ansible.builtin.fail:
-        msg: >-
-          PostgreSQL data device {{ postgresql_data_device }} is
-          {{ postgresql_data_device_size.stdout | trim }} bytes; expected 50
-          GiB ({{ postgresql_data_size_bytes }} bytes)
-      when: postgresql_data_device_size.stdout | trim != postgresql_data_size_bytes
+    - name: Refuse an unreadable data device size
+      ansible.builtin.assert:
+        that:
+          - (postgresql_data_device_size.stdout | trim) is match('^[0-9]+$')
+        fail_msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} returned an
+          ambiguous size ({{ postgresql_data_device_size.stdout | default('') }})
+
+    - name: Record the data device size
+      ansible.builtin.set_fact:
+        postgresql_data_device_size_bytes_read: "{{ postgresql_data_device_size.stdout | trim }}"
 
     - name: Inspect filesystem signatures on the data device
       ansible.builtin.command:
@@ -447,16 +601,12 @@
     - name: Inspect where the data device is mounted
       ansible.builtin.command:
         argv:
-          - findmnt
-          - --list
-          - --noheadings
-          - --output
-          - TARGET
-          - --source
+          - python3
+          - -c
+          - "{{ postgresql_mountinfo_by_device_script }}"
           - "{{ postgresql_data_device_resolved.stdout }}"
       register: postgresql_disk_mounts
       changed_when: false
-      failed_when: false
 
     - name: Record the data device mount targets
       ansible.builtin.set_fact:
@@ -482,6 +632,26 @@
         - postgresql_disk_mount_targets | length > 0
         - postgresql_disk_mount_targets != ['/srv/pgdata']
 
+    - name: Refuse a blank data device of the wrong size
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} is
+          {{ postgresql_data_device_size_bytes_read }} bytes; expected 50
+          GiB ({{ postgresql_data_size_bytes }} bytes)
+      when:
+        - not (postgresql_disk_is_pgdata | bool)
+        - (postgresql_data_device_size_bytes_read | int) != (postgresql_data_size_bytes | int)
+
+    - name: Refuse a pgdata-labelled data device smaller than 50 GiB
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} is
+          {{ postgresql_data_device_size_bytes_read }} bytes, smaller than the
+          50 GiB ({{ postgresql_data_size_bytes }} bytes) P2 data device
+      when:
+        - postgresql_disk_is_pgdata | bool
+        - (postgresql_data_device_size_bytes_read | int) < (postgresql_data_size_bytes | int)
+
     - name: Decide the data device action
       ansible.builtin.set_fact:
         postgresql_format_data_device: "{{ postgresql_disk_signatures | length == 0 }}"
@@ -491,6 +661,7 @@
     - name: Install base packages for PostgreSQL setup
       ansible.builtin.apt:
         name:
+          - acl
           - ca-certificates
           - e2fsprogs
           - iproute2
@@ -586,6 +757,91 @@
         (postgresql_available_locales.stdout_lines | map('lower')
          | select('equalto', 'en_us.utf8') | list | length == 0)
 
+    - name: Revalidate the data device identity immediately before formatting
+      ansible.builtin.command:
+        argv:
+          - readlink
+          - -f
+          - "{{ postgresql_data_device }}"
+      register: postgresql_preformat_device_resolved
+      changed_when: false
+      when: postgresql_format_data_device | bool
+
+    - name: Confirm the data device identity is unchanged before formatting
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} changed identity
+          before formatting; refusing to format it
+      when:
+        - postgresql_format_data_device | bool
+        - (postgresql_preformat_device_resolved.stdout | trim) != (postgresql_data_device_resolved.stdout | trim)
+
+    - name: Revalidate the data device size immediately before formatting
+      ansible.builtin.command:
+        argv:
+          - blockdev
+          - --getsize64
+          - "{{ postgresql_data_device_resolved.stdout }}"
+      register: postgresql_preformat_size
+      changed_when: false
+      when: postgresql_format_data_device | bool
+
+    - name: Confirm the data device is still exactly 50 GiB before formatting
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} changed size
+          before formatting ({{ postgresql_preformat_size.stdout | default('') }}
+          bytes); refusing to format it
+      when:
+        - postgresql_format_data_device | bool
+        - postgresql_preformat_size.stdout | trim != postgresql_data_size_bytes
+
+    - name: Revalidate data device signatures immediately before formatting
+      ansible.builtin.command:
+        argv:
+          - wipefs
+          - --noheadings
+          - --output
+          - TYPE,LABEL
+          - "{{ postgresql_data_device_resolved.stdout }}"
+      register: postgresql_preformat_wipefs
+      changed_when: false
+      when: postgresql_format_data_device | bool
+
+    - name: Confirm the data device is still blank before formatting
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} gained a
+          filesystem signature before formatting; refusing to format it
+      when:
+        - postgresql_format_data_device | bool
+        - >-
+          (postgresql_preformat_wipefs.stdout_lines | map('trim')
+           | reject('equalto', '') | list | length) > 0
+
+    - name: Revalidate data device mounts immediately before formatting
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ postgresql_mountinfo_by_device_script }}"
+          - "{{ postgresql_data_device_resolved.stdout }}"
+      register: postgresql_preformat_mounts
+      changed_when: false
+      when: postgresql_format_data_device | bool
+
+    - name: Confirm the data device is still unmounted before formatting
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} is mounted before
+          formatting ({{ postgresql_preformat_mounts.stdout_lines | join(', ') }});
+          refusing to format it
+      when:
+        - postgresql_format_data_device | bool
+        - >-
+          (postgresql_preformat_mounts.stdout_lines | map('trim')
+           | reject('equalto', '') | list | length) > 0
+
     - name: Format the blank data device as ext4 labelled pgdata
       ansible.builtin.command:
         argv:
@@ -618,6 +874,121 @@
           Could not read a UUID from PostgreSQL data device
           {{ postgresql_data_device }}
 
+    - name: Write the PostgreSQL data filesystem boot guard
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-pgdata-check
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import os
+          import subprocess
+          import sys
+
+          MOUNT_TARGET = {{ postgresql_data_root | to_json }}
+          EXPECTED_DEVICE = {{ postgresql_data_device_resolved.stdout | trim | to_json }}
+          EXPECTED_UUID = {{ postgresql_data_device_uuid.stdout | trim | to_json }}
+          EXPECTED_LABEL = "pgdata"
+
+          def fail(message):
+              print("alexandria-pgdata-check: " + message, file=sys.stderr)
+              raise SystemExit(1)
+
+          def unescape(value):
+              return (
+                  value.replace("\\040", " ")
+                  .replace("\\011", "\t")
+                  .replace("\\012", "\n")
+                  .replace("\\134", "\\")
+              )
+
+          mounts = []
+          try:
+              with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+                  for line in handle:
+                      left, separator, right = line.partition(" - ")
+                      if not separator:
+                          continue
+                      fields = left.split()
+                      tail = right.split()
+                      if len(fields) < 5 or len(tail) < 2:
+                          continue
+                      if unescape(fields[4]) == MOUNT_TARGET:
+                          mounts.append((fields[2], fields[3], tail[0], unescape(tail[1])))
+          except OSError as error:
+              fail("cannot inspect mounts: " + str(error))
+          if len(mounts) == 0:
+              fail("no filesystem is mounted at " + MOUNT_TARGET)
+          if len(mounts) > 1:
+              fail("multiple filesystems are mounted at " + MOUNT_TARGET)
+          device_key, mount_root, fstype, _source = mounts[0]
+          if mount_root != "/":
+              fail("filesystem at " + MOUNT_TARGET + " is not a root mount")
+          if fstype != "ext4":
+              fail("filesystem at " + MOUNT_TARGET + " is " + fstype + ", expected ext4")
+          try:
+              stat_result = os.stat(EXPECTED_DEVICE)
+          except OSError as error:
+              fail("cannot inspect data device: " + str(error))
+          expected_key = (
+              str(os.major(stat_result.st_rdev)) + ":" + str(os.minor(stat_result.st_rdev))
+          )
+          if device_key != expected_key:
+              fail(
+                  "filesystem at "
+                  + MOUNT_TARGET
+                  + " is not mounted from the configured data device"
+              )
+          try:
+              label_result = subprocess.run(
+                  ["blkid", "-p", "-s", "LABEL", "-o", "value", EXPECTED_DEVICE],
+                  capture_output=True,
+                  text=True,
+                  timeout=5,
+              )
+              uuid_result = subprocess.run(
+                  ["blkid", "-p", "-s", "UUID", "-o", "value", EXPECTED_DEVICE],
+                  capture_output=True,
+                  text=True,
+                  timeout=5,
+              )
+          except Exception as error:
+              fail("cannot inspect data device identity: " + str(error))
+          if label_result.returncode != 0 or label_result.stdout.strip() != EXPECTED_LABEL:
+              fail("data device does not carry the pgdata label")
+          if uuid_result.returncode != 0 or uuid_result.stdout.strip() != EXPECTED_UUID:
+              fail("data device UUID does not match the configured data device")
+          raise SystemExit(0)
+
+    - name: Inspect whether /srv/pgdata is already mounted
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ postgresql_mountinfo_at_target_script }}"
+          - "{{ postgresql_data_root }}"
+      register: postgresql_pgdata_mount_inspection
+      changed_when: false
+
+    - name: Record current /srv/pgdata mounts
+      ansible.builtin.set_fact:
+        postgresql_pgdata_mounts: "{{ postgresql_pgdata_mount_inspection.stdout | from_json }}"
+
+    - name: Refuse ambiguous stacked /srv/pgdata mounts
+      ansible.builtin.fail:
+        msg: >-
+          Multiple filesystems are mounted at /srv/pgdata; refusing to choose
+          which one is the PostgreSQL data filesystem
+      when: postgresql_pgdata_mounts | length > 1
+
+    - name: Verify an existing /srv/pgdata mount before preparing PostgreSQL
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/alexandria-pgdata-check
+      changed_when: false
+      when: postgresql_pgdata_mounts | length == 1
+
     - name: Create the pgdata mountpoint
       ansible.builtin.file:
         path: "{{ postgresql_data_root }}"
@@ -648,7 +1019,234 @@
       ansible.builtin.systemd_service:
         name: srv-pgdata.mount
         state: started
-      when: not (postgresql_data_device_already_mounted | bool)
+      when: postgresql_pgdata_mounts | length == 0
+
+    - name: Verify the mounted PostgreSQL data filesystem
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/alexandria-pgdata-check
+      changed_when: false
+
+    - name: Write the pgBackRest share readiness helper
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-backup-share-ready
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import socket
+          import sys
+
+          TARGET = "/srv/pgbackrest"
+          EXPECTED_SOURCE = {{ (postgresql_backup_share_server ~ ':' ~ postgresql_backup_share_path) | to_json }}
+          SERVER = {{ postgresql_backup_share_server | to_json }}
+          PORT = 2049
+
+          def unescape(value):
+              return (
+                  value.replace("\\040", " ")
+                  .replace("\\011", "\t")
+                  .replace("\\012", "\n")
+                  .replace("\\134", "\\")
+              )
+
+          def fail(message):
+              print("alexandria-backup-share-ready: " + message, file=sys.stderr)
+              raise SystemExit(1)
+
+          mounts = []
+          try:
+              with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+                  for line in handle:
+                      left, separator, right = line.partition(" - ")
+                      if not separator:
+                          continue
+                      fields = left.split()
+                      tail = right.split()
+                      if len(fields) < 5 or len(tail) < 2:
+                          continue
+                      if unescape(fields[4]) == TARGET:
+                          mounts.append((tail[0], unescape(tail[1])))
+          except OSError as error:
+              fail("cannot inspect mounts: " + str(error))
+          if len(mounts) == 0:
+              fail("no filesystem is mounted at " + TARGET)
+          if len(mounts) > 1:
+              fail("multiple filesystems are mounted at " + TARGET)
+          fstype, source = mounts[0]
+          if fstype not in ("nfs", "nfs4"):
+              fail("filesystem at " + TARGET + " is not NFS")
+          if source != EXPECTED_SOURCE:
+              fail("filesystem at " + TARGET + " is mounted from an unexpected source")
+          sock = socket.socket()
+          sock.settimeout(3)
+          try:
+              sock.connect((SERVER, PORT))
+          except OSError:
+              fail("NFS server is unreachable on port 2049")
+          finally:
+              sock.close()
+          raise SystemExit(0)
+
+    - name: Inspect whether /srv/pgbackrest is mounted
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ postgresql_mountinfo_at_target_script }}"
+          - /srv/pgbackrest
+      register: postgresql_pgbackrest_mount_inspection
+      changed_when: false
+
+    - name: Record current /srv/pgbackrest mounts
+      ansible.builtin.set_fact:
+        postgresql_pgbackrest_mounts: "{{ postgresql_pgbackrest_mount_inspection.stdout | from_json }}"
+
+    - name: Refuse ambiguous stacked /srv/pgbackrest mounts
+      ansible.builtin.fail:
+        msg: >-
+          Multiple filesystems are mounted at /srv/pgbackrest; refusing to
+          write to the backup share
+      when: postgresql_pgbackrest_mounts | length > 1
+
+    - name: Refuse a foreign mount at /srv/pgbackrest
+      ansible.builtin.fail:
+        msg: >-
+          /srv/pgbackrest is mounted from {{ item.source }} ({{ item.fstype }});
+          expected {{ postgresql_backup_share_server }}:{{ postgresql_backup_share_path }}
+          over NFS; refusing to write to it
+      loop: "{{ postgresql_pgbackrest_mounts }}"
+      loop_control:
+        label: "/srv/pgbackrest"
+      when: >-
+        item.source != (postgresql_backup_share_server ~ ':' ~ postgresql_backup_share_path) or
+        item.fstype not in ['nfs', 'nfs4']
+
+    - name: Protect the pgBackRest mountpoint with mode 0000 before mounting
+      ansible.builtin.file:
+        path: /srv/pgbackrest
+        state: directory
+        owner: root
+        group: root
+        mode: "0000"
+      when: postgresql_pgbackrest_mounts | length == 0
+
+    - name: Probe the backup NFS server before mounting
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ postgresql_tcp_probe_script }}"
+          - "{{ postgresql_backup_share_server }}"
+          - "2049"
+      register: postgresql_backup_nfs_probe
+      changed_when: false
+      failed_when: false
+      when: postgresql_pgbackrest_mounts | length == 0
+
+    - name: Refuse to mount an unavailable backup NFS server
+      ansible.builtin.fail:
+        msg: >-
+          Backup share server {{ postgresql_backup_share_server }} is
+          unreachable on port 2049; refusing to mount or write /srv/pgbackrest
+      when:
+        - postgresql_pgbackrest_mounts | length == 0
+        - (postgresql_backup_nfs_probe.rc | default(1)) != 0
+
+    - name: Mount the pgBackRest NFS share
+      ansible.posix.mount:
+        path: /srv/pgbackrest
+        src: "{{ postgresql_backup_share_server }}:{{ postgresql_backup_share_path }}"
+        fstype: nfs4
+        opts: vers=4.1,_netdev,hard,noatime,nofail
+        state: mounted
+      register: postgresql_pgbackrest_mount
+
+    - name: Reload systemd after configuring the pgBackRest mount
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: postgresql_pgbackrest_mount.changed
+
+    - name: Verify the pgBackRest backup share mount and reachability
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/alexandria-backup-share-ready
+      changed_when: false
+
+    - name: Ensure the pgBackRest configuration directory exists
+      ansible.builtin.file:
+        path: /etc/pgbackrest
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write the pgBackRest configuration
+      ansible.builtin.copy:
+        dest: /etc/pgbackrest/pgbackrest.conf
+        owner: postgres
+        group: postgres
+        mode: "0600"
+        content: |
+          [global]
+          repo1-path=/srv/pgbackrest/pgbackrest
+          repo1-cipher-type=aes-256-cbc
+          repo1-cipher-pass={{ vault_pgbackrest_cipher_pass }}
+          repo1-retention-full=4
+          compress-type=zst
+          process-max=2
+          start-fast=y
+
+          [main]
+          pg1-path=/srv/pgdata/19/main
+      no_log: true
+
+    - name: Classify the pgBackRest repository state
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ postgresql_repo_state_script }}"
+          - /srv/pgbackrest/pgbackrest
+      register: postgresql_repo_state_result
+      changed_when: false
+
+    - name: Record the pgBackRest repository state
+      ansible.builtin.set_fact:
+        postgresql_repo_state: "{{ postgresql_repo_state_result.stdout | trim }}"
+
+    - name: Refuse an ambiguous pgBackRest repository state
+      ansible.builtin.fail:
+        msg: >-
+          /srv/pgbackrest/pgbackrest exists but does not look like an empty
+          repository or a retained stanza main repository; refusing to modify
+          it
+      when: postgresql_repo_state not in ['fresh', 'retained']
+
+    - name: Check for an existing main PostgreSQL cluster configuration
+      ansible.builtin.stat:
+        path: "{{ postgresql_conf_dir }}/postgresql.conf"
+      register: postgresql_main_cluster_config
+
+    - name: Decide whether this VM needs restore-ready retained-repository handling
+      ansible.builtin.set_fact:
+        postgresql_restore_ready_state: >-
+          {{ postgresql_repo_state == 'retained' and
+             not postgresql_main_cluster_config.stat.exists }}
+
+    - name: Prepare the data disk for a scratch restore
+      ansible.builtin.file:
+        path: /srv/pgdata/19
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      when: postgresql_restore_ready_state | bool
+
+    - name: Leave the replacement VM restore-ready without creating or starting main
+      ansible.builtin.meta: end_host
+      when: postgresql_restore_ready_state | bool
 
     - name: Create the PostgreSQL 19 main cluster on the data disk
       ansible.builtin.command:
@@ -715,7 +1313,7 @@
         group: postgres
         mode: "0644"
       no_log: true
-      notify: Restart PostgreSQL
+      notify: Reload PostgreSQL configuration
 
     - name: Install the PostgreSQL server private key
       ansible.builtin.copy:
@@ -725,7 +1323,7 @@
         group: postgres
         mode: "0600"
       no_log: true
-      notify: Restart PostgreSQL
+      notify: Reload PostgreSQL configuration
 
     - name: Ensure the PostgreSQL systemd drop-in directory exists
       ansible.builtin.file:
@@ -746,6 +1344,9 @@
           RequiresMountsFor=/srv/pgdata
           Wants=network-online.target
           After=network-online.target
+
+          [Service]
+          ExecStartPre=/usr/local/sbin/alexandria-pgdata-check
       notify:
         - Reload systemd
         - Restart PostgreSQL
@@ -759,69 +1360,26 @@
     - name: Apply pending PostgreSQL configuration handlers before pgBackRest stanza creation
       ansible.builtin.meta: flush_handlers
 
-    - name: Check whether /srv/pgbackrest is mounted
-      ansible.builtin.command:
-        argv:
-          - findmnt
-          - -n
-          - -o
-          - TARGET
-          - --mountpoint
-          - /srv/pgbackrest
-      register: postgresql_pgbackrest_mount_check
-      changed_when: false
-      failed_when: false
-
-    - name: Protect the pgBackRest mountpoint with mode 0000 before mounting
-      ansible.builtin.file:
-        path: /srv/pgbackrest
-        state: directory
-        owner: root
-        group: root
-        mode: "0000"
-      when: postgresql_pgbackrest_mount_check.rc != 0
-
-    - name: Mount the pgBackRest NFS share
-      ansible.posix.mount:
-        path: /srv/pgbackrest
-        src: "{{ postgresql_backup_share_server }}:{{ postgresql_backup_share_path }}"
-        fstype: nfs4
-        opts: vers=4.1,_netdev,hard,noatime,nofail
-        state: mounted
-      register: postgresql_pgbackrest_mount
-
-    - name: Reload systemd after configuring the pgBackRest mount
-      ansible.builtin.systemd_service:
-        daemon_reload: true
-      when: postgresql_pgbackrest_mount.changed
-
-    - name: Ensure the pgBackRest configuration directory exists
-      ansible.builtin.file:
-        path: /etc/pgbackrest
-        state: directory
+    - name: Write the pgBackRest backup wrapper
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-pgbackrest-backup
         owner: root
         group: root
         mode: "0755"
-
-    - name: Write the pgBackRest configuration
-      ansible.builtin.copy:
-        dest: /etc/pgbackrest/pgbackrest.conf
-        owner: postgres
-        group: postgres
-        mode: "0600"
         content: |
-          [global]
-          repo1-path=/srv/pgbackrest/pgbackrest
-          repo1-cipher-type=aes-256-cbc
-          repo1-cipher-pass={{ vault_pgbackrest_cipher_pass }}
-          repo1-retention-full=4
-          compress-type=zst
-          process-max=2
-          start-fast=y
-
-          [main]
-          pg1-path=/srv/pgdata/19/main
-      no_log: true
+          #!/bin/bash
+          set -euo pipefail
+          backup_type="${1:-}"
+          case "$backup_type" in
+            full|diff) ;;
+            *) echo "usage: $0 full|diff" >&2; exit 2 ;;
+          esac
+          if ! /usr/local/sbin/alexandria-backup-share-ready; then
+            echo "alexandria-pgbackrest-backup: backup share unavailable or unexpected source" >&2
+            exit 1
+          fi
+          exec timeout --kill-after=5 --signal=TERM 840 \
+            /usr/bin/pgbackrest --stanza=main --type="$backup_type" backup
 
     - name: Write the pgBackRest full backup service
       ansible.builtin.copy:
@@ -837,7 +1395,8 @@
           Type=oneshot
           User=postgres
           Group=postgres
-          ExecStart=/usr/bin/pgbackrest --stanza=main --type=full backup
+          TimeoutStartSec=900
+          ExecStart=/usr/local/sbin/alexandria-pgbackrest-backup full
       register: postgresql_pgbackrest_full_service_unit
 
     - name: Write the pgBackRest full backup timer
@@ -873,7 +1432,8 @@
           Type=oneshot
           User=postgres
           Group=postgres
-          ExecStart=/usr/bin/pgbackrest --stanza=main --type=diff backup
+          TimeoutStartSec=900
+          ExecStart=/usr/local/sbin/alexandria-pgbackrest-backup diff
       register: postgresql_pgbackrest_diff_service_unit
 
     - name: Write the pgBackRest differential backup timer
@@ -913,6 +1473,12 @@
         - pgbackrest-full.timer
         - pgbackrest-diff.timer
 
+    - name: Verify the pgBackRest backup share before stanza operations
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/alexandria-backup-share-ready
+      changed_when: false
+
     - name: Create the pgBackRest stanza
       ansible.builtin.command:
         argv:
@@ -934,7 +1500,7 @@
 
     - name: Ensure the logical dump configuration directory exists
       ansible.builtin.file:
-        path: "{{ postgresql_logical_dump_key_file | dirname }}"
+        path: /etc/alexandria
         state: directory
         owner: root
         group: postgres
@@ -942,7 +1508,7 @@
 
     - name: Install the logical dump encryption key
       ansible.builtin.copy:
-        dest: "{{ postgresql_logical_dump_key_file }}"
+        dest: /etc/alexandria/logical-dump.key
         content: "{{ vault_postgresql_logical_dump_key }}"
         owner: postgres
         group: postgres
@@ -951,7 +1517,7 @@
 
     - name: Write the logical dump app database list
       ansible.builtin.copy:
-        dest: "{{ postgresql_logical_dump_databases_file }}"
+        dest: /etc/alexandria/logical-dump-databases
         content: |-
           {% for app in postgresql_apps %}{{ app.database }}
           {% endfor %}{% if not postgresql_apps %}# no app databases
@@ -960,9 +1526,15 @@
         group: postgres
         mode: "0600"
 
+    - name: Verify the pgBackRest backup share before logical dump setup
+      ansible.builtin.command:
+        argv:
+          - /usr/local/sbin/alexandria-backup-share-ready
+      changed_when: false
+
     - name: Ensure the logical dump directory exists on the backup share
       ansible.builtin.file:
-        path: "{{ postgresql_logical_dump_root }}"
+        path: /srv/pgbackrest/logical
         state: directory
         owner: postgres
         group: postgres
@@ -980,16 +1552,19 @@
           set -euo pipefail
           umask 077
 
-          ROOT="{{ postgresql_logical_dump_root }}"
-          KEY_FILE="{{ postgresql_logical_dump_key_file }}"
-          DATABASE_LIST="{{ postgresql_logical_dump_databases_file }}"
-          KEEP_SETS={{ postgresql_logical_dump_keep_sets | int }}
+          ROOT="/srv/pgbackrest/logical"
+          KEY_FILE="/etc/alexandria/logical-dump.key"
+          DATABASE_LIST="/etc/alexandria/logical-dump-databases"
+          KEEP_SETS=8
 
           die() {
             printf 'alexandria-logical-dump: %s\n' "$*" >&2
             exit 1
           }
 
+          if ! /usr/local/sbin/alexandria-backup-share-ready; then
+            die "backup share unavailable or mounted from an unexpected source"
+          fi
           [ -r "$KEY_FILE" ] || die "cannot read key file $KEY_FILE"
           [ -r "$DATABASE_LIST" ] || die "cannot read database list $DATABASE_LIST"
           mkdir -p -- "$ROOT" || die "cannot create logical dump root $ROOT"
@@ -1065,10 +1640,24 @@
           mv -T -- "$work_dir" "$ROOT/$set_name"
           work_dir=""
 
-          mapfile -t sets < <(
-            find "$ROOT" -mindepth 1 -maxdepth 1 -type d \
-              ! -name '.*' -printf '%f\n' | sort
-          )
+          if ! listing="$(find "$ROOT" -mindepth 1 -maxdepth 1 -type d \
+            -printf '%f\n' | LC_ALL=C sort)"; then
+            die "cannot list logical dump sets under $ROOT"
+          fi
+          sets=()
+          while IFS= read -r name; do
+            [ -n "$name" ] || continue
+            case "$name" in
+              .*) continue ;;
+            esac
+            if [[ ! "$name" =~ ^[0-9]{8}T[0-9]{6}Z(-[0-9]+)?$ ]]; then
+              continue
+            fi
+            [ -d "$ROOT/$name" ] || continue
+            [ ! -L "$ROOT/$name" ] || continue
+            [ -s "$ROOT/$name/manifest.sha256" ] || continue
+            sets+=("$name")
+          done <<< "$listing"
           count=0
           for _set in "${sets[@]}"; do
             count=$((count + 1))
@@ -1094,6 +1683,7 @@
           Type=oneshot
           User=postgres
           Group=postgres
+          TimeoutStartSec=900
           ExecStart=/usr/local/sbin/alexandria-logical-dump
       register: postgresql_logical_dump_service_unit
 
@@ -1173,11 +1763,11 @@
           CHECK_PATHS = {{ postgresql_healthcheck_capacity_paths | to_json }}
           CHECK_THRESHOLD = {{ postgresql_healthcheck_capacity_threshold | int }}
           PGDATA_DEVICE = {{ postgresql_data_device | to_json }}
-          PGDATA_MOUNT = {{ postgresql_data_root | to_json }}
+          PGDATA_MOUNT = "/srv/pgdata"
           PGBACKREST_MOUNT = "/srv/pgbackrest"
           PGBACKREST_EXPECTED_SOURCE = {{ (postgresql_backup_share_server ~ ':' ~ postgresql_backup_share_path) | to_json }}
-          PGDATA_DIR = {{ (postgresql_data_root ~ '/19/main') | to_json }}
-          LOGICAL_DUMP_ROOT = {{ postgresql_logical_dump_root | to_json }}
+          PGDATA_DIR = "/srv/pgdata/19/main"
+          LOGICAL_DUMP_ROOT = "/srv/pgbackrest/logical"
           NFS_SERVER = {{ postgresql_backup_share_server | to_json }}
           URL_FILE = "/etc/alexandria/healthchecks-url"
 
@@ -1187,11 +1777,12 @@
           FULL_BACKUP_MAX_AGE_SECONDS = 8 * 24 * 60 * 60
           LOGICAL_DUMP_MAX_AGE_SECONDS = 8 * 24 * 60 * 60
           TLS_MIN_VALIDITY_SECONDS = 30 * 24 * 60 * 60
+          SIGNAL_DEADLINE = time.monotonic() + 45.0
 
           NFS_PROBE_SCRIPT = (
               "import socket, sys\n"
               "sock = socket.socket()\n"
-              "sock.settimeout(3)\n"
+              "sock.settimeout(2)\n"
               "try:\n"
               "    sock.connect((sys.argv[1], int(sys.argv[2])))\n"
               "except OSError:\n"
@@ -1199,28 +1790,73 @@
               "finally:\n"
               "    sock.close()\n"
           )
+          ARCHIVE_STATUS_SCRIPT = (
+              "import os, sys, time\n"
+              "try:\n"
+              "    entries = list(os.scandir(sys.argv[1]))\n"
+              "except OSError:\n"
+              "    raise SystemExit(1)\n"
+              "limit = float(sys.argv[2])\n"
+              "now = time.time()\n"
+              "for entry in entries:\n"
+              "    try:\n"
+              "        if entry.name.endswith('.ready'):\n"
+              "            if now - entry.stat(follow_symlinks=False).st_mtime > limit:\n"
+              "                raise SystemExit(1)\n"
+              "    except OSError:\n"
+              "        raise SystemExit(1)\n"
+              "raise SystemExit(0)\n"
+          )
           CAPACITY_SCRIPT = (
               "import os, sys\n"
-              "st = os.statvfs(sys.argv[1])\n"
+              "try:\n"
+              "    st = os.statvfs(sys.argv[1])\n"
+              "except OSError:\n"
+              "    raise SystemExit(1)\n"
               "total = st.f_blocks * st.f_frsize\n"
               "used = total - st.f_bfree * st.f_frsize\n"
               "avail = st.f_bavail * st.f_frsize\n"
               "print(str(used) + ' ' + str(used + avail))\n"
           )
           LOGICAL_LIST_SCRIPT = (
-              "import os, sys\n"
-              "for entry in os.scandir(sys.argv[1]):\n"
-              "    if entry.name.startswith('.'):\n"
-              "        continue\n"
-              "    try:\n"
+              "import os, re, stat, sys\n"
+              "root = sys.argv[1]\n"
+              "pattern = re.compile(r'^\\d{8}T\\d{6}Z(?:-\\d+)?$')\n"
+              "try:\n"
+              "    entries = list(os.scandir(root))\n"
+              "except OSError:\n"
+              "    raise SystemExit(1)\n"
+              "try:\n"
+              "    for entry in entries:\n"
+              "        name = entry.name\n"
+              "        if name.startswith('.'):\n"
+              "            continue\n"
+              "        if not pattern.match(name):\n"
+              "            continue\n"
               "        if not entry.is_dir(follow_symlinks=False):\n"
               "            continue\n"
-              "    except OSError:\n"
-              "        continue\n"
-              "    print(entry.name)\n"
+              "        manifest = os.path.join(root, name, 'manifest.sha256')\n"
+              "        try:\n"
+              "            info = os.stat(manifest)\n"
+              "        except FileNotFoundError:\n"
+              "            continue\n"
+              "        if not stat.S_ISREG(info.st_mode) or info.st_size <= 0:\n"
+              "            continue\n"
+              "        print(name)\n"
+              "except OSError:\n"
+              "    raise SystemExit(1)\n"
           )
 
+          def remaining_timeout(cap):
+              remaining = SIGNAL_DEADLINE - time.monotonic()
+              if remaining <= 0.05:
+                  return 0.0
+              return min(float(cap), remaining)
+
           def run_command(args, timeout, stdin_data=None):
+              timeout = remaining_timeout(timeout)
+              if timeout <= 0:
+                  return -1, b""
               try:
                   process = subprocess.Popen(
                       args,
@@ -1240,7 +1876,7 @@
                   except Exception:
                       pass
                   try:
-                      stdout, _ = process.communicate(timeout=1)
+                      stdout, _ = process.communicate(timeout=0.5)
                       return -1, stdout
                   except Exception:
                       try:
@@ -1279,6 +1915,7 @@
                           mounts.append(
                               {
                                   "target": unescape_mount_field(fields[4]),
+                                  "device": fields[2],
                                   "fstype": tail[0],
                                   "source": unescape_mount_field(tail[1]),
                               }
@@ -1287,59 +1924,45 @@
                   return []
               return mounts
 
-          def find_mount(target, mounts=None):
-              if mounts is None:
-                  mounts = read_mounts()
-              found = None
-              for mount in mounts:
-                  if mount["target"] == target:
-                      found = mount
-              return found
+          def mounts_at(target, mounts):
+              return [mount for mount in mounts if mount["target"] == target]
 
           def mount_for_path(path, mounts):
               best = None
               for mount in mounts:
                   target = mount["target"]
-                  if target == path or (target == "/" and path.startswith("/")) or path.startswith(target + "/"):
+                  if target == path or target == "/" or path.startswith(target + "/"):
                       if best is None or len(target) > len(best["target"]):
                           best = mount
               return best
 
           def nfs_reachable():
-              return run_command([sys.executable, "-c", NFS_PROBE_SCRIPT, NFS_SERVER, "2049"], timeout=5)[0] == 0
+              return run_command(
+                  [sys.executable, "-c", NFS_PROBE_SCRIPT, NFS_SERVER, "2049"],
+                  timeout=5,
+              )[0] == 0
 
           def pgdata_mounted():
-              mounts = read_mounts()
-              mount = find_mount(PGDATA_MOUNT, mounts)
-              if mount is None:
+              mounts = mounts_at(PGDATA_MOUNT, read_mounts())
+              if len(mounts) != 1:
+                  return False
+              mount = mounts[0]
+              if mount["fstype"] != "ext4":
                   return False
               try:
-                  expected = os.stat(PGDATA_DEVICE)
-                  actual = os.stat(PGDATA_MOUNT)
-                  if stat.S_ISBLK(expected.st_mode):
-                      return (
-                          os.major(actual.st_dev) == os.major(expected.st_rdev)
-                          and os.minor(actual.st_dev) == os.minor(expected.st_rdev)
-                      )
+                  device = os.stat(PGDATA_DEVICE).st_rdev
               except OSError:
-                  pass
-              try:
-                  expected_path = os.path.realpath(PGDATA_DEVICE)
-                  source = mount["source"]
-                  if source.startswith("UUID="):
-                      source = os.path.realpath("/dev/disk/by-uuid/" + source[5:])
-                  elif not source.startswith("/"):
-                      return False
-                  return os.path.realpath(source) == expected_path
-              except Exception:
                   return False
+              expected = f"{os.major(device)}:{os.minor(device)}"
+              return mount["device"] == expected
 
           def pgbackrest_mounted(nfs_ok):
               if not nfs_ok:
                   return False
-              mount = find_mount(PGBACKREST_MOUNT)
-              if mount is None:
+              mounts = mounts_at(PGBACKREST_MOUNT, read_mounts())
+              if len(mounts) != 1:
                   return False
+              mount = mounts[0]
               if mount["fstype"] not in ("nfs", "nfs4"):
                   return False
               return mount["source"] == PGBACKREST_EXPECTED_SOURCE
@@ -1354,20 +1977,16 @@
               )[0] == 0
 
           def archive_ok():
-              try:
-                  entries = list(os.scandir(PG_ARCHIVE_STATUS_DIR))
-              except OSError:
-                  return False
-              now = time.time()
-              for entry in entries:
-                  try:
-                      if not entry.name.endswith(".ready"):
-                          continue
-                      if now - entry.stat(follow_symlinks=False).st_mtime > ARCHIVE_MAX_AGE_SECONDS:
-                          return False
-                  except OSError:
-                      return False
-              return True
+              return run_command(
+                  [
+                      sys.executable,
+                      "-c",
+                      ARCHIVE_STATUS_SCRIPT,
+                      PG_ARCHIVE_STATUS_DIR,
+                      str(ARCHIVE_MAX_AGE_SECONDS),
+                  ],
+                  timeout=5,
+              )[0] == 0
 
           def backup_ok():
               returncode, output = run_command(
@@ -1463,9 +2082,12 @@
 
           def tls_ok():
               raw = None
+              timeout = remaining_timeout(3)
+              if timeout <= 0:
+                  return False
               try:
-                  raw = socket.create_connection((LISTEN_ADDRESS, 5432), timeout=3)
-                  raw.settimeout(3)
+                  raw = socket.create_connection((LISTEN_ADDRESS, 5432), timeout=timeout)
+                  raw.settimeout(max(0.1, remaining_timeout(3)))
                   raw.sendall(struct.pack("!II", 8, 80877103))
                   if raw.recv(1) != b"S":
                       return False
@@ -1492,33 +2114,57 @@
               )
               return returncode == 0
 
+          def parse_ping_url(url):
+              if not isinstance(url, str) or not url:
+                  raise ValueError("empty URL")
+              if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+                  raise ValueError("whitespace or control character in URL")
+              if "?" in url or "#" in url:
+                  raise ValueError("query or fragment in URL")
+              parts = urllib.parse.urlsplit(url)
+              if parts.scheme not in ("http", "https") or not parts.hostname:
+                  raise ValueError("invalid scheme or host")
+              if parts.username is not None or parts.password is not None:
+                  raise ValueError("user info in URL")
+              if parts.query or parts.fragment:
+                  raise ValueError("query or fragment in URL")
+              port = parts.port
+              if port is not None and not (1 <= port <= 65535):
+                  raise ValueError("invalid port")
+              path = parts.path or "/"
+              if not path.startswith("/"):
+                  raise ValueError("invalid path")
+              return parts.scheme, parts.hostname, port, path
+
           def read_url():
               with open(URL_FILE, "r", encoding="utf-8") as handle:
-                  url = handle.read().strip()
-              if not url:
+                  raw = handle.read()
+              if raw.endswith("\n"):
+                  raw = raw[:-1]
+              if raw.endswith("\r"):
+                  raw = raw[:-1]
+              if not raw:
                   raise ValueError("empty URL")
-              return url
+              parse_ping_url(raw)
+              return raw
 
           def send_ping(url, healthy):
-              target = url.rstrip("/")
+              scheme, hostname, port, path = parse_ping_url(url)
               if not healthy:
-                  target += "/fail"
-              parts = urllib.parse.urlsplit(target)
-              if parts.scheme not in ("http", "https") or not parts.hostname:
-                  raise ValueError("invalid URL")
-              path = parts.path or "/"
-              if parts.query:
-                  path += "?" + parts.query
-              if parts.scheme == "https":
-                  connection = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=5)
+                  path = path.rstrip("/") + "/fail"
+                  if not path.startswith("/"):
+                      path = "/" + path
+              timeout = max(1.0, min(5.0, (SIGNAL_DEADLINE + 10.0) - time.monotonic()))
+              if scheme == "https":
+                  connection = http.client.HTTPSConnection(hostname, port, timeout=timeout)
               else:
-                  connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=5)
+                  connection = http.client.HTTPConnection(hostname, port, timeout=timeout)
               try:
                   connection.request("GET", path)
                   response = connection.getresponse()
                   response.read()
-                  if response.status >= 400:
-                      raise RuntimeError("ping failed")
+                  if response.status != 200:
+                      raise RuntimeError("unexpected ping response status")
               finally:
                   connection.close()
 
@@ -1532,6 +2178,7 @@
               try:
                   url = read_url()
               except Exception:
+                  sys.stderr.write("alexandria-healthcheck: invalid Healthchecks.io ping URL\n")
                   return 2
               try:
                   nfs_ok = safe(nfs_reachable)
@@ -1695,6 +2342,74 @@
           role_state.stdout | trim !=
           ('true|false|false|false|false|false|' ~ (role_state.role_spec.connection_limit | int))
 
+    - name: Read conflicting app role memberships
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - |
+            SELECT CASE WHEN EXISTS (
+              SELECT 1 FROM pg_auth_members m
+              JOIN pg_roles granted ON granted.oid = m.roleid
+              JOIN pg_roles member ON member.oid = m.member
+              WHERE member.rolname = '{{ role_spec.login }}'
+              {% if role_spec.desired_membership %}
+              AND granted.rolname <> '{{ role_spec.desired_membership }}'
+              {% endif %}
+            ) THEN 'needs_revoke' ELSE 'ok' END
+      become_user: postgres
+      register: postgresql_role_membership_states
+      changed_when: false
+      loop: "{{ postgresql_app_role_specs }}"
+      loop_control:
+        loop_var: role_spec
+        label: "{{ role_spec.login }}"
+
+    - name: Revoke conflicting app role memberships
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - |
+            DO $do$
+            DECLARE
+              r record;
+            BEGIN
+              FOR r IN
+                SELECT granted.rolname AS granted_name
+                FROM pg_auth_members m
+                JOIN pg_roles granted ON granted.oid = m.roleid
+                JOIN pg_roles member ON member.oid = m.member
+                WHERE member.rolname = '{{ role_membership_state.role_spec.login }}'
+                {% if role_membership_state.role_spec.desired_membership %}
+                AND granted.rolname <> '{{ role_membership_state.role_spec.desired_membership }}'
+                {% endif %}
+              LOOP
+                EXECUTE format(
+                  'REVOKE %I FROM %I',
+                  r.granted_name,
+                  '{{ role_membership_state.role_spec.login }}'
+                );
+              END LOOP;
+            END
+            $do$;
+      become_user: postgres
+      loop: "{{ postgresql_role_membership_states.results }}"
+      loop_control:
+        loop_var: role_membership_state
+        label: "{{ role_membership_state.role_spec.login }}"
+      when: role_membership_state.stdout | trim == 'needs_revoke'
+
     - name: Read existing app database owners
       ansible.builtin.command:
         argv:
@@ -1758,6 +2473,65 @@
         - db_state.stdout | trim != ''
         - db_state.stdout | trim != db_state.app.login
 
+    - name: Read databases owned outside an app login's assigned database
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - |
+            SELECT coalesce(string_agg(datname, E'\n' ORDER BY datname), '')
+            FROM pg_database
+            WHERE datdba = (SELECT oid FROM pg_roles WHERE rolname = '{{ role_spec.login }}')
+            {% if role_spec.expected_database %}
+              AND datname <> '{{ role_spec.expected_database }}'
+            {% endif %}
+      become_user: postgres
+      register: postgresql_role_stray_database_states
+      changed_when: false
+      loop: "{{ postgresql_app_role_specs }}"
+      loop_control:
+        loop_var: role_spec
+        label: "{{ role_spec.login }}"
+
+    - name: Reconcile stray database ownership away from app logins
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - |
+            DO $do$
+            DECLARE
+              r record;
+            BEGIN
+              FOR r IN
+                SELECT datname
+                FROM pg_database
+                WHERE datdba = (SELECT oid FROM pg_roles WHERE rolname = '{{ role_db_state.role_spec.login }}')
+                {% if role_db_state.role_spec.expected_database %}
+                  AND datname <> '{{ role_db_state.role_spec.expected_database }}'
+                {% endif %}
+              LOOP
+                EXECUTE format('ALTER DATABASE %I OWNER TO postgres', r.datname);
+              END LOOP;
+            END
+            $do$;
+      become_user: postgres
+      loop: "{{ postgresql_role_stray_database_states.results }}"
+      loop_control:
+        loop_var: role_db_state
+        label: "{{ role_db_state.role_spec.login }}"
+      when: role_db_state.stdout | trim != ''
+
     - name: Read whether PUBLIC retains privileges on app databases
       ansible.builtin.command:
         argv:
@@ -1800,7 +2574,7 @@
         label: "{{ public_state.app.database }}"
       when: public_state.stdout | trim == 'needs_revoke'
 
-    - name: Read read-only login CONNECT grants
+    - name: Read unexpected role privileges on app databases
       ansible.builtin.command:
         argv:
           - psql
@@ -1810,25 +2584,27 @@
           - -d
           - postgres
           - -Atc
-          - >-
-            SELECT CASE WHEN EXISTS (
-              SELECT 1 FROM pg_database d
-              CROSS JOIN LATERAL aclexplode(
-                coalesce(d.datacl, acldefault('d', d.datdba))
-              ) a
-              WHERE d.datname = '{{ app.database }}'
-              AND a.grantee = r.oid AND a.privilege_type = 'CONNECT'
-            ) THEN 'ok' ELSE 'needs_grant' END
-            FROM pg_roles r WHERE r.rolname = '{{ app.read_only.login }}'
+          - |
+            SELECT coalesce(string_agg(DISTINCT r.rolname, E'\n'), '')
+            FROM pg_database d
+            CROSS JOIN LATERAL aclexplode(
+              coalesce(d.datacl, acldefault('d', d.datdba))
+            ) a
+            JOIN pg_roles r ON r.oid = a.grantee
+            WHERE d.datname = '{{ app.database }}'
+              AND a.grantee <> d.datdba
+              AND a.grantee <> (
+                SELECT oid FROM pg_roles WHERE rolname = '{{ app.read_only.login }}'
+              )
       become_user: postgres
-      register: postgresql_database_readonly_connect_states
+      register: postgresql_database_unexpected_grant_states
       changed_when: false
       loop: "{{ postgresql_apps }}"
       loop_control:
         loop_var: app
         label: "{{ app.database }}"
 
-    - name: Grant read-only logins CONNECT on their own app databases
+    - name: Revoke unexpected role privileges on app databases
       ansible.builtin.command:
         argv:
           - psql
@@ -1838,15 +2614,100 @@
           - -d
           - postgres
           - -c
-          - >-
-            GRANT CONNECT ON DATABASE "{{ connect_state.app.database }}"
-            TO "{{ connect_state.app.read_only.login }}"
+          - |
+            DO $do$
+            DECLARE
+              r record;
+            BEGIN
+              FOR r IN
+                SELECT DISTINCT role_row.rolname AS role_name
+                FROM pg_database d
+                CROSS JOIN LATERAL aclexplode(
+                  coalesce(d.datacl, acldefault('d', d.datdba))
+                ) a
+                JOIN pg_roles role_row ON role_row.oid = a.grantee
+                WHERE d.datname = '{{ grant_state.app.database }}'
+                  AND a.grantee <> d.datdba
+                  AND a.grantee <> (
+                    SELECT oid FROM pg_roles
+                    WHERE rolname = '{{ grant_state.app.read_only.login }}'
+                  )
+              LOOP
+                EXECUTE format(
+                  'REVOKE ALL ON DATABASE %I FROM %I',
+                  '{{ grant_state.app.database }}',
+                  r.role_name
+                );
+              END LOOP;
+            END
+            $do$;
       become_user: postgres
-      loop: "{{ postgresql_database_readonly_connect_states.results }}"
+      loop: "{{ postgresql_database_unexpected_grant_states.results }}"
+      loop_control:
+        loop_var: grant_state
+        label: "{{ grant_state.app.database }}"
+      when: grant_state.stdout | trim != ''
+
+    - name: Read read-only login database privilege state
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - |
+            SELECT CASE WHEN
+              EXISTS (
+                SELECT 1 FROM pg_database d
+                CROSS JOIN LATERAL aclexplode(
+                  coalesce(d.datacl, acldefault('d', d.datdba))
+                ) a
+                JOIN pg_roles r ON r.oid = a.grantee
+                WHERE d.datname = '{{ app.database }}'
+                  AND r.rolname = '{{ app.read_only.login }}'
+                  AND a.privilege_type <> 'CONNECT'
+              )
+              OR NOT EXISTS (
+                SELECT 1 FROM pg_database d
+                CROSS JOIN LATERAL aclexplode(
+                  coalesce(d.datacl, acldefault('d', d.datdba))
+                ) a
+                JOIN pg_roles r ON r.oid = a.grantee
+                WHERE d.datname = '{{ app.database }}'
+                  AND r.rolname = '{{ app.read_only.login }}'
+                  AND a.privilege_type = 'CONNECT'
+              )
+            THEN 'needs_reconcile' ELSE 'ok' END
+      become_user: postgres
+      register: postgresql_database_readonly_state
+      changed_when: false
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        loop_var: app
+        label: "{{ app.database }}"
+
+    - name: Reconcile read-only login database privileges
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -q
+        stdin: |
+          REVOKE ALL ON DATABASE "{{ connect_state.app.database }}" FROM "{{ connect_state.app.read_only.login }}";
+          GRANT CONNECT ON DATABASE "{{ connect_state.app.database }}" TO "{{ connect_state.app.read_only.login }}";
+      become_user: postgres
+      loop: "{{ postgresql_database_readonly_state.results }}"
       loop_control:
         loop_var: connect_state
         label: "{{ connect_state.app.database }}"
-      when: connect_state.stdout | trim == 'needs_grant'
+      when: connect_state.stdout | trim == 'needs_reconcile'
 
     - name: Read read-only login role memberships
       ansible.builtin.command:
@@ -1976,6 +2837,254 @@
         label: "{{ schema_state.app.database }}"
       when: schema_state.stdout | trim != schema_state.app.login
 
+    - name: Read objects owned by read-only logins in app databases
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - "{{ app.database }}"
+          - -Atc
+          - |
+            SELECT CASE WHEN EXISTS (
+              SELECT 1 FROM pg_namespace n
+              WHERE n.nspowner = r.oid
+                AND n.nspname NOT LIKE 'pg_%'
+                AND n.nspname <> 'information_schema'
+            ) OR EXISTS (
+              SELECT 1
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE c.relowner = r.oid
+                AND n.nspname NOT LIKE 'pg_%'
+                AND n.nspname <> 'information_schema'
+                AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+            ) THEN 'needs_reconcile' ELSE 'ok' END
+            FROM pg_roles r
+            WHERE r.rolname = '{{ app.read_only.login }}'
+      become_user: postgres
+      register: postgresql_database_readonly_owned_states
+      changed_when: false
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        loop_var: app
+        label: "{{ app.database }}"
+
+    - name: Reassign objects owned by read-only logins to each app login
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - "{{ owned_state.app.database }}"
+          - -c
+          - |
+            DO $do$
+            DECLARE
+              ro oid;
+              r record;
+            BEGIN
+              SELECT oid INTO ro FROM pg_roles
+              WHERE rolname = '{{ owned_state.app.read_only.login }}';
+              FOR r IN
+                SELECT nspname
+                FROM pg_namespace
+                WHERE nspowner = ro
+                  AND nspname NOT LIKE 'pg_%'
+                  AND nspname <> 'information_schema'
+              LOOP
+                EXECUTE format(
+                  'ALTER SCHEMA %I OWNER TO %I',
+                  r.nspname,
+                  '{{ owned_state.app.login }}'
+                );
+              END LOOP;
+              FOR r IN
+                SELECT
+                  n.nspname AS schema_name,
+                  c.relname AS rel_name,
+                  c.relkind::text AS rel_kind
+                FROM pg_class c
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE c.relowner = ro
+                  AND n.nspname NOT LIKE 'pg_%'
+                  AND n.nspname <> 'information_schema'
+                  AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+              LOOP
+                IF r.rel_kind = 'v' THEN
+                  EXECUTE format(
+                    'ALTER VIEW %I.%I OWNER TO %I',
+                    r.schema_name, r.rel_name, '{{ owned_state.app.login }}'
+                  );
+                ELSIF r.rel_kind = 'm' THEN
+                  EXECUTE format(
+                    'ALTER MATERIALIZED VIEW %I.%I OWNER TO %I',
+                    r.schema_name, r.rel_name, '{{ owned_state.app.login }}'
+                  );
+                ELSIF r.rel_kind = 'S' THEN
+                  EXECUTE format(
+                    'ALTER SEQUENCE %I.%I OWNER TO %I',
+                    r.schema_name, r.rel_name, '{{ owned_state.app.login }}'
+                  );
+                ELSIF r.rel_kind = 'f' THEN
+                  EXECUTE format(
+                    'ALTER FOREIGN TABLE %I.%I OWNER TO %I',
+                    r.schema_name, r.rel_name, '{{ owned_state.app.login }}'
+                  );
+                ELSE
+                  EXECUTE format(
+                    'ALTER TABLE %I.%I OWNER TO %I',
+                    r.schema_name, r.rel_name, '{{ owned_state.app.login }}'
+                  );
+                END IF;
+              END LOOP;
+            END
+            $do$;
+      become_user: postgres
+      loop: "{{ postgresql_database_readonly_owned_states.results }}"
+      loop_control:
+        loop_var: owned_state
+        label: "{{ owned_state.app.database }}"
+      when: owned_state.stdout | trim == 'needs_reconcile'
+
+    - name: Read public schema privilege state in app databases
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - "{{ app.database }}"
+          - -Atc
+          - |
+            SELECT CASE WHEN
+              EXISTS (
+                SELECT 1
+                FROM pg_namespace n
+                CROSS JOIN LATERAL aclexplode(
+                  coalesce(n.nspacl, acldefault('n', n.nspowner))
+                ) a
+                WHERE n.nspname = 'public'
+                  AND (
+                    a.grantee = 0
+                    OR (
+                      a.grantee = (
+                        SELECT oid FROM pg_roles
+                        WHERE rolname = '{{ app.read_only.login }}'
+                      )
+                      AND a.privilege_type <> 'USAGE'
+                    )
+                  )
+              )
+              OR NOT EXISTS (
+                SELECT 1
+                FROM pg_namespace n
+                CROSS JOIN LATERAL aclexplode(
+                  coalesce(n.nspacl, acldefault('n', n.nspowner))
+                ) a
+                WHERE n.nspname = 'public'
+                  AND a.grantee = (
+                    SELECT oid FROM pg_roles
+                    WHERE rolname = '{{ app.read_only.login }}'
+                  )
+                  AND a.privilege_type = 'USAGE'
+              )
+            THEN 'needs_reconcile' ELSE 'ok' END
+      become_user: postgres
+      register: postgresql_database_schema_acl_states
+      changed_when: false
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        loop_var: app
+        label: "{{ app.database }}"
+
+    - name: Reconcile public schema privileges in app databases
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - "{{ schema_acl_state.app.database }}"
+          - -q
+        stdin: |
+          REVOKE ALL ON SCHEMA public FROM PUBLIC;
+          REVOKE ALL ON SCHEMA public FROM "{{ schema_acl_state.app.read_only.login }}";
+          GRANT USAGE ON SCHEMA public TO "{{ schema_acl_state.app.read_only.login }}";
+      become_user: postgres
+      loop: "{{ postgresql_database_schema_acl_states.results }}"
+      loop_control:
+        loop_var: schema_acl_state
+        label: "{{ schema_acl_state.app.database }}"
+      when: schema_acl_state.stdout | trim == 'needs_reconcile'
+
+    - name: Read explicit read-only table and sequence privileges
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - "{{ app.database }}"
+          - -Atc
+          - |
+            SELECT CASE WHEN EXISTS (
+              SELECT 1
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+              CROSS JOIN LATERAL aclexplode(
+                coalesce(
+                  c.relacl,
+                  acldefault('r'::"char", c.relowner)
+                )
+              ) a
+              WHERE n.nspname = 'public'
+                AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+                AND (
+                  a.grantee = 0
+                  OR a.grantee = (
+                    SELECT oid FROM pg_roles
+                    WHERE rolname = '{{ app.read_only.login }}'
+                  )
+                )
+            ) THEN 'needs_reconcile' ELSE 'ok' END
+      become_user: postgres
+      register: postgresql_database_readonly_table_acl_states
+      changed_when: false
+      loop: "{{ postgresql_apps }}"
+      loop_control:
+        loop_var: app
+        label: "{{ app.database }}"
+
+    - name: Revoke explicit read-only table and sequence privileges
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - "{{ table_acl_state.app.database }}"
+          - -q
+        stdin: |
+          REVOKE ALL ON ALL TABLES IN SCHEMA public FROM PUBLIC;
+          REVOKE ALL ON ALL TABLES IN SCHEMA public FROM "{{ table_acl_state.app.read_only.login }}";
+          REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM PUBLIC;
+          REVOKE ALL ON ALL SEQUENCES IN SCHEMA public FROM "{{ table_acl_state.app.read_only.login }}";
+      become_user: postgres
+      loop: "{{ postgresql_database_readonly_table_acl_states.results }}"
+      loop_control:
+        loop_var: table_acl_state
+        label: "{{ table_acl_state.app.database }}"
+      when: table_acl_state.stdout | trim == 'needs_reconcile'
+
     - name: Read stored app role password verifiers
       ansible.builtin.command:
         argv:
@@ -2006,7 +3115,7 @@
           - "{{ postgresql_scram_check_script }}"
         stdin: >-
           {{ {
-            'password': postgresql_bws_secrets[password_state.role_spec.password_key],
+            'password': postgresql_app_secret_maps[password_state.role_spec.app_name][password_state.role_spec.password_key],
             'verifier': password_state.stdout | trim
           } | to_json }}
       register: postgresql_role_password_checks
@@ -2018,7 +3127,6 @@
         label: "{{ password_state.role_spec.login }}"
       when:
         - postgresql_app_role_specs | length > 0
-        - postgresql_bws_rc | int == 0
       no_log: true
 
     - name: Set app role passwords from Bitwarden
@@ -2033,33 +3141,113 @@
           - -q
         stdin: >-
           ALTER ROLE "{{ password_check.password_state.role_spec.login }}" PASSWORD
-          '{{ postgresql_bws_secrets[password_check.password_state.role_spec.password_key] | replace("'", "''") }}';
+          '{{ postgresql_app_secret_maps[password_check.password_state.role_spec.app_name][password_check.password_state.role_spec.password_key] | replace("'", "''") }}';
       become_user: postgres
       loop: "{{ postgresql_role_password_checks.results }}"
       loop_control:
         loop_var: password_check
         label: "{{ password_check.password_state.role_spec.login }}"
       when:
-        - postgresql_bws_rc | int == 0
+        - postgresql_app_role_specs | length > 0
         - (password_check.rc | default(1)) != 0
       no_log: true
+
+    - name: Group PostgreSQL client firewall rules by exact address
+      ansible.builtin.set_fact:
+        postgresql_firewall_rules: >-
+          {{ postgresql_firewall_rules | default([]) + [{
+            'ip': item.1[0].ip,
+            'comment': item.1[0].name
+          }] }}
+      loop: "{{ postgresql_clients_normalized | groupby('ip') }}"
+      loop_control:
+        label: "{{ item.0 }}"
+
+    - name: Read current ufw rules
+      ansible.builtin.command:
+        argv:
+          - ufw
+          - show
+          - added
+      register: postgresql_ufw_rules
+      changed_when: false
+
+    - name: Find stale PostgreSQL client firewall rules
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, re, sys
+            listen = sys.argv[1]
+            rules = json.loads(sys.argv[2])
+            desired = {rule["ip"]: rule["comment"] for rule in rules}
+            pattern = re.compile(
+                r"^ufw\s+allow\s+from\s+(\S+)\s+to\s+(\S+)\s+port\s+5432\s+proto\s+tcp"
+                r"(?:\s+comment\s+'(.*)')?$"
+            )
+            stale = []
+            for raw in sys.stdin.read().splitlines():
+                match = pattern.match(raw.strip())
+                if not match:
+                    continue
+                source, destination, comment = match.groups()
+                if destination != listen:
+                    continue
+                if source in desired and comment == desired[source]:
+                    continue
+                entry = {"from": source, "to": destination}
+                if comment is not None:
+                    entry["comment"] = comment
+                stale.append(entry)
+            print(json.dumps(stale))
+          - "{{ postgresql_listen_address }}"
+          - "{{ postgresql_firewall_rules | to_json }}"
+        stdin: "{{ postgresql_ufw_rules.stdout }}"
+      register: postgresql_stale_ufw_result
+      changed_when: false
+
+    - name: Record stale PostgreSQL client firewall rules
+      ansible.builtin.set_fact:
+        postgresql_stale_ufw_rules: "{{ postgresql_stale_ufw_result.stdout | from_json }}"
+
+    - name: Remove stale PostgreSQL client firewall rules
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ item.from }}"
+        to_ip: "{{ item.to }}"
+        port: "5432"
+        proto: tcp
+        delete: true
+        comment: "{{ item.comment | default(omit) }}"
+      loop: "{{ postgresql_stale_ufw_rules }}"
+      loop_control:
+        label: "{{ item.from }}"
 
     - name: Allow exactly the listed PostgreSQL clients through the firewall
       community.general.ufw:
         rule: allow
-        from_ip: "{{ item.1[0].ip }}"
+        from_ip: "{{ item.ip }}"
         to_ip: "{{ postgresql_listen_address }}"
         port: "5432"
         proto: tcp
-        comment: "{{ item.1[0].name }}"
-      loop: "{{ postgresql_clients_normalized | groupby('ip') }}"
+        comment: "{{ item.comment }}"
+      loop: "{{ postgresql_firewall_rules }}"
       loop_control:
-        label: "{{ item.0 }}"
+        label: "{{ item.ip }}"
 
   handlers:
     - name: Reload systemd
       ansible.builtin.systemd_service:
         daemon_reload: true
+
+    - name: Reload PostgreSQL configuration
+      ansible.builtin.shell: |
+        set -eu
+        if systemctl is-active --quiet {{ postgresql_service }}; then
+          pg_ctlcluster 19 main reload
+        fi
+      changed_when: true
 
     - name: Restart PostgreSQL
       ansible.builtin.systemd_service:
