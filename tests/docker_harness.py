@@ -15,7 +15,7 @@ Public API
 
 ``ServerImage(label=None, base_image="debian:trixie")``
     Build and remove one derived image (``.name``) with ``systemd``,
-    ``systemd-sysv``, ``python3``, ``sudo``, ``openssh-server`` and
+    ``systemd-sysv``, ``udev``, ``python3``, ``sudo``, ``openssh-server`` and
     ``util-linux``. Use it as a context manager or call ``build()`` and
     ``close()``. Share one image across test classes/methods with
     ``unittest.TestCase.addClassCleanup(image.close)``.
@@ -97,6 +97,7 @@ BASE_IMAGE = "debian:trixie"
 SERVER_PACKAGES = (
     "systemd",
     "systemd-sysv",
+    "udev",
     "python3",
     "sudo",
     "openssh-server",

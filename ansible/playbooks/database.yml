@@ -1,0 +1,478 @@
+---
+- name: Configure the shared PostgreSQL server
+  hosts: database
+  become: true
+  gather_facts: true
+
+  vars:
+    postgresql_conf_dir: /etc/postgresql/19/main
+    postgresql_data_root: /srv/pgdata
+    postgresql_service: postgresql@19-main.service
+    postgresql_data_size_bytes: "53687091200"
+    postgresql_client_ipv4_regex: >-
+      ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/32)?$
+
+  pre_tasks:
+    - name: Find missing required certificate vault variables
+      ansible.builtin.set_fact:
+        postgresql_missing_cert_vars: >-
+          {{ postgresql_missing_cert_vars | default([]) + [item] }}
+      loop:
+        - vault_postgresql_server_cert
+        - vault_postgresql_server_key
+      when: item not in vars or (vars[item] | string | length) == 0
+      no_log: true
+
+    - name: Require PostgreSQL server certificate and key from Ansible Vault
+      ansible.builtin.fail:
+        msg: >-
+          Missing required Ansible Vault variables:
+          {{ postgresql_missing_cert_vars | default([]) | join(', ') }}
+      when: postgresql_missing_cert_vars | default([]) | length > 0
+
+    - name: Require a non-empty PostgreSQL client list
+      ansible.builtin.assert:
+        that:
+          - postgresql_clients is defined
+          - postgresql_clients is not string
+          - postgresql_clients | length > 0
+        fail_msg: "postgresql_clients must be a non-empty list of exact client entries"
+
+    - name: Validate PostgreSQL client entries
+      ansible.builtin.assert:
+        that:
+          - item.name is defined and item.name is match('^[A-Za-z0-9_.-]+$')
+          - item.address is defined and item.address is string
+          - item.address is match(postgresql_client_ipv4_regex)
+          - item.database is defined and item.database is match('^[a-z_][a-z0-9_]*$')
+          - item.login is defined and item.login is match('^[a-z_][a-z0-9_]*$')
+          - item.login | default('') != 'postgres'
+        fail_msg: >-
+          postgresql_clients entries must name a client and use an exact IPv4
+          address (or /32), database, and login; address ranges are refused and
+          the postgres administrator is never exposed over TCP
+      loop: "{{ postgresql_clients }}"
+      loop_control:
+        label: "{{ item.name | default('client') }}"
+
+    - name: Normalize PostgreSQL client addresses
+      ansible.builtin.set_fact:
+        postgresql_clients_normalized: >-
+          {{ postgresql_clients_normalized | default([]) + [item | combine({
+            'ip': item.address.split('/')[0],
+            'cidr': item.address.split('/')[0] ~ '/32'
+          })] }}
+      loop: "{{ postgresql_clients }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+  tasks:
+    - name: Inspect the data device path
+      ansible.builtin.stat:
+        path: "{{ postgresql_data_device }}"
+        follow: true
+      register: postgresql_data_device_stat
+
+    - name: Refuse a missing or non-block data device
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} must resolve to an
+          existing block device
+      when: >-
+        not postgresql_data_device_stat.stat.exists or
+        not (postgresql_data_device_stat.stat.isblk | default(false))
+
+    - name: Resolve the data device path
+      ansible.builtin.command:
+        argv:
+          - readlink
+          - -f
+          - "{{ postgresql_data_device }}"
+      register: postgresql_data_device_resolved
+      changed_when: false
+
+    - name: Read the data device size
+      ansible.builtin.command:
+        argv:
+          - blockdev
+          - --getsize64
+          - "{{ postgresql_data_device_resolved.stdout }}"
+      register: postgresql_data_device_size
+      changed_when: false
+
+    - name: Require a 50 GiB data device
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} is
+          {{ postgresql_data_device_size.stdout | trim }} bytes; expected 50
+          GiB ({{ postgresql_data_size_bytes }} bytes)
+      when: postgresql_data_device_size.stdout | trim != postgresql_data_size_bytes
+
+    - name: Inspect filesystem signatures on the data device
+      ansible.builtin.command:
+        argv:
+          - wipefs
+          - --noheadings
+          - --output
+          - TYPE,LABEL
+          - "{{ postgresql_data_device_resolved.stdout }}"
+      register: postgresql_wipefs
+      changed_when: false
+
+    - name: Classify the data device signatures
+      ansible.builtin.set_fact:
+        postgresql_disk_signatures: >-
+          {{ postgresql_wipefs.stdout_lines | map('trim') | reject('equalto', '') | list }}
+
+    - name: Note whether the data device carries the pgdata label
+      ansible.builtin.set_fact:
+        postgresql_disk_is_pgdata: >-
+          {{
+            postgresql_disk_signatures | length == 1 and
+            (postgresql_disk_signatures[0].split() | length == 2) and
+            postgresql_disk_signatures[0].split()[0] == 'ext4' and
+            postgresql_disk_signatures[0].split()[1] == 'pgdata'
+          }}
+
+    - name: Refuse an unrecognized data device signature
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} has an
+          unrecognized signature ({{ postgresql_disk_signatures | join(', ') }});
+          only a blank device or ext4 labelled pgdata is allowed
+      when:
+        - postgresql_disk_signatures | length > 0
+        - not (postgresql_disk_is_pgdata | bool)
+
+    - name: Inspect where the data device is mounted
+      ansible.builtin.command:
+        argv:
+          - findmnt
+          - --list
+          - --noheadings
+          - --output
+          - TARGET
+          - --source
+          - "{{ postgresql_data_device_resolved.stdout }}"
+      register: postgresql_disk_mounts
+      changed_when: false
+      failed_when: false
+
+    - name: Record the data device mount targets
+      ansible.builtin.set_fact:
+        postgresql_disk_mount_targets: >-
+          {{ postgresql_disk_mounts.stdout_lines | map('trim') | reject('equalto', '') | list }}
+
+    - name: Refuse a blank data device that is mounted
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} is mounted but has
+          no pgdata label; refusing to format it
+      when:
+        - postgresql_disk_signatures | length == 0
+        - postgresql_disk_mount_targets | length > 0
+
+    - name: Refuse a data device mounted outside /srv/pgdata
+      ansible.builtin.fail:
+        msg: >-
+          PostgreSQL data device {{ postgresql_data_device }} is mounted at
+          {{ postgresql_disk_mount_targets | join(', ') }}; expected unmounted
+          or mounted at /srv/pgdata
+      when:
+        - postgresql_disk_mount_targets | length > 0
+        - postgresql_disk_mount_targets != ['/srv/pgdata']
+
+    - name: Decide the data device action
+      ansible.builtin.set_fact:
+        postgresql_format_data_device: "{{ postgresql_disk_signatures | length == 0 }}"
+        postgresql_data_device_already_mounted: >-
+          {{ postgresql_disk_mount_targets == ['/srv/pgdata'] }}
+
+    - name: Install base packages for PostgreSQL setup
+      ansible.builtin.apt:
+        name:
+          - ca-certificates
+          - e2fsprogs
+          - iproute2
+          - locales
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        install_recommends: false
+
+    - name: Ensure the APT keyring directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the PostgreSQL apt repository signing key
+      ansible.builtin.get_url:
+        url: https://www.postgresql.org/media/keys/ACCC4CF8.asc
+        dest: /etc/apt/keyrings/pgdg.asc
+        checksum: sha256:0144068502a1eddd2a0280ede10ef607d1ec592ce819940991203941564e8e76
+        owner: root
+        group: root
+        mode: "0644"
+      register: postgresql_pgdg_key
+
+    - name: Add the PostgreSQL apt repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/pgdg.list
+        content: |
+          deb [signed-by=/etc/apt/keyrings/pgdg.asc] https://apt.postgresql.org/pub/repos/apt trixie-pgdg main
+        owner: root
+        group: root
+        mode: "0644"
+      register: postgresql_apt_repository
+
+    - name: Refresh the APT cache after adding the PostgreSQL repository
+      ansible.builtin.apt:
+        update_cache: true
+      when: postgresql_pgdg_key.changed or postgresql_apt_repository.changed
+
+    - name: Install postgresql-common before disabling automatic cluster creation
+      ansible.builtin.apt:
+        name: postgresql-common
+        state: present
+        install_recommends: false
+
+    - name: Disable automatic creation of the Debian main cluster
+      ansible.builtin.lineinfile:
+        path: /etc/postgresql-common/createcluster.conf
+        regexp: '^\s*#?\s*create_main_cluster\s*='
+        line: 'create_main_cluster = false'
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install pinned PostgreSQL 19 and pgBackRest
+      ansible.builtin.apt:
+        name:
+          - postgresql-19
+          - pgbackrest
+        state: present
+        install_recommends: false
+
+    - name: Ensure the en_US.UTF-8 locale is configured
+      ansible.builtin.lineinfile:
+        path: /etc/locale.gen
+        regexp: '^#?\s*en_US\.UTF-8 UTF-8$'
+        line: 'en_US.UTF-8 UTF-8'
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+      register: postgresql_locale_entry
+
+    - name: List available locales
+      ansible.builtin.command:
+        argv:
+          - locale
+          - -a
+      register: postgresql_available_locales
+      changed_when: false
+
+    - name: Generate the en_US.UTF-8 locale
+      ansible.builtin.command:
+        argv:
+          - locale-gen
+      when: >-
+        postgresql_locale_entry.changed or
+        (postgresql_available_locales.stdout_lines | map('lower')
+         | select('equalto', 'en_us.utf8') | list | length == 0)
+
+    - name: Format the blank data device as ext4 labelled pgdata
+      ansible.builtin.command:
+        argv:
+          - mkfs.ext4
+          - -q
+          - -F
+          - -L
+          - pgdata
+          - "{{ postgresql_data_device_resolved.stdout }}"
+      when: postgresql_format_data_device | bool
+
+    - name: Read the data device UUID
+      ansible.builtin.command:
+        argv:
+          - blkid
+          - -p
+          - -s
+          - UUID
+          - -o
+          - value
+          - "{{ postgresql_data_device_resolved.stdout }}"
+      register: postgresql_data_device_uuid
+      changed_when: false
+
+    - name: Require a data device UUID
+      ansible.builtin.assert:
+        that:
+          - postgresql_data_device_uuid.stdout | trim | length > 0
+        fail_msg: >-
+          Could not read a UUID from PostgreSQL data device
+          {{ postgresql_data_device }}
+
+    - name: Create the pgdata mountpoint
+      ansible.builtin.file:
+        path: "{{ postgresql_data_root }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Mount the data device by UUID in fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^[^#\s]+\s+/srv/pgdata\s+'
+        line: >-
+          UUID={{ postgresql_data_device_uuid.stdout | trim }} /srv/pgdata ext4
+          defaults,nodev,nosuid,nofail 0 2
+        create: true
+        owner: root
+        group: root
+        mode: "0644"
+      register: postgresql_fstab
+
+    - name: Reload systemd after changing fstab
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: postgresql_fstab.changed
+
+    - name: Mount the PostgreSQL data filesystem
+      ansible.builtin.systemd_service:
+        name: srv-pgdata.mount
+        state: started
+      when: not (postgresql_data_device_already_mounted | bool)
+
+    - name: Create the PostgreSQL 19 main cluster on the data disk
+      ansible.builtin.command:
+        argv:
+          - pg_createcluster
+          - "19"
+          - main
+          - --datadir=/srv/pgdata/19/main
+          - --locale=en_US.UTF-8
+      args:
+        creates: "{{ postgresql_conf_dir }}/postgresql.conf"
+      register: postgresql_cluster_create
+
+    - name: Ensure the PostgreSQL conf.d directory exists
+      ansible.builtin.file:
+        path: "{{ postgresql_conf_dir }}/conf.d"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0755"
+
+    - name: Write the PostgreSQL server configuration
+      ansible.builtin.copy:
+        dest: "{{ postgresql_conf_dir }}/conf.d/alexandria.conf"
+        owner: postgres
+        group: postgres
+        mode: "0640"
+        content: |
+          listen_addresses = 'localhost,{{ postgresql_listen_address }}'
+          max_connections = 50
+          shared_buffers = 1GB
+          effective_cache_size = 3GB
+          ssl = on
+          ssl_cert_file = '/etc/postgresql/19/main/server.crt'
+          ssl_key_file = '/etc/postgresql/19/main/server.key'
+          ssl_min_protocol_version = 'TLSv1.2'
+          password_encryption = 'scram-sha-256'
+          wal_level = replica
+          archive_mode = on
+          archive_command = 'pgbackrest --stanza=main archive-push %p'
+          archive_timeout = 300
+      notify: Restart PostgreSQL
+
+    - name: Write pg_hba.conf with peer local rules and exact TLS clients
+      ansible.builtin.copy:
+        dest: "{{ postgresql_conf_dir }}/pg_hba.conf"
+        owner: postgres
+        group: postgres
+        mode: "0640"
+        content: |
+          # Maintained by Ansible: local peer and exact hostssl client rules only.
+          local   all   postgres   peer
+          local   all   all        peer
+          {% for client in postgresql_clients_normalized %}
+          hostssl {{ client.database }} {{ client.login }} {{ client.cidr }} scram-sha-256
+          {% endfor %}
+      notify: Restart PostgreSQL
+
+    - name: Install the PostgreSQL server certificate
+      ansible.builtin.copy:
+        dest: /etc/postgresql/19/main/server.crt
+        content: "{{ vault_postgresql_server_cert }}"
+        owner: postgres
+        group: postgres
+        mode: "0644"
+      no_log: true
+      notify: Restart PostgreSQL
+
+    - name: Install the PostgreSQL server private key
+      ansible.builtin.copy:
+        dest: /etc/postgresql/19/main/server.key
+        content: "{{ vault_postgresql_server_key }}"
+        owner: postgres
+        group: postgres
+        mode: "0600"
+      no_log: true
+      notify: Restart PostgreSQL
+
+    - name: Ensure the PostgreSQL systemd drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/system/postgresql@19-main.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Add the PostgreSQL systemd drop-in for mounts and network
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/postgresql@19-main.service.d/alexandria.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          RequiresMountsFor=/srv/pgdata
+          Wants=network-online.target
+          After=network-online.target
+      notify:
+        - Reload systemd
+        - Restart PostgreSQL
+
+    - name: Enable and start PostgreSQL
+      ansible.builtin.systemd_service:
+        name: "{{ postgresql_service }}"
+        enabled: true
+        state: started
+
+    - name: Allow exactly the listed PostgreSQL clients through the firewall
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ item.1[0].ip }}"
+        to_ip: "{{ postgresql_listen_address }}"
+        port: "5432"
+        proto: tcp
+        comment: "{{ item.1[0].name }}"
+      loop: "{{ postgresql_clients_normalized | groupby('ip') }}"
+      loop_control:
+        label: "{{ item.0 }}"
+
+  handlers:
+    - name: Reload systemd
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+
+    - name: Restart PostgreSQL
+      ansible.builtin.systemd_service:
+        name: "{{ postgresql_service }}"
+        state: restarted
