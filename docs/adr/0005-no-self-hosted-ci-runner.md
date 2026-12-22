@@ -6,6 +6,6 @@ CI ran on a self-hosted GitHub Actions runner on the `ci01` Standalone VM ([ADR 
 
 ## Consequences
 
-- Workflows cannot target self-hosted labels. CI jobs run on GitHub-hosted runners.
+- Workflows must not target self-hosted labels. CI jobs run on GitHub-hosted runners.
 - The GitHub App, its private key, and the restricted CI SSH key are no longer needed.
 - Removing the declarations does not remove what is already running. The live decommission is [#75](https://github.com/justin-hayes/alexandria-infra/issues/75).
