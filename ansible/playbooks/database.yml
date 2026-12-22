@@ -252,6 +252,7 @@
       ansible.builtin.set_fact:
         postgresql_bws_rc: "{{ postgresql_bws_result.rc | default(1) }}"
       when: postgresql_app_role_specs | length > 0
+      no_log: true
 
     - name: Fail when the Bitwarden query fails
       ansible.builtin.fail:
