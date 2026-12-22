@@ -43,14 +43,15 @@ server_address=SERVER_ADDRESS, hostname="standalone-vm", repo_root=None)``
     - ``exec_detached(container, command)`` starts a background process in a
       container.
     - ``run_playbook(playbook, groups=None, extra_vars=None, limit=None,
-      timeout=600, extra_env=None)`` writes a temporary inventory using the
-      ``community.docker.docker`` connection, includes
+      timeout=600, extra_env=None, verbosity=0)`` writes a temporary inventory
+      using the ``community.docker.docker`` connection, includes
       ``ansible/group_vars/all/vars.yml`` and (when present)
       ``ansible/group_vars/database.yml`` as extra variables, then applies
       ``extra_vars`` overrides (including ``lan_cidr``) after them. By default
       the server is placed in ``standalone`` and limited to that host; later
       database tests can pass ``groups={"standalone": [server], "database":
-      [server]}``. Returns ``PlaybookResult`` with the play recap parsed.
+      [server]}``. ``verbosity`` adds ``-v`` flags to the ansible-playbook
+      invocation. Returns ``PlaybookResult`` with the play recap parsed.
     - ``attach_loop_disk(size_gib=None, size_bytes=None, name="disk")`` creates
       a sparse backing file in ``work_dir``, attaches it with ``losetup`` (using
       passwordless sudo when not root), and returns a ``LoopDisk`` whose device
@@ -846,6 +847,7 @@ class DockerHarness:
         limit: str | Sequence[str] | None = None,
         timeout: float = 600,
         extra_env: Mapping[str, str] | None = None,
+        verbosity: int = 0,
     ) -> PlaybookResult:
         playbook_path = Path(playbook)
         if not playbook_path.is_absolute():
@@ -883,15 +885,23 @@ class DockerHarness:
             json.dumps(overrides, indent=2, sort_keys=True),
             encoding="utf-8",
         )
+        if not isinstance(verbosity, int) or verbosity < 0 or verbosity > 5:
+            raise ValueError("verbosity must be an integer from 0 to 5")
         command: list[object] = [
             self._ansible_playbook(),
-            "-i",
-            inventory,
-            "--limit",
-            limit,
-            "-e",
-            f"@{self.repo_root / 'ansible/group_vars/all/vars.yml'}",
         ]
+        if verbosity:
+            command.append("-" + "v" * verbosity)
+        command.extend(
+            [
+                "-i",
+                inventory,
+                "--limit",
+                limit,
+                "-e",
+                f"@{self.repo_root / 'ansible/group_vars/all/vars.yml'}",
+            ]
+        )
         database_vars = self.repo_root / "ansible/group_vars/database.yml"
         if database_vars.is_file():
             command.extend(["-e", f"@{database_vars}"])
