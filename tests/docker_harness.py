@@ -928,10 +928,10 @@ class DockerHarness:
                 "-c",
                 "for _ in $(seq 30); do "
                 "mountpoint -q /srv/pgbackrest || exit 0; "
-                "timeout 10 umount /srv/pgbackrest && exit 0; sleep 1; "
+                "timeout -k 2 10 umount /srv/pgbackrest && exit 0; sleep 1; "
                 "done; exit 1",
             ],
-            timeout=360,
+            timeout=420,
         )
         self.exec_in(server, ["systemctl", "disable", "--now", "nfs-server.service"])
 
@@ -1232,7 +1232,8 @@ class DockerHarness:
             attempt(_docker_remove, "volume", volume, "volume", "rm")
         if self._own_image is not None:
             attempt(self._own_image.close)
-        if self.work_dir.exists():
+        # Keep the backing file of a loop device that is still attached.
+        if self.work_dir.exists() and not self._loops:
             attempt(shutil.rmtree, self.work_dir)
         if errors:
             raise RuntimeError("Docker harness cleanup failed: " + "; ".join(errors))

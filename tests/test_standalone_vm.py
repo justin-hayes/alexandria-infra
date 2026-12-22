@@ -169,7 +169,11 @@ class StandaloneVMBaselineTests(unittest.TestCase):
             blocked = harness.exec_in(
                 server, ["timeout", "3", "sync", "/srv/pgbackrest/repo"], check=False
             )
-            self.assertNotEqual(blocked.returncode, 0, "the share must be wedged before cleanup")
+            self.assertEqual(
+                blocked.returncode,
+                124,
+                f"the share must be wedged before cleanup: {blocked.stdout}{blocked.stderr}",
+            )
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_two_harnesses_use_separate_networks(self) -> None:
