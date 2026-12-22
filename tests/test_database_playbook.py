@@ -49,6 +49,8 @@ BACKUP_WRONG_CIPHER = "test-pgbackrest-wrong-cipher-pass"
 BACKUP_MARKER = "pgbackrest-plaintext-marker-6b1d9f"
 PITR_BEFORE = "before-target-row"
 PITR_AFTER = "after-target-row"
+LOGICAL_DUMP_KEY = "test-logical-dump-key"
+LOGICAL_DUMP_MARKER = "logical-dump-marker-4c7e2a"
 
 
 class DatabasePlaybookTests(unittest.TestCase):
@@ -119,6 +121,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             "postgresql_backup_share_server": harness.server_address,
             "postgresql_backup_share_path": NFS_EXPORT_PATH,
             "vault_pgbackrest_cipher_pass": BACKUP_CIPHER_PASS,
+            "vault_postgresql_logical_dump_key": LOGICAL_DUMP_KEY,
         }
         if include_cert:
             values["vault_postgresql_server_cert"] = self.server_cert
@@ -1008,6 +1011,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 BWS_TEST_TOKEN,
                 BWS_CANARY,
                 BACKUP_CIPHER_PASS,
+                LOGICAL_DUMP_KEY,
             ):
                 if secret in output:
                     self.fail("secret value must not appear in -vvv output")
@@ -1295,6 +1299,8 @@ class DatabasePlaybookTests(unittest.TestCase):
                 BWS_TEST_TOKEN,
                 BWS_CANARY,
                 BACKUP_CIPHER_PASS,
+                LOGICAL_DUMP_KEY,
+                LOGICAL_DUMP_MARKER,
             ):
                 if secret in failed_output:
                     self.fail("secret value must not appear in failure output")
@@ -1427,6 +1433,15 @@ class DatabasePlaybookTests(unittest.TestCase):
             ):
                 self.assertIn(name, output)
             self.assertNotIn(BACKUP_CIPHER_PASS, output)
+            self.assertNotIn(LOGICAL_DUMP_KEY, output)
+
+            missing_logical_key = dict(base)
+            missing_logical_key.pop("vault_postgresql_logical_dump_key")
+            logical_key_result = self._run_database(harness, server, missing_logical_key)
+            self.assertNotEqual(logical_key_result.returncode, 0, logical_key_result.diagnostics())
+            logical_key_output = logical_key_result.stdout + logical_key_result.stderr
+            self.assertIn("vault_postgresql_logical_dump_key", logical_key_output)
+            self.assertNotIn(LOGICAL_DUMP_KEY, logical_key_output)
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_pgbackrest_backup_encryption_point_in_time_restore_and_share_boot(self) -> None:
@@ -1448,11 +1463,9 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
             self.assertEqual(first.returncode, 0, first.diagnostics())
             output = first.stdout + first.stderr
-            self.assertNotIn(
-                BACKUP_CIPHER_PASS,
-                output,
-                "backup cipher passphrase must not appear in playbook output",
-            )
+            for secret in (BACKUP_CIPHER_PASS, LOGICAL_DUMP_KEY):
+                if secret in output:
+                    self.fail("backup secret must not appear in playbook output")
             self.assertGreater(first.changed, 0, first.diagnostics())
             self.assertEqual(first.failed, 0, first.diagnostics())
 
@@ -1821,6 +1834,334 @@ class DatabasePlaybookTests(unittest.TestCase):
                 server, ["systemctl", "is-active", "nfs-server.service"], check=False
             )
             self.assertNotEqual(nfs_active.stdout.strip(), "active")
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def _logical_dump_sets(self, harness: DockerHarness, server: str) -> list[str]:
+        result = harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                "if [ ! -d /srv/pgbackrest/logical ]; then exit 0; fi; "
+                "find /srv/pgbackrest/logical -mindepth 1 -maxdepth 1 -type d "
+                "! -name '.*' -printf '%f\\n' | sort",
+            ],
+            timeout=120,
+        )
+        return [line for line in result.stdout.splitlines() if line.strip()]
+
+    def _logical_dump_snapshot(self, harness: DockerHarness, server: str) -> str:
+        script = (
+            "import hashlib, pathlib\n"
+            "root = pathlib.Path('/srv/pgbackrest/logical')\n"
+            "if not root.is_dir():\n"
+            "    print('<absent>')\n"
+            "    raise SystemExit(0)\n"
+            "for path in sorted(root.rglob('*')):\n"
+            "    rel = path.relative_to(root)\n"
+            "    if path.is_file():\n"
+            "        digest = hashlib.sha256(path.read_bytes()).hexdigest()\n"
+            "        print(f'file {rel} {digest}')\n"
+            "    elif path.is_dir():\n"
+            "        print(f'dir {rel}')\n"
+        )
+        return harness.exec_in(server, ["python3", "-c", script], timeout=120).stdout
+
+    def _start_logical_dump_service(
+        self,
+        harness: DockerHarness,
+        server: str,
+        *,
+        check: bool = True,
+        timeout: float = 180,
+    ):
+        return harness.exec_in(
+            server,
+            ["systemctl", "start", "alexandria-logical-dump.service"],
+            check=check,
+            timeout=timeout,
+        )
+
+    def test_weekly_encrypted_logical_dumps_retention_and_failure(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
+
+            secrets = {
+                "mouseion.database.password": MOUSEION_PASSWORD,
+                "mouseion.database-readonly.password": MOUSEION_READONLY_PASSWORD,
+                "otherapp.database.password": OTHER_PASSWORD,
+                "otherapp.database-readonly.password": OTHER_READONLY_PASSWORD,
+            }
+            stub, secrets_file = self._write_bws_stub(harness, secrets)
+            extra_vars = self._app_extra_vars(harness, disk.device, stub)
+            extra_env = {
+                "BWS_STUB_SECRETS_FILE": str(secrets_file),
+                "BWS_STUB_TOKEN": BWS_TEST_TOKEN,
+                "BWS_STUB_SERVER_URL": BWS_SERVER_URL,
+            }
+
+            first = self._run_database(
+                harness,
+                server,
+                extra_vars,
+                verbosity=3,
+                extra_env=extra_env,
+            )
+            self.assertEqual(first.returncode, 0, first.diagnostics())
+            self.assertEqual(first.failed, 0, first.diagnostics())
+            output = first.stdout + first.stderr
+            for secret in (
+                MOUSEION_PASSWORD,
+                MOUSEION_READONLY_PASSWORD,
+                OTHER_PASSWORD,
+                OTHER_READONLY_PASSWORD,
+                BWS_TEST_TOKEN,
+                BACKUP_CIPHER_PASS,
+                LOGICAL_DUMP_KEY,
+            ):
+                if secret in output:
+                    self.fail("secret value must not appear in playbook output")
+
+            key_meta = harness.exec_in(
+                server,
+                ["stat", "-c", "%U:%G %a", "/etc/alexandria/logical-dump.key"],
+            ).stdout.strip()
+            self.assertEqual(key_meta, "postgres:postgres 600")
+            listed_databases = harness.exec_in(
+                server,
+                ["cat", "/etc/alexandria/logical-dump-databases"],
+            ).stdout.split()
+            self.assertEqual(sorted(listed_databases), sorted([MOUSEION_DB, OTHER_DB]))
+
+            timer_active = harness.exec_in(
+                server, ["systemctl", "is-active", "alexandria-logical-dump.timer"], check=False
+            )
+            self.assertEqual(timer_active.stdout.strip(), "active", timer_active.stderr)
+            timer_enabled = harness.exec_in(
+                server, ["systemctl", "is-enabled", "alexandria-logical-dump.timer"], check=False
+            )
+            self.assertEqual(timer_enabled.stdout.strip(), "enabled", timer_enabled.stderr)
+
+            second = self._run_database(harness, server, extra_vars, extra_env=extra_env)
+            self.assertEqual(second.returncode, 0, second.diagnostics())
+            self.assertIn(server, second.recap, second.diagnostics())
+            self.assertEqual(second.failed, 0, second.diagnostics())
+            self.assertEqual(
+                second.changed,
+                0,
+                f"second database playbook run must change nothing\n{second.diagnostics()}",
+            )
+
+            for database in (MOUSEION_DB, OTHER_DB):
+                self._psql_value(
+                    harness,
+                    server,
+                    "CREATE TABLE logical_probe(marker text); "
+                    f"INSERT INTO logical_probe VALUES ('{LOGICAL_DUMP_MARKER}')",
+                    dbname=database,
+                )
+
+            started = self._start_logical_dump_service(harness, server, check=False)
+            self.assertEqual(started.returncode, 0, started.stdout + started.stderr)
+            sets = self._logical_dump_sets(harness, server)
+            self.assertEqual(len(sets), 1, sets)
+            first_set = sets[0]
+            self.assertRegex(first_set, r"^\d{8}T\d{6}Z(-\d{2})?$")
+            set_path = f"/srv/pgbackrest/logical/{first_set}"
+            entries = harness.exec_in(
+                server,
+                ["sh", "-c", f"find {set_path} -mindepth 1 -maxdepth 1 -printf '%f\\n' | sort"],
+            ).stdout.splitlines()
+            self.assertIn("manifest.sha256", entries)
+            globals_files = [
+                name
+                for name in entries
+                if name.startswith("globals-") and name.endswith(".sql.enc")
+            ]
+            self.assertEqual(len(globals_files), 1, entries)
+            dump_files: dict[str, str] = {}
+            for database in (MOUSEION_DB, OTHER_DB):
+                matches = [
+                    name
+                    for name in entries
+                    if name.startswith(f"{database}-") and name.endswith(".dump.enc")
+                ]
+                self.assertEqual(len(matches), 1, entries)
+                dump_files[database] = matches[0]
+            self.assertEqual(len(entries), 2 + len(dump_files), entries)
+
+            manifest_check = harness.exec_in(
+                server,
+                [
+                    "sudo",
+                    "-u",
+                    "postgres",
+                    "sh",
+                    "-c",
+                    f"cd {set_path} && sha256sum -c manifest.sha256",
+                ],
+                check=False,
+            )
+            self.assertEqual(
+                manifest_check.returncode,
+                0,
+                manifest_check.stdout + manifest_check.stderr,
+            )
+            for name in [globals_files[0], *dump_files.values()]:
+                self.assertIn(f"{name}: OK", manifest_check.stdout)
+            manifest_lines = harness.exec_in(
+                server, ["cat", f"{set_path}/manifest.sha256"]
+            ).stdout.splitlines()
+            self.assertEqual(len(manifest_lines), 1 + len(dump_files), manifest_lines)
+
+            marker_scan = harness.exec_in(
+                server,
+                [
+                    "python3",
+                    "-c",
+                    (
+                        "import pathlib, sys\n"
+                        "root = pathlib.Path(sys.argv[1])\n"
+                        "needle = sys.argv[2].encode()\n"
+                        "for path in root.rglob('*'):\n"
+                        "    if path.is_file() and needle in path.read_bytes():\n"
+                        "        print(path)\n"
+                        "        raise SystemExit(1)\n"
+                    ),
+                    set_path,
+                    LOGICAL_DUMP_MARKER,
+                ],
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(
+                marker_scan.returncode,
+                0,
+                f"plaintext marker found in logical dump set: {marker_scan.stdout}{marker_scan.stderr}",
+            )
+
+            verify_script = r"""
+set -eu
+set_name="$1"
+root="/srv/pgbackrest/logical/$set_name"
+key="/etc/alexandria/logical-dump.key"
+work="$(mktemp -d)"
+cleanup() {
+  psql -X -d postgres -q -c 'DROP DATABASE IF EXISTS logical_restore' >/dev/null 2>&1 || true
+  rm -rf "$work"
+}
+trap cleanup EXIT
+openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass "file:$key" \
+  -in "$root/$2" -out "$work/globals.sql"
+grep -q 'mouseion' "$work/globals.sql"
+for spec in "$3:$4" "$5:$6"; do
+  db="${spec%%:*}"
+  file="${spec#*:}"
+  openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass "file:$key" \
+    -in "$root/$file" -out "$work/$db.dump"
+  psql -X -d postgres -q -v ON_ERROR_STOP=1 \
+    -c "DROP DATABASE IF EXISTS logical_restore" \
+    -c "CREATE DATABASE logical_restore"
+  pg_restore --no-owner --no-privileges -d logical_restore "$work/$db.dump"
+  row="$(psql -X -d logical_restore -Atc 'SELECT marker FROM logical_probe')"
+  [ "$row" = "$7" ] || { echo "restore mismatch for $db: $row" >&2; exit 1; }
+  psql -X -d postgres -q -v ON_ERROR_STOP=1 -c "DROP DATABASE logical_restore"
+done
+"""
+            restored = harness.exec_in(
+                server,
+                [
+                    "sudo",
+                    "-u",
+                    "postgres",
+                    "sh",
+                    "-c",
+                    verify_script,
+                    "verify",
+                    first_set,
+                    globals_files[0],
+                    MOUSEION_DB,
+                    dump_files[MOUSEION_DB],
+                    OTHER_DB,
+                    dump_files[OTHER_DB],
+                    LOGICAL_DUMP_MARKER,
+                ],
+                check=False,
+                timeout=180,
+            )
+            self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+            leftover_restore = self._psql_value(
+                harness,
+                server,
+                "SELECT count(*) FROM pg_database WHERE datname = 'logical_restore'",
+            )
+            self.assertEqual(leftover_restore, "0")
+
+            observed_sets = [first_set]
+            for _ in range(8):
+                run = harness.exec_in(
+                    server,
+                    [
+                        "sudo",
+                        "-u",
+                        "postgres",
+                        "/usr/local/sbin/alexandria-logical-dump",
+                    ],
+                    check=False,
+                    timeout=180,
+                )
+                self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+                current = self._logical_dump_sets(harness, server)
+                created = [name for name in current if name not in observed_sets]
+                self.assertEqual(len(created), 1, current)
+                observed_sets.append(created[0])
+                expected_kept = sorted(observed_sets)[-8:]
+                self.assertEqual(current, expected_kept)
+            self.assertEqual(len(observed_sets), 9)
+            self.assertEqual(len(expected_kept), 8)
+            self.assertNotIn(first_set, expected_kept)
+            before_failure = self._logical_dump_snapshot(harness, server)
+
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "printf '%s\\n' missing_database_for_failure "
+                    ">> /etc/alexandria/logical-dump-databases",
+                ],
+            )
+            failed = self._start_logical_dump_service(harness, server, check=False)
+            self.assertNotEqual(
+                failed.returncode,
+                0,
+                "a failed pg_dump must make the unit fail",
+            )
+            failure_output = failed.stdout + failed.stderr
+            self.assertNotIn(LOGICAL_DUMP_KEY, failure_output)
+            self.assertNotIn(LOGICAL_DUMP_MARKER, failure_output)
+            failed_state = harness.exec_in(
+                server,
+                ["systemctl", "is-failed", "alexandria-logical-dump.service"],
+                check=False,
+            )
+            self.assertEqual(
+                failed_state.stdout.strip(),
+                "failed",
+                failed_state.stdout + failed_state.stderr,
+            )
+            after_failure = self._logical_dump_snapshot(harness, server)
+            self.assertEqual(
+                after_failure,
+                before_failure,
+                "a failed pg_dump must leave existing sets untouched with no leftover temp set",
+            )
+            self.assertEqual(self._logical_dump_sets(harness, server), expected_kept)
         self.assertEqual(harness.remaining_resources(), [])
 
 
