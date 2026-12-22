@@ -70,13 +70,43 @@ when an operator [upgrades it](operations.md#minor-upgrade).
 ## P4: PKI
 
 A private CA signs one server certificate per year (`DATA-06`). Sign on the
-control machine: the CA private key lives in Ansible Vault and never reaches
-`db01`. Commit only the public CA, at `ansible/files/postgresql-ca.crt`.
+control machine with `scripts/issue-postgresql-certificate.sh`; the CA private
+key lives in Ansible Vault and never reaches `db01`. The harness, commissioning,
+and every renewal use the same script.
 
-- Key: EC P-256, mode `0600`, owner `postgres`.
-- Subject Alternative Names: `DNS:postgres.infra.justinhayes.me` and
-  `IP:192.168.0.15`.
+| Item | Location |
+| --- | --- |
+| Public CA certificate | `ansible/files/postgresql-ca.crt`, committed |
+| CA private key | Ansible Vault, `vault_postgresql_ca_key` |
+| Server certificate | Ansible Vault, `vault_postgresql_server_cert` |
+| Server private key | Ansible Vault, `vault_postgresql_server_key` |
+
+Create the CA and issue the server certificate, keeping both directories
+outside the repository:
+
+```bash
+scripts/issue-postgresql-certificate.sh init-ca --out /path/to/postgresql-ca
+scripts/issue-postgresql-certificate.sh issue \
+  --ca-dir /path/to/postgresql-ca --out /path/to/postgresql-server
+```
+
+`init-ca` creates an EC P-256 CA valid for ten years, writing `ca.key` and
+`ca.crt` in `--out`. `issue` creates an EC P-256 server key and a 365-day
+certificate, writing `server.key` and `server.crt` in `--out` and keeping the
+serial in `ca.srl` in the CA directory. Both directories are created with mode
+`0700`. The script refuses output and CA directories inside the repository,
+never overwrites existing files, and never prints a private key. `--name` and
+`--address` override the defaults `postgres.infra.justinhayes.me` and
+`192.168.0.15`.
+
+- CA certificate: `CA:TRUE`, `keyCertSign`, and `cRLSign`; commit only the public
+  certificate at `ansible/files/postgresql-ca.crt`.
+- Server certificate: `CA:FALSE`, `digitalSignature`, `serverAuth`, and Subject
+  Alternative Names `DNS:postgres.infra.justinhayes.me` and `IP:192.168.0.15`.
+- Key on `db01`: EC P-256, mode `0600`, owner `postgres`.
 - Files: `/etc/postgresql/19/main/server.crt` and `server.key`.
+
+Hard stop: a private key is written inside the repository.
 
 ## P5: server configuration
 
