@@ -16,13 +16,9 @@ _Avoid_: control plane (reserve for the concept), server
 A node running the k3s agent. Two per cluster.
 
 **Standalone VM**:
-A VM managed independently from the k3s cluster. Standalone VMs are usually cloned from the Template, and none join the k3s inventory or cluster. Not a Node.
+A VM managed independently from the k3s cluster. Standalone VMs use the same Template but do not join the k3s inventory or cluster. Not a Node.
 _Examples_: `ci01`, `services01`
 _Avoid_: node, host, server
-
-**Workstation VM**:
-A Standalone VM that exclusively owns a passed-through GPU and is used interactively over a game-streaming protocol, for both gaming and GPU-accelerated desktop work. Not a Node.
-_Avoid_: gaming VM, streaming machine, remote desktop
 
 **Self-hosted runner**:
 An application registered with GitHub Actions to execute jobs on a VM or other machine.
@@ -37,10 +33,6 @@ The mechanism Proxmox uses to seed a cloned VM with hostname, SSH keys, and netw
 
 **Datastore**:
 `local-lvm` on the Proxmox host — the thin-pool storage where VM disks and cloud-init drives live.
-
-**Image store**:
-`local` on the Proxmox host — the file-based storage where pinned guest images are staged for import into a VM. It never holds VM disks.
-_Avoid_: ISO storage, template storage
 
 **Bootstrap substrate**:
 The minimum infrastructure capabilities required before in-cluster reconciliation can operate. Its recovery authority remains outside the cluster so it can be restored when cluster applications are unavailable.
