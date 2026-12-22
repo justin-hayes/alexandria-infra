@@ -8,6 +8,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -18,6 +19,7 @@ from docker_harness import (  # noqa: E402
     NFS_EXPORT_PATH,
     NFS_SHARE_DIRECTORY,
     DockerHarness,
+    HttpStub,
     ServerImage,
     require_docker,
 )
@@ -51,6 +53,9 @@ PITR_BEFORE = "before-target-row"
 PITR_AFTER = "after-target-row"
 LOGICAL_DUMP_KEY = "test-logical-dump-key"
 LOGICAL_DUMP_MARKER = "logical-dump-marker-4c7e2a"
+HEALTHCHECK_PATH_ID = "hc-check-id-78d3a1"
+HEALTHCHECK_PATH = f"/{HEALTHCHECK_PATH_ID}"
+HEALTHCHECK_DEFAULT_URL = "http://healthchecks.invalid/token"
 
 
 class DatabasePlaybookTests(unittest.TestCase):
@@ -122,6 +127,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             "postgresql_backup_share_path": NFS_EXPORT_PATH,
             "vault_pgbackrest_cipher_pass": BACKUP_CIPHER_PASS,
             "vault_postgresql_logical_dump_key": LOGICAL_DUMP_KEY,
+            "postgresql_healthchecks_url": HEALTHCHECK_DEFAULT_URL,
         }
         if include_cert:
             values["vault_postgresql_server_cert"] = self.server_cert
@@ -1442,6 +1448,27 @@ class DatabasePlaybookTests(unittest.TestCase):
             logical_key_output = logical_key_result.stdout + logical_key_result.stderr
             self.assertIn("vault_postgresql_logical_dump_key", logical_key_output)
             self.assertNotIn(LOGICAL_DUMP_KEY, logical_key_output)
+
+            missing_healthchecks_url = self._database_vars(harness, "/dev/does-not-exist")
+            missing_healthchecks_url.pop("postgresql_healthchecks_url")
+            missing_url_result = self._run_database(
+                harness, server, missing_healthchecks_url
+            )
+            self.assertNotEqual(missing_url_result.returncode, 0, missing_url_result.diagnostics())
+            missing_url_output = missing_url_result.stdout + missing_url_result.stderr
+            self.assertIn("vault_postgresql_healthchecks_url", missing_url_output)
+            self.assertNotIn(HEALTHCHECK_DEFAULT_URL, missing_url_output)
+
+            empty_healthchecks_url = self._database_vars(harness, "/dev/does-not-exist")
+            empty_healthchecks_url["postgresql_healthchecks_url"] = ""
+            empty_url_result = self._run_database(
+                harness, server, empty_healthchecks_url
+            )
+            self.assertNotEqual(empty_url_result.returncode, 0, empty_url_result.diagnostics())
+            empty_url_output = empty_url_result.stdout + empty_url_result.stderr
+            self.assertIn("postgresql_healthchecks_url", empty_url_output)
+            self.assertIn("vault_postgresql_healthchecks_url", empty_url_output)
+            self.assertNotIn(HEALTHCHECK_DEFAULT_URL, empty_url_output)
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_pgbackrest_backup_encryption_point_in_time_restore_and_share_boot(self) -> None:
@@ -2162,6 +2189,613 @@ done
                 "a failed pg_dump must leave existing sets untouched with no leftover temp set",
             )
             self.assertEqual(self._logical_dump_sets(harness, server), expected_kept)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def _run_healthcheck(
+        self,
+        harness: DockerHarness,
+        server: str,
+        *,
+        timeout: float = 60,
+        path_prefix: str | None = None,
+    ) -> tuple[subprocess.CompletedProcess[str], float]:
+        binary = "/usr/local/sbin/alexandria-healthcheck"
+        if path_prefix:
+            command = [
+                "sudo",
+                "-u",
+                "postgres",
+                "env",
+                f"PATH={path_prefix}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                binary,
+            ]
+        else:
+            command = ["sudo", "-u", "postgres", binary]
+        started = time.monotonic()
+        result = harness.exec_in(server, command, check=False, timeout=timeout)
+        elapsed = time.monotonic() - started
+        self.assertEqual(result.stdout, "", "healthcheck must print no details")
+        self.assertEqual(result.stderr, "", "healthcheck must print no details")
+        return result, elapsed
+
+    def _expect_healthcheck_ping(
+        self,
+        stub: HttpStub,
+        *,
+        fail: bool,
+        context: str,
+    ) -> None:
+        requests = stub.take()
+        self.assertEqual(
+            len(requests), 1, f"{context}: expected one ping, got {requests!r}"
+        )
+        request = requests[0]
+        expected_path = HEALTHCHECK_PATH + ("/fail" if fail else "")
+        self.assertEqual(request.method, "GET", context)
+        self.assertEqual(request.path, expected_path, context)
+        self.assertNotIn("?", request.path, context)
+        self.assertEqual(request.body, b"", f"{context}: ping body must be empty")
+        allowed_headers = {"host", "accept-encoding", "user-agent", "connection"}
+        self.assertTrue(
+            {name.lower() for name in request.headers} <= allowed_headers,
+            f"{context}: unexpected headers {request.headers!r}",
+        )
+        for name, value in request.headers.items():
+            lowered = value.lower()
+            for forbidden in (
+                "standalone-vm",
+                "/srv/",
+                "pgbackrest",
+                "postgresql",
+                "error",
+                HEALTHCHECK_PATH_ID,
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    lowered,
+                    f"{context}: ping header {name} contains {forbidden!r}",
+                )
+
+    def _wait_for_archive_idle(
+        self,
+        harness: DockerHarness,
+        server: str,
+        timeout: float = 60.0,
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        last = ""
+        while time.monotonic() < deadline:
+            last = harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "find /srv/pgdata/19/main/pg_wal/archive_status "
+                    "-name '*.ready' -print 2>/dev/null",
+                ],
+                check=False,
+            ).stdout.strip()
+            if not last:
+                return
+            time.sleep(0.25)
+        self.fail(f"PostgreSQL archive_status still had .ready files: {last}")
+
+    def _install_fake_pgbackrest_info(
+        self,
+        harness: DockerHarness,
+        server: str,
+        info: object,
+    ) -> str:
+        directory = "/tmp/hc-fake-bin"
+        payload = json.dumps(info)
+        script = (
+            "#!/bin/sh\n"
+            "cat <<'HEALTHCHECK_JSON'\n"
+            f"{payload}\n"
+            "HEALTHCHECK_JSON\n"
+        )
+        harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                f"mkdir -p {directory} && "
+                f"cat > {directory}/pgbackrest && chmod 0755 {directory}/pgbackrest",
+            ],
+            input=script,
+        )
+        return directory
+
+    def test_healthcheck_signals_pings_and_timer(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /mnt/hc-cap && "
+                    "mount -t tmpfs -o size=10m tmpfs /mnt/hc-cap && "
+                    "chmod 0777 /mnt/hc-cap",
+                ],
+            )
+            with HttpStub(harness) as stub:
+                healthcheck_url = f"{stub.base_url}{HEALTHCHECK_PATH}"
+                extra_vars = self._database_vars(harness, disk.device)
+                extra_vars.update(
+                    {
+                        "postgresql_healthchecks_url": healthcheck_url,
+                        "postgresql_healthcheck_capacity_paths": ["/mnt/hc-cap"],
+                    }
+                )
+                first = self._run_database(
+                    harness, server, extra_vars, verbosity=3
+                )
+                self.assertEqual(first.returncode, 0, first.diagnostics())
+                self.assertEqual(first.failed, 0, first.diagnostics())
+                self.assertGreater(first.changed, 0, first.diagnostics())
+                first_output = first.stdout + first.stderr
+                for secret in (healthcheck_url, HEALTHCHECK_PATH_ID):
+                    self.assertNotIn(
+                        secret,
+                        first_output,
+                        "Healthchecks.io ping URL must not appear in playbook output",
+                    )
+                config_meta = harness.exec_in(
+                    server,
+                    [
+                        "stat",
+                        "-c",
+                        "%U:%G %a",
+                        "/etc/alexandria/healthchecks-url",
+                    ],
+                ).stdout.strip()
+                self.assertEqual(config_meta, "postgres:postgres 600")
+
+                timer_active = harness.exec_in(
+                    server,
+                    ["systemctl", "is-active", "alexandria-healthcheck.timer"],
+                    check=False,
+                )
+                self.assertEqual(
+                    timer_active.stdout.strip(), "active", timer_active.stderr
+                )
+                timer_enabled = harness.exec_in(
+                    server,
+                    ["systemctl", "is-enabled", "alexandria-healthcheck.timer"],
+                    check=False,
+                )
+                self.assertEqual(
+                    timer_enabled.stdout.strip(), "enabled", timer_enabled.stderr
+                )
+                timers = harness.exec_in(
+                    server,
+                    ["systemctl", "list-timers", "--all", "--no-pager"],
+                    check=False,
+                ).stdout
+                self.assertIn("alexandria-healthcheck.timer", timers)
+                timer_show = harness.exec_in(
+                    server,
+                    [
+                        "systemctl",
+                        "show",
+                        "alexandria-healthcheck.timer",
+                        "-p",
+                        "TimersCalendar",
+                        "-p",
+                        "AccuracyUSec",
+                        "-p",
+                        "Persistent",
+                    ],
+                    check=False,
+                ).stdout
+                self.assertIn("OnCalendar=*-*-* *:00/5:00", timer_show)
+                self.assertIn("AccuracyUSec=1s", timer_show)
+                self.assertIn("Persistent=no", timer_show)
+                service_show = harness.exec_in(
+                    server,
+                    [
+                        "systemctl",
+                        "show",
+                        "alexandria-healthcheck.service",
+                        "-p",
+                        "User",
+                        "-p",
+                        "Type",
+                    ],
+                    check=False,
+                ).stdout
+                self.assertIn("User=postgres", service_show)
+                self.assertIn("Type=oneshot", service_show)
+
+                second = self._run_database(harness, server, extra_vars)
+                self.assertEqual(second.returncode, 0, second.diagnostics())
+                self.assertEqual(second.failed, 0, second.diagnostics())
+                self.assertEqual(
+                    second.changed,
+                    0,
+                    f"second database playbook run must change nothing\n{second.diagnostics()}",
+                )
+
+                # Stop the timer so background ticks cannot race ping assertions.
+                harness.exec_in(
+                    server, ["systemctl", "stop", "alexandria-healthcheck.timer"]
+                )
+
+                def expect_run(
+                    context: str,
+                    should_pass: bool,
+                    *,
+                    path_prefix: str | None = None,
+                ) -> None:
+                    stub.clear()
+                    result, _ = self._run_healthcheck(
+                        harness, server, path_prefix=path_prefix
+                    )
+                    if should_pass:
+                        self.assertEqual(
+                            result.returncode, 0, f"{context}: check must pass"
+                        )
+                    else:
+                        self.assertNotEqual(
+                            result.returncode, 0, f"{context}: check must fail"
+                        )
+                    self._expect_healthcheck_ping(
+                        stub, fail=not should_pass, context=context
+                    )
+
+                stub.clear()
+                service_start = harness.exec_in(
+                    server,
+                    ["systemctl", "start", "alexandria-healthcheck.service"],
+                    check=False,
+                    timeout=60,
+                )
+                self.assertNotEqual(
+                    service_start.returncode,
+                    0,
+                    "healthcheck service must report failure before any backups",
+                )
+                self._expect_healthcheck_ping(
+                    stub, fail=True, context="service missing backups and dumps"
+                )
+
+                full = harness.exec_in(
+                    server,
+                    ["systemctl", "start", "pgbackrest-full.service"],
+                    check=False,
+                    timeout=180,
+                )
+                self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
+                self._wait_for_archive_idle(harness, server)
+                expect_run("logical dump missing", False)
+
+                dump = harness.exec_in(
+                    server,
+                    ["systemctl", "start", "alexandria-logical-dump.service"],
+                    check=False,
+                    timeout=180,
+                )
+                self.assertEqual(dump.returncode, 0, dump.stdout + dump.stderr)
+                self._wait_for_archive_idle(harness, server)
+                ready = harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "find /srv/pgdata/19/main/pg_wal/archive_status "
+                        "-name '*.ready' -print",
+                    ],
+                ).stdout.strip()
+                self.assertEqual(
+                    ready, "", "idle database must have no waiting .ready WAL files"
+                )
+                expect_run("baseline idle database pass", True)
+
+                # Mounts: wrong source and absent mount.
+                harness.exec_in(server, ["umount", "/srv/pgbackrest"])
+                harness.exec_in(
+                    server,
+                    ["mount", "--bind", NFS_SHARE_DIRECTORY, "/srv/pgbackrest"],
+                )
+                try:
+                    expect_run("mounts wrong source", False)
+                finally:
+                    harness.exec_in(
+                        server, ["umount", "/srv/pgbackrest"], check=False
+                    )
+                    harness.exec_in(server, ["mount", "/srv/pgbackrest"])
+                expect_run("mounts restored", True)
+                harness.exec_in(server, ["umount", "/srv/pgbackrest"])
+                try:
+                    expect_run("mounts absent", False)
+                finally:
+                    harness.exec_in(server, ["mount", "/srv/pgbackrest"])
+                expect_run("mounts remounted", True)
+
+                # pgdata absent; lazy detach keeps the running server's open files.
+                harness.exec_in(server, ["umount", "-l", "/srv/pgdata"])
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "mkdir -p /srv/pgdata/19/main/pg_wal/archive_status && "
+                        "chown -R postgres:postgres /srv/pgdata/19",
+                    ],
+                )
+                self.assertEqual(
+                    harness.exec_in(
+                        server,
+                        ["systemctl", "is-active", "postgresql@19-main.service"],
+                        check=False,
+                    ).stdout.strip(),
+                    "active",
+                )
+                try:
+                    expect_run("pgdata not mounted", False)
+                finally:
+                    harness.exec_in(server, ["mount", "/srv/pgdata"], check=False)
+                expect_run("pgdata remounted", True)
+
+                # PostgreSQL.
+                harness.exec_in(
+                    server, ["systemctl", "stop", "postgresql@19-main.service"]
+                )
+                try:
+                    expect_run("postgresql stopped", False)
+                finally:
+                    harness.exec_in(
+                        server, ["systemctl", "start", "postgresql@19-main.service"]
+                    )
+                    self._wait_for_postgres(harness, server)
+                expect_run("postgresql restored", True)
+
+                # Archive: an old .ready file is a waiting WAL segment.
+                old_ready = (
+                    "/srv/pgdata/19/main/pg_wal/archive_status/"
+                    "0000000100000000000000FE.ready"
+                )
+                harness.exec_in(
+                    server,
+                    [
+                        "sudo",
+                        "-u",
+                        "postgres",
+                        "sh",
+                        "-c",
+                        f"touch -d '20 minutes ago' {old_ready}",
+                    ],
+                )
+                try:
+                    expect_run("archive old ready WAL", False)
+                finally:
+                    harness.exec_in(
+                        server,
+                        ["sudo", "-u", "postgres", "rm", "-f", old_ready],
+                        check=False,
+                    )
+                expect_run("archive cleared", True)
+
+                # Backup: last success older than 26h, then last full older than 8d.
+                real_info = self._pgbackrest(
+                    harness, server, "--stanza=main", "--output=json", "info"
+                )
+                self.assertEqual(real_info.returncode, 0, real_info.stdout + real_info.stderr)
+                info_data = json.loads(real_info.stdout)
+                now = time.time()
+                old_success = json.loads(json.dumps(info_data))
+                for stanza in old_success:
+                    for backup in stanza.get("backup", []):
+                        timestamp = backup.setdefault("timestamp", {})
+                        timestamp["start"] = now - 27 * 3600 - 3600
+                        timestamp["stop"] = now - 27 * 3600
+                fake_dir = self._install_fake_pgbackrest_info(
+                    harness, server, old_success
+                )
+                try:
+                    expect_run(
+                        "backup success older than 26 hours",
+                        False,
+                        path_prefix=fake_dir,
+                    )
+                finally:
+                    harness.exec_in(server, ["rm", "-rf", fake_dir], check=False)
+                expect_run("backup recent restored", True)
+
+                old_full = json.loads(json.dumps(info_data))
+                stanza = old_full[0]
+                full_entry = None
+                for backup in stanza.get("backup", []):
+                    if backup.get("type") == "full":
+                        full_entry = backup
+                        backup["timestamp"] = {
+                            "start": now - 9 * 86400 - 3600,
+                            "stop": now - 9 * 86400,
+                        }
+                self.assertIsNotNone(full_entry, real_info.stdout)
+                recent_diff = json.loads(json.dumps(full_entry))
+                recent_diff["type"] = "diff"
+                recent_diff["label"] = "20990101-000000F_00000000"
+                recent_diff["timestamp"] = {
+                    "start": now - 7200,
+                    "stop": now - 3600,
+                }
+                stanza.setdefault("backup", []).append(recent_diff)
+                fake_dir = self._install_fake_pgbackrest_info(
+                    harness, server, old_full
+                )
+                try:
+                    expect_run(
+                        "backup last full older than 8 days",
+                        False,
+                        path_prefix=fake_dir,
+                    )
+                finally:
+                    harness.exec_in(server, ["rm", "-rf", fake_dir], check=False)
+                expect_run("backup recent full restored", True)
+
+                # Logical dump: newest set older than 8 days.
+                sets = self._logical_dump_sets(harness, server)
+                self.assertEqual(len(sets), 1, sets)
+                current_set = sets[0]
+                old_set = (
+                    datetime.now(timezone.utc) - timedelta(days=9)
+                ).strftime("%Y%m%dT%H%M%SZ")
+                harness.exec_in(
+                    server,
+                    [
+                        "sudo",
+                        "-u",
+                        "postgres",
+                        "sh",
+                        "-c",
+                        "cd /srv/pgbackrest/logical && "
+                        f"mv {current_set} {old_set} && "
+                        f"touch -d '9 days ago' {old_set}",
+                    ],
+                )
+                try:
+                    expect_run("logical dump older than 8 days", False)
+                finally:
+                    harness.exec_in(
+                        server,
+                        [
+                            "sudo",
+                            "-u",
+                            "postgres",
+                            "sh",
+                            "-c",
+                            "cd /srv/pgbackrest/logical && "
+                            f"mv {old_set} {current_set} && touch {current_set}",
+                        ],
+                    )
+                expect_run("logical dump restored recent", True)
+
+                # Capacity: fill the controlled tmpfs past 70 percent.
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "dd if=/dev/zero of=/mnt/hc-cap/fill bs=1M count=8 status=none",
+                    ],
+                )
+                try:
+                    expect_run("capacity at least 70 percent full", False)
+                finally:
+                    harness.exec_in(server, ["rm", "-f", "/mnt/hc-cap/fill"])
+                expect_run("capacity below 70 percent", True)
+
+                # TLS: install a short-lived certificate on the live server.
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "cp -a /etc/postgresql/19/main/server.crt /root/hc-orig.crt && "
+                        "cp -a /etc/postgresql/19/main/server.key /root/hc-orig.key && "
+                        "openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 5 "
+                        "-subj /CN=test.invalid -keyout /root/hc-short.key "
+                        "-out /root/hc-short.crt >/dev/null 2>&1 && "
+                        "install -o postgres -g postgres -m 0644 /root/hc-short.crt "
+                        "/etc/postgresql/19/main/server.crt && "
+                        "install -o postgres -g postgres -m 0600 /root/hc-short.key "
+                        "/etc/postgresql/19/main/server.key",
+                    ],
+                    timeout=120,
+                )
+                try:
+                    harness.exec_in(
+                        server,
+                        ["systemctl", "restart", "postgresql@19-main.service"],
+                    )
+                    self._wait_for_postgres(harness, server)
+                    expect_run("TLS certificate expires within 30 days", False)
+                finally:
+                    harness.exec_in(
+                        server,
+                        [
+                            "sh",
+                            "-c",
+                            "install -o postgres -g postgres -m 0644 /root/hc-orig.crt "
+                            "/etc/postgresql/19/main/server.crt && "
+                            "install -o postgres -g postgres -m 0600 /root/hc-orig.key "
+                            "/etc/postgresql/19/main/server.key",
+                        ],
+                    )
+                    harness.exec_in(
+                        server,
+                        ["systemctl", "restart", "postgresql@19-main.service"],
+                    )
+                    self._wait_for_postgres(harness, server)
+                self._wait_for_archive_idle(harness, server)
+                expect_run("TLS certificate restored", True)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_healthcheck_nfs_unreachable_finishes_and_fails(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /mnt/hc-cap && "
+                    "mount -t tmpfs -o size=10m tmpfs /mnt/hc-cap && "
+                    "chmod 0777 /mnt/hc-cap",
+                ],
+            )
+            with HttpStub(harness) as stub:
+                healthcheck_url = f"{stub.base_url}{HEALTHCHECK_PATH}"
+                extra_vars = self._database_vars(harness, disk.device)
+                extra_vars.update(
+                    {
+                        "postgresql_healthchecks_url": healthcheck_url,
+                        "postgresql_healthcheck_capacity_paths": ["/mnt/hc-cap"],
+                    }
+                )
+                first = self._run_database(harness, server, extra_vars)
+                self.assertEqual(first.returncode, 0, first.diagnostics())
+                harness.exec_in(
+                    server, ["systemctl", "stop", "alexandria-healthcheck.timer"]
+                )
+                mounted = harness.exec_in(
+                    server,
+                    ["findmnt", "-n", "-o", "TARGET", "--mountpoint", "/srv/pgbackrest"],
+                    check=False,
+                )
+                self.assertEqual(mounted.returncode, 0, mounted.stdout + mounted.stderr)
+                harness.exec_in(server, ["systemctl", "stop", "nfs-server.service"])
+                self.assertFalse(
+                    harness.tcp_connect(server, "127.0.0.1", 2049, timeout=1.0),
+                    "NFS server port 2049 must be closed for the unreachable test",
+                )
+                stub.clear()
+                result, elapsed = self._run_healthcheck(
+                    harness, server, timeout=65
+                )
+                self.assertLess(
+                    elapsed,
+                    60.0,
+                    f"health check took {elapsed:.1f}s with NFS unreachable",
+                )
+                self.assertNotEqual(
+                    result.returncode, 0, "health check must fail with NFS unreachable"
+                )
+                self._expect_healthcheck_ping(
+                    stub, fail=True, context="NFS unreachable"
+                )
         self.assertEqual(harness.remaining_resources(), [])
 
 

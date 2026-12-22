@@ -97,6 +97,41 @@
           {{ postgresql_missing_logical_dump_vars | default([]) | join(', ') }}
       when: postgresql_missing_logical_dump_vars | default([]) | length > 0
 
+    - name: Require a valid Healthchecks.io ping URL
+      ansible.builtin.assert:
+        that:
+          - postgresql_healthchecks_url is defined
+          - postgresql_healthchecks_url is string
+          - postgresql_healthchecks_url | trim | length > 0
+        fail_msg: >-
+          Missing required Healthchecks.io ping URL: set
+          vault_postgresql_healthchecks_url in Ansible Vault or override
+          postgresql_healthchecks_url
+
+    - name: Require valid healthcheck capacity settings
+      ansible.builtin.assert:
+        that:
+          - postgresql_healthcheck_capacity_paths is defined
+          - postgresql_healthcheck_capacity_paths is not string
+          - postgresql_healthcheck_capacity_paths is sequence
+          - postgresql_healthcheck_capacity_paths | length > 0
+          - postgresql_healthcheck_capacity_threshold is defined
+          - (postgresql_healthcheck_capacity_threshold | string) is match('^[0-9]+$')
+          - postgresql_healthcheck_capacity_threshold | int > 0
+          - postgresql_healthcheck_capacity_threshold | int <= 100
+        fail_msg: >-
+          postgresql_healthcheck_capacity_paths must be a non-empty list of
+          absolute paths and postgresql_healthcheck_capacity_threshold must be
+          an integer from 1 to 100
+
+    - name: Validate healthcheck capacity path entries
+      ansible.builtin.assert:
+        that:
+          - item is string
+          - item is match('^/')
+        fail_msg: "postgresql_healthcheck_capacity_paths entries must be absolute paths"
+      loop: "{{ postgresql_healthcheck_capacity_paths }}"
+
     - name: Require a non-empty PostgreSQL client list
       ansible.builtin.assert:
         that:
@@ -1091,6 +1126,490 @@
     - name: Enable and start the logical dump timer
       ansible.builtin.systemd_service:
         name: alexandria-logical-dump.timer
+        enabled: true
+        state: started
+
+    - name: Ensure the healthcheck configuration directory exists
+      ansible.builtin.file:
+        path: /etc/alexandria
+        state: directory
+        owner: root
+        group: postgres
+        mode: "0750"
+
+    - name: Install the Healthchecks.io ping URL
+      ansible.builtin.copy:
+        dest: /etc/alexandria/healthchecks-url
+        content: "{{ postgresql_healthchecks_url }}\n"
+        owner: postgres
+        group: postgres
+        mode: "0600"
+      no_log: true
+
+    - name: Write the healthcheck script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-healthcheck
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import calendar
+          import http.client
+          import json
+          import os
+          import re
+          import signal
+          import socket
+          import ssl
+          import stat
+          import struct
+          import subprocess
+          import sys
+          import time
+          import urllib.parse
+
+          LISTEN_ADDRESS = {{ postgresql_listen_address | to_json }}
+          CHECK_PATHS = {{ postgresql_healthcheck_capacity_paths | to_json }}
+          CHECK_THRESHOLD = {{ postgresql_healthcheck_capacity_threshold | int }}
+          PGDATA_DEVICE = {{ postgresql_data_device | to_json }}
+          PGDATA_MOUNT = {{ postgresql_data_root | to_json }}
+          PGBACKREST_MOUNT = "/srv/pgbackrest"
+          PGBACKREST_EXPECTED_SOURCE = {{ (postgresql_backup_share_server ~ ':' ~ postgresql_backup_share_path) | to_json }}
+          PGDATA_DIR = {{ (postgresql_data_root ~ '/19/main') | to_json }}
+          LOGICAL_DUMP_ROOT = {{ postgresql_logical_dump_root | to_json }}
+          NFS_SERVER = {{ postgresql_backup_share_server | to_json }}
+          URL_FILE = "/etc/alexandria/healthchecks-url"
+
+          PG_ARCHIVE_STATUS_DIR = os.path.join(PGDATA_DIR, "pg_wal", "archive_status")
+          ARCHIVE_MAX_AGE_SECONDS = 15 * 60
+          BACKUP_MAX_AGE_SECONDS = 26 * 60 * 60
+          FULL_BACKUP_MAX_AGE_SECONDS = 8 * 24 * 60 * 60
+          LOGICAL_DUMP_MAX_AGE_SECONDS = 8 * 24 * 60 * 60
+          TLS_MIN_VALIDITY_SECONDS = 30 * 24 * 60 * 60
+
+          NFS_PROBE_SCRIPT = (
+              "import socket, sys\n"
+              "sock = socket.socket()\n"
+              "sock.settimeout(3)\n"
+              "try:\n"
+              "    sock.connect((sys.argv[1], int(sys.argv[2])))\n"
+              "except OSError:\n"
+              "    raise SystemExit(1)\n"
+              "finally:\n"
+              "    sock.close()\n"
+          )
+          CAPACITY_SCRIPT = (
+              "import os, sys\n"
+              "st = os.statvfs(sys.argv[1])\n"
+              "total = st.f_blocks * st.f_frsize\n"
+              "used = total - st.f_bfree * st.f_frsize\n"
+              "avail = st.f_bavail * st.f_frsize\n"
+              "print(str(used) + ' ' + str(used + avail))\n"
+          )
+          LOGICAL_LIST_SCRIPT = (
+              "import os, sys\n"
+              "for entry in os.scandir(sys.argv[1]):\n"
+              "    if entry.name.startswith('.'):\n"
+              "        continue\n"
+              "    try:\n"
+              "        if not entry.is_dir(follow_symlinks=False):\n"
+              "            continue\n"
+              "    except OSError:\n"
+              "        continue\n"
+              "    print(entry.name)\n"
+          )
+
+          def run_command(args, timeout, stdin_data=None):
+              try:
+                  process = subprocess.Popen(
+                      args,
+                      stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL,
+                      start_new_session=True,
+                  )
+              except Exception:
+                  return -1, b""
+              try:
+                  stdout, _ = process.communicate(input=stdin_data, timeout=timeout)
+                  return process.returncode, stdout
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(process.pid, signal.SIGKILL)
+                  except Exception:
+                      pass
+                  try:
+                      stdout, _ = process.communicate(timeout=1)
+                      return -1, stdout
+                  except Exception:
+                      try:
+                          if process.stdout is not None:
+                              process.stdout.close()
+                      except Exception:
+                          pass
+                      return -1, b""
+              except Exception:
+                  try:
+                      process.kill()
+                  except Exception:
+                      pass
+                  return -1, b""
+
+          def unescape_mount_field(value):
+              return (
+                  value.replace("\\040", " ")
+                  .replace("\\011", "\t")
+                  .replace("\\012", "\n")
+                  .replace("\\134", "\\")
+              )
+
+          def read_mounts():
+              mounts = []
+              try:
+                  with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as handle:
+                      for line in handle:
+                          left, separator, right = line.partition(" - ")
+                          if not separator:
+                              continue
+                          fields = left.split()
+                          tail = right.split()
+                          if len(fields) < 5 or len(tail) < 2:
+                              continue
+                          mounts.append(
+                              {
+                                  "target": unescape_mount_field(fields[4]),
+                                  "fstype": tail[0],
+                                  "source": unescape_mount_field(tail[1]),
+                              }
+                          )
+              except Exception:
+                  return []
+              return mounts
+
+          def find_mount(target, mounts=None):
+              if mounts is None:
+                  mounts = read_mounts()
+              found = None
+              for mount in mounts:
+                  if mount["target"] == target:
+                      found = mount
+              return found
+
+          def mount_for_path(path, mounts):
+              best = None
+              for mount in mounts:
+                  target = mount["target"]
+                  if target == path or (target == "/" and path.startswith("/")) or path.startswith(target + "/"):
+                      if best is None or len(target) > len(best["target"]):
+                          best = mount
+              return best
+
+          def nfs_reachable():
+              return run_command([sys.executable, "-c", NFS_PROBE_SCRIPT, NFS_SERVER, "2049"], timeout=5)[0] == 0
+
+          def pgdata_mounted():
+              mounts = read_mounts()
+              mount = find_mount(PGDATA_MOUNT, mounts)
+              if mount is None:
+                  return False
+              try:
+                  expected = os.stat(PGDATA_DEVICE)
+                  actual = os.stat(PGDATA_MOUNT)
+                  if stat.S_ISBLK(expected.st_mode):
+                      return (
+                          os.major(actual.st_dev) == os.major(expected.st_rdev)
+                          and os.minor(actual.st_dev) == os.minor(expected.st_rdev)
+                      )
+              except OSError:
+                  pass
+              try:
+                  expected_path = os.path.realpath(PGDATA_DEVICE)
+                  source = mount["source"]
+                  if source.startswith("UUID="):
+                      source = os.path.realpath("/dev/disk/by-uuid/" + source[5:])
+                  elif not source.startswith("/"):
+                      return False
+                  return os.path.realpath(source) == expected_path
+              except Exception:
+                  return False
+
+          def pgbackrest_mounted(nfs_ok):
+              if not nfs_ok:
+                  return False
+              mount = find_mount(PGBACKREST_MOUNT)
+              if mount is None:
+                  return False
+              if mount["fstype"] not in ("nfs", "nfs4"):
+                  return False
+              return mount["source"] == PGBACKREST_EXPECTED_SOURCE
+
+          def mounts_ok(nfs_ok):
+              return pgdata_mounted() and pgbackrest_mounted(nfs_ok)
+
+          def postgresql_ok():
+              return run_command(
+                  ["pg_isready", "-q", "-h", LISTEN_ADDRESS, "-p", "5432", "-t", "5"],
+                  timeout=8,
+              )[0] == 0
+
+          def archive_ok():
+              try:
+                  entries = list(os.scandir(PG_ARCHIVE_STATUS_DIR))
+              except OSError:
+                  return False
+              now = time.time()
+              for entry in entries:
+                  try:
+                      if not entry.name.endswith(".ready"):
+                          continue
+                      if now - entry.stat(follow_symlinks=False).st_mtime > ARCHIVE_MAX_AGE_SECONDS:
+                          return False
+                  except OSError:
+                      return False
+              return True
+
+          def backup_ok():
+              returncode, output = run_command(
+                  ["pgbackrest", "--stanza=main", "--output=json", "info"],
+                  timeout=15,
+              )
+              if returncode != 0:
+                  return False
+              try:
+                  data = json.loads(output.decode("utf-8", "replace"))
+              except Exception:
+                  return False
+              if isinstance(data, dict):
+                  data = [data]
+              if not isinstance(data, list):
+                  return False
+              now = time.time()
+              last_success = None
+              last_full = None
+              for stanza in data:
+                  if not isinstance(stanza, dict):
+                      continue
+                  for backup in stanza.get("backup", []) or []:
+                      if not isinstance(backup, dict) or backup.get("error"):
+                          continue
+                      timestamp = backup.get("timestamp")
+                      if not isinstance(timestamp, dict) or timestamp.get("stop") is None:
+                          continue
+                      try:
+                          stop = float(timestamp["stop"])
+                      except Exception:
+                          continue
+                      if last_success is None or stop > last_success:
+                          last_success = stop
+                      if backup.get("type") == "full":
+                          if last_full is None or stop > last_full:
+                              last_full = stop
+              if last_success is None or last_full is None:
+                  return False
+              if now - last_success > BACKUP_MAX_AGE_SECONDS:
+                  return False
+              if now - last_full > FULL_BACKUP_MAX_AGE_SECONDS:
+                  return False
+              return True
+
+          def logical_dump_ok():
+              returncode, output = run_command(
+                  [sys.executable, "-c", LOGICAL_LIST_SCRIPT, LOGICAL_DUMP_ROOT],
+                  timeout=5,
+              )
+              if returncode != 0:
+                  return False
+              newest = None
+              for line in output.decode("utf-8", "replace").splitlines():
+                  match = re.match(r"^(\d{8}T\d{6}Z)(?:-\d+)?$", line.strip())
+                  if not match:
+                      continue
+                  try:
+                      timestamp = calendar.timegm(time.strptime(match.group(1), "%Y%m%dT%H%M%SZ"))
+                  except Exception:
+                      continue
+                  if newest is None or timestamp > newest:
+                      newest = timestamp
+              if newest is None:
+                  return False
+              return time.time() - newest <= LOGICAL_DUMP_MAX_AGE_SECONDS
+
+          def capacity_ok(nfs_ok):
+              mounts = read_mounts()
+              for path in CHECK_PATHS:
+                  if not isinstance(path, str) or not path:
+                      return False
+                  owner = mount_for_path(path, mounts)
+                  if owner is not None and owner["fstype"] in ("nfs", "nfs4") and not nfs_ok:
+                      return False
+                  returncode, output = run_command(
+                      [sys.executable, "-c", CAPACITY_SCRIPT, path],
+                      timeout=5,
+                  )
+                  if returncode != 0:
+                      return False
+                  try:
+                      used_text, denominator_text = output.decode("utf-8", "replace").split()
+                      used = int(used_text)
+                      denominator = int(denominator_text)
+                  except Exception:
+                      return False
+                  if denominator <= 0:
+                      return False
+                  if used * 100 >= CHECK_THRESHOLD * denominator:
+                      return False
+              return True
+
+          def tls_ok():
+              raw = None
+              try:
+                  raw = socket.create_connection((LISTEN_ADDRESS, 5432), timeout=3)
+                  raw.settimeout(3)
+                  raw.sendall(struct.pack("!II", 8, 80877103))
+                  if raw.recv(1) != b"S":
+                      return False
+                  context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+                  context.check_hostname = False
+                  context.verify_mode = ssl.CERT_NONE
+                  with context.wrap_socket(raw, server_hostname=None) as tls:
+                      certificate = tls.getpeercert(binary_form=True)
+                  raw = None
+                  if not certificate:
+                      return False
+              except Exception:
+                  return False
+              finally:
+                  if raw is not None:
+                      try:
+                          raw.close()
+                      except Exception:
+                          pass
+              returncode, _ = run_command(
+                  ["openssl", "x509", "-inform", "DER", "-noout", "-checkend", str(TLS_MIN_VALIDITY_SECONDS)],
+                  timeout=5,
+                  stdin_data=certificate,
+              )
+              return returncode == 0
+
+          def read_url():
+              with open(URL_FILE, "r", encoding="utf-8") as handle:
+                  url = handle.read().strip()
+              if not url:
+                  raise ValueError("empty URL")
+              return url
+
+          def send_ping(url, healthy):
+              target = url.rstrip("/")
+              if not healthy:
+                  target += "/fail"
+              parts = urllib.parse.urlsplit(target)
+              if parts.scheme not in ("http", "https") or not parts.hostname:
+                  raise ValueError("invalid URL")
+              path = parts.path or "/"
+              if parts.query:
+                  path += "?" + parts.query
+              if parts.scheme == "https":
+                  connection = http.client.HTTPSConnection(parts.hostname, parts.port, timeout=5)
+              else:
+                  connection = http.client.HTTPConnection(parts.hostname, parts.port, timeout=5)
+              try:
+                  connection.request("GET", path)
+                  response = connection.getresponse()
+                  response.read()
+                  if response.status >= 400:
+                      raise RuntimeError("ping failed")
+              finally:
+                  connection.close()
+
+          def safe(check):
+              try:
+                  return bool(check())
+              except Exception:
+                  return False
+
+          def main():
+              try:
+                  url = read_url()
+              except Exception:
+                  return 2
+              try:
+                  nfs_ok = safe(nfs_reachable)
+                  healthy = all(
+                      [
+                          safe(lambda: mounts_ok(nfs_ok)),
+                          safe(postgresql_ok),
+                          safe(archive_ok),
+                          safe(backup_ok) if nfs_ok else False,
+                          safe(logical_dump_ok) if nfs_ok else False,
+                          safe(lambda: capacity_ok(nfs_ok)),
+                          safe(tls_ok),
+                      ]
+                  )
+              except BaseException:
+                  healthy = False
+              try:
+                  send_ping(url, bool(healthy))
+              except Exception:
+                  return 2
+              return 0 if healthy else 1
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except Exception:
+                  sys.exit(2)
+
+    - name: Write the healthcheck service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-healthcheck.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Report PostgreSQL health to Healthchecks.io
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          Group=postgres
+          ExecStart=/usr/local/sbin/alexandria-healthcheck
+          TimeoutStartSec=90s
+      register: postgresql_healthcheck_service_unit
+
+    - name: Write the healthcheck timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-healthcheck.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Five-minute PostgreSQL health check
+
+          [Timer]
+          OnCalendar=*:0/5
+          AccuracySec=1s
+          Persistent=false
+          Unit=alexandria-healthcheck.service
+
+          [Install]
+          WantedBy=timers.target
+      register: postgresql_healthcheck_timer_unit
+
+    - name: Reload systemd for healthcheck units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: >-
+        postgresql_healthcheck_service_unit.changed or
+        postgresql_healthcheck_timer_unit.changed
+
+    - name: Enable and start the healthcheck timer
+      ansible.builtin.systemd_service:
+        name: alexandria-healthcheck.timer
         enabled: true
         state: started
 

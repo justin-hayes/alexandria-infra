@@ -25,8 +25,8 @@ hostname="standalone-vm", repo_root=None)``
     Context manager owning one unique run label, scratch directory, Docker
     bridge network, ``/srv`` volume, containers and loop devices. The network is
     created on entry from the first free ``/24`` of ``172.31.0.0/16``. Read
-    ``subnet``, ``server_address``, ``client_address`` or ``address(host)`` from
-    the entered harness; never hard-code an address. If ``image`` is omitted the harness builds and removes its
+    ``subnet``, ``server_address``, ``client_address``, ``gateway_address`` or
+    ``address(host)`` from the entered harness; never hard-code an address. If ``image`` is omitted the harness builds and removes its
     own ``ServerImage``. ``lan_cidr`` defaults to the network subnet and is
     passed to playbooks as an extra-vars override.
 
@@ -84,10 +84,19 @@ hostname="standalone-vm", repo_root=None)``
 PlaybookResult exposes ``returncode``, ``stdout``, ``stderr``, ``recap`` and
 summed ``ok``/``changed``/``failed``/``unreachable`` counts, plus
 ``diagnostics()``.
+
+``HttpStub(harness, host=None)``
+    Context manager running a stdlib HTTP server in the test process, bound to
+    the harness bridge gateway (``harness.gateway_address``) so containers on
+    the harness network can reach it. ``base_url`` is
+    ``http://<gateway>:<port>``; ``requests`` records ``StubRequest`` entries
+    with method, path, headers and body; ``clear()`` and ``take()`` reset or
+    drain the recorded requests.
 """
 
 from __future__ import annotations
 
+import http.server
 import ipaddress
 import json
 import os
@@ -96,6 +105,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import uuid
@@ -534,6 +544,99 @@ def _list_loops() -> str:
     return result.stdout
 
 
+@dataclass
+class StubRequest:
+    method: str
+    path: str
+    headers: dict[str, str]
+    body: bytes
+
+
+class HttpStub:
+    """Stdlib HTTP server recording requests, reachable from harness containers."""
+
+    def __init__(self, harness: DockerHarness, host: str | None = None) -> None:
+        self.harness = harness
+        self.host = host or harness.gateway_address
+        self.port = 0
+        self.requests: list[StubRequest] = []
+        self._lock = threading.Lock()
+        self._server: http.server.ThreadingHTTPServer | None = None
+        self._thread: threading.Thread | None = None
+
+    def __enter__(self) -> "HttpStub":
+        self.start()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        self.close()
+
+    def start(self) -> "HttpStub":
+        if self._server is not None:
+            return self
+        stub = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def _record(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or 0)
+                body = self.rfile.read(length) if length > 0 else b""
+                with stub._lock:
+                    stub.requests.append(
+                        StubRequest(
+                            method=self.command,
+                            path=self.path,
+                            headers=dict(self.headers.items()),
+                            body=body,
+                        )
+                    )
+                self.send_response(200)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+
+            def do_GET(self) -> None:
+                self._record()
+
+            def do_POST(self) -> None:
+                self._record()
+
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+        class Server(http.server.ThreadingHTTPServer):
+            allow_reuse_address = True
+            daemon_threads = True
+
+        self._server = Server((self.host, 0), Handler)
+        self.port = int(self._server.server_address[1])
+        self._thread = threading.Thread(target=self._server.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    @property
+    def base_url(self) -> str:
+        return f"http://{self.host}:{self.port}"
+
+    def clear(self) -> None:
+        with self._lock:
+            self.requests.clear()
+
+    def take(self) -> list[StubRequest]:
+        with self._lock:
+            requests = list(self.requests)
+            self.requests.clear()
+        return requests
+
+    def close(self) -> None:
+        if self._server is None:
+            return
+        self._server.shutdown()
+        self._server.server_close()
+        if self._thread is not None:
+            self._thread.join(timeout=5)
+        self._server = None
+        self._thread = None
+
+
 class DockerHarness:
     """Disposable server/client containers, network, volume and loop disks."""
 
@@ -616,6 +719,27 @@ class DockerHarness:
     @property
     def client_address(self) -> str:
         return self.address(_CLIENT_HOST)
+
+    @property
+    def gateway_address(self) -> str:
+        """Return the Docker bridge gateway address inside this harness's network."""
+        if self._subnet is None or not self._networks:
+            raise RuntimeError("enter DockerHarness before using its network")
+        result = _run(
+            [
+                "docker",
+                "network",
+                "inspect",
+                "--format",
+                "{{(index .IPAM.Config 0).Gateway}}",
+                self._networks[0],
+            ],
+            timeout=30,
+        )
+        gateway = result.stdout.strip()
+        if result.returncode != 0 or not gateway:
+            gateway = self.address(1)
+        return gateway
 
     @property
     def server_name(self) -> str | None:

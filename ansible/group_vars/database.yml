@@ -29,3 +29,8 @@ postgresql_logical_dump_key_file: /etc/alexandria/logical-dump.key
 postgresql_logical_dump_databases_file: /etc/alexandria/logical-dump-databases
 postgresql_logical_dump_keep_sets: 8
 postgresql_healthchecks_url: "{{ vault_postgresql_healthchecks_url }}"
+postgresql_healthcheck_capacity_paths:
+  - /
+  - /srv/pgdata
+  - /srv/pgbackrest
+postgresql_healthcheck_capacity_threshold: 70
