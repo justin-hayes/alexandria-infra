@@ -7,6 +7,9 @@ all:
         services:
           hosts:
             192.168.0.14:   # services01
+        database:
+          hosts:
+            192.168.0.15:   # db01
       vars:
         ansible_user: justin
     k3s_cluster:
