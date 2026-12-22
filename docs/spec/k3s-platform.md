@@ -43,7 +43,7 @@ to the stable requirement IDs defined here.
 
 - The cluster remains one Master and two Workers on one Proxmox host.
 - The trusted control machine is the recovery authority and can rebuild the
-  Bootstrap substrate without the cluster, Argo CD, `ci01`, or `services01`.
+  Bootstrap substrate without the cluster, Argo CD, or `services01`.
 - Ansible and Argo CD never own the same Kubernetes resource. Ownership overlap
   is a hard validation failure.
 - Git is authoritative for durable desired state. Emergency live repair is
