@@ -212,20 +212,21 @@ to the stable requirement IDs defined here.
   trusted Let's Encrypt wildcard certificate for
   `*.apps.justinhayes.me`. TCP 80 and HTTP-01 are unavailable.
 - **EDGE-07:** A namespaced ACME Issuer and explicit Certificate use DNS-01
-  against a dedicated deSEC `apps.justinhayes.me` zone delegated from Hover.
-  Argo CD installs the solver, a pinned and source-reviewed
-  `su541/cert-manager-desec-webhook`, whose Secret access is limited to the
-  deSEC token. Staging succeeds before production; private keys rotate on
-  renewal.
-- **EDGE-08:** OpenTofu owns the deSEC zone and the runtime token's policies:
-  deny writes by default and allow only the `_acme-challenge` TXT RRset in that
-  zone. The runtime token is created outside OpenTofu without domain or token
-  management permissions, stored in Bitwarden, and delivered by an explicit
-  `ExternalSecret`; OpenTofu receives only its non-secret ID. The certificate
-  Secret is rebuildable and is not backed up.
-- **EDGE-09:** The one-time Hover delegation is a documented manual step.
-  deSEC and Tailscale administration credentials remain outside both the cluster
-  and OpenTofu state.
+  against the public `justinhayes.me` zone at deSEC. Argo CD installs the
+  solver, a pinned and source-reviewed `su541/cert-manager-desec-webhook`, whose
+  Secret access is limited to the deSEC token. Validation starts only after both
+  deSEC nameservers return the challenge record. Staging succeeds before
+  production; private keys rotate on renewal.
+- **EDGE-08:** OpenTofu owns only the runtime token's policies: deny writes by
+  default and allow only the `_acme-challenge.apps` TXT RRset in
+  `justinhayes.me`. It never owns the zone or its site and mail records, so
+  platform teardown cannot remove them. The runtime token is created outside
+  OpenTofu without domain or token management permissions, stored in Bitwarden,
+  and delivered by an explicit `ExternalSecret`; OpenTofu receives only its
+  non-secret ID. The certificate Secret is rebuildable and is not backed up.
+- **EDGE-09:** Hover remains the registrar and names deSEC's nameservers for
+  `justinhayes.me`, a documented manual step. deSEC and Tailscale administration
+  credentials remain outside both the cluster and OpenTofu state.
 
 ### Operator access
 
@@ -504,7 +505,7 @@ all verification or documentation until the end.
 | Desired-state repository and reconciliation | [Choose the desired-state repository and reconciliation model](https://github.com/justin-hayes/alexandria-infra/issues/40) |
 | Secret authority and recovery | [Choose the External Secrets root of trust and recovery model](https://github.com/justin-hayes/alexandria-infra/issues/41) |
 | Cluster networking and Gateway | [Choose the cluster networking and Gateway architecture](https://github.com/justin-hayes/alexandria-infra/issues/44) |
-| Tailnet exposure and public trust | [Choose the Tailscale exposure and certificate trust model](https://github.com/justin-hayes/alexandria-infra/issues/37); `EDGE-07` through `EDGE-09` replace its Route 53 choice with deSEC, a European provider that can limit a token to one RRset |
+| Tailnet exposure and public trust | [Choose the Tailscale exposure and certificate trust model](https://github.com/justin-hayes/alexandria-infra/issues/37); `EDGE-07` through `EDGE-09` replace its Route 53 choice with deSEC, a European provider that can limit a token to one RRset. deSEC hosts all of `justinhayes.me` because Hover cannot create the NS records to delegate `apps` |
 | PostgreSQL placement and contract | [Choose PostgreSQL placement and its infrastructure contract](https://github.com/justin-hayes/alexandria-infra/issues/43), revised by [ADR 0004](../adr/0004-shared-postgresql-on-db01.md) |
 | Lifecycle and readiness | [Define the platform lifecycle and readiness contract](https://github.com/justin-hayes/alexandria-infra/issues/46) |
 | Argo CD access and Git authentication | [Choose Argo CD access and repository authentication](https://github.com/justin-hayes/alexandria-infra/issues/47) |
