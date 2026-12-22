@@ -81,6 +81,22 @@
           {{ postgresql_missing_backup_vars | default([]) | join(', ') }}
       when: postgresql_missing_backup_vars | default([]) | length > 0
 
+    - name: Find missing required logical dump variables
+      ansible.builtin.set_fact:
+        postgresql_missing_logical_dump_vars: >-
+          {{ postgresql_missing_logical_dump_vars | default([]) + [item] }}
+      loop:
+        - vault_postgresql_logical_dump_key
+      when: item not in vars or (vars[item] | string | trim | length) == 0
+      no_log: true
+
+    - name: Require the PostgreSQL logical dump encryption key from Ansible Vault
+      ansible.builtin.fail:
+        msg: >-
+          Missing required Ansible Vault variables:
+          {{ postgresql_missing_logical_dump_vars | default([]) | join(', ') }}
+      when: postgresql_missing_logical_dump_vars | default([]) | length > 0
+
     - name: Require a non-empty PostgreSQL client list
       ansible.builtin.assert:
         that:
@@ -880,6 +896,203 @@
           - check
       become_user: postgres
       changed_when: false
+
+    - name: Ensure the logical dump configuration directory exists
+      ansible.builtin.file:
+        path: "{{ postgresql_logical_dump_key_file | dirname }}"
+        state: directory
+        owner: root
+        group: postgres
+        mode: "0750"
+
+    - name: Install the logical dump encryption key
+      ansible.builtin.copy:
+        dest: "{{ postgresql_logical_dump_key_file }}"
+        content: "{{ vault_postgresql_logical_dump_key }}"
+        owner: postgres
+        group: postgres
+        mode: "0600"
+      no_log: true
+
+    - name: Write the logical dump app database list
+      ansible.builtin.copy:
+        dest: "{{ postgresql_logical_dump_databases_file }}"
+        content: |-
+          {% for app in postgresql_apps %}{{ app.database }}
+          {% endfor %}{% if not postgresql_apps %}# no app databases
+          {% endif %}
+        owner: postgres
+        group: postgres
+        mode: "0600"
+
+    - name: Ensure the logical dump directory exists on the backup share
+      ansible.builtin.file:
+        path: "{{ postgresql_logical_dump_root }}"
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0750"
+      become_user: postgres
+
+    - name: Write the logical dump script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-logical-dump
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/bin/bash
+          set -euo pipefail
+          umask 077
+
+          ROOT="{{ postgresql_logical_dump_root }}"
+          KEY_FILE="{{ postgresql_logical_dump_key_file }}"
+          DATABASE_LIST="{{ postgresql_logical_dump_databases_file }}"
+          KEEP_SETS={{ postgresql_logical_dump_keep_sets | int }}
+
+          die() {
+            printf 'alexandria-logical-dump: %s\n' "$*" >&2
+            exit 1
+          }
+
+          [ -r "$KEY_FILE" ] || die "cannot read key file $KEY_FILE"
+          [ -r "$DATABASE_LIST" ] || die "cannot read database list $DATABASE_LIST"
+          mkdir -p -- "$ROOT" || die "cannot create logical dump root $ROOT"
+
+          stamp="$(date -u +%Y%m%dT%H%M%SZ)"
+          set_name="$stamp"
+          suffix=1
+          while [ -e "$ROOT/$set_name" ]; do
+            suffix=$((suffix + 1))
+            set_name="$(printf '%s-%02d' "$stamp" "$suffix")"
+          done
+
+          work_dir="$(mktemp -d "$ROOT/.tmp-${set_name}.XXXXXX")" \
+            || die "cannot create temporary set"
+
+          cleanup() {
+            local status=$?
+            if [ -n "${work_dir:-}" ] && [ -d "$work_dir" ]; then
+              rm -rf -- "$work_dir" || true
+            fi
+            exit "$status"
+          }
+          trap cleanup EXIT
+
+          dump_files=()
+
+          dump_globals() {
+            local output="$1"
+            local temp="$work_dir/.${output}.tmp"
+            if ! pg_dumpall --globals-only | openssl enc -aes-256-cbc -pbkdf2 \
+              -iter 600000 -pass "file:$KEY_FILE" -out "$temp"; then
+              die "pg_dumpall --globals-only failed"
+            fi
+            mv -- "$temp" "$work_dir/$output"
+          }
+
+          dump_database() {
+            local database="$1"
+            local output="$2"
+            local temp="$work_dir/.${output}.tmp"
+            if ! pg_dump -Fc "$database" | openssl enc -aes-256-cbc -pbkdf2 \
+              -iter 600000 -pass "file:$KEY_FILE" -out "$temp"; then
+              die "pg_dump failed for database $database"
+            fi
+            mv -- "$temp" "$work_dir/$output"
+          }
+
+          globals_file="globals-${set_name}.sql.enc"
+          dump_globals "$globals_file"
+          dump_files+=("$globals_file")
+
+          while IFS= read -r database || [ -n "$database" ]; do
+            database="${database%$'\r'}"
+            case "$database" in
+              ""|\#*) continue ;;
+            esac
+            if [[ ! "$database" =~ ^[a-z_][a-z0-9_]*$ ]]; then
+              die "invalid database name in $DATABASE_LIST: $database"
+            fi
+            output="${database}-${set_name}.dump.enc"
+            dump_database "$database" "$output"
+            dump_files+=("$output")
+          done < "$DATABASE_LIST"
+
+          (
+            cd "$work_dir"
+            sha256sum -- "${dump_files[@]}" > manifest.sha256
+          )
+
+          if [ -e "$ROOT/$set_name" ]; then
+            die "set directory $set_name already exists"
+          fi
+          mv -T -- "$work_dir" "$ROOT/$set_name"
+          work_dir=""
+
+          mapfile -t sets < <(
+            find "$ROOT" -mindepth 1 -maxdepth 1 -type d \
+              ! -name '.*' -printf '%f\n' | sort
+          )
+          count=0
+          for _set in "${sets[@]}"; do
+            count=$((count + 1))
+          done
+          if [ "$count" -gt "$KEEP_SETS" ]; then
+            remove_count=$((count - KEEP_SETS))
+            for ((index = 0; index < remove_count; index++)); do
+              rm -rf -- "$ROOT/${sets[$index]}"
+            done
+          fi
+
+    - name: Write the logical dump service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-logical-dump.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Weekly encrypted PostgreSQL logical dump
+
+          [Service]
+          Type=oneshot
+          User=postgres
+          Group=postgres
+          ExecStart=/usr/local/sbin/alexandria-logical-dump
+      register: postgresql_logical_dump_service_unit
+
+    - name: Write the logical dump timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-logical-dump.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Weekly encrypted PostgreSQL logical dump (Sunday 04:00)
+
+          [Timer]
+          OnCalendar=Sun *-*-* 04:00:00
+          Persistent=false
+          Unit=alexandria-logical-dump.service
+
+          [Install]
+          WantedBy=timers.target
+      register: postgresql_logical_dump_timer_unit
+
+    - name: Reload systemd for logical dump units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: >-
+        postgresql_logical_dump_service_unit.changed or
+        postgresql_logical_dump_timer_unit.changed
+
+    - name: Enable and start the logical dump timer
+      ansible.builtin.systemd_service:
+        name: alexandria-logical-dump.timer
+        enabled: true
+        state: started
 
     - name: Read existing app role attributes
       ansible.builtin.command:

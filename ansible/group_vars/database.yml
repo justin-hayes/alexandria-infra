@@ -24,4 +24,8 @@ postgresql_bws_command: bws
 postgresql_bws_server_url: https://vault.bitwarden.eu
 postgresql_backup_share_server: ""
 postgresql_backup_share_path: ""
+postgresql_logical_dump_root: /srv/pgbackrest/logical
+postgresql_logical_dump_key_file: /etc/alexandria/logical-dump.key
+postgresql_logical_dump_databases_file: /etc/alexandria/logical-dump-databases
+postgresql_logical_dump_keep_sets: 8
 postgresql_healthchecks_url: "{{ vault_postgresql_healthchecks_url }}"
