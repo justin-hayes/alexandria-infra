@@ -27,6 +27,16 @@ variable "disk_size" {
   default = null
 }
 
+variable "data_disk_size" {
+  type    = number
+  default = null
+}
+
+variable "protection" {
+  type    = bool
+  default = false
+}
+
 variable "ipv4" {
   type = string
 }
