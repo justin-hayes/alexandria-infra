@@ -62,6 +62,8 @@ class StandaloneVMBaselineTests(unittest.TestCase):
                 limit=server,
             )
             self.assertEqual(first.returncode, 0, first.diagnostics())
+            self.assertIn(server, first.recap, first.diagnostics())
+            self.assertGreater(first.ok, 0, first.diagnostics())
             self.assertEqual(first.failed, 0, first.diagnostics())
             self.assertEqual(first.unreachable, 0, first.diagnostics())
 
@@ -79,6 +81,8 @@ class StandaloneVMBaselineTests(unittest.TestCase):
                 limit=server,
             )
             self.assertEqual(second.returncode, 0, second.diagnostics())
+            self.assertIn(server, second.recap, second.diagnostics())
+            self.assertGreater(second.ok, 0, second.diagnostics())
             self.assertEqual(second.failed, 0, second.diagnostics())
             self.assertEqual(second.unreachable, 0, second.diagnostics())
             self.assertEqual(
