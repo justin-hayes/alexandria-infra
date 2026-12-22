@@ -281,7 +281,13 @@ class DatabasePlaybookTests(unittest.TestCase):
         harness = DockerHarness(image=self.image.name)
         with harness:
             server = harness.start_server()
-            for address in ("172.31.108.0/24", "0.0.0.0/0", "172.31.108.*"):
+            for address in (
+                "172.31.108.0/24",
+                "0.0.0.0/0",
+                "172.31.108.*",
+                "0.0.0.0",
+                "255.255.255.255",
+            ):
                 result = self._run_database(
                     harness,
                     server,
@@ -386,7 +392,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                     )
                     self.assertNotEqual(result.returncode, 0, result.diagnostics())
                     output = result.stdout + result.stderr
-                    self.assertIn(f"mounted at /mnt/guard", output)
+                    self.assertIn("mounted at /mnt/guard", output)
                 finally:
                     harness.exec_in(server, ["umount", "/mnt/guard"], check=False)
             finally:

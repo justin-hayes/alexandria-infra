@@ -47,10 +47,12 @@
           - item.database is defined and item.database is match('^[a-z_][a-z0-9_]*$')
           - item.login is defined and item.login is match('^[a-z_][a-z0-9_]*$')
           - item.login | default('') != 'postgres'
+          - item.address.split('/')[0] not in ['0.0.0.0', '255.255.255.255']
         fail_msg: >-
           postgresql_clients entries must name a client and use an exact IPv4
-          address (or /32), database, and login; address ranges are refused and
-          the postgres administrator is never exposed over TCP
+          address (or /32), database, and login; address ranges are refused, as
+          are unspecified and broadcast addresses, and the postgres
+          administrator is never exposed over TCP
       loop: "{{ postgresql_clients }}"
       loop_control:
         label: "{{ item.name | default('client') }}"
