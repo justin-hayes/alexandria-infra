@@ -3306,6 +3306,90 @@ finally:
         self.assertEqual(result.stderr, "", "healthcheck must print no details")
         return result, elapsed
 
+    def _pgdata_mount_state(self, harness: DockerHarness, server: str) -> str:
+        """Describe the mounts at /srv/pgdata and the processes using them."""
+        script = r"""
+import os
+devices = set()
+for line in open("/proc/self/mountinfo"):
+    fields = line.split()
+    if fields[4] == "/srv/pgdata":
+        print("mount:", line.strip())
+        major, minor = fields[2].split(":")
+        devices.add(os.makedev(int(major), int(minor)))
+if not devices:
+    print("mount: none")
+for pid in filter(str.isdigit, os.listdir("/proc")):
+    links = [f"/proc/{pid}/cwd", f"/proc/{pid}/root"]
+    try:
+        command = open(f"/proc/{pid}/cmdline").read().replace("\0", " ").strip()
+        links += [f"/proc/{pid}/fd/{fd}" for fd in os.listdir(f"/proc/{pid}/fd")]
+    except OSError:
+        continue
+    for link in links:
+        try:
+            if os.stat(link).st_dev in devices:
+                print("user:", link, os.readlink(link), command)
+        except OSError:
+            pass
+"""
+        result = harness.exec_in(server, ["python3", "-c", script], check=False)
+        return result.stdout + result.stderr
+
+    def _healthcheck_signals(self, harness: DockerHarness, server: str) -> str:
+        """Evaluate each signal of the installed healthcheck without pinging."""
+        script = """
+import runpy
+check = runpy.run_path("/usr/local/sbin/alexandria-healthcheck", run_name="diagnostics")
+nfs_ok = check["safe"](check["nfs_reachable"])
+print("nfs_reachable", nfs_ok)
+for name in ("pgdata_mounted", "postgresql_ok", "archive_ok", "backup_ok",
+             "logical_dump_ok", "tls_ok"):
+    print(name, check["safe"](check[name]))
+for name in ("pgbackrest_mounted", "capacity_ok"):
+    print(name, check["safe"](lambda: check[name](nfs_ok)))
+"""
+        result = harness.exec_in(
+            server, ["sudo", "-u", "postgres", "python3", "-c", script], check=False
+        )
+        return result.stdout + result.stderr
+
+    def _pgdata_mount_command(
+        self, harness: DockerHarness, server: str, command: list[str]
+    ) -> None:
+        """Change the /srv/pgdata mount, reporting its state when that fails."""
+        result = harness.exec_in(server, command, check=False)
+        if result.returncode != 0:
+            self.fail(
+                f"{' '.join(command)} exited {result.returncode}: "
+                f"{result.stdout}{result.stderr}\n"
+                f"{self._pgdata_mount_state(harness, server)}"
+            )
+
+    def _wait_for_systemd_pgdata_device(
+        self, harness: DockerHarness, server: str, device: str
+    ) -> None:
+        """Wait until systemd has seen that ``device`` backs /srv/pgdata.
+
+        systemd rate-limits how often it reads the mount table. While it still
+        believes another disk is mounted there, detaching that disk makes it
+        stop srv-pgdata.mount, and PostgreSQL with it.
+        """
+        deadline = time.monotonic() + 15.0
+        while True:
+            what = harness.exec_in(
+                server,
+                ["systemctl", "show", "srv-pgdata.mount", "-p", "What", "--value"],
+            ).stdout.strip()
+            if what == device:
+                return
+            if time.monotonic() >= deadline:
+                self.fail(
+                    f"systemd still reports {what!r} at /srv/pgdata, not {device}\n"
+                    f"{self._pgdata_mount_state(harness, server)}"
+                )
+            time.sleep(0.1)
+
     def _expect_healthcheck_ping(
         self,
         stub: HttpStub,
@@ -3652,9 +3736,13 @@ finally:
                         harness, server, timeout=timeout
                     )
                     if should_pass:
-                        self.assertEqual(
-                            result.returncode, 0, f"{context}: check must pass"
-                        )
+                        if result.returncode != 0:
+                            self.fail(
+                                f"{context}: check must pass, exited "
+                                f"{result.returncode}\n"
+                                f"{self._healthcheck_signals(harness, server)}"
+                                f"{self._pgdata_mount_state(harness, server)}"
+                            )
                     else:
                         self.assertNotEqual(
                             result.returncode, 0, f"{context}: check must fail"
@@ -3870,7 +3958,9 @@ finally:
                 try:
                     expect_run("mounts pgdata absent", False)
                 finally:
-                    harness.exec_in(server, ["mount", "/srv/pgdata"], check=False)
+                    self._pgdata_mount_command(
+                        harness, server, ["mount", "/srv/pgdata"]
+                    )
                 expect_run("mounts pgdata remounted", True)
 
                 other_disk = harness.attach_loop_disk(
@@ -3896,11 +3986,14 @@ finally:
                     try:
                         expect_run("mounts pgdata wrong identity", False)
                     finally:
-                        harness.exec_in(
-                            server, ["umount", "/srv/pgdata"], check=False
+                        self._pgdata_mount_command(
+                            harness, server, ["umount", "/srv/pgdata"]
                         )
-                        harness.exec_in(
-                            server, ["mount", "/srv/pgdata"], check=False
+                        self._pgdata_mount_command(
+                            harness, server, ["mount", "/srv/pgdata"]
+                        )
+                        self._wait_for_systemd_pgdata_device(
+                            harness, server, disk.device
                         )
                 finally:
                     harness.detach_loop_disk(other_disk)
