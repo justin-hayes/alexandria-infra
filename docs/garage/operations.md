@@ -99,7 +99,8 @@ Prerequisites and authoritative inputs:
 
    The playbook installs the certificate and mode-`0600` key and reloads nginx;
    Garage's process ID does not change.
-4. Verify from dev01:
+4. Verify from dev01, using the public CA committed at
+   `ansible/files/postgresql-ca.crt` or the client's copy of it:
 
    ```bash
    openssl s_client -connect s3.infra.justinhayes.me:443 \

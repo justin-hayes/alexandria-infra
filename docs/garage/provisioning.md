@@ -124,7 +124,8 @@ Prerequisites and authoritative inputs:
    refreshes the system trust store. A systemd drop-in makes nginx wait for
    `network-online.target`. A changed certificate reloads nginx and does not
    restart Garage.
-4. Verify from dev01 with the name mapped to `192.168.0.16`:
+4. Verify from dev01 with the name mapped to `192.168.0.16`, using the public
+   CA committed at `ansible/files/postgresql-ca.crt` or the client's copy of it:
 
    ```bash
    openssl s_client -connect s3.infra.justinhayes.me:443 \
