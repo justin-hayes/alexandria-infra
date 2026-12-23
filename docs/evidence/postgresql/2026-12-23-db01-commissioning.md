@@ -15,7 +15,7 @@ guard fix below was deployed from the change that adds this file.
 | B1 | `pgbackrest check` passes; full backup `20261223-154908F` is on the Synology |
 | B2 | Dump set `20261223T155000Z` is on the Synology and matches its SHA-256 manifest |
 | P9 | First attempt failed; passed after the fix below |
-| B3 | Alert on a stopped timer: started 16:05:36, awaiting operator confirmation |
+| B3 | Timer stopped at 16:05:36; the operator received the Healthchecks.io down notification. Timer restarted afterwards and the check passes |
 
 ## P9 failure and fix
 
