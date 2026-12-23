@@ -60,7 +60,7 @@ obj01 192.168.0.16
 | `OBJ-03` VM ownership, deletion protection, and guarded data disk | [G1](provisioning.md#g1-create-the-vm), [G2](provisioning.md#g2-prepare-the-data-disk) |
 | `OBJ-04` pinned Garage version, replication factor 1, and flushed writes | [G3](provisioning.md#g3-install-garage) |
 | `OBJ-05` verified TLS name and exact client addresses | [G4](provisioning.md#g4-tls), [G5](provisioning.md#g5-client-admission) |
-| `OBJ-06` one bucket, key, and size limit per app, with Bitwarden as key authority | not yet written |
+| `OBJ-06` one bucket, key, and size limit per app, with Bitwarden as key authority | [G6](provisioning.md#g6-app-buckets-and-keys), [key rotation](operations.md#key-rotation) |
 | `OBJ-07` optional per-app expiry that the app's key cannot change | not yet written |
 | `OBJ-08` encrypted snapshots of every bucket every 15 minutes | not yet written |
 | `OBJ-09` per-app retention and weekly read-back of all backup data | not yet written |
