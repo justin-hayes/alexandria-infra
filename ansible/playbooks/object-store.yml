@@ -39,6 +39,8 @@
       deny_own_owner = []
       revoke_other = []
       delete_keys = []
+      management_allow_owner = []
+      management_deny_access = []
       errors = []
 
       for app in apps:
@@ -110,6 +112,40 @@
               if retired in keys_by_id:
                   delete_keys.append({"app": app["name"], "key_id": retired})
 
+      management_key_id = data.get("management_key_id") or ""
+      if management_key_id:
+          management_key = keys_by_id.get(management_key_id)
+          management_permissions = {}
+          if management_key is not None:
+              for key_bucket in management_key.get("buckets", []):
+                  management_permissions[key_bucket["id"]] = (
+                      key_bucket.get("permissions") or {}
+                  )
+          for app in apps:
+              bucket = buckets_by_alias.get(app["bucket"])
+              if bucket is None:
+                  continue
+              bucket_id = bucket["id"]
+              permissions = management_permissions.get(bucket_id) or {
+                  "read": False,
+                  "write": False,
+                  "owner": False,
+              }
+              if not permissions.get("owner"):
+                  management_allow_owner.append(
+                      {
+                          "access_key_id": management_key_id,
+                          "bucket_id": bucket_id,
+                      }
+                  )
+              if permissions.get("read") or permissions.get("write"):
+                  management_deny_access.append(
+                      {
+                          "access_key_id": management_key_id,
+                          "bucket_id": bucket_id,
+                      }
+                  )
+
       print(
           json.dumps(
               {
@@ -118,10 +154,126 @@
                   "deny_own_owner": deny_own_owner,
                   "revoke_other": revoke_other,
                   "delete_keys": delete_keys,
+                  "management_allow_owner": management_allow_owner,
+                  "management_deny_access": management_deny_access,
                   "errors": errors,
               }
           )
       )
+    object_store_lifecycle_script: |
+      import json
+      import os
+      import sys
+
+      import boto3
+      from botocore.config import Config
+      from botocore.exceptions import ClientError
+
+      data = json.load(sys.stdin)
+      client = boto3.client(
+          "s3",
+          endpoint_url=data["endpoint"],
+          region_name=data["region"],
+          aws_access_key_id=os.environ["S3_ACCESS_KEY_ID"],
+          aws_secret_access_key=os.environ["S3_SECRET_ACCESS_KEY"],
+          config=Config(
+              signature_version="s3v4",
+              s3={"addressing_style": "path"},
+              connect_timeout=10,
+              read_timeout=60,
+              retries={"max_attempts": 1},
+          ),
+      )
+
+      def canonical_rule(rule):
+          filter_value = rule.get("Filter") or {}
+          prefix = None
+          if isinstance(filter_value, dict):
+              prefix = filter_value.get("Prefix")
+          if prefix is None:
+              prefix = rule.get("Prefix")
+          filter_canon = {}
+          if isinstance(filter_value, dict):
+              for name, value in filter_value.items():
+                  if name == "Prefix":
+                      if value not in (None, ""):
+                          filter_canon[name] = value
+                  elif value not in (None, "", {}, []):
+                      filter_canon[name] = value
+          if prefix not in (None, ""):
+              filter_canon["Prefix"] = prefix
+          expiration = rule.get("Expiration") or {}
+          expiration_canon = {
+              key: value
+              for key, value in expiration.items()
+              if value is not None
+          }
+          canon = {
+              "ID": rule.get("ID"),
+              "Status": rule.get("Status"),
+              "Expiration": expiration_canon,
+              "Filter": filter_canon,
+          }
+          for key, value in rule.items():
+              if key in ("ID", "Status", "Expiration", "Filter", "Prefix"):
+                  continue
+              if value not in (None, "", {}, []):
+                  canon[key] = value
+          return canon
+
+      def desired_config(days, prefix):
+          rule = {
+              "ID": "alexandria-expiry",
+              "Status": "Enabled",
+              "Expiration": {"Days": int(days)},
+          }
+          if prefix is not None:
+              rule["Filter"] = {"Prefix": prefix}
+          return {"Rules": [rule]}
+
+      def current_rules(bucket):
+          try:
+              response = client.get_bucket_lifecycle_configuration(Bucket=bucket)
+          except ClientError as error:
+              status = error.response.get("ResponseMetadata", {}).get(
+                  "HTTPStatusCode"
+              )
+              code = error.response.get("Error", {}).get("Code", "")
+              if status == 404 or code == "NoSuchLifecycleConfiguration":
+                  return []
+              raise
+          return response.get("Rules", [])
+
+      changed = False
+      errors = []
+      for app in data["apps"]:
+          bucket = app["bucket"]
+          days = app.get("days")
+          prefix = app.get("prefix")
+          try:
+              rules = current_rules(bucket)
+              current = [canonical_rule(rule) for rule in rules]
+              if days is None:
+                  if rules:
+                      client.delete_bucket_lifecycle(Bucket=bucket)
+                      changed = True
+              else:
+                  config = desired_config(days, prefix)
+                  desired = [
+                      canonical_rule(rule) for rule in config["Rules"]
+                  ]
+                  if current != desired:
+                      client.put_bucket_lifecycle_configuration(
+                          Bucket=bucket,
+                          LifecycleConfiguration=config,
+                      )
+                      changed = True
+          except Exception as error:
+              errors.append(f"{app.get('name', bucket)}: {error}")
+      if errors:
+          sys.stderr.write("; ".join(errors) + "\n")
+          raise SystemExit(1)
+      print(json.dumps({"changed": changed}))
 
   pre_tasks:
     - name: Find missing required object store variables
@@ -196,12 +348,24 @@
              | select('string') | map('trim')
              | reject('equalto', '') | list | length)
             == ((item.retired_access_key_ids | default([])) | length)
+          - >-
+            item.expire_after_days is not defined or
+            (item.expire_after_days | string) is match('^[1-9][0-9]*$')
+          - >-
+            item.expire_prefix is not defined or
+            item.expire_after_days is defined
+          - >-
+            item.expire_prefix is not defined or
+            (item.expire_prefix is string and item.expire_prefix | length > 0)
         fail_msg: >-
           object_store_apps entries must name an app and list its clients,
           define a bucket name of lowercase letters, digits and hyphens
           (not ending in -restore), a whole max_size_gib of at least 1, and
           non-empty token_var, access_key_id_key, and secret_access_key_key;
-          retired_access_key_ids must be an optional list of non-empty strings
+          retired_access_key_ids must be an optional list of non-empty strings;
+          optional expire_after_days must be a whole number of at least 1, and
+          expire_prefix is allowed only with expire_after_days and must be a
+          non-empty string
       loop: "{{ object_store_apps }}"
       loop_control:
         label: "{{ item.name | default('app') }}"
@@ -303,6 +467,7 @@
           - e2fsprogs
           - iproute2
           - openssl
+          - python3-boto3
         state: present
         update_cache: true
         cache_valid_time: 3600
@@ -649,6 +814,40 @@
       changed_when: false
       no_log: true
 
+    - name: Find an existing Garage management key
+      ansible.builtin.set_fact:
+        object_store_management_key_matches: >-
+          {{ (object_store_key_info_list.stdout | from_json)
+             | selectattr('name', 'equalto', 'alexandria-management')
+             | map(attribute='accessKeyId') | list }}
+      no_log: true
+
+    - name: Create the Garage management key
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - CreateKey
+          - "-"
+        stdin: "{{ {'name': 'alexandria-management'} | to_json }}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_management_key_created
+      changed_when: true
+      when:
+        - object_store_apps | length > 0
+        - object_store_management_key_matches | length == 0
+      no_log: true
+
+    - name: Record the Garage management key ID
+      ansible.builtin.set_fact:
+        object_store_management_key_id: >-
+          {{ object_store_management_key_matches | first
+             if object_store_management_key_matches | length > 0
+             else (object_store_management_key_created.stdout | from_json).accessKeyId }}
+      when: object_store_apps | length > 0
+      no_log: true
+
     - name: Initialize object store app reconciliation inputs
       ansible.builtin.set_fact:
         object_store_app_keys: []
@@ -679,7 +878,8 @@
           {{ {
             'apps': object_store_app_keys,
             'buckets': object_store_bucket_info_list.stdout | from_json,
-            'keys': object_store_key_info_list.stdout | from_json
+            'keys': object_store_key_info_list.stdout | from_json,
+            'management_key_id': object_store_management_key_id | default('')
           } | to_json }}
       register: object_store_plan_result
       changed_when: false
@@ -798,6 +998,106 @@
       loop: "{{ object_store_plan.delete_keys | default([]) }}"
       loop_control:
         label: "{{ item.app }}"
+      no_log: true
+
+    - name: Revoke read and write on app buckets from the Garage management key
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - DenyBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': item.access_key_id,
+            'permissions': {'owner': false, 'read': true, 'write': true}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.management_deny_access | default([]) }}"
+      loop_control:
+        label: "alexandria-management"
+      no_log: true
+
+    - name: Grant the Garage management key owner-only on app buckets
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - AllowBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': item.access_key_id,
+            'permissions': {'owner': true, 'read': false, 'write': false}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.management_allow_owner | default([]) }}"
+      loop_control:
+        label: "alexandria-management"
+      no_log: true
+
+    - name: Initialize object store lifecycle inputs
+      ansible.builtin.set_fact:
+        object_store_lifecycle_apps: []
+
+    - name: Build object store lifecycle inputs
+      ansible.builtin.set_fact:
+        object_store_lifecycle_apps: >-
+          {{ object_store_lifecycle_apps + [{
+            'bucket': item.bucket,
+            'name': item.name,
+            'days': (item.expire_after_days | int) if item.expire_after_days is defined else none,
+            'prefix': item.expire_prefix if item.expire_prefix is defined else none
+          }] }}
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Read the Garage management key secret for lifecycle rules
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - GetKeyInfo
+          - "-"
+        stdin: >-
+          {{ {
+            'id': object_store_management_key_id,
+            'showSecretKey': true
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_management_key_info
+      changed_when: false
+      when: object_store_apps | length > 0
+      no_log: true
+
+    - name: Reconcile Garage app bucket lifecycle rules
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ object_store_lifecycle_script }}"
+        stdin: >-
+          {{ {
+            'apps': object_store_lifecycle_apps,
+            'endpoint': 'http://127.0.0.1:3900',
+            'region': 'garage'
+          } | to_json }}
+      environment:
+        S3_ACCESS_KEY_ID: "{{ object_store_management_key_id }}"
+        S3_SECRET_ACCESS_KEY: >-
+          {{ (object_store_management_key_info.stdout | from_json).secretAccessKey }}
+      register: object_store_lifecycle_result
+      changed_when: >-
+        (object_store_lifecycle_result.stdout | from_json).changed
+      when: object_store_apps | length > 0
       no_log: true
 
     - name: Install nginx

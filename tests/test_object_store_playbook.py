@@ -48,6 +48,7 @@ OTHER_ACCESS_KEY_ID_KEY = "otherapp.object-store.access-key-id"
 OTHER_SECRET_ACCESS_KEY_KEY = "otherapp.object-store.secret-access-key"
 OTHER_ACCESS_KEY_ID = "GK222222222222222222222222"
 OTHER_SECRET_KEY = "otherapp-object-secret-fedcba9876543210fedcba9876543210"
+MANAGEMENT_KEY_NAME = "alexandria-management"
 
 
 class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
@@ -1507,6 +1508,139 @@ print(json.dumps(result))
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return json.loads(result.stdout.strip() or "{}")
 
+    def _management_key_credentials(
+        self, harness: DockerHarness, server: str
+    ) -> tuple[str, str]:
+        listed = self._garage_json_api(harness, server, "ListKeysInfo", {})
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        matches = [
+            key
+            for key in json.loads(listed.stdout)
+            if key.get("name") == MANAGEMENT_KEY_NAME
+        ]
+        self.assertEqual(
+            len(matches),
+            1,
+            f"expected one {MANAGEMENT_KEY_NAME} key: {matches}",
+        )
+        key_id = matches[0]["accessKeyId"]
+        info = self._garage_json_api(
+            harness,
+            server,
+            "GetKeyInfo",
+            {"id": key_id, "showSecretKey": True},
+        )
+        self.assertEqual(info.returncode, 0, info.stdout + info.stderr)
+        secret = json.loads(info.stdout).get("secretAccessKey")
+        self.assertTrue(secret, f"management key secret missing: {info.stdout}")
+        return key_id, secret
+
+    def _s3_lifecycle_operation(
+        self,
+        harness: DockerHarness,
+        client: str,
+        access_key: str,
+        secret_key: str,
+        operation: str,
+        *,
+        bucket: str,
+        config: dict[str, object] | None = None,
+    ) -> dict[str, object]:
+        script = """
+import datetime
+import json
+import os
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+client = boto3.client(
+    "s3",
+    endpoint_url="https://s3.infra.justinhayes.me:443",
+    region_name="garage",
+    aws_access_key_id=os.environ["S3_ACCESS_KEY"],
+    aws_secret_access_key=os.environ["S3_SECRET_KEY"],
+    verify="/tmp/object-store-ca.crt",
+    config=Config(
+        signature_version="s3v4",
+        s3={"addressing_style": "path"},
+        connect_timeout=10,
+        read_timeout=120,
+        retries={"max_attempts": 1},
+    ),
+)
+operation = os.environ["S3_OP"]
+bucket = os.environ["S3_BUCKET"]
+result = {"ok": True}
+try:
+    if operation == "get":
+        response = client.get_bucket_lifecycle_configuration(Bucket=bucket)
+        result["rules"] = response.get("Rules", [])
+    elif operation == "put":
+        config = json.loads(os.environ["S3_CONFIG"])
+        for rule in config.get("Rules", []):
+            expiration = rule.get("Expiration") or {}
+            date = expiration.get("Date")
+            if isinstance(date, str):
+                expiration["Date"] = datetime.datetime.strptime(
+                    date, "%Y-%m-%dT%H:%M:%SZ"
+                ).replace(tzinfo=datetime.timezone.utc)
+        client.put_bucket_lifecycle_configuration(
+            Bucket=bucket,
+            LifecycleConfiguration=config,
+        )
+    elif operation == "delete":
+        client.delete_bucket_lifecycle(Bucket=bucket)
+    else:
+        raise SystemExit(f"unknown operation: {operation}")
+except ClientError as error:
+    result = {"ok": False}
+    result["code"] = error.response.get("Error", {}).get("Code", "")
+    result["status"] = error.response.get("ResponseMetadata", {}).get(
+        "HTTPStatusCode"
+    )
+print(json.dumps(result, default=str))
+"""
+        result = harness.exec_in(
+            client,
+            ["python3", "-c", script],
+            check=False,
+            timeout=120,
+            env={
+                "S3_ACCESS_KEY": access_key,
+                "S3_SECRET_KEY": secret_key,
+                "S3_OP": operation,
+                "S3_BUCKET": bucket,
+                "S3_CONFIG": json.dumps(config or {}),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout.strip() or "{}")
+
+    def _lifecycle_rules(
+        self,
+        harness: DockerHarness,
+        client: str,
+        access_key: str,
+        secret_key: str,
+        *,
+        bucket: str,
+    ) -> list[dict[str, object]]:
+        result = self._s3_lifecycle_operation(
+            harness,
+            client,
+            access_key,
+            secret_key,
+            "get",
+            bucket=bucket,
+        )
+        if result.get("ok"):
+            return result.get("rules", [])
+        if result.get("status") == 404 or result.get("code") == "NoSuchLifecycleConfiguration":
+            return []
+        self.fail(f"unexpected lifecycle read failure: {result}")
+        return []
+
     def _s3_put_sparse_object(
         self,
         harness: DockerHarness,
@@ -1849,6 +1983,422 @@ except ClientError as error:
             second = self._run_object_store(harness, server, extra_vars)
             self._assert_zero_changes(second, server, context="drift second run")
         self.assertEqual(harness.remaining_resources(), [])
+
+    def test_invalid_expiry_is_refused(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            cases = [
+                (
+                    "zero days",
+                    [self._mouseion_app(harness, expire_after_days=0)],
+                    "expire_after_days",
+                ),
+                (
+                    "fractional days",
+                    [self._mouseion_app(harness, expire_after_days=1.5)],
+                    "expire_after_days",
+                ),
+                (
+                    "prefix without days",
+                    [self._mouseion_app(harness, expire_prefix="uploads/")],
+                    "expire_prefix",
+                ),
+                (
+                    "empty prefix",
+                    [
+                        self._mouseion_app(
+                            harness,
+                            expire_after_days=30,
+                            expire_prefix="",
+                        )
+                    ],
+                    "expire_prefix",
+                ),
+            ]
+            for label, apps, expected in cases:
+                result = self._run_object_store(
+                    harness,
+                    server,
+                    self._object_store_vars(
+                        harness,
+                        "/dev/does-not-exist",
+                        apps=apps,
+                    ),
+                )
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}\n{result.diagnostics()}"
+                )
+                output = result.stdout + result.stderr
+                self.assertIn(expected, output, f"{label}\n{output}")
+                self.assertNotIn("existing block device", output, label)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_expiry_rule_follows_configuration(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            client = self._start_s3_client(harness)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+
+            plain_vars = self._object_store_vars(
+                harness, disk.device, apps=[self._mouseion_app(harness)]
+            )
+            first = self._run_object_store(harness, server, plain_vars)
+            self._assert_server_ok(first, server, context="expiry setup")
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+            management_id, management_secret = self._management_key_credentials(
+                harness, server
+            )
+            self.assertEqual(
+                self._lifecycle_rules(
+                    harness,
+                    client,
+                    management_id,
+                    management_secret,
+                    bucket=MOUSEION_BUCKET,
+                ),
+                [],
+            )
+
+            hand_set = self._s3_lifecycle_operation(
+                harness,
+                client,
+                management_id,
+                management_secret,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                config={
+                    "Rules": [
+                        {
+                            "ID": "hand-set",
+                            "Status": "Enabled",
+                            "Filter": {"Prefix": ""},
+                            "Expiration": {"Days": 10},
+                        }
+                    ]
+                },
+            )
+            self.assertTrue(hand_set.get("ok"), hand_set)
+            cleared = self._run_object_store(harness, server, plain_vars)
+            self._assert_server_ok(cleared, server, context="hand-set rule removal")
+            self.assertGreater(cleared.changed, 0, cleared.diagnostics())
+            self.assertEqual(
+                self._lifecycle_rules(
+                    harness,
+                    client,
+                    management_id,
+                    management_secret,
+                    bucket=MOUSEION_BUCKET,
+                ),
+                [],
+            )
+
+            configured_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[self._mouseion_app(harness, expire_after_days=30)],
+            )
+            configured = self._run_object_store(harness, server, configured_vars)
+            self._assert_server_ok(configured, server, context="expiry added")
+            self.assertGreater(configured.changed, 0, configured.diagnostics())
+            rules = self._lifecycle_rules(
+                harness,
+                client,
+                management_id,
+                management_secret,
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertEqual(len(rules), 1, rules)
+            self.assertEqual(rules[0].get("ID"), "alexandria-expiry")
+            self.assertEqual(rules[0].get("Status"), "Enabled")
+            self.assertEqual(rules[0].get("Expiration", {}).get("Days"), 30)
+            self.assertNotIn("Date", rules[0].get("Expiration", {}))
+            prefix = (rules[0].get("Filter") or {}).get(
+                "Prefix", rules[0].get("Prefix", "")
+            )
+            self.assertFalse(prefix, rules[0])
+
+            repeated = self._run_object_store(harness, server, configured_vars)
+            self._assert_zero_changes(repeated, server, context="expiry second run")
+
+            changed_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[
+                    self._mouseion_app(
+                        harness,
+                        expire_after_days=7,
+                        expire_prefix="uploads/",
+                    )
+                ],
+            )
+            changed = self._run_object_store(harness, server, changed_vars)
+            self._assert_server_ok(changed, server, context="expiry changed")
+            self.assertGreater(changed.changed, 0, changed.diagnostics())
+            rules = self._lifecycle_rules(
+                harness,
+                client,
+                management_id,
+                management_secret,
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertEqual(len(rules), 1, rules)
+            self.assertEqual(rules[0].get("ID"), "alexandria-expiry")
+            self.assertEqual(rules[0].get("Status"), "Enabled")
+            self.assertEqual(rules[0].get("Expiration", {}).get("Days"), 7)
+            self.assertEqual(
+                (rules[0].get("Filter") or {}).get(
+                    "Prefix", rules[0].get("Prefix")
+                ),
+                "uploads/",
+            )
+
+            removed = self._run_object_store(harness, server, plain_vars)
+            self._assert_server_ok(removed, server, context="expiry removed")
+            self.assertGreater(removed.changed, 0, removed.diagnostics())
+            self.assertEqual(
+                self._lifecycle_rules(
+                    harness,
+                    client,
+                    management_id,
+                    management_secret,
+                    bucket=MOUSEION_BUCKET,
+                ),
+                [],
+            )
+            removed_again = self._run_object_store(harness, server, plain_vars)
+            self._assert_zero_changes(
+                removed_again, server, context="expiry removed second run"
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_app_key_cannot_change_expiry(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            client = self._start_s3_client(harness)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+
+            plain_vars = self._object_store_vars(
+                harness, disk.device, apps=[self._mouseion_app(harness)]
+            )
+            first = self._run_object_store(harness, server, plain_vars)
+            self._assert_server_ok(first, server, context="expiry permission setup")
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+            management_id, management_secret = self._management_key_credentials(
+                harness, server
+            )
+            attempt = {
+                "Rules": [
+                    {
+                        "ID": "app-attempt",
+                        "Status": "Enabled",
+                        "Expiration": {"Days": 3},
+                    }
+                ]
+            }
+
+            put_without_rule = self._s3_lifecycle_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                config=attempt,
+            )
+            self.assertFalse(put_without_rule.get("ok"), put_without_rule)
+            self.assertEqual(put_without_rule.get("status"), 403, put_without_rule)
+            delete_without_rule = self._s3_lifecycle_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "delete",
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertFalse(delete_without_rule.get("ok"), delete_without_rule)
+            self.assertEqual(
+                delete_without_rule.get("status"), 403, delete_without_rule
+            )
+
+            put_object = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="owned-object.txt",
+                payload="owned-by-mouseion",
+            )
+            self.assertTrue(put_object.get("ok"), put_object)
+            management_list = self._s3_client_operation(
+                harness,
+                client,
+                management_id,
+                management_secret,
+                "list",
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertFalse(management_list.get("ok"), management_list)
+            self.assertEqual(management_list.get("status"), 403, management_list)
+
+            expiring_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[self._mouseion_app(harness, expire_after_days=30)],
+            )
+            configured = self._run_object_store(harness, server, expiring_vars)
+            self._assert_server_ok(configured, server, context="expiry permission rule")
+            self.assertGreater(configured.changed, 0, configured.diagnostics())
+            rules_before = self._lifecycle_rules(
+                harness,
+                client,
+                management_id,
+                management_secret,
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertEqual(len(rules_before), 1, rules_before)
+
+            put_with_rule = self._s3_lifecycle_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                config=attempt,
+            )
+            self.assertFalse(put_with_rule.get("ok"), put_with_rule)
+            self.assertEqual(put_with_rule.get("status"), 403, put_with_rule)
+            delete_with_rule = self._s3_lifecycle_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "delete",
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertFalse(delete_with_rule.get("ok"), delete_with_rule)
+            self.assertEqual(delete_with_rule.get("status"), 403, delete_with_rule)
+            rules_after = self._lifecycle_rules(
+                harness,
+                client,
+                management_id,
+                management_secret,
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertEqual(rules_after, rules_before)
+            management_list_after = self._s3_client_operation(
+                harness,
+                client,
+                management_id,
+                management_secret,
+                "list",
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertFalse(management_list_after.get("ok"), management_list_after)
+            self.assertEqual(
+                management_list_after.get("status"), 403, management_list_after
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_expired_objects_are_deleted(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            client = self._start_s3_client(harness)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            extra_vars = self._object_store_vars(
+                harness, disk.device, apps=[self._mouseion_app(harness)]
+            )
+            first = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(first, server, context="expiry worker setup")
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+            management_id, management_secret = self._management_key_credentials(
+                harness, server
+            )
+
+            for key in ("uploads/old.txt", "uploads/sub/old2.txt", "kept/keep.txt"):
+                put = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "put",
+                    bucket=MOUSEION_BUCKET,
+                    key=key,
+                    payload=f"payload-{key}",
+                )
+                self.assertTrue(put.get("ok"), put)
+
+            past_date_rule = self._s3_lifecycle_operation(
+                harness,
+                client,
+                management_id,
+                management_secret,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                config={
+                    "Rules": [
+                        {
+                            "ID": "alexandria-expiry",
+                            "Status": "Enabled",
+                            "Filter": {"Prefix": "uploads/"},
+                            "Expiration": {"Date": "2000-01-01T00:00:00Z"},
+                        }
+                    ]
+                },
+            )
+            self.assertTrue(past_date_rule.get("ok"), past_date_rule)
+
+            removed_state = harness.exec_in(
+                server,
+                ["rm", "-f", "/srv/garage/meta/lifecycle_worker_state"],
+                check=False,
+            )
+            self.assertEqual(removed_state.returncode, 0, removed_state.stderr)
+            restarted = harness.exec_in(
+                server,
+                ["systemctl", "restart", "garage.service"],
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(restarted.returncode, 0, restarted.stderr)
+            self._wait_for_garage(harness, server)
+
+            deadline = time.monotonic() + 90
+            keys: list[str] = []
+            while time.monotonic() < deadline:
+                listed = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "list",
+                    bucket=MOUSEION_BUCKET,
+                )
+                self.assertTrue(listed.get("ok"), listed)
+                keys = list(listed.get("keys", []))
+                if "uploads/old.txt" not in keys and "uploads/sub/old2.txt" not in keys:
+                    break
+                time.sleep(0.5)
+            self.assertNotIn("uploads/old.txt", keys)
+            self.assertNotIn("uploads/sub/old2.txt", keys)
+            self.assertIn("kept/keep.txt", keys)
+        self.assertEqual(harness.remaining_resources(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
