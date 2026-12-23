@@ -7,8 +7,7 @@ Status: `obj01` does not exist yet. The decisions are in
 
 ## Contents
 
-- `provisioning.md` (not yet written): VM, data disk, Garage, TLS, app buckets,
-  keys, and expiry.
+- `provisioning.md`: VM, data disk, Garage, TLS, app buckets, keys, and expiry.
 - `backup-and-recovery.md` (not yet written): snapshots, retention, weekly
   check, health check, restore, and recovery exercises.
 - `operations.md` (not yet written): Garage upgrades, certificate renewal, key
@@ -56,7 +55,7 @@ obj01 192.168.0.16
 
 | Requirement | Procedure |
 | --- | --- |
-| `OBJ-01` single non-HA Garage server on `obj01` | not yet written |
+| `OBJ-01` single non-HA Garage server on `obj01` | [G1](provisioning.md#g1-create-the-vm) |
 | `OBJ-02` verified restore within eight hours and 15 minutes of lost files | not yet written |
 | `OBJ-03` VM ownership, deletion protection, and guarded data disk | not yet written |
 | `OBJ-04` pinned Garage version, replication factor 1, and flushed writes | not yet written |
