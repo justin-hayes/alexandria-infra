@@ -30,3 +30,49 @@ Then apply the Standalone VM baseline to it:
 cd ansible
 ansible-playbook playbooks/site.yml --limit 192.168.0.16
 ```
+
+## G2: prepare the data disk
+
+The data disk is ext4, labelled `garage`, mounted at `/srv/garage` by UUID with
+`defaults,nodev,nosuid,nofail` (`OBJ-03`). It is not encrypted (ADR 0007 §1,
+ADR 0004 §6).
+
+Ansible formats the disk only when all of these hold: it is the `scsi1` device,
+it is exactly 50 GiB, `wipefs` finds no signature, and it is not mounted. If it
+already carries the `garage` label, Ansible mounts it and never formats it.
+Anything else is a hard stop.
+
+The guard `/usr/local/sbin/alexandria-garage-disk-check` verifies the mount,
+filesystem, device, label, and UUID. Garage's systemd drop-in requires the
+mount, waits for the network, and runs the guard as root before starting, so a
+missing disk keeps Garage stopped instead of letting it create an empty store.
+
+## G3: install Garage
+
+`ansible/playbooks/object-store.yml` installs pinned Garage v2.6.0 from the
+upstream static binary, verifies its SHA-256, runs it as the `garage` system
+user under `garage.service` with `garage server --single-node`, and creates the
+single-node layout (`OBJ-04`). Run it from the control machine:
+
+```bash
+cd ansible
+ansible-playbook playbooks/object-store.yml --limit 192.168.0.16
+```
+
+`/etc/garage.toml` sets metadata in `/srv/garage/meta`, data in
+`/srv/garage/data`, SQLite metadata, replication factor 1, metadata and data
+flushing on, a six-hour metadata snapshot interval, region `garage`, S3 on
+`127.0.0.1:3900`, and RPC on `127.0.0.1:3901`. No admin HTTP API is enabled.
+The RPC secret is generated once on `obj01` and readable only by `garage` and
+root. The unit requires the data disk mount, waits for the network, and runs
+`/usr/local/sbin/alexandria-garage-disk-check` as root before starting.
+
+Expected observation: `systemctl is-active garage.service` is `active`,
+`garage health` exits 0, and a second run of the playbook reports `changed=0`.
+No Garage port answers from another host.
+
+Hard stops: a checksum mismatch, an absent or unrecognized data disk, or a
+failed guard. Do not start Garage against a different disk. If the checksum does
+not match, stop and verify the release before retrying.
+
+Upgrading is in [operations.md](operations.md#upgrading-garage).

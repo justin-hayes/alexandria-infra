@@ -59,15 +59,17 @@ hostname="standalone-vm", repo_root=None)``
       is required: the Linux 7.0 client asks for directory delegations, and
       NFS-Ganesha 6.5 answers in a way that makes directory access fail with
       ``Remote I/O error``.
-    - ``stop_nfs_share(server="server")`` unmounts ``/srv/pgbackrest`` if
-      mounted and disables/stops the NFS server so the next container boot has
-      no backup share. Call it before restarting or stopping the container.
+    - ``stop_nfs_share(server="server", mount_paths=None)`` unmounts each mount
+      path (default ``/srv/pgbackrest`` and ``/srv/garage-backup``) if mounted
+      and disables/stops the NFS server so the next container boot has no
+      backup share. Call it before restarting or stopping the container.
     - ``run_playbook(playbook, groups=None, extra_vars=None, limit=None,
       timeout=600, extra_env=None, verbosity=0, remote_user="root")`` writes a
       temporary inventory using the ``community.docker.docker`` connection and
       ``ansible_user=remote_user``, includes
       ``ansible/group_vars/all/vars.yml`` and (when present)
-      ``ansible/group_vars/database.yml`` as extra variables, then applies
+      ``ansible/group_vars/database.yml`` and
+      ``ansible/group_vars/object_store.yml`` as extra variables, then applies
       ``extra_vars`` overrides (including ``lan_cidr``) after them. By default
       the server is placed in ``standalone`` and limited to that host; later
       database tests can pass ``groups={"standalone": [server], "database":
@@ -1203,10 +1205,20 @@ class DockerHarness:
         self.wait_for_local_port(server, 2049, timeout=30.0)
         return self._container_addresses[server], NFS_EXPORT_PATH
 
-    def stop_nfs_share(self, server: str = "server") -> None:
-        """Unmount the pgBackRest mountpoint, then stop and disable the NFS server."""
+    def stop_nfs_share(
+        self,
+        server: str = "server",
+        mount_paths: Sequence[str] | str | None = None,
+    ) -> None:
+        """Unmount the backup mountpoint(s), then stop and disable the NFS server."""
         if server not in self._containers:
             raise RuntimeError(f"container {server!r} is not a container in this harness")
+        if mount_paths is None:
+            paths = ("/srv/pgbackrest", "/srv/garage-backup")
+        elif isinstance(mount_paths, str):
+            paths = (mount_paths,)
+        else:
+            paths = tuple(str(path) for path in mount_paths)
         # A running archive-push keeps the mount busy for a moment. Never detach it
         # lazily here: stopping the server under a live hard mount wedges its users.
         self.exec_in(
@@ -1214,10 +1226,14 @@ class DockerHarness:
             [
                 "sh",
                 "-c",
+                "for target in \"$@\"; do "
                 "for _ in $(seq 30); do "
-                "mountpoint -q /srv/pgbackrest || exit 0; "
-                "timeout -k 2 10 umount /srv/pgbackrest && exit 0; sleep 1; "
-                "done; exit 1",
+                "mountpoint -q \"$target\" || continue 2; "
+                "timeout -k 2 10 umount \"$target\" && continue 2; sleep 1; "
+                "done; exit 1; "
+                "done",
+                "sh",
+                *paths,
             ],
             timeout=420,
         )
@@ -1479,9 +1495,10 @@ class DockerHarness:
                 f"@{self.repo_root / 'ansible/group_vars/all/vars.yml'}",
             ]
         )
-        database_vars = self.repo_root / "ansible/group_vars/database.yml"
-        if database_vars.is_file():
-            command.extend(["-e", f"@{database_vars}"])
+        for group_vars_name in ("database.yml", "object_store.yml"):
+            group_vars = self.repo_root / "ansible/group_vars" / group_vars_name
+            if group_vars.is_file():
+                command.extend(["-e", f"@{group_vars}"])
         command.extend(["-e", f"@{overrides_path}", str(playbook_path)])
         env = os.environ.copy()
         env.update(
