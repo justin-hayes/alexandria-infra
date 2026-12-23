@@ -122,7 +122,11 @@ Then choose the path that fits:
   sudo -u postgres createdb -T template0 -O <login> <database>_restored
   sudo -u postgres pg_dump -p 5543 -Fc --exclude-extension=amcheck <database> |
     sudo -u postgres pg_restore -d <database>_restored --exit-on-error
+  sudo -u postgres psql -d <database>_restored -c 'ANALYZE'
   ```
+
+  Without `ANALYZE`, the app starts with no planner statistics and its first
+  queries can be very slow.
 
   Stop the app, then swap the names:
 
