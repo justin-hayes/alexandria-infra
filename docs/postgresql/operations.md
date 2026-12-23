@@ -22,7 +22,10 @@ database for the duration. Finish with
 The check alerts 30 days before expiry (`DATA-06`). Renew with the same script
 and CA as commissioning ([P4](provisioning.md#p4-pki)); the CA private key is
 stored in Ansible Vault as `vault_postgresql_ca_key` and never reaches `db01`.
-Certificate changes apply with a reload, not a PostgreSQL restart.
+Certificate changes apply with a reload, not a PostgreSQL restart. The same CA
+also signs the object store certificate for `s3.infra.justinhayes.me`; renewing
+or replacing it follows [G4](../garage/provisioning.md#g4-tls) and
+[Garage certificate renewal](../garage/operations.md#certificate-renewal).
 
 Prerequisites and authoritative inputs:
 
@@ -91,9 +94,11 @@ Rollback: restore the previous `vault_postgresql_server_cert` and
 Rebuild: replacing the CA itself requires running `init-ca` to a new directory
 outside the repository, committing the new public `ca.crt` at
 `ansible/files/postgresql-ca.crt`, storing the new `ca.key` in Ansible Vault as
-`vault_postgresql_ca_key`, issuing the server certificate, and giving every
-client a bundle with both CAs first. If the CA directory state is missing,
-ambiguous, or corrupt, stop and rebuild it through
+`vault_postgresql_ca_key`, issuing the server certificates for both
+`postgres.infra.justinhayes.me` and `s3.infra.justinhayes.me` through this
+procedure and [G4](../garage/provisioning.md#g4-tls), and giving every
+PostgreSQL and object store client a bundle with both CAs first. If the CA
+directory state is missing, ambiguous, or corrupt, stop and rebuild it through
 [P4](provisioning.md#p4-pki) instead of repairing it in place (`LIFE-06`).
 
 Retained evidence: record the date, certificate serial and expiry, commands run,

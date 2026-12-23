@@ -1,6 +1,11 @@
 from __future__ import annotations
 
+import hashlib
+import shutil
+import ssl
+import subprocess
 import sys
+import tempfile
 import time
 import unittest
 from pathlib import Path
@@ -18,6 +23,7 @@ from docker_harness import (  # noqa: E402
 from playbook_test_support import PlaybookTestSupport  # noqa: E402
 
 
+S3_CERT_NAME = "s3.infra.justinhayes.me"
 OBJECT_KEY = "loopback-object.txt"
 OBJECT_PAYLOAD = "garage-loopback-object-payload-2d1f9c"
 TEST_BUCKET = "playbook-test"
@@ -31,13 +37,71 @@ class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
         cls.image = ServerImage()
         cls.addClassCleanup(cls.image.close)
         cls.image.build()
+        cls.pki_dir = Path(tempfile.mkdtemp(prefix="ai-object-pki-"))
+        cls.addClassCleanup(shutil.rmtree, cls.pki_dir, True)
+        ca_dir = cls.pki_dir / "ca"
+        server_dir = cls.pki_dir / "server"
+        cls.ca_dir = ca_dir
+        script = ROOT / "scripts/issue-postgresql-certificate.sh"
+        commands = (
+            ["bash", str(script), "init-ca", "--out", str(ca_dir)],
+            [
+                "bash",
+                str(script),
+                "issue",
+                "--ca-dir",
+                str(ca_dir),
+                "--out",
+                str(server_dir),
+                "--name",
+                S3_CERT_NAME,
+                "--address",
+                "192.168.0.16",
+            ],
+        )
+        for command in commands:
+            result = subprocess.run(
+                command,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"certificate setup failed: {command}\n{result.stdout}\n{result.stderr}"
+                )
+        cls.ca_cert = (ca_dir / "ca.crt").read_text(encoding="utf-8")
+        cls.server_cert = (server_dir / "server.crt").read_text(encoding="utf-8")
+        cls.server_key = (server_dir / "server.key").read_text(encoding="utf-8")
 
     def _object_store_vars(
-        self, harness: DockerHarness, data_device: str, **overrides: object
+        self,
+        harness: DockerHarness,
+        data_device: str,
+        *,
+        apps: list[dict[str, object]] | None = None,
+        include_cert: bool = True,
+        include_key: bool = True,
+        **overrides: object,
     ) -> dict[str, object]:
+        if apps is None:
+            apps = [
+                {
+                    "name": "mouseion",
+                    "clients": [
+                        {"name": "testclient", "address": harness.client_address}
+                    ],
+                }
+            ]
         values: dict[str, object] = {
             "object_store_data_device": data_device,
+            "object_store_listen_address": harness.server_address,
+            "object_store_apps": apps,
         }
+        if include_cert:
+            values["vault_object_store_server_cert"] = self.server_cert
+        if include_key:
+            values["vault_object_store_server_key"] = self.server_key
         values.update(overrides)
         return values
 
@@ -197,12 +261,504 @@ print(body)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return result.stdout.strip()
 
+    def test_missing_certificate_variables_are_named(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            missing_both = self._run_object_store(
+                harness,
+                server,
+                self._object_store_vars(
+                    harness,
+                    "/dev/does-not-exist",
+                    include_cert=False,
+                    include_key=False,
+                ),
+            )
+            self.assertNotEqual(missing_both.returncode, 0, missing_both.diagnostics())
+            output = missing_both.stdout + missing_both.stderr
+            self.assertIn("vault_object_store_server_cert", output)
+            self.assertIn("vault_object_store_server_key", output)
+            self.assertNotIn("vault_postgresql_ca_key", output)
+
+            missing_key = self._run_object_store(
+                harness,
+                server,
+                self._object_store_vars(
+                    harness,
+                    "/dev/does-not-exist",
+                    include_cert=True,
+                    include_key=False,
+                ),
+            )
+            self.assertNotEqual(missing_key.returncode, 0, missing_key.diagnostics())
+            output = missing_key.stdout + missing_key.stderr
+            self.assertIn("vault_object_store_server_key", output)
+            self.assertNotIn("vault_object_store_server_cert", output)
+
+            untouched = harness.exec_in(
+                server,
+                ["sh", "-c", "test ! -e /etc/ssl/alexandria/object-store.key"],
+                check=False,
+            )
+            self.assertEqual(untouched.returncode, 0)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_non_exact_client_addresses_are_refused(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            for address in (
+                harness.subnet,
+                "0.0.0.0/0",
+                "192.168.0.0/24",
+                "192.168.0.*",
+                "dev01",
+                "192.168.0",
+                "192.168.0.256",
+                "192.168.0.1/31",
+                "0.0.0.0",
+                "255.255.255.255",
+                "fe80::1",
+            ):
+                result = self._run_object_store(
+                    harness,
+                    server,
+                    self._object_store_vars(
+                        harness,
+                        "/dev/does-not-exist",
+                        apps=[
+                            {
+                                "name": "mouseion",
+                                "clients": [
+                                    {"name": "dev01", "address": address}
+                                ],
+                            }
+                        ],
+                    ),
+                )
+                self.assertNotEqual(result.returncode, 0, f"{address}\n{result.diagnostics()}")
+                output = result.stdout + result.stderr
+                self.assertIn("exact IPv4", output)
+                self.assertIn("address ranges are refused", output)
+
+            accepted = self._run_object_store(
+                harness,
+                server,
+                self._object_store_vars(
+                    harness,
+                    "/dev/does-not-exist",
+                    apps=[
+                        {
+                            "name": "mouseion",
+                            "clients": [
+                                {
+                                    "name": "dev01",
+                                    "address": harness.client_address + "/32",
+                                }
+                            ],
+                        }
+                    ],
+                ),
+            )
+            self.assertNotEqual(accepted.returncode, 0, accepted.diagnostics())
+            self.assertNotIn("exact IPv4", accepted.stdout + accepted.stderr)
+            self.assertIn(
+                "existing block device", accepted.stdout + accepted.stderr
+            )
+
+            for path in (
+                "/etc/nginx/conf.d/alexandria-object-store.conf",
+                "/etc/ssl/alexandria/object-store.key",
+            ):
+                untouched = harness.exec_in(
+                    server,
+                    ["sh", "-c", f"test ! -e {path}"],
+                    check=False,
+                )
+                self.assertEqual(untouched.returncode, 0, path)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def _write_trusted_ca(self, harness: DockerHarness, client: str) -> None:
+        harness.exec_in(
+            client,
+            [
+                "sh",
+                "-c",
+                "cat > /tmp/object-store-ca.crt && chmod 0644 /tmp/object-store-ca.crt",
+            ],
+            input=self.ca_cert,
+        )
+
+    def _wait_for_nginx(
+        self, harness: DockerHarness, server: str, timeout: float = 60
+    ) -> None:
+        deadline = time.monotonic() + timeout
+        last = ""
+        while time.monotonic() < deadline:
+            state = harness.exec_in(
+                server, ["systemctl", "is-active", "nginx.service"], check=False
+            )
+            active = state.stdout.strip()
+            if active == "active" and harness.tcp_connect(
+                server, harness.server_address, 443, timeout=1.0
+            ):
+                return
+            last = f"service={active!r}"
+            time.sleep(0.5)
+        logs = harness.exec_in(
+            server,
+            ["journalctl", "--no-pager", "-n", "60", "-u", "nginx.service"],
+            check=False,
+        )
+        self.fail(
+            f"nginx in {server} did not become ready: {last}\n"
+            f"{logs.stdout}\n{logs.stderr}"
+        )
+
+    def _s3_over_tls(
+        self,
+        harness: DockerHarness,
+        client: str,
+        bucket: str,
+        access_key: str,
+        secret_key: str,
+        *,
+        use_ca: bool,
+        put: bool = True,
+        object_key: str = "verified-tls-object.bin",
+    ):
+        script = """
+import hashlib
+import os
+import boto3
+from botocore.config import Config
+
+verify = os.environ["S3_CA_PATH"] if os.environ["S3_USE_CA"] == "1" else True
+client = boto3.client(
+    "s3",
+    endpoint_url="https://s3.infra.justinhayes.me:443",
+    region_name="garage",
+    aws_access_key_id=os.environ["S3_ACCESS_KEY"],
+    aws_secret_access_key=os.environ["S3_SECRET_KEY"],
+    verify=verify,
+    config=Config(
+        signature_version="s3v4",
+        s3={"addressing_style": "path"},
+        connect_timeout=10,
+        read_timeout=120,
+        retries={"max_attempts": 1},
+    ),
+)
+size = 20 * 1024 * 1024
+unit = b"garage-verified-tls-payload-"
+payload = (unit * (size // len(unit) + 1))[:size]
+if os.environ["S3_PUT"] == "1":
+    client.put_object(
+        Bucket=os.environ["S3_BUCKET"],
+        Key=os.environ["S3_KEY"],
+        Body=payload,
+    )
+response = client.get_object(
+    Bucket=os.environ["S3_BUCKET"],
+    Key=os.environ["S3_KEY"],
+)
+body = response["Body"].read()
+if len(body) != size or hashlib.sha256(body).digest() != hashlib.sha256(payload).digest():
+    raise SystemExit("object payload mismatch")
+print(len(body))
+"""
+        return harness.exec_in(
+            client,
+            ["python3", "-c", script],
+            check=False,
+            timeout=180,
+            env={
+                "S3_ACCESS_KEY": access_key,
+                "S3_SECRET_KEY": secret_key,
+                "S3_BUCKET": bucket,
+                "S3_KEY": object_key,
+                "S3_CA_PATH": "/tmp/object-store-ca.crt",
+                "S3_USE_CA": "1" if use_ca else "0",
+                "S3_PUT": "1" if put else "0",
+            },
+        )
+
+    def test_listed_client_uses_verified_tls(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            allowed = harness.start_client(
+                "allowed",
+                address=harness.client_address,
+                extra_args=(
+                    "--add-host",
+                    f"{S3_CERT_NAME}:{harness.server_address}",
+                ),
+            )
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+
+            extra_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[
+                    {
+                        "name": "mouseion",
+                        "clients": [
+                            {"name": "dev01", "address": harness.client_address}
+                        ],
+                    }
+                ],
+            )
+            first = self._run_object_store(harness, server, extra_vars, verbosity=3)
+            self._assert_server_ok(first, server, context="TLS first run")
+            self.assertGreater(first.changed, 0, first.diagnostics())
+            output = first.stdout + first.stderr
+            for line in self.server_key.splitlines():
+                stripped = line.strip()
+                if stripped and not stripped.startswith("-----"):
+                    self.assertNotIn(
+                        stripped,
+                        output,
+                        "object store server private key must not appear in playbook output",
+                    )
+
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+            key_permissions = harness.exec_in(
+                server,
+                [
+                    "stat",
+                    "-c",
+                    "%a %U %G",
+                    "/etc/ssl/alexandria/object-store.key",
+                ],
+            ).stdout.strip()
+            self.assertEqual(key_permissions, "600 root root")
+            ca_installed = harness.exec_in(
+                server,
+                [
+                    "test",
+                    "-f",
+                    "/usr/local/share/ca-certificates/alexandria-ca.crt",
+                ],
+                check=False,
+            )
+            self.assertEqual(ca_installed.returncode, 0)
+
+            bucket, access_key, secret_key = self._create_bucket_and_key(
+                harness, server
+            )
+            self._install_s3_client_tools(harness, allowed)
+            self._write_trusted_ca(harness, allowed)
+
+            verified = self._s3_over_tls(
+                harness,
+                allowed,
+                bucket,
+                access_key,
+                secret_key,
+                use_ca=True,
+            )
+            self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+            self.assertEqual(verified.stdout.strip(), str(20 * 1024 * 1024))
+
+            unverified = self._s3_over_tls(
+                harness,
+                allowed,
+                bucket,
+                access_key,
+                secret_key,
+                use_ca=False,
+            )
+            self.assertNotEqual(
+                unverified.returncode,
+                0,
+                "a client without the private CA must not verify the server",
+            )
+            self.assertIn(
+                "certificate",
+                (unverified.stdout + unverified.stderr).lower(),
+            )
+
+            self.assertFalse(
+                harness.tcp_connect(allowed, harness.server_address, 80, timeout=2.0),
+                "port 80 must be closed",
+            )
+
+            self._docker("restart", server, timeout=120)
+            self._wait_for_systemd(harness, server)
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+            after_restart = self._s3_over_tls(
+                harness,
+                allowed,
+                bucket,
+                access_key,
+                secret_key,
+                use_ca=True,
+                put=False,
+            )
+            self.assertEqual(
+                after_restart.returncode,
+                0,
+                after_restart.stdout + after_restart.stderr,
+            )
+            self.assertEqual(after_restart.stdout.strip(), str(20 * 1024 * 1024))
+
+            second = self._run_object_store(harness, server, extra_vars)
+            self._assert_zero_changes(second, server, context="TLS second run")
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_certificate_change_reloads_nginx_only(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            extra_vars = self._object_store_vars(harness, disk.device)
+
+            first = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(first, server, context="TLS rotation setup")
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+
+            def served_certificate_fingerprint() -> str:
+                script = (
+                    "import hashlib, socket, ssl, sys\n"
+                    "raw = socket.create_connection((sys.argv[1], 443), timeout=5)\n"
+                    "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
+                    "ctx.check_hostname = False\n"
+                    "ctx.verify_mode = ssl.CERT_NONE\n"
+                    "with ctx.wrap_socket(raw, server_hostname=sys.argv[2]) as tls:\n"
+                    "    cert = tls.getpeercert(binary_form=True)\n"
+                    "print(hashlib.sha256(cert).hexdigest())\n"
+                )
+                result = harness.exec_in(
+                    server,
+                    ["python3", "-c", script, harness.server_address, S3_CERT_NAME],
+                    timeout=30,
+                )
+                return result.stdout.strip()
+
+            def garage_pid() -> str:
+                return harness.exec_in(
+                    server,
+                    [
+                        "systemctl",
+                        "show",
+                        "-p",
+                        "MainPID",
+                        "--value",
+                        "garage.service",
+                    ],
+                ).stdout.strip()
+
+            pid_before = garage_pid()
+            fingerprint_before = served_certificate_fingerprint()
+
+            new_cert, new_key = self._issue_server_cert(
+                "192.168.0.16", label="rotation", name=S3_CERT_NAME
+            )
+            expected_fingerprint = hashlib.sha256(
+                ssl.PEM_cert_to_DER_cert(new_cert)
+            ).hexdigest()
+            rotated_vars = dict(extra_vars)
+            rotated_vars["vault_object_store_server_cert"] = new_cert
+            rotated_vars["vault_object_store_server_key"] = new_key
+            rotated = self._run_object_store(harness, server, rotated_vars)
+            self._assert_server_ok(rotated, server, context="TLS rotation")
+            self.assertGreater(rotated.changed, 0, rotated.diagnostics())
+            self.assertEqual(
+                garage_pid(),
+                pid_before,
+                "certificate rotation must reload nginx, not restart Garage",
+            )
+            self.assertEqual(
+                served_certificate_fingerprint(),
+                expected_fingerprint,
+                "the rotated certificate must be served",
+            )
+            self.assertNotEqual(expected_fingerprint, fingerprint_before)
+
+            again = self._run_object_store(harness, server, rotated_vars)
+            self._assert_zero_changes(again, server, context="TLS rotation second run")
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_unlisted_client_is_refused(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            allowed = harness.start_client(
+                "allowed", address=harness.client_address
+            )
+            refused = harness.start_client("refused", address=harness.address(21))
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+
+            extra_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[
+                    {
+                        "name": "mouseion",
+                        "clients": [
+                            {"name": "dev01", "address": harness.client_address}
+                        ],
+                    }
+                ],
+            )
+            first = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(first, server, context="client admission setup")
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+
+            self.assertTrue(
+                harness.tcp_connect(
+                    allowed, harness.server_address, 443, timeout=2.0
+                ),
+                "the listed client must reach port 443",
+            )
+            self.assertFalse(
+                harness.tcp_connect(
+                    refused, harness.server_address, 443, timeout=2.0
+                ),
+                "an unlisted client must not reach port 443",
+            )
+
+            removed_vars = dict(extra_vars)
+            removed_vars["object_store_apps"] = [
+                {"name": "mouseion", "clients": []}
+            ]
+            removed = self._run_object_store(harness, server, removed_vars)
+            self._assert_server_ok(removed, server, context="client removal")
+            self.assertGreater(removed.changed, 0, removed.diagnostics())
+            self.assertFalse(
+                harness.tcp_connect(
+                    allowed, harness.server_address, 443, timeout=2.0
+                ),
+                "removing a client must close port 443 on the next run",
+            )
+            self.assertFalse(
+                harness.tcp_connect(
+                    refused, harness.server_address, 443, timeout=2.0
+                ),
+                "an unlisted client must stay refused",
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
     def test_garage_runs_on_loopback_and_is_idempotent(self) -> None:
         harness = DockerHarness(image=self.image.name)
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
             client = harness.start_client("client", address=harness.client_address)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
             extra_vars = self._object_store_vars(harness, disk.device)
 
             first = self._run_object_store(
@@ -338,6 +894,8 @@ print(body)
             ).stdout.strip()
             self.assertTrue(uuid_before)
 
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
             result = self._run_object_store(
                 harness,
                 server,
@@ -372,6 +930,8 @@ print(body)
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
             extra_vars = self._object_store_vars(harness, disk.device)
 
             first = self._run_object_store(harness, server, extra_vars)

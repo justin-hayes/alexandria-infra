@@ -76,3 +76,115 @@ failed guard. Do not start Garage against a different disk. If the checksum does
 not match, stop and verify the release before retrying.
 
 Upgrading is in [operations.md](operations.md#upgrading-garage).
+
+## G4: TLS
+
+`nginx` from Debian terminates TLS for the S3 name (`OBJ-05`, ADR 0007 §3).
+The same private CA as PostgreSQL signs a one-year certificate for
+`s3.infra.justinhayes.me` and `192.168.0.16`; the CA private key lives in Ansible
+Vault as `vault_postgresql_ca_key` and never reaches `obj01`.
+
+Prerequisites and authoritative inputs:
+
+- The CA directory outside the repository from
+  [P4](../postgresql/provisioning.md#p4-pki), holding `ca.key`, `ca.crt`, and
+  `ca.srl`.
+- The control machine with this repository, `openssl`, Ansible Vault access,
+  and access to apply `ansible/playbooks/object-store.yml`.
+
+1. Issue the server certificate from that CA into a fresh, empty directory
+   outside the repository:
+
+   ```bash
+   scripts/issue-postgresql-certificate.sh issue \
+     --ca-dir /path/to/postgresql-ca --out /path/to/object-store-server \
+     --name s3.infra.justinhayes.me --address 192.168.0.16
+   ```
+
+   The script does not change. `server.crt` and `server.key` are written with
+   mode `0600` on the key and never printed.
+2. Store `server.crt` and `server.key` in Ansible Vault as
+   `vault_object_store_server_cert` and `vault_object_store_server_key`. Never
+   commit or print the private key, and remove the temporary directory after
+   storing both values.
+3. Apply the playbook:
+
+   ```bash
+   cd ansible
+   ansible-playbook playbooks/object-store.yml --limit 192.168.0.16
+   ```
+
+   The playbook installs nginx, removes its default site, and listens only on
+   `192.168.0.16:443` with TLS 1.2 or later and no port 80. It proxies to
+   `127.0.0.1:3900`, passes `Host` unchanged with `$http_host`, sets no upload
+   limit (`client_max_body_size 0`), turns request and response buffering off,
+   sets read and send timeouts to 300 seconds, and turns the access log off. It
+   installs the certificate and a `root:root` mode-`0600` key, installs the
+   public CA at `/usr/local/share/ca-certificates/alexandria-ca.crt`, and
+   refreshes the system trust store. A systemd drop-in makes nginx wait for
+   `network-online.target`. A changed certificate reloads nginx and does not
+   restart Garage.
+4. Verify from dev01 with the name mapped to `192.168.0.16`:
+
+   ```bash
+   openssl s_client -connect s3.infra.justinhayes.me:443 \
+     -CAfile postgresql-ca.crt -verify_hostname s3.infra.justinhayes.me \
+     -verify_return_error </dev/null
+   ```
+
+   Expected observation: the handshake succeeds, the chain verifies to the
+   committed CA (`Verify return code: 0 (ok)`), the hostname matches, and the
+   served certificate expires more than 30 days out. A signed S3 request to
+   `https://s3.infra.justinhayes.me` succeeds with the CA and fails without it,
+   and port 80 is closed.
+
+Hard stops: a missing `vault_object_store_server_cert` or
+`vault_object_store_server_key`, a certificate and key that do not match, a
+private key written inside the repository, or verification failing. Never
+disable verification or lower TLS below 1.2; issue a new certificate into a
+fresh directory.
+
+Rollback: restore the previous `vault_object_store_server_cert` and
+`vault_object_store_server_key` in Ansible Vault, rerun
+`ansible/playbooks/object-store.yml`, and repeat the verification. Renewal is in
+[operations.md](operations.md#certificate-renewal).
+
+Retained evidence: record the certificate serial, expiry, commands run, and
+verification result under `docs/evidence/`; never include private keys or
+Ansible Vault values.
+
+## G5: client admission
+
+The firewall admits each listed exact client address to port 443 (`OBJ-05`,
+ADR 0007 §3). Access to a bucket is decided by its key, not the client address.
+
+`object_store_apps` in `ansible/group_vars/object_store.yml` lists each app and
+its `clients`, each an entry with `name` and an exact IPv4 `address`; an
+optional `/32` is accepted. It ships one entry, `mouseion`, with `dev01` at
+`192.168.0.100`. The playbook generates rules equivalent to:
+
+```bash
+ufw allow from 192.168.0.100 to 192.168.0.16 port 443 proto tcp comment 'dev01'
+```
+
+It removes stale rules for the same destination and port while leaving
+unrelated firewall rules in place.
+
+Prerequisites and authoritative inputs:
+
+- The baseline firewall from [G1](#g1-create-the-vm) is enabled.
+- The desired `object_store_apps` list is in
+  `ansible/group_vars/object_store.yml`.
+
+Apply the playbook as in [G4](#g4-tls).
+
+Expected observation: from dev01 port 443 answers and port 80 is closed; an
+address not listed receives no answer; removing a client from the list closes
+port 443 to it on the next run; and a second run reports `changed=0`.
+
+Hard stops: address ranges, hostnames, wildcards, incomplete or invalid
+addresses, `0.0.0.0`, and `255.255.255.255` are refused. Never admit an address
+range or hostname.
+
+Retained evidence: record the admission run result under `docs/evidence/`;
+never include secret material.
