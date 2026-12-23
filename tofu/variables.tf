@@ -86,11 +86,23 @@ variable "standalone_subnet" {
 variable "standalone_vms" {
   description = "Standalone VMs managed independently from the k3s nodes"
   type = map(object({
-    name      = string
-    ipv4      = string
-    cores     = number
-    memory    = number
-    disk_size = number
+    name           = string
+    ipv4           = string
+    cores          = number
+    memory         = number
+    disk_size      = number
+    data_disk_size = optional(number)
+    protection     = optional(bool, false)
   }))
-  default = {}
+  default = {
+    db01 = {
+      name           = "db01"
+      ipv4           = "192.168.0.15"
+      cores          = 2
+      memory         = 4096
+      disk_size      = 32
+      data_disk_size = 50
+      protection     = true
+    }
+  }
 }

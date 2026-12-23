@@ -1,0 +1,33 @@
+# Shared PostgreSQL server settings for the Database VM (`db01`).
+postgresql_data_device: /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+postgresql_listen_address: 192.168.0.15
+postgresql_clients:
+  - name: dev01
+    address: 192.168.0.100
+    database: mouseion
+    login: mouseion
+  - name: dev01
+    address: 192.168.0.100
+    database: mouseion
+    login: mouseion_readonly
+postgresql_apps:
+  - name: mouseion
+    database: mouseion
+    login: mouseion
+    password_key: mouseion.database.password
+    connection_limit: 20
+    token_var: vault_bitwarden_mouseion_machine_account_token
+    read_only:
+      login: mouseion_readonly
+      password_key: mouseion.database-readonly.password
+      connection_limit: 5
+postgresql_bws_command: bws
+postgresql_bws_server_url: https://vault.bitwarden.eu
+postgresql_backup_share_server: ""
+postgresql_backup_share_path: ""
+postgresql_healthchecks_url: "{{ vault_postgresql_healthchecks_url }}"
+postgresql_healthcheck_capacity_paths:
+  - /
+  - /srv/pgdata
+  - /srv/pgbackrest
+postgresql_healthcheck_capacity_threshold: 70
