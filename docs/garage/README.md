@@ -1,0 +1,79 @@
+# Garage object storage and recovery contract
+
+Status: `obj01` does not exist yet. The decisions are in
+[ADR 0007](../adr/0007-garage-on-obj01.md). These procedures will satisfy
+`OBJ-01` through `OBJ-12` of the
+[k3s platform specification](../spec/k3s-platform.md).
+
+## Contents
+
+- `provisioning.md` (not yet written): VM, data disk, Garage, TLS, app buckets,
+  keys, and expiry.
+- `backup-and-recovery.md` (not yet written): snapshots, retention, weekly
+  check, health check, restore, and recovery exercises.
+- `operations.md` (not yet written): Garage upgrades, certificate renewal, key
+  rotation, and failure actions.
+
+## Scope
+
+`obj01` runs one Garage server and its backup, TLS, and monitoring tools, and
+nothing else. It shares the Proxmox failure domain with every other VM and makes
+no high-availability claim (`OBJ-01`). It holds every **App bucket** on a 50 GiB
+local data disk, with an encrypted backup mirror to Synology. The objective is
+verified restoration within eight hours and no more than 15 minutes of lost
+files (`OBJ-02`).
+
+Mouseion on dev01 is the first app: one `mouseion` bucket limited to 15 GiB,
+with no expiry rule and the default backup retention. The k3s Nodes are not
+admitted clients yet.
+
+## Ownership
+
+Each authority owns exactly one surface. Overlap is a hard validation failure.
+
+| Authority | Owns | Must not own |
+| --- | --- | --- |
+| OpenTofu (`alexandria-infra`) | `obj01`, its deletion protection, and its 50 GiB data disk | Anything inside the guest |
+| Ansible (`alexandria-infra`) | Filesystem, Garage, nginx and TLS termination, server certificate, app buckets and keys, backups, host firewall, checks | The virtual disk, or secret values |
+| Bitwarden Secrets Manager | App key IDs and secrets, in each app's own project | The CA key, server key, restic password, or Healthchecks.io ping URL |
+| Ansible Vault | CA key, server key, restic password, Healthchecks.io ping URL | App keys |
+| Synology | The dedicated backup share, 100 GiB quota, and the object storage backup repository | Live Garage data or the backup keys |
+| Client environment | Its mapping of `s3.infra.justinhayes.me`, its copy of the public CA, and its connection settings | Garage configuration or keys |
+
+## Topology
+
+```text
+dev01 192.168.0.100 (Mouseion web)
+   |  https://s3.infra.justinhayes.me:443, verified TLS
+   v
+obj01 192.168.0.16
+   |  nginx 192.168.0.16:443 -> Garage 127.0.0.1:3900
+   |-- /srv/garage        50 GiB local-lvm data disk (metadata, data, mirror)
+   `-- /srv/garage-backup Synology NFS share, 100 GiB quota (encrypted restic snapshots)
+```
+
+## Requirement traceability
+
+| Requirement | Procedure |
+| --- | --- |
+| `OBJ-01` single non-HA Garage server on `obj01` | not yet written |
+| `OBJ-02` verified restore within eight hours and 15 minutes of lost files | not yet written |
+| `OBJ-03` VM ownership, deletion protection, and guarded data disk | not yet written |
+| `OBJ-04` pinned Garage version, replication factor 1, and flushed writes | not yet written |
+| `OBJ-05` verified TLS name and exact client addresses | not yet written |
+| `OBJ-06` one bucket, key, and size limit per app, with Bitwarden as key authority | not yet written |
+| `OBJ-07` optional per-app expiry that the app's key cannot change | not yet written |
+| `OBJ-08` encrypted snapshots of every bucket every 15 minutes | not yet written |
+| `OBJ-09` per-app retention and weekly read-back of all backup data | not yet written |
+| `OBJ-10` restore to a scratch bucket first, using the two-snapshot rule | not yet written |
+| `OBJ-11` one five-minute health check covering every signal | not yet written |
+| `OBJ-12` recovery proven before any app moves, then exercised regularly | not yet written |
+
+## Rules for every procedure
+
+- No password, private key, app key, or backup credential appears in Git,
+  Ansible output, or OpenTofu state.
+- Retain sanitized evidence of each result under `docs/evidence/`.
+- Live Garage data never uses NFS; only encrypted backups leave `obj01`.
+- When the state of a disk, bucket, or repository is ambiguous, stop. Rebuild
+  and restore instead of repairing in place (`LIFE-06`).
