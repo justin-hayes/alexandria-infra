@@ -68,7 +68,9 @@ Expected:
 - `platform` sees only `809297cc-559a-41bb-be0e-b4f201360555 alexandria-platform`
   and only the key `platform.canary.value`.
 - `mouseion` sees only `e15e2d44-2708-4305-abb4-b4f2013616d0 mouseion` and only
-  the key `mouseion.canary.value`.
+  the keys `mouseion.canary.value`, `mouseion.database.password`, and
+  `mouseion.database-readonly.password`
+  ([P7](../postgresql/provisioning.md#p7-passwords)).
 
 Any additional project or key is a cross-project grant. Remove it in Bitwarden
 before continuing.
