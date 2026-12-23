@@ -39,13 +39,15 @@
       deny_own_owner = []
       revoke_other = []
       delete_keys = []
+      errors = []
 
       for app in apps:
           bucket = buckets_by_alias.get(app["bucket"])
           if bucket is None:
-              raise SystemExit(
+              errors.append(
                   f"bucket missing for app {app['name']}: {app['bucket']}"
               )
+              continue
           bucket_id = bucket["id"]
           quotas = bucket.get("quotas") or {}
           if (
@@ -62,9 +64,8 @@
 
           key = keys_by_id.get(app["access_key_id"])
           if key is None:
-              raise SystemExit(
-                  f"key missing after import for app {app['name']}"
-              )
+              errors.append(f"key missing after import for app {app['name']}")
+              continue
           own_permissions = None
           for key_bucket in key.get("buckets", []):
               permissions = key_bucket.get("permissions") or {}
@@ -117,6 +118,7 @@
                   "deny_own_owner": deny_own_owner,
                   "revoke_other": revoke_other,
                   "delete_keys": delete_keys,
+                  "errors": errors,
               }
           )
       )
@@ -687,6 +689,13 @@
       ansible.builtin.set_fact:
         object_store_plan: "{{ object_store_plan_result.stdout | from_json }}"
       no_log: true
+
+    - name: Refuse incomplete Garage app reconciliation
+      ansible.builtin.fail:
+        msg: >-
+          Garage app reconciliation failed:
+          {{ object_store_plan.errors | default([]) | join('; ') }}
+      when: object_store_plan.errors | default([]) | length > 0
 
     - name: Set Garage app bucket size limits
       ansible.builtin.command:

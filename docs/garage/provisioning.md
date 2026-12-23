@@ -233,7 +233,7 @@ app it:
    it is missing. If the ID already exists with a different secret, the run
    fails and names the app; Garage cannot change an existing key's secret.
 2. Creates the bucket if it is missing and sets its size limit to
-   `max_size_gib`.
+   `max_size_gib` with no object-count limit.
 3. Grants the key read and write on its own bucket, never owner, and revokes
    any grant on another bucket and any owner grant on its own bucket.
 4. Deletes each existing key listed in `retired_access_key_ids`.
