@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -43,7 +45,10 @@ OTHER_LOGIN = "otherapp"
 OTHER_READONLY_LOGIN = "otherapp_readonly"
 OTHER_PASSWORD = "test-otherapp-pw"
 OTHER_READONLY_PASSWORD = "test-otherapp-ro-pw"
-BWS_TEST_TOKEN = "test-bws-token"
+BWS_TEST_TOKEN = "test-bws-mouseion-token"
+BWS_OTHER_TOKEN = "test-bws-otherapp-token"
+MOUSEION_TOKEN_VAR = "vault_bitwarden_mouseion_machine_account_token"
+OTHER_TOKEN_VAR = "vault_bitwarden_otherapp_machine_account_token"
 BWS_CANARY = "test-bws-canary"
 BWS_SERVER_URL = "https://vault.bitwarden.eu"
 BACKUP_CIPHER_PASS = "test-pgbackrest-cipher-pass"
@@ -52,7 +57,12 @@ BACKUP_MARKER = "pgbackrest-plaintext-marker-6b1d9f"
 PITR_BEFORE = "before-target-row"
 PITR_AFTER = "after-target-row"
 LOGICAL_DUMP_KEY = "test-logical-dump-key"
-LOGICAL_DUMP_MARKER = "logical-dump-marker-4c7e2a"
+LOGICAL_DUMP_MARKERS = {
+    MOUSEION_DB: "logical-dump-mouseion-marker-4c7e2a",
+    OTHER_DB: "logical-dump-otherapp-marker-9f1b3c",
+}
+LOGICAL_DUMP_MARKER = LOGICAL_DUMP_MARKERS[MOUSEION_DB]
+LOGICAL_DUMP_EXTRA_SUFFIX = "-second-table"
 HEALTHCHECK_PATH_ID = "hc-check-id-78d3a1"
 HEALTHCHECK_PATH = f"/{HEALTHCHECK_PATH_ID}"
 HEALTHCHECK_DEFAULT_URL = "http://healthchecks.invalid/token"
@@ -69,6 +79,7 @@ class DatabasePlaybookTests(unittest.TestCase):
         cls.addClassCleanup(shutil.rmtree, cls.pki_dir, True)
         ca_dir = cls.pki_dir / "ca"
         server_dir = cls.pki_dir / "server"
+        cls.ca_dir = ca_dir
         script = ROOT / "scripts/issue-postgresql-certificate.sh"
         commands = (
             ["bash", str(script), "init-ca", "--out", str(ca_dir)],
@@ -144,6 +155,7 @@ class DatabasePlaybookTests(unittest.TestCase):
         timeout: float = 900,
         verbosity: int = 0,
         extra_env: dict[str, str] | None = None,
+        remote_user: str = "root",
     ):
         return harness.run_playbook(
             "ansible/playbooks/database.yml",
@@ -153,13 +165,154 @@ class DatabasePlaybookTests(unittest.TestCase):
             timeout=timeout,
             verbosity=verbosity,
             extra_env=extra_env,
+            remote_user=remote_user,
         )
 
-    def _run_baseline(self, harness: DockerHarness, server: str):
+    def _run_baseline(
+        self, harness: DockerHarness, server: str, *, remote_user: str = "root"
+    ):
         return harness.run_playbook(
             "ansible/playbooks/site.yml",
             limit=server,
+            remote_user=remote_user,
         )
+
+    def _assert_server_ok(
+        self,
+        result,
+        server: str,
+        *,
+        context: str,
+        changed: int | None = None,
+        require_recap: bool = True,
+    ) -> None:
+        self.assertEqual(result.returncode, 0, f"{context}\n{result.diagnostics()}")
+        if require_recap:
+            self.assertIn(
+                server,
+                result.recap,
+                f"{context}: target server {server!r} missing from parsed recap\n"
+                f"{result.diagnostics()}",
+            )
+        self.assertEqual(result.failed, 0, f"{context}\n{result.diagnostics()}")
+        self.assertEqual(result.unreachable, 0, f"{context}\n{result.diagnostics()}")
+        if require_recap:
+            self.assertGreater(result.ok, 0, f"{context}\n{result.diagnostics()}")
+        if changed is not None:
+            self.assertEqual(
+                result.changed,
+                changed,
+                f"{context}: expected changed={changed}\n{result.diagnostics()}",
+            )
+
+    def _assert_zero_changes(self, result, server: str, *, context: str) -> None:
+        self._assert_server_ok(result, server, context=context, changed=0)
+
+    def _issue_server_cert(self, address: str, *, label: str) -> tuple[str, str]:
+        out = Path(tempfile.mkdtemp(prefix=f"{label}-", dir=self.pki_dir))
+        script = ROOT / "scripts/issue-postgresql-certificate.sh"
+        command = [
+            "bash",
+            str(script),
+            "issue",
+            "--ca-dir",
+            str(self.ca_dir),
+            "--out",
+            str(out),
+            "--name",
+            CERT_NAME,
+            "--address",
+            address,
+        ]
+        result = subprocess.run(command, capture_output=True, text=True, check=False)
+        if result.returncode != 0:
+            raise RuntimeError(
+                f"certificate issue failed: {command}\n{result.stdout}\n{result.stderr}"
+            )
+        return (out / "server.crt").read_text(encoding="utf-8"), (
+            out / "server.key"
+        ).read_text(encoding="utf-8")
+
+    def _issue_short_lived_cert(self, address: str, days: int = 5) -> tuple[str, str]:
+        directory = Path(tempfile.mkdtemp(prefix="short-cert-", dir=self.pki_dir))
+        key = directory / "server.key"
+        csr = directory / "server.csr"
+        ext = directory / "server.ext"
+        cert = directory / "server.crt"
+        ca_cert = self.ca_dir / "ca.crt"
+        ca_key = self.ca_dir / "ca.key"
+        serial = self.ca_dir / "ca.srl"
+        ext.write_text(
+            "basicConstraints=critical,CA:FALSE\n"
+            "keyUsage=critical,digitalSignature\n"
+            "extendedKeyUsage=serverAuth\n"
+            f"subjectAltName=DNS:{CERT_NAME},IP:{address}\n",
+            encoding="utf-8",
+        )
+        commands = [
+            [
+                "openssl",
+                "genpkey",
+                "-algorithm",
+                "EC",
+                "-pkeyopt",
+                "ec_paramgen_curve:prime256v1",
+                "-out",
+                str(key),
+            ],
+            ["chmod", "0600", str(key)],
+            [
+                "openssl",
+                "req",
+                "-new",
+                "-key",
+                str(key),
+                "-out",
+                str(csr),
+                "-subj",
+                f"/CN={CERT_NAME}",
+            ],
+            [
+                "openssl",
+                "x509",
+                "-req",
+                "-in",
+                str(csr),
+                "-CA",
+                str(ca_cert),
+                "-CAkey",
+                str(ca_key),
+                "-CAcreateserial",
+                "-CAserial",
+                str(serial),
+                "-out",
+                str(cert),
+                "-days",
+                str(days),
+                "-sha256",
+                "-extfile",
+                str(ext),
+            ],
+            [
+                "openssl",
+                "verify",
+                "-CAfile",
+                str(ca_cert),
+                "-verify_hostname",
+                CERT_NAME,
+                "-verify_ip",
+                address,
+                str(cert),
+            ],
+        ]
+        for command in commands:
+            result = subprocess.run(command, capture_output=True, text=True, check=False)
+            if result.returncode != 0:
+                raise RuntimeError(
+                    f"short-lived certificate setup failed: {command}\n"
+                    f"{result.stdout}\n{result.stderr}"
+                )
+        return cert.read_text(encoding="utf-8"), key.read_text(encoding="utf-8")
 
     def _docker(self, *args: object, timeout: float = 120) -> subprocess.CompletedProcess[str]:
         command = ["docker", *(str(arg) for arg in args)]
@@ -336,6 +489,18 @@ class DatabasePlaybookTests(unittest.TestCase):
         harness = DockerHarness(image=self.image.name)
         with harness:
             server = harness.start_server()
+            base = self._database_vars(
+                harness,
+                "/dev/does-not-exist",
+                clients=[
+                    {
+                        "name": "testclient",
+                        "address": harness.client_address,
+                        "database": TEST_DB,
+                        "login": TEST_LOGIN,
+                    }
+                ],
+            )
             for address in (
                 harness.subnet,
                 "0.0.0.0/0",
@@ -381,12 +546,102 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
             self.assertNotEqual(admin.returncode, 0, admin.diagnostics())
             self.assertIn("never exposed over TCP", admin.stdout + admin.stderr)
-            untouched = harness.exec_in(
-                server,
-                ["sh", "-c", "test ! -e /etc/postgresql/19/main/pg_hba.conf"],
-                check=False,
-            )
-            self.assertEqual(untouched.returncode, 0)
+
+            for database, login in (
+                ("all", TEST_LOGIN),
+                ("sameuser", TEST_LOGIN),
+                ("samerole", TEST_LOGIN),
+                ("replication", TEST_LOGIN),
+                ("postgres", TEST_LOGIN),
+                ("template0", TEST_LOGIN),
+                ("template1", TEST_LOGIN),
+                (TEST_DB, "all"),
+                (TEST_DB, "postgres"),
+            ):
+                bad = self._run_database(
+                    harness,
+                    server,
+                    self._database_vars(
+                        harness,
+                        "/dev/does-not-exist",
+                        clients=[
+                            {
+                                "name": "badreserved",
+                                "address": harness.client_address,
+                                "database": database,
+                                "login": login,
+                            }
+                        ],
+                    ),
+                )
+                self.assertNotEqual(bad.returncode, 0, f"{database}/{login}\n{bad.diagnostics()}")
+
+            for listen in (
+                "localhost",
+                "127.0.0.1,127.0.0.2",
+                "0.0.0.0",
+                "255.255.255.255",
+                f"{harness.server_address}/24",
+                "::1",
+            ):
+                bad_listen = dict(base)
+                bad_listen["postgresql_listen_address"] = listen
+                result = self._run_database(harness, server, bad_listen)
+                self.assertNotEqual(result.returncode, 0, f"{listen}\n{result.diagnostics()}")
+                self.assertIn(
+                    "single exact PostgreSQL listen address",
+                    result.stdout + result.stderr,
+                )
+
+            for app in (
+                {
+                    "name": "missingtoken",
+                    "database": "missingtokendb",
+                    "login": "missingtoken",
+                    "password_key": "missingtoken.database.password",
+                    "connection_limit": 20,
+                    "read_only": {
+                        "login": "missingtoken_ro",
+                        "password_key": "missingtoken.database-readonly.password",
+                        "connection_limit": 5,
+                    },
+                },
+                {
+                    "name": "maintenanceapp",
+                    "database": "template1",
+                    "login": "maintenanceapp",
+                    "password_key": "maintenanceapp.database.password",
+                    "connection_limit": 20,
+                    "token_var": "vault_bitwarden_missingapp_token",
+                    "read_only": {
+                        "login": "maintenanceapp_ro",
+                        "password_key": "maintenanceapp.database-readonly.password",
+                        "connection_limit": 5,
+                    },
+                },
+            ):
+                bad_app = self._run_database(
+                    harness,
+                    server,
+                    self._database_vars(harness, "/dev/does-not-exist", apps=[app]),
+                )
+                self.assertNotEqual(bad_app.returncode, 0, bad_app.diagnostics())
+                output = bad_app.stdout + bad_app.stderr
+                self.assertTrue(
+                    "token_var" in output or "maintenance" in output,
+                    output,
+                )
+
+            for path in (
+                "/etc/postgresql/19/main/pg_hba.conf",
+                "/etc/postgresql/19/main/conf.d/alexandria.conf",
+            ):
+                untouched = harness.exec_in(
+                    server,
+                    ["sh", "-c", f"test ! -e {path}"],
+                    check=False,
+                )
+                self.assertEqual(untouched.returncode, 0, path)
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere(self) -> None:
@@ -415,6 +670,58 @@ class DatabasePlaybookTests(unittest.TestCase):
                 self.assertIn("50 GiB", output)
             finally:
                 harness.detach_loop_disk(wrong_size)
+
+            oversized = harness.attach_loop_disk(size_gib=51, name="oversized")
+            try:
+                result = self._run_database(
+                    harness,
+                    server,
+                    self._database_vars(harness, oversized.device, clients=clients),
+                )
+                self.assertNotEqual(result.returncode, 0, result.diagnostics())
+                output = result.stdout + result.stderr
+                self.assertIn(oversized.device, output)
+                self.assertIn("50 GiB", output)
+            finally:
+                harness.detach_loop_disk(oversized)
+
+            small_labelled = harness.attach_loop_disk(size_gib=49, name="small-labelled")
+            try:
+                self._mkfs_ext4(small_labelled.device, "pgdata")
+                result = self._run_database(
+                    harness,
+                    server,
+                    self._database_vars(harness, small_labelled.device, clients=clients),
+                )
+                self.assertNotEqual(result.returncode, 0, result.diagnostics())
+                output = result.stdout + result.stderr
+                self.assertIn(small_labelled.device, output)
+                self.assertIn("smaller than the 50 GiB", output)
+            finally:
+                harness.detach_loop_disk(small_labelled)
+
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "printf 'not a device\\n' > /srv/regular-device && "
+                    "mknod /srv/fake-block b 240 0",
+                ],
+            )
+            for device, expected in (
+                ("/dev/loop999", "existing block device"),
+                ("/dev/null", "existing block device"),
+                ("/srv/regular-device", "existing block device"),
+                ("/srv/fake-block", "must be the P2 scsi1 by-id device"),
+            ):
+                result = self._run_database(
+                    harness,
+                    server,
+                    self._database_vars(harness, device, clients=clients),
+                )
+                self.assertNotEqual(result.returncode, 0, f"{device}\n{result.diagnostics()}")
+                self.assertIn(expected, result.stdout + result.stderr, device)
 
             unrecognized = harness.attach_loop_disk(size_gib=50, name="unrecognized")
             try:
@@ -467,7 +774,17 @@ class DatabasePlaybookTests(unittest.TestCase):
         harness = DockerHarness(image=self.image.name)
         with harness:
             server = harness.start_server()
-            disk = harness.attach_loop_disk(size_gib=50, name="preformatted")
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "set -eu; useradd -m -s /bin/sh -G sudo deploy; "
+                    "printf 'deploy ALL=(ALL) NOPASSWD:ALL\\n' > /etc/sudoers.d/deploy; "
+                    "chmod 0440 /etc/sudoers.d/deploy",
+                ],
+            )
+            disk = harness.attach_loop_disk(size_gib=51, name="preformatted")
             self._mkfs_ext4(disk.device, "pgdata")
             marker = "preformatted data survives\n"
             harness.exec_in(
@@ -479,8 +796,18 @@ class DatabasePlaybookTests(unittest.TestCase):
                     f"printf '{marker}' > /mnt/pre/marker.txt; sync; umount /mnt/pre",
                 ],
             )
-            baseline = self._run_baseline(harness, server)
-            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            baseline = self._run_baseline(harness, server, remote_user="deploy")
+            self._assert_server_ok(baseline, server, context="non-root baseline")
+            stock_no_acl = harness.exec_in(
+                server,
+                ["sh", "-c", "command -v setfacl"],
+                check=False,
+            )
+            self.assertNotEqual(
+                stock_no_acl.returncode,
+                0,
+                "stock image must not already provide setfacl before database.yml",
+            )
             harness.start_nfs_share(server)
             uuid_before = harness.exec_in(
                 server,
@@ -488,9 +815,18 @@ class DatabasePlaybookTests(unittest.TestCase):
             ).stdout.strip()
             self.assertTrue(uuid_before)
 
-            result = self._run_database(harness, server, self._database_vars(harness, disk.device))
-            self.assertEqual(result.returncode, 0, result.diagnostics())
+            result = self._run_database(
+                harness,
+                server,
+                self._database_vars(harness, disk.device),
+                remote_user="deploy",
+            )
+            self._assert_server_ok(result, server, context="labelled pgdata first run")
             self.assertGreater(result.changed, 0, result.diagnostics())
+            acl_installed = harness.exec_in(
+                server, ["dpkg-query", "-W", "-f=${Status}", "acl"], check=False
+            )
+            self.assertEqual(acl_installed.stdout.strip(), "install ok installed")
 
             self.assertEqual(
                 harness.exec_in(server, ["cat", "/srv/pgdata/marker.txt"]).stdout,
@@ -509,7 +845,88 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
             clusters = harness.exec_in(server, ["pg_lsclusters"]).stdout
             self.assertRegex(clusters, r"(?m)^19\s+main\s+5432\s+online\b")
+
+            second = self._run_database(
+                harness,
+                server,
+                self._database_vars(harness, disk.device),
+                remote_user="deploy",
+            )
+            self._assert_zero_changes(
+                second,
+                server,
+                context="healthy already-mounted pgdata rerun",
+            )
+            self.assertEqual(
+                harness.exec_in(server, ["cat", "/srv/pgdata/marker.txt"]).stdout,
+                marker,
+            )
         self.assertEqual(harness.remaining_resources(), [])
+
+    def test_bad_pgdata_mount_and_absent_disk_keep_postgres_stopped(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            baseline = self._run_baseline(harness, server)
+            self._assert_server_ok(baseline, server, context="baseline")
+            harness.start_nfs_share(server)
+            self._mkfs_ext4(disk.device, "pgdata")
+            extra_vars = self._database_vars(harness, disk.device)
+
+            harness.exec_in(
+                server,
+                ["sh", "-c", "mkdir -p /srv/pgdata && mount -t tmpfs tmpfs /srv/pgdata"],
+            )
+            try:
+                bad_fs = self._run_database(harness, server, extra_vars)
+                self.assertNotEqual(bad_fs.returncode, 0, bad_fs.diagnostics())
+                self.assertIn(
+                    "filesystem at /srv/pgdata is tmpfs",
+                    bad_fs.stdout + bad_fs.stderr,
+                )
+            finally:
+                harness.exec_in(server, ["umount", "/srv/pgdata"], check=False)
+            self._assert_no_main_cluster_started(harness, server)
+
+            other = harness.attach_loop_disk(size_bytes=64 * 1024 * 1024, name="other-fs")
+            try:
+                self._mkfs_ext4(other.device, "pgdata")
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", f"mount {other.device} /srv/pgdata"],
+                )
+                try:
+                    wrong_device = self._run_database(harness, server, extra_vars)
+                    self.assertNotEqual(wrong_device.returncode, 0, wrong_device.diagnostics())
+                    self.assertIn(
+                        "is not mounted from the configured data device",
+                        wrong_device.stdout + wrong_device.stderr,
+                    )
+                finally:
+                    harness.exec_in(server, ["umount", "/srv/pgdata"], check=False)
+            finally:
+                harness.detach_loop_disk(other)
+            self._assert_no_main_cluster_started(harness, server)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def _assert_no_main_cluster_started(self, harness: DockerHarness, server: str) -> None:
+        ready = harness.exec_in(
+            server,
+            ["sh", "-c", "test ! -e /srv/pgdata/19/main/PG_VERSION"],
+            check=False,
+        )
+        self.assertEqual(ready.returncode, 0, "main PostgreSQL data directory must not be initialized")
+        clusters = harness.exec_in(server, ["pg_lsclusters"], check=False).stdout
+        self.assertNotRegex(clusters, r"(?m)^19\s+main\s+5432\s+online\b")
+        active = harness.exec_in(
+            server,
+            ["systemctl", "is-active", "postgresql@19-main.service"],
+            check=False,
+        )
+        self.assertNotEqual(active.stdout.strip(), "active")
+        self.assertFalse(harness.tcp_connect(server, "127.0.0.1", 5432, timeout=2.0))
+        self.assertFalse(harness.tcp_connect(server, harness.server_address, 5432, timeout=2.0))
 
     def test_server_tls_admission_restart_and_idempotence(self) -> None:
         harness = DockerHarness(image=self.image.name)
@@ -543,12 +960,8 @@ class DatabasePlaybookTests(unittest.TestCase):
             ]
             extra_vars = self._database_vars(harness, disk.device, clients=clients)
             first = self._run_database(harness, server, extra_vars)
-            self.assertEqual(first.returncode, 0, first.diagnostics())
-            self.assertIn(server, first.recap, first.diagnostics())
-            self.assertGreater(first.ok, 0, first.diagnostics())
+            self._assert_server_ok(first, server, context="database first run")
             self.assertGreater(first.changed, 0, first.diagnostics())
-            self.assertEqual(first.failed, 0, first.diagnostics())
-            self.assertEqual(first.unreachable, 0, first.diagnostics())
 
             output = first.stdout + first.stderr
             for line in self.server_key.splitlines():
@@ -629,6 +1042,14 @@ class DatabasePlaybookTests(unittest.TestCase):
                 sslmode="verify-full",
             )
             self.assertNotEqual(postgres_tcp.returncode, 0, postgres_tcp.stdout + postgres_tcp.stderr)
+            postgres_tcp_error = postgres_tcp.stdout + postgres_tcp.stderr
+            self.assertIn("pg_hba.conf", postgres_tcp_error)
+            self.assertNotIn("password authentication failed", postgres_tcp_error.lower())
+            peer_login = harness.exec_in(
+                server,
+                ["sudo", "-u", "postgres", "psql", "-X", "-Atqc", "SELECT 'peer'"],
+            )
+            self.assertEqual(peer_login.stdout.strip(), "peer")
 
             self.assertFalse(
                 harness.tcp_connect(refused, harness.server_address, 5432, timeout=3.0),
@@ -687,34 +1108,57 @@ class DatabasePlaybookTests(unittest.TestCase):
                 "coalesce(netmask, '') || '|' || coalesce(auth_method, '') "
                 "FROM pg_hba_file_rules ORDER BY rule_number",
             ).splitlines()
-            self.assertEqual(len(hba_rows), 4, hba_rows)
-            local_rows = [row.split("|") for row in hba_rows[:2]]
-            self.assertEqual(local_rows[0][0], "local")
-            self.assertEqual(local_rows[0][1], "all")
-            self.assertEqual(local_rows[0][2], "postgres")
-            self.assertEqual(local_rows[0][5], "peer")
-            self.assertEqual(local_rows[1][0], "local")
-            self.assertEqual(local_rows[1][1], "all")
-            self.assertEqual(local_rows[1][2], "all")
-            self.assertEqual(local_rows[1][5], "peer")
-            for row in hba_rows[2:]:
-                fields = row.split("|")
-                self.assertEqual(fields[0], "hostssl", row)
-                self.assertEqual(fields[1], TEST_DB, row)
-                self.assertIn(fields[2], {TEST_LOGIN, READONLY_LOGIN}, row)
-                self.assertIn(fields[3], {harness.client_address, f"{harness.client_address}/32"}, row)
-                if fields[3] == harness.client_address:
-                    self.assertEqual(fields[4], "255.255.255.255", row)
-                self.assertEqual(fields[5], "scram-sha-256", row)
+            parsed_hba = [tuple(row.split("|")) for row in hba_rows]
+            expected_local = {
+                ("local", "all", "postgres", "", "", "peer"),
+                ("local", "all", "all", "", "", "peer"),
+            }
+            expected_hostssl = {
+                (
+                    "hostssl",
+                    TEST_DB,
+                    login,
+                    harness.client_address,
+                    "255.255.255.255",
+                    "scram-sha-256",
+                )
+                for login in (TEST_LOGIN, READONLY_LOGIN)
+            }
+            self.assertEqual(
+                len(parsed_hba),
+                len(expected_local) + len(expected_hostssl),
+                parsed_hba,
+            )
+            self.assertEqual(
+                {row for row in parsed_hba if row[0] == "local"},
+                expected_local,
+                parsed_hba,
+            )
+            self.assertEqual(
+                {row for row in parsed_hba if row[0] == "hostssl"},
+                expected_hostssl,
+                parsed_hba,
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_hba_file_rules "
+                    "WHERE type <> 'local' AND 'postgres' = ANY(user_name)",
+                ),
+                "0",
+                "postgres must have no TCP pg_hba rule",
+            )
             self.assertTrue(
-                all(row.split("|")[0] in {"local", "hostssl"} for row in hba_rows),
-                hba_rows,
+                all(row[0] in {"local", "hostssl"} for row in parsed_hba),
+                parsed_hba,
             )
-            hba_text = "\n".join(hba_rows) + self._psql_value(
-                harness, server, "SELECT coalesce(string_agg(error, E'\\n'), '') FROM pg_hba_file_rules"
+            hba_errors = self._psql_value(
+                harness,
+                server,
+                "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL",
             )
-            self.assertNotRegex(hba_text, r"(?m)^host\|")
-            self.assertNotIn("trust", hba_text)
+            self.assertEqual(hba_errors, "0")
 
             clusters = harness.exec_in(server, ["pg_lsclusters"]).stdout
             cluster_lines = [line for line in clusters.splitlines() if line.strip().startswith("19 ")]
@@ -750,6 +1194,10 @@ class DatabasePlaybookTests(unittest.TestCase):
             self.assertNotIn("::", listen_hosts)
             self.assertNotIn("*", listen_hosts)
             self.assertIn(harness.server_address, listen_hosts)
+            self.assertTrue(
+                listen_hosts & {"127.0.0.1", "::1"},
+                f"PostgreSQL must listen on loopback: {listeners}",
+            )
             self.assertTrue(listen_hosts <= {"127.0.0.1", "::1", harness.server_address}, listen_hosts)
 
             packages = harness.exec_in(
@@ -764,8 +1212,9 @@ class DatabasePlaybookTests(unittest.TestCase):
             ).stdout
             self.assertRegex(packages, r"(?m)^postgresql-19 19\.\S+")
             self.assertRegex(packages, r"(?m)^pgbackrest \S+")
-            policy = harness.exec_in(server, ["apt-cache", "policy", "postgresql-19"]).stdout
-            self.assertIn("apt.postgresql.org", policy)
+            for package in ("postgresql-19", "pgbackrest"):
+                policy = harness.exec_in(server, ["apt-cache", "policy", package]).stdout
+                self.assertIn("apt.postgresql.org", policy, package)
 
             unattended = harness.exec_in(
                 server,
@@ -787,6 +1236,13 @@ class DatabasePlaybookTests(unittest.TestCase):
             self.assertNotIn("o=PostgreSQL", allowed_origins)
             self.assertNotIn("origin=PostgreSQL", allowed_origins)
             self.assertNotIn("label=PostgreSQL", allowed_origins)
+            for package in ("postgresql-19", "pgbackrest"):
+                policy = harness.exec_in(server, ["apt-cache", "policy", package]).stdout
+                self.assertIn(
+                    f"apt.postgresql.org",
+                    policy,
+                    f"{package} must come from the PGDG repository",
+                )
 
             ufw_added = harness.exec_in(server, ["ufw", "show", "added"]).stdout
             client_rules = [
@@ -798,15 +1254,151 @@ class DatabasePlaybookTests(unittest.TestCase):
             self.assertIn("comment 'testclient'", client_rules[0])
 
             second = self._run_database(harness, server, extra_vars)
-            self.assertEqual(second.returncode, 0, second.diagnostics())
-            self.assertIn(server, second.recap, second.diagnostics())
-            self.assertGreater(second.ok, 0, second.diagnostics())
-            self.assertEqual(second.failed, 0, second.diagnostics())
-            self.assertEqual(second.unreachable, 0, second.diagnostics())
+            self._assert_zero_changes(second, server, context="second database playbook run")
+
+            def served_cert_fingerprint() -> str:
+                script = (
+                    "import hashlib, socket, ssl, struct, sys\n"
+                    "raw = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3)\n"
+                    "raw.settimeout(3)\n"
+                    "raw.sendall(struct.pack('!II', 8, 80877103))\n"
+                    "if raw.recv(1) != b'S':\n"
+                    "    raise SystemExit(2)\n"
+                    "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
+                    "ctx.check_hostname = False\n"
+                    "ctx.verify_mode = ssl.CERT_NONE\n"
+                    "with ctx.wrap_socket(raw, server_hostname=None) as tls:\n"
+                    "    cert = tls.getpeercert(binary_form=True)\n"
+                    "print(hashlib.sha256(cert).hexdigest())\n"
+                )
+                result = harness.exec_in(
+                    server,
+                    [
+                        "sudo",
+                        "-u",
+                        "postgres",
+                        "python3",
+                        "-c",
+                        script,
+                        harness.server_address,
+                        "5432",
+                    ],
+                    timeout=30,
+                )
+                return result.stdout.strip()
+
+            def postmaster_pid() -> str:
+                return harness.exec_in(
+                    server,
+                    [
+                        "systemctl",
+                        "show",
+                        "-p",
+                        "MainPID",
+                        "--value",
+                        "postgresql@19-main.service",
+                    ],
+                ).stdout.strip()
+
+            pid_before = postmaster_pid()
+            fingerprint_before = served_cert_fingerprint()
+            new_cert, new_key = self._issue_server_cert(
+                harness.server_address, label="rotation"
+            )
+            expected_fingerprint = hashlib.sha256(
+                ssl.PEM_cert_to_DER_cert(new_cert)
+            ).hexdigest()
+            rotated_vars = dict(extra_vars)
+            rotated_vars["vault_postgresql_server_cert"] = new_cert
+            rotated_vars["vault_postgresql_server_key"] = new_key
+            rotated = self._run_database(harness, server, rotated_vars)
+            self._assert_server_ok(rotated, server, context="certificate rotation")
+            self.assertGreater(rotated.changed, 0, rotated.diagnostics())
             self.assertEqual(
-                second.changed,
+                postmaster_pid(),
+                pid_before,
+                "certificate rotation must reload PostgreSQL, not restart it",
+            )
+            self.assertEqual(
+                served_cert_fingerprint(),
+                expected_fingerprint,
+                "the rotated certificate must be served",
+            )
+            self.assertNotEqual(expected_fingerprint, fingerprint_before)
+            rotated_login = self._psql_from_client(
+                harness,
+                allowed,
+                user=TEST_LOGIN,
+                dbname=TEST_DB,
+                password=TEST_PASSWORD,
+            )
+            self.assertEqual(
+                rotated_login.returncode,
                 0,
-                f"second playbook run must change nothing\n{second.diagnostics()}",
+                rotated_login.stdout + rotated_login.stderr,
+            )
+
+            # Removing a client removes only its firewall rule; unrelated rules stay.
+            extra_address = harness.address(22)
+            unrelated_ip = "203.0.113.250"
+            harness.exec_in(
+                server,
+                [
+                    "ufw",
+                    "allow",
+                    "from",
+                    unrelated_ip,
+                    "to",
+                    harness.server_address,
+                    "port",
+                    "9999",
+                    "proto",
+                    "tcp",
+                    "comment",
+                    "unrelated",
+                ],
+            )
+            clients_with_extra = clients + [
+                {
+                    "name": "secondclient",
+                    "address": extra_address,
+                    "database": TEST_DB,
+                    "login": TEST_LOGIN,
+                }
+            ]
+            added_vars = dict(rotated_vars)
+            added_vars["postgresql_clients"] = clients_with_extra
+            added = self._run_database(harness, server, added_vars)
+            self._assert_server_ok(added, server, context="add second client")
+            self.assertGreater(added.changed, 0, added.diagnostics())
+            ufw_added = harness.exec_in(server, ["ufw", "show", "added"]).stdout
+            added_rules = [
+                line
+                for line in ufw_added.splitlines()
+                if extra_address in line and "5432" in line
+            ]
+            self.assertEqual(len(added_rules), 1, ufw_added)
+            self.assertIn("comment 'secondclient'", added_rules[0])
+            self.assertIn(unrelated_ip, ufw_added)
+
+            removed = self._run_database(harness, server, rotated_vars)
+            self._assert_server_ok(removed, server, context="remove second client")
+            self.assertGreater(removed.changed, 0, removed.diagnostics())
+            ufw_after = harness.exec_in(server, ["ufw", "show", "added"]).stdout
+            self.assertNotIn(extra_address, ufw_after)
+            self.assertIn(unrelated_ip, ufw_after)
+            self.assertIn("comment 'testclient'", ufw_after)
+            hba_after = self._psql_value(
+                harness,
+                server,
+                "SELECT type || '|' || array_to_string(database, ',') || '|' || "
+                "array_to_string(user_name, ',') || '|' || coalesce(address, '') || '|' || "
+                "coalesce(netmask, '') || '|' || coalesce(auth_method, '') "
+                "FROM pg_hba_file_rules ORDER BY rule_number",
+            ).splitlines()
+            self.assertEqual(
+                {tuple(row.split("|")) for row in hba_after if row.startswith("hostssl|")},
+                expected_hostssl,
             )
 
             harness.stop_nfs_share(server)
@@ -852,34 +1444,73 @@ class DatabasePlaybookTests(unittest.TestCase):
         self.assertEqual(harness.remaining_resources(), [])
 
 
+    def _app_token_secrets(self) -> dict[str, dict[str, str]]:
+        return {
+            BWS_TEST_TOKEN: {
+                "mouseion.database.password": MOUSEION_PASSWORD,
+                "mouseion.database-readonly.password": MOUSEION_READONLY_PASSWORD,
+                "mouseion.canary.value": BWS_CANARY,
+            },
+            BWS_OTHER_TOKEN: {
+                "otherapp.database.password": OTHER_PASSWORD,
+                "otherapp.database-readonly.password": OTHER_READONLY_PASSWORD,
+            },
+        }
+
     def _write_bws_stub(
         self,
         harness: DockerHarness,
-        secrets: dict[str, str],
-    ) -> tuple[Path, Path]:
+        token_secrets: dict[str, dict[str, str]],
+    ) -> tuple[Path, Path, Path]:
         directory = harness.work_dir / "bws-stub"
         directory.mkdir(parents=True, exist_ok=True)
         stub = directory / "bws"
-        secrets_file = directory / "secrets.json"
-        secrets_file.write_text(
-            json.dumps([{"key": key, "value": value} for key, value in secrets.items()]),
+        tokens_file = directory / "tokens.json"
+        log_file = directory / "calls.log"
+        log_file.write_text("", encoding="utf-8")
+        tokens_file.write_text(
+            json.dumps(
+                {
+                    token: [
+                        {"key": key, "value": value}
+                        for key, value in secrets.items()
+                    ]
+                    for token, secrets in token_secrets.items()
+                }
+            ),
             encoding="utf-8",
         )
         stub.write_text(
-            "#!/bin/sh\n"
-            "set -eu\n"
-            '[ "$#" -eq 6 ] || { echo "unexpected bws argument count" >&2; exit 2; }\n'
-            '[ "$1" = "--server-url" ] || { echo "missing --server-url" >&2; exit 2; }\n'
-            '[ "$2" = "$BWS_STUB_SERVER_URL" ] || { echo "unexpected server url" >&2; exit 2; }\n'
-            '[ "$3" = "secret" ] && [ "$4" = "list" ] && [ "$5" = "-o" ] && [ "$6" = "json" ] '
-            '|| { echo "unexpected bws subcommand" >&2; exit 2; }\n'
-            '[ "${BWS_ACCESS_TOKEN:-}" = "$BWS_STUB_TOKEN" ] '
-            '|| { echo "unexpected access token" >&2; exit 2; }\n'
-            'cat "$BWS_STUB_SECRETS_FILE"\n',
+            f"#!{sys.executable}\n"
+            "import hashlib, json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if len(args) != 6 or args[0] != '--server-url' or "
+            "args[2:] != ['secret', 'list', '-o', 'json']:\n"
+            "    sys.stderr.write('unexpected bws arguments\\n')\n"
+            "    raise SystemExit(2)\n"
+            "if args[1] != os.environ.get('BWS_STUB_SERVER_URL'):\n"
+            "    sys.stderr.write('unexpected bws server url\\n')\n"
+            "    raise SystemExit(2)\n"
+            "token = os.environ.get('BWS_ACCESS_TOKEN', '')\n"
+            "with open(os.environ['BWS_STUB_TOKENS_FILE'], encoding='utf-8') as handle:\n"
+            "    tokens = json.load(handle)\n"
+            "if not token or token not in tokens:\n"
+            "    sys.stderr.write('unexpected bws access token\\n')\n"
+            "    raise SystemExit(2)\n"
+            "with open(os.environ['BWS_STUB_LOG_FILE'], 'a', encoding='utf-8') as handle:\n"
+            "    handle.write(hashlib.sha256(token.encode()).hexdigest() + '\\n')\n"
+            "print(json.dumps(tokens[token]))\n",
             encoding="utf-8",
         )
         stub.chmod(0o755)
-        return stub, secrets_file
+        return stub, tokens_file, log_file
+
+    def _bws_env(self, tokens_file: Path, log_file: Path) -> dict[str, str]:
+        return {
+            "BWS_STUB_TOKENS_FILE": str(tokens_file),
+            "BWS_STUB_LOG_FILE": str(log_file),
+            "BWS_STUB_SERVER_URL": BWS_SERVER_URL,
+        }
 
     def _app_extra_vars(self, harness: DockerHarness, data_device: str, stub: Path) -> dict[str, object]:
         clients = [
@@ -915,6 +1546,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 "login": MOUSEION_LOGIN,
                 "password_key": "mouseion.database.password",
                 "connection_limit": 20,
+                "token_var": MOUSEION_TOKEN_VAR,
                 "read_only": {
                     "login": MOUSEION_READONLY_LOGIN,
                     "password_key": "mouseion.database-readonly.password",
@@ -927,6 +1559,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 "login": OTHER_LOGIN,
                 "password_key": "otherapp.database.password",
                 "connection_limit": 6,
+                "token_var": OTHER_TOKEN_VAR,
                 "read_only": {
                     "login": OTHER_READONLY_LOGIN,
                     "password_key": "otherapp.database-readonly.password",
@@ -939,7 +1572,8 @@ class DatabasePlaybookTests(unittest.TestCase):
             {
                 "postgresql_bws_command": str(stub),
                 "postgresql_bws_server_url": BWS_SERVER_URL,
-                "vault_bitwarden_mouseion_machine_account_token": BWS_TEST_TOKEN,
+                MOUSEION_TOKEN_VAR: BWS_TEST_TOKEN,
+                OTHER_TOKEN_VAR: BWS_OTHER_TOKEN,
             }
         )
         return extra_vars
@@ -980,20 +1614,10 @@ class DatabasePlaybookTests(unittest.TestCase):
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
             harness.start_nfs_share(server)
 
-            secrets = {
-                "mouseion.database.password": MOUSEION_PASSWORD,
-                "mouseion.database-readonly.password": MOUSEION_READONLY_PASSWORD,
-                "otherapp.database.password": OTHER_PASSWORD,
-                "otherapp.database-readonly.password": OTHER_READONLY_PASSWORD,
-                "mouseion.canary.value": BWS_CANARY,
-            }
-            stub, secrets_file = self._write_bws_stub(harness, secrets)
+            token_secrets = self._app_token_secrets()
+            stub, tokens_file, call_log = self._write_bws_stub(harness, token_secrets)
             extra_vars = self._app_extra_vars(harness, disk.device, stub)
-            extra_env = {
-                "BWS_STUB_SECRETS_FILE": str(secrets_file),
-                "BWS_STUB_TOKEN": BWS_TEST_TOKEN,
-                "BWS_STUB_SERVER_URL": BWS_SERVER_URL,
-            }
+            extra_env = self._bws_env(tokens_file, call_log)
 
             first = self._run_database(
                 harness,
@@ -1002,25 +1626,39 @@ class DatabasePlaybookTests(unittest.TestCase):
                 verbosity=3,
                 extra_env=extra_env,
             )
-            self.assertEqual(first.returncode, 0, first.diagnostics())
-            self.assertIn(server, first.recap, first.diagnostics())
-            self.assertGreater(first.ok, 0, first.diagnostics())
+            self._assert_server_ok(first, server, context="app database first run")
             self.assertGreater(first.changed, 0, first.diagnostics())
-            self.assertEqual(first.failed, 0, first.diagnostics())
-            self.assertEqual(first.unreachable, 0, first.diagnostics())
+            used_tokens = [
+                line.strip()
+                for line in call_log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+            self.assertEqual(
+                sorted(used_tokens),
+                sorted(
+                    [
+                        hashlib.sha256(BWS_TEST_TOKEN.encode()).hexdigest(),
+                        hashlib.sha256(BWS_OTHER_TOKEN.encode()).hexdigest(),
+                    ]
+                ),
+                "each app must query Bitwarden with its own token variable",
+            )
             output = first.stdout + first.stderr
-            for secret in (
-                MOUSEION_PASSWORD,
-                MOUSEION_READONLY_PASSWORD,
-                OTHER_PASSWORD,
-                OTHER_READONLY_PASSWORD,
-                BWS_TEST_TOKEN,
-                BWS_CANARY,
-                BACKUP_CIPHER_PASS,
-                LOGICAL_DUMP_KEY,
+            for name, secret in (
+                ("mouseion password", MOUSEION_PASSWORD),
+                ("mouseion readonly password", MOUSEION_READONLY_PASSWORD),
+                ("otherapp password", OTHER_PASSWORD),
+                ("otherapp readonly password", OTHER_READONLY_PASSWORD),
+                ("mouseion token", BWS_TEST_TOKEN),
+                ("otherapp token", BWS_OTHER_TOKEN),
+                ("bws canary", BWS_CANARY),
+                ("backup cipher pass", BACKUP_CIPHER_PASS),
+                ("logical dump key", LOGICAL_DUMP_KEY),
             ):
                 if secret in output:
-                    self.fail("secret value must not appear in -vvv output")
+                    self.fail(
+                        f"secret value ({name}) must not appear in -vvv output"
+                    )
 
             self.assertEqual(
                 self._psql_value(
@@ -1250,16 +1888,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
 
             second = self._run_database(harness, server, extra_vars, extra_env=extra_env)
-            self.assertEqual(second.returncode, 0, second.diagnostics())
-            self.assertIn(server, second.recap, second.diagnostics())
-            self.assertGreater(second.ok, 0, second.diagnostics())
-            self.assertEqual(second.failed, 0, second.diagnostics())
-            self.assertEqual(second.unreachable, 0, second.diagnostics())
-            self.assertEqual(
-                second.changed,
-                0,
-                f"second playbook run must change nothing\n{second.diagnostics()}",
-            )
+            self._assert_zero_changes(second, server, context="second app playbook run")
             for user, password in (
                 (MOUSEION_LOGIN, MOUSEION_PASSWORD),
                 (MOUSEION_READONLY_LOGIN, MOUSEION_READONLY_PASSWORD),
@@ -1274,6 +1903,20 @@ class DatabasePlaybookTests(unittest.TestCase):
                 self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
                 self.assertEqual(again.stdout.strip(), "1")
 
+            def write_tokens(token_map: dict[str, dict[str, str]]) -> None:
+                tokens_file.write_text(
+                    json.dumps(
+                        {
+                            token: [
+                                {"key": key, "value": value}
+                                for key, value in entries.items()
+                            ]
+                            for token, entries in token_map.items()
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
             self._psql_value(
                 harness,
                 server,
@@ -1287,12 +1930,9 @@ class DatabasePlaybookTests(unittest.TestCase):
                 ),
                 "19",
             )
-            missing = dict(secrets)
-            missing.pop("mouseion.database-readonly.password")
-            secrets_file.write_text(
-                json.dumps([{"key": key, "value": value} for key, value in missing.items()]),
-                encoding="utf-8",
-            )
+            missing = {token: dict(entries) for token, entries in token_secrets.items()}
+            missing[BWS_TEST_TOKEN].pop("mouseion.database-readonly.password")
+            write_tokens(missing)
             failed = self._run_database(harness, server, extra_vars, extra_env=extra_env)
             self.assertNotEqual(failed.returncode, 0, failed.diagnostics())
             failed_output = failed.stdout + failed.stderr
@@ -1303,10 +1943,11 @@ class DatabasePlaybookTests(unittest.TestCase):
                 OTHER_PASSWORD,
                 OTHER_READONLY_PASSWORD,
                 BWS_TEST_TOKEN,
+                BWS_OTHER_TOKEN,
                 BWS_CANARY,
                 BACKUP_CIPHER_PASS,
                 LOGICAL_DUMP_KEY,
-                LOGICAL_DUMP_MARKER,
+                *LOGICAL_DUMP_MARKERS.values(),
             ):
                 if secret in failed_output:
                     self.fail("secret value must not appear in failure output")
@@ -1319,6 +1960,37 @@ class DatabasePlaybookTests(unittest.TestCase):
                 "19",
                 "a missing Bitwarden key must fail before any login changes",
             )
+
+            write_tokens(token_secrets)
+            missing_token_vars = dict(extra_vars)
+            missing_token_vars.pop(OTHER_TOKEN_VAR)
+            call_log.write_text("", encoding="utf-8")
+            missing_token = self._run_database(
+                harness,
+                server,
+                missing_token_vars,
+                extra_env=extra_env,
+            )
+            self.assertNotEqual(missing_token.returncode, 0, missing_token.diagnostics())
+            missing_token_output = missing_token.stdout + missing_token.stderr
+            self.assertIn(OTHER_TOKEN_VAR, missing_token_output)
+            self.assertNotIn(BWS_OTHER_TOKEN, missing_token_output)
+            self.assertNotIn(BWS_TEST_TOKEN, missing_token_output)
+            self.assertEqual(
+                call_log.read_text(encoding="utf-8").strip(),
+                "",
+                "a missing per-app token variable must fail before calling Bitwarden",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT rolconnlimit FROM pg_roles WHERE rolname = 'mouseion'",
+                ),
+                "19",
+                "a missing per-app token variable must fail before login changes",
+            )
+
             still = self._psql_from_client(
                 harness,
                 client,
@@ -1328,6 +2000,264 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
             self.assertEqual(still.returncode, 0, still.stdout + still.stderr)
             self.assertEqual(still.stdout.strip(), "1")
+
+            # Pre-existing conflicting grants, memberships, and attributes are reconciled.
+            self._psql_value(
+                harness,
+                server,
+                "ALTER ROLE mouseion LOGIN CREATEDB CREATEROLE REPLICATION BYPASSRLS "
+                "CONNECTION LIMIT 99",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "ALTER ROLE mouseion_readonly CONNECTION LIMIT 99",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "ALTER ROLE mouseion_readonly SET default_transaction_read_only = off",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "GRANT pg_write_all_data TO mouseion_readonly",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "GRANT CONNECT ON DATABASE otherapp TO mouseion_readonly",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "GRANT ALL ON DATABASE mouseion TO PUBLIC",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "ALTER ROLE mouseion PASSWORD 'wrong-password'",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "ALTER DATABASE mouseion OWNER TO postgres",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "CREATE DATABASE stray_owned_db OWNER mouseion",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "GRANT SELECT ON TABLE app_probe TO PUBLIC",
+                dbname=MOUSEION_DB,
+            )
+            self._psql_value(
+                harness,
+                server,
+                "GRANT INSERT ON TABLE app_probe TO mouseion_readonly",
+                dbname=MOUSEION_DB,
+            )
+            self._psql_value(
+                harness,
+                server,
+                "GRANT CREATE ON SCHEMA public TO mouseion_readonly",
+                dbname=MOUSEION_DB,
+            )
+            self._psql_value(
+                harness,
+                server,
+                "CREATE TABLE readonly_owned(id integer); "
+                "ALTER TABLE readonly_owned OWNER TO mouseion_readonly",
+                dbname=MOUSEION_DB,
+            )
+
+            reconciled = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self._assert_server_ok(reconciled, server, context="reconcile apps")
+            self.assertGreater(reconciled.changed, 0, reconciled.diagnostics())
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT rolcanlogin || '|' || rolsuper || '|' || rolcreatedb || '|' || "
+                    "rolcreaterole || '|' || rolreplication || '|' || rolbypassrls || '|' || "
+                    "rolconnlimit FROM pg_roles WHERE rolname = 'mouseion'",
+                ),
+                "true|false|false|false|false|false|20",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT rolcanlogin || '|' || rolsuper || '|' || rolcreatedb || '|' || "
+                    "rolcreaterole || '|' || rolreplication || '|' || rolbypassrls || '|' || "
+                    "rolconnlimit FROM pg_roles WHERE rolname = 'mouseion_readonly'",
+                ),
+                "true|false|false|false|false|false|5",
+            )
+            readonly_config = self._psql_value(
+                harness,
+                server,
+                "SELECT coalesce(array_to_string(rolconfig, ','), '') "
+                "FROM pg_roles WHERE rolname = 'mouseion_readonly'",
+            ).split(",")
+            self.assertIn("default_transaction_read_only=on", readonly_config)
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT pg_has_role('mouseion_readonly', 'pg_write_all_data', 'MEMBER')",
+                ),
+                "f",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT pg_has_role('mouseion_readonly', 'pg_read_all_data', 'MEMBER')",
+                ),
+                "t",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT has_database_privilege('mouseion_readonly', 'otherapp', 'CONNECT')",
+                ),
+                "f",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT has_database_privilege('mouseion_readonly', 'mouseion', 'CONNECT')",
+                ),
+                "t",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT has_table_privilege('mouseion_readonly', 'app_probe', 'INSERT')",
+                    dbname=MOUSEION_DB,
+                ),
+                "f",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE n.nspname = 'public' AND pg_get_userbyid(c.relowner) = 'mouseion_readonly'",
+                    dbname=MOUSEION_DB,
+                ),
+                "0",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'mouseion'",
+                ),
+                MOUSEION_LOGIN,
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'otherapp'",
+                ),
+                OTHER_LOGIN,
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = 'stray_owned_db'",
+                ),
+                "postgres",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_database d CROSS JOIN LATERAL "
+                    "aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a "
+                    "WHERE d.datname = 'mouseion' AND a.grantee = 0",
+                ),
+                "0",
+            )
+            for user, password, dbname in (
+                (MOUSEION_LOGIN, MOUSEION_PASSWORD, MOUSEION_DB),
+                (MOUSEION_READONLY_LOGIN, MOUSEION_READONLY_PASSWORD, MOUSEION_DB),
+            ):
+                login = self._psql_from_client(
+                    harness,
+                    client,
+                    user=user,
+                    dbname=dbname,
+                    password=password,
+                )
+                self.assertEqual(login.returncode, 0, login.stdout + login.stderr)
+            wrong_password = self._psql_from_client(
+                harness,
+                client,
+                user=MOUSEION_LOGIN,
+                dbname=MOUSEION_DB,
+                password="wrong-password",
+            )
+            self.assertNotEqual(wrong_password.returncode, 0)
+            readonly_write = self._psql_from_client(
+                harness,
+                client,
+                user=MOUSEION_READONLY_LOGIN,
+                dbname=MOUSEION_DB,
+                password=MOUSEION_READONLY_PASSWORD,
+                sql="INSERT INTO app_probe VALUES (3)",
+            )
+            self.assertNotEqual(readonly_write.returncode, 0)
+            cross_app = self._psql_from_client(
+                harness,
+                client,
+                user=MOUSEION_READONLY_LOGIN,
+                dbname=OTHER_DB,
+                password=MOUSEION_READONLY_PASSWORD,
+            )
+            self.assertNotEqual(cross_app.returncode, 0)
+
+            reconciled_again = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self._assert_zero_changes(
+                reconciled_again, server, context="reconciled app rerun"
+            )
+
+            self._psql_value(
+                harness,
+                server,
+                "ALTER ROLE mouseion SUPERUSER",
+            )
+            refused_superuser = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self.assertNotEqual(
+                refused_superuser.returncode, 0, refused_superuser.diagnostics()
+            )
+            superuser_output = refused_superuser.stdout + refused_superuser.stderr
+            self.assertIn("superuser", superuser_output.lower())
+            self.assertIn("mouseion", superuser_output)
+            for secret in (
+                MOUSEION_PASSWORD,
+                MOUSEION_READONLY_PASSWORD,
+                OTHER_PASSWORD,
+                BWS_TEST_TOKEN,
+                BWS_OTHER_TOKEN,
+            ):
+                self.assertNotIn(secret, superuser_output)
         self.assertEqual(harness.remaining_resources(), [])
 
 
@@ -1344,6 +2274,24 @@ class DatabasePlaybookTests(unittest.TestCase):
             check=False,
             timeout=timeout,
         )
+
+    def _repo_snapshot(
+        self, harness: DockerHarness, server: str, root: str = "/srv/pgbackrest/pgbackrest"
+    ) -> str:
+        script = (
+            "import pathlib\n"
+            f"root = pathlib.Path({root!r})\n"
+            "if not root.exists():\n"
+            "    print('<absent>')\n"
+            "    raise SystemExit(0)\n"
+            "for path in sorted(root.rglob('*')):\n"
+            "    print(path.relative_to(root))\n"
+        )
+        return harness.exec_in(
+            server,
+            ["python3", "-c", script],
+            timeout=120,
+        ).stdout
 
     def _wait_for_scratch_postgres(
         self,
@@ -1469,6 +2417,31 @@ class DatabasePlaybookTests(unittest.TestCase):
             self.assertIn("postgresql_healthchecks_url", empty_url_output)
             self.assertIn("vault_postgresql_healthchecks_url", empty_url_output)
             self.assertNotIn(HEALTHCHECK_DEFAULT_URL, empty_url_output)
+
+            for bad_url in (
+                f"{HEALTHCHECK_DEFAULT_URL}?token=1",
+                f"{HEALTHCHECK_DEFAULT_URL}#fragment",
+                f"{HEALTHCHECK_PATH}",
+                f" {HEALTHCHECK_DEFAULT_URL}",
+                f"{HEALTHCHECK_DEFAULT_URL} ",
+                f"{HEALTHCHECK_DEFAULT_URL}\n",
+                f"{HEALTHCHECK_DEFAULT_URL}\t",
+                f"{HEALTHCHECK_DEFAULT_URL}\x01",
+                "http://user:pass@healthchecks.invalid/token",
+                "ftp://healthchecks.invalid/token",
+            ):
+                bad_url_vars = self._database_vars(harness, "/dev/does-not-exist")
+                bad_url_vars["postgresql_healthchecks_url"] = bad_url
+                bad_url_result = self._run_database(harness, server, bad_url_vars)
+                self.assertNotEqual(
+                    bad_url_result.returncode,
+                    0,
+                    f"{bad_url!r}\n{bad_url_result.diagnostics()}",
+                )
+                bad_url_output = bad_url_result.stdout + bad_url_result.stderr
+                self.assertIn("Healthchecks.io", bad_url_output)
+                self.assertNotIn(HEALTHCHECK_DEFAULT_URL, bad_url_output)
+                self.assertNotIn(HEALTHCHECK_PATH_ID, bad_url_output)
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_pgbackrest_backup_encryption_point_in_time_restore_and_share_boot(self) -> None:
@@ -1477,7 +2450,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
             baseline = self._run_baseline(harness, server)
-            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            self._assert_server_ok(baseline, server, context="backup test baseline")
             share = harness.start_nfs_share(server)
             self.assertEqual(share, (harness.server_address, NFS_EXPORT_PATH))
 
@@ -1488,22 +2461,111 @@ class DatabasePlaybookTests(unittest.TestCase):
                 extra_vars,
                 verbosity=3,
             )
-            self.assertEqual(first.returncode, 0, first.diagnostics())
+            self._assert_server_ok(first, server, context="backup test first run")
             output = first.stdout + first.stderr
             for secret in (BACKUP_CIPHER_PASS, LOGICAL_DUMP_KEY):
                 if secret in output:
                     self.fail("backup secret must not appear in playbook output")
             self.assertGreater(first.changed, 0, first.diagnostics())
-            self.assertEqual(first.failed, 0, first.diagnostics())
 
             second = self._run_database(harness, server, extra_vars)
-            self.assertEqual(second.returncode, 0, second.diagnostics())
-            self.assertIn(server, second.recap, second.diagnostics())
-            self.assertEqual(second.failed, 0, second.diagnostics())
-            self.assertEqual(
-                second.changed,
-                0,
-                f"second database playbook run must change nothing\n{second.diagnostics()}",
+            self._assert_zero_changes(second, server, context="backup test second run")
+
+            # Foreign and wrong-source mounts must be refused before any write.
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /srv/foreign-backup && chmod 0777 /srv/foreign-backup",
+                ],
+            )
+            harness.exec_in(server, ["umount", "/srv/pgbackrest"])
+            try:
+                harness.exec_in(
+                    server,
+                    ["mount", "--bind", "/srv/foreign-backup", "/srv/pgbackrest"],
+                )
+                try:
+                    foreign_run = self._run_database(harness, server, extra_vars)
+                    self.assertNotEqual(foreign_run.returncode, 0, foreign_run.diagnostics())
+                    self.assertIn(
+                        "/srv/pgbackrest is mounted from",
+                        foreign_run.stdout + foreign_run.stderr,
+                    )
+                    for unit in (
+                        "pgbackrest-full.service",
+                        "alexandria-logical-dump.service",
+                    ):
+                        started = harness.exec_in(
+                            server,
+                            ["systemctl", "start", unit],
+                            check=False,
+                            timeout=60,
+                        )
+                        self.assertNotEqual(
+                            started.returncode,
+                            0,
+                            f"{unit} must fail on a foreign backup mount",
+                        )
+                        self.assertEqual(started.stdout, "", started.stderr)
+                    self.assertEqual(
+                        harness.exec_in(
+                            server,
+                            ["sh", "-c", "find /srv/foreign-backup -mindepth 1 -print"],
+                        ).stdout,
+                        "",
+                        "nothing may be written to the foreign mount",
+                    )
+                finally:
+                    harness.exec_in(server, ["umount", "/srv/pgbackrest"], check=False)
+                harness.exec_in(
+                    server,
+                    [
+                        "mount",
+                        "-t",
+                        "nfs4",
+                        "-o",
+                        "vers=4.1,hard,noatime",
+                        f"127.0.0.1:{NFS_EXPORT_PATH}",
+                        "/srv/pgbackrest",
+                    ],
+                )
+                try:
+                    wrong_nfs = self._run_database(harness, server, extra_vars)
+                    self.assertNotEqual(wrong_nfs.returncode, 0, wrong_nfs.diagnostics())
+                    self.assertIn(
+                        "127.0.0.1",
+                        wrong_nfs.stdout + wrong_nfs.stderr,
+                    )
+                    for unit in (
+                        "pgbackrest-full.service",
+                        "alexandria-logical-dump.service",
+                    ):
+                        started = harness.exec_in(
+                            server,
+                            ["systemctl", "start", unit],
+                            check=False,
+                            timeout=60,
+                        )
+                        self.assertNotEqual(
+                            started.returncode,
+                            0,
+                            f"{unit} must fail on a wrong-source NFS mount",
+                        )
+                finally:
+                    harness.exec_in(server, ["umount", "/srv/pgbackrest"], check=False)
+            finally:
+                harness.exec_in(
+                    server,
+                    ["mount", "/srv/pgbackrest"],
+                    check=False,
+                )
+            self.assertIn(
+                f"{harness.server_address}:{NFS_EXPORT_PATH}",
+                harness.exec_in(
+                    server, ["findmnt", "-n", "-o", "SOURCE", "/srv/pgbackrest"]
+                ).stdout,
             )
 
             mount = harness.exec_in(
@@ -1669,15 +2731,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             else:
                 self.fail("live PostgreSQL still had ready WAL after stopping")
 
-            repo_list_script = (
-                "import pathlib\n"
-                "root = pathlib.Path('/srv/pgbackrest/pgbackrest')\n"
-                "for path in sorted(root.rglob('*')):\n"
-                "    print(path.relative_to(root))\n"
-            )
-            repo_before = harness.exec_in(
-                server, ["python3", "-c", repo_list_script], timeout=120
-            ).stdout
+            repo_before = self._repo_snapshot(harness, server)
 
             scratch_dir = "/srv/pgdata/19/scratch"
             create = harness.exec_in(
@@ -1707,9 +2761,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                     "restore",
                 )
                 self.assertEqual(restore.returncode, 0, restore.stdout + restore.stderr)
-                repo_after = harness.exec_in(
-                    server, ["python3", "-c", repo_list_script], timeout=120
-                ).stdout
+                repo_after = self._repo_snapshot(harness, server)
                 self.assertEqual(
                     repo_after,
                     repo_before,
@@ -1764,6 +2816,12 @@ class DatabasePlaybookTests(unittest.TestCase):
                     ["pg_dropcluster", "--stop", "19", "scratch"],
                     check=False,
                 )
+            repo_after_scratch = self._repo_snapshot(harness, server)
+            self.assertEqual(
+                repo_after_scratch,
+                repo_before,
+                "scratch promotion, pg_amcheck, and stop must not add files to the repository",
+            )
 
             harness.exec_in(server, ["systemctl", "start", "postgresql@19-main.service"])
             self._wait_for_postgres(harness, server)
@@ -1795,12 +2853,23 @@ class DatabasePlaybookTests(unittest.TestCase):
                 server,
                 ["systemctl", "start", "pgbackrest-full.service"],
                 check=False,
-                timeout=180,
+                timeout=60,
             )
             self.assertNotEqual(
                 unmounted_backup.returncode,
                 0,
                 "backup with the share unmounted must fail",
+            )
+            unmounted_logical = harness.exec_in(
+                server,
+                ["systemctl", "start", "alexandria-logical-dump.service"],
+                check=False,
+                timeout=60,
+            )
+            self.assertNotEqual(
+                unmounted_logical.returncode,
+                0,
+                "logical dump with the share unmounted must fail",
             )
             self.assertEqual(
                 harness.exec_in(
@@ -1861,18 +2930,115 @@ class DatabasePlaybookTests(unittest.TestCase):
                 server, ["systemctl", "is-active", "nfs-server.service"], check=False
             )
             self.assertNotEqual(nfs_active.stdout.strip(), "active")
+
+            # A replacement VM with a retained repository stops restore-ready
+            # without creating a stanza, starting main, or archiving fresh WAL (C5).
+            harness.exec_in(server, ["systemctl", "stop", "postgresql@19-main.service"])
+            dropped = harness.exec_in(
+                server,
+                ["pg_dropcluster", "--stop", "19", "main"],
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(dropped.returncode, 0, dropped.stdout + dropped.stderr)
+            self.assertEqual(
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", "test ! -e /etc/postgresql/19/main/postgresql.conf"],
+                    check=False,
+                ).returncode,
+                0,
+            )
+            harness.start_nfs_share(server)
+            harness.exec_in(server, ["mount", "/srv/pgbackrest"])
+            replacement_repo_before = self._repo_snapshot(harness, server)
+            replacement = self._run_database(harness, server, extra_vars)
+            self.assertIn(
+                server,
+                replacement.recap,
+                f"replacement run missing target recap\n{replacement.diagnostics()}",
+            )
+            self.assertEqual(replacement.returncode, 0, replacement.diagnostics())
+            self.assertEqual(replacement.failed, 0, replacement.diagnostics())
+            self.assertEqual(replacement.unreachable, 0, replacement.diagnostics())
+            self.assertEqual(
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", "test ! -e /etc/postgresql/19/main/postgresql.conf"],
+                    check=False,
+                ).returncode,
+                0,
+                "replacement restore-ready path must not create a main cluster",
+            )
+            self.assertEqual(
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", "test ! -e /srv/pgdata/19/main/PG_VERSION"],
+                    check=False,
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", "test -d /srv/pgdata/19"],
+                    check=False,
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", "test -f /etc/pgbackrest/pgbackrest.conf"],
+                    check=False,
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                self._repo_snapshot(harness, server),
+                replacement_repo_before,
+                "restore-ready path must not create a stanza, check, or archive fresh WAL",
+            )
+            self.assertEqual(
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", "test ! -e /srv/pgdata/19/main/pg_wal"],
+                    check=False,
+                ).returncode,
+                0,
+            )
+            replacement_active = harness.exec_in(
+                server,
+                ["systemctl", "is-active", "postgresql@19-main.service"],
+                check=False,
+            )
+            self.assertNotEqual(replacement_active.stdout.strip(), "active")
+            self.assertFalse(harness.tcp_connect(server, "127.0.0.1", 5432, timeout=1.0))
+            replacement_again = self._run_database(harness, server, extra_vars)
+            self._assert_zero_changes(
+                replacement_again, server, context="restore-ready rerun"
+            )
         self.assertEqual(harness.remaining_resources(), [])
 
     def _logical_dump_sets(self, harness: DockerHarness, server: str) -> list[str]:
+        script = (
+            "import pathlib, re\n"
+            "root = pathlib.Path('/srv/pgbackrest/logical')\n"
+            "if not root.is_dir():\n"
+            "    raise SystemExit(0)\n"
+            "pattern = re.compile(r'^\\d{8}T\\d{6}Z(?:-\\d+)?$')\n"
+            "for path in sorted(root.iterdir()):\n"
+            "    if path.name.startswith('.') or not path.is_dir():\n"
+            "        continue\n"
+            "    if not pattern.match(path.name):\n"
+            "        continue\n"
+            "    manifest = path / 'manifest.sha256'\n"
+            "    if manifest.is_file() and manifest.stat().st_size > 0:\n"
+            "        print(path.name)\n"
+        )
         result = harness.exec_in(
             server,
-            [
-                "sh",
-                "-c",
-                "if [ ! -d /srv/pgbackrest/logical ]; then exit 0; fi; "
-                "find /srv/pgbackrest/logical -mindepth 1 -maxdepth 1 -type d "
-                "! -name '.*' -printf '%f\\n' | sort",
-            ],
+            ["python3", "-c", script],
             timeout=120,
         )
         return [line for line in result.stdout.splitlines() if line.strip()]
@@ -1915,32 +3081,29 @@ class DatabasePlaybookTests(unittest.TestCase):
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
             baseline = self._run_baseline(harness, server)
-            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            self._assert_server_ok(baseline, server, context="logical dump baseline")
             harness.start_nfs_share(server)
 
-            secrets = {
-                "mouseion.database.password": MOUSEION_PASSWORD,
-                "mouseion.database-readonly.password": MOUSEION_READONLY_PASSWORD,
-                "otherapp.database.password": OTHER_PASSWORD,
-                "otherapp.database-readonly.password": OTHER_READONLY_PASSWORD,
-            }
-            stub, secrets_file = self._write_bws_stub(harness, secrets)
+            token_secrets = self._app_token_secrets()
+            stub, tokens_file, call_log = self._write_bws_stub(harness, token_secrets)
             extra_vars = self._app_extra_vars(harness, disk.device, stub)
-            extra_env = {
-                "BWS_STUB_SECRETS_FILE": str(secrets_file),
-                "BWS_STUB_TOKEN": BWS_TEST_TOKEN,
-                "BWS_STUB_SERVER_URL": BWS_SERVER_URL,
-            }
+            extra_vars.update(
+                {
+                    "postgresql_logical_dump_root": "/srv/wrong-logical",
+                    "postgresql_logical_dump_key_file": "/srv/wrong-key",
+                    "postgresql_logical_dump_databases_file": "/srv/wrong-db-list",
+                    "postgresql_logical_dump_keep_sets": 1,
+                }
+            )
+            extra_env = self._bws_env(tokens_file, call_log)
 
             first = self._run_database(
                 harness,
                 server,
                 extra_vars,
-                verbosity=3,
                 extra_env=extra_env,
             )
-            self.assertEqual(first.returncode, 0, first.diagnostics())
-            self.assertEqual(first.failed, 0, first.diagnostics())
+            self._assert_server_ok(first, server, context="logical dump first run")
             output = first.stdout + first.stderr
             for secret in (
                 MOUSEION_PASSWORD,
@@ -1948,6 +3111,7 @@ class DatabasePlaybookTests(unittest.TestCase):
                 OTHER_PASSWORD,
                 OTHER_READONLY_PASSWORD,
                 BWS_TEST_TOKEN,
+                BWS_OTHER_TOKEN,
                 BACKUP_CIPHER_PASS,
                 LOGICAL_DUMP_KEY,
             ):
@@ -1959,11 +3123,21 @@ class DatabasePlaybookTests(unittest.TestCase):
                 ["stat", "-c", "%U:%G %a", "/etc/alexandria/logical-dump.key"],
             ).stdout.strip()
             self.assertEqual(key_meta, "postgres:postgres 600")
-            listed_databases = harness.exec_in(
-                server,
-                ["cat", "/etc/alexandria/logical-dump-databases"],
-            ).stdout.split()
-            self.assertEqual(sorted(listed_databases), sorted([MOUSEION_DB, OTHER_DB]))
+            for wrong_path in (
+                "/srv/wrong-logical",
+                "/srv/wrong-key",
+                "/srv/wrong-db-list",
+            ):
+                absent = harness.exec_in(
+                    server,
+                    ["sh", "-c", f"test ! -e {wrong_path}"],
+                    check=False,
+                )
+                self.assertEqual(
+                    absent.returncode,
+                    0,
+                    f"{wrong_path} must not be used; removed logical-dump vars have no effect",
+                )
 
             timer_active = harness.exec_in(
                 server, ["systemctl", "is-active", "alexandria-logical-dump.timer"], check=False
@@ -1975,21 +3149,47 @@ class DatabasePlaybookTests(unittest.TestCase):
             self.assertEqual(timer_enabled.stdout.strip(), "enabled", timer_enabled.stderr)
 
             second = self._run_database(harness, server, extra_vars, extra_env=extra_env)
-            self.assertEqual(second.returncode, 0, second.diagnostics())
-            self.assertIn(server, second.recap, second.diagnostics())
-            self.assertEqual(second.failed, 0, second.diagnostics())
-            self.assertEqual(
-                second.changed,
-                0,
-                f"second database playbook run must change nothing\n{second.diagnostics()}",
+            self._assert_zero_changes(
+                second, server, context="logical dump second database playbook run"
             )
 
-            for database in (MOUSEION_DB, OTHER_DB):
+            self._psql_value(
+                harness,
+                server,
+                "CREATE ROLE logical_restore_reader NOLOGIN",
+            )
+            app_specs = {
+                MOUSEION_DB: {
+                    "owner": MOUSEION_LOGIN,
+                    "prefix": "mouseion",
+                    "markers": [
+                        LOGICAL_DUMP_MARKERS[MOUSEION_DB],
+                        LOGICAL_DUMP_MARKERS[MOUSEION_DB]
+                        + LOGICAL_DUMP_EXTRA_SUFFIX,
+                    ],
+                },
+                OTHER_DB: {
+                    "owner": OTHER_LOGIN,
+                    "prefix": "otherapp",
+                    "markers": [
+                        LOGICAL_DUMP_MARKERS[OTHER_DB],
+                        LOGICAL_DUMP_MARKERS[OTHER_DB]
+                        + LOGICAL_DUMP_EXTRA_SUFFIX,
+                    ],
+                },
+            }
+            for database, spec in app_specs.items():
+                prefix = spec["prefix"]
                 self._psql_value(
                     harness,
                     server,
-                    "CREATE TABLE logical_probe(marker text); "
-                    f"INSERT INTO logical_probe VALUES ('{LOGICAL_DUMP_MARKER}')",
+                    f"CREATE TABLE {prefix}_probe(marker text); "
+                    f"INSERT INTO {prefix}_probe VALUES ('{spec['markers'][0]}'); "
+                    f"ALTER TABLE {prefix}_probe OWNER TO {spec['owner']}; "
+                    f"CREATE TABLE {prefix}_second(marker text); "
+                    f"INSERT INTO {prefix}_second VALUES ('{spec['markers'][1]}'); "
+                    f"ALTER TABLE {prefix}_second OWNER TO {spec['owner']}; "
+                    f"GRANT SELECT ON TABLE {prefix}_probe TO logical_restore_reader",
                     dbname=database,
                 )
 
@@ -2054,14 +3254,18 @@ class DatabasePlaybookTests(unittest.TestCase):
                     (
                         "import pathlib, sys\n"
                         "root = pathlib.Path(sys.argv[1])\n"
-                        "needle = sys.argv[2].encode()\n"
+                        "needles = [value.encode() for value in sys.argv[2:]]\n"
                         "for path in root.rglob('*'):\n"
-                        "    if path.is_file() and needle in path.read_bytes():\n"
-                        "        print(path)\n"
-                        "        raise SystemExit(1)\n"
+                        "    if not path.is_file():\n"
+                        "        continue\n"
+                        "    data = path.read_bytes()\n"
+                        "    for needle in needles:\n"
+                        "        if needle in data:\n"
+                        "            print(path)\n"
+                        "            raise SystemExit(1)\n"
                     ),
                     set_path,
-                    LOGICAL_DUMP_MARKER,
+                    *LOGICAL_DUMP_MARKERS.values(),
                 ],
                 check=False,
                 timeout=120,
@@ -2073,34 +3277,223 @@ class DatabasePlaybookTests(unittest.TestCase):
             )
 
             verify_script = r"""
-set -eu
-set_name="$1"
-root="/srv/pgbackrest/logical/$set_name"
-key="/etc/alexandria/logical-dump.key"
-work="$(mktemp -d)"
-cleanup() {
-  psql -X -d postgres -q -c 'DROP DATABASE IF EXISTS logical_restore' >/dev/null 2>&1 || true
-  rm -rf "$work"
-}
-trap cleanup EXIT
-openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass "file:$key" \
-  -in "$root/$2" -out "$work/globals.sql"
-grep -q 'mouseion' "$work/globals.sql"
-for spec in "$3:$4" "$5:$6"; do
-  db="${spec%%:*}"
-  file="${spec#*:}"
-  openssl enc -d -aes-256-cbc -pbkdf2 -iter 600000 -pass "file:$key" \
-    -in "$root/$file" -out "$work/$db.dump"
-  psql -X -d postgres -q -v ON_ERROR_STOP=1 \
-    -c "DROP DATABASE IF EXISTS logical_restore" \
-    -c "CREATE DATABASE logical_restore"
-  pg_restore --no-owner --no-privileges -d logical_restore "$work/$db.dump"
-  row="$(psql -X -d logical_restore -Atc 'SELECT marker FROM logical_probe')"
-  [ "$row" = "$7" ] || { echo "restore mismatch for $db: $row" >&2; exit 1; }
-  psql -X -d postgres -q -v ON_ERROR_STOP=1 -c "DROP DATABASE logical_restore"
-done
+import json
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+
+set_name = sys.argv[1]
+globals_file = sys.argv[2]
+apps = json.loads(sys.argv[3])
+root = pathlib.Path("/srv/pgbackrest/logical") / set_name
+key = "/etc/alexandria/logical-dump.key"
+cluster = "logicalrestore"
+datadir = "/srv/pgdata/19/logicalrestore"
+port = 5544
+work = pathlib.Path(tempfile.mkdtemp(prefix="restore-work-", dir="/srv"))
+shutil.chown(work, "postgres", "postgres")
+work.chmod(0o700)
+
+
+def run(args, *, as_postgres=True, **kwargs):
+    command = ["sudo", "-u", "postgres", *args] if as_postgres else list(args)
+    result = subprocess.run(command, capture_output=True, text=True, **kwargs)
+    if result.returncode != 0:
+        raise RuntimeError(f"command failed: {command}\n{result.stdout}\n{result.stderr}")
+    return result
+
+
+def psql(db, sql, *extra):
+    return run(
+        ["psql", "-X", "-p", str(port), "-d", db, "-Atqc", sql, *extra]
+    ).stdout.strip()
+
+
+try:
+    run(["sha256sum", "-c", "manifest.sha256"], cwd=str(root))
+    decrypted_globals = work / "globals.sql"
+    run(
+        [
+            "openssl",
+            "enc",
+            "-d",
+            "-aes-256-cbc",
+            "-pbkdf2",
+            "-iter",
+            "600000",
+            "-pass",
+            f"file:{key}",
+            "-in",
+            str(root / globals_file),
+            "-out",
+            str(decrypted_globals),
+        ]
+    )
+    filtered_globals = work / "globals.filtered.sql"
+    with decrypted_globals.open(encoding="utf-8") as source, filtered_globals.open(
+        "w", encoding="utf-8"
+    ) as target:
+        for line in source:
+            if line.strip() == "CREATE ROLE postgres;":
+                continue
+            target.write(line)
+    shutil.chown(filtered_globals, "postgres", "postgres")
+    filtered_globals.chmod(0o600)
+    subprocess.run(
+        ["pg_dropcluster", "--stop", "19", cluster],
+        capture_output=True,
+        text=True,
+    )
+    run(
+        [
+            "pg_createcluster",
+            "19",
+            cluster,
+            f"--datadir={datadir}",
+            f"--port={port}",
+        ],
+        as_postgres=False,
+    )
+    run(["pg_ctlcluster", "19", cluster, "start"], as_postgres=False)
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        probe = subprocess.run(
+            ["pg_isready", "-q", "-p", str(port)], capture_output=True, text=True
+        )
+        if probe.returncode == 0:
+            break
+        time.sleep(0.25)
+    else:
+        raise RuntimeError("scratch cluster did not become ready")
+    run(
+        [
+            "psql",
+            "-X",
+            "-p",
+            str(port),
+            "-d",
+            "postgres",
+            "-v",
+            "ON_ERROR_STOP=1",
+            "-q",
+            "-f",
+            str(filtered_globals),
+        ]
+    )
+    if (
+        psql(
+            "postgres",
+            "SELECT count(*) FROM pg_roles WHERE rolname = 'logical_restore_reader' AND NOT rolcanlogin",
+        )
+        != "1"
+    ):
+        raise RuntimeError("globals role definitions were not applied")
+    for spec in apps:
+        database = spec["database"]
+        owner = spec["owner"]
+        prefix = spec["prefix"]
+        decrypted = work / f"{database}.dump"
+        run(
+            [
+                "openssl",
+                "enc",
+                "-d",
+                "-aes-256-cbc",
+                "-pbkdf2",
+                "-iter",
+                "600000",
+                "-pass",
+                f"file:{key}",
+                "-in",
+                str(root / spec["file"]),
+                "-out",
+                str(decrypted),
+            ]
+        )
+        psql("postgres", f'CREATE DATABASE "{database}" OWNER "{owner}"')
+        psql("postgres", f'REVOKE ALL ON DATABASE "{database}" FROM PUBLIC')
+        run(
+            [
+                "pg_restore",
+                "--exit-on-error",
+                "-p",
+                str(port),
+                "-d",
+                database,
+                str(decrypted),
+            ]
+        )
+        table_owner = psql(
+            database,
+            f"SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = '{prefix}_probe'",
+        )
+        if table_owner != owner:
+            raise RuntimeError(f"{database}: restored table owner {table_owner!r} != {owner!r}")
+        second_owner = psql(
+            database,
+            f"SELECT pg_get_userbyid(relowner) FROM pg_class WHERE relname = '{prefix}_second'",
+        )
+        if second_owner != owner:
+            raise RuntimeError(f"{database}: restored second table owner {second_owner!r}")
+        schema_owner = psql(
+            database,
+            "SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = 'public'",
+        )
+        if schema_owner != owner:
+            raise RuntimeError(f"{database}: restored public schema owner {schema_owner!r}")
+        first_marker = psql(database, f"SELECT marker FROM {prefix}_probe")
+        second_marker = psql(database, f"SELECT marker FROM {prefix}_second")
+        if [first_marker, second_marker] != spec["markers"]:
+            raise RuntimeError(
+                f"{database}: markers {first_marker!r}/{second_marker!r} != {spec['markers']!r}"
+            )
+        granted = psql(
+            database,
+            f"SELECT has_table_privilege('logical_restore_reader', '{prefix}_probe', 'SELECT')",
+        )
+        if granted != "t":
+            raise RuntimeError(f"{database}: explicit role grant was not restored")
+finally:
+    subprocess.run(
+        ["pg_dropcluster", "--stop", "19", cluster],
+        capture_output=True,
+        text=True,
+    )
+    shutil.rmtree(work, ignore_errors=True)
 """
+            apps_payload = [
+                {
+                    "database": database,
+                    "file": dump_files[database],
+                    "owner": app_specs[database]["owner"],
+                    "prefix": app_specs[database]["prefix"],
+                    "markers": app_specs[database]["markers"],
+                }
+                for database in (MOUSEION_DB, OTHER_DB)
+            ]
             restored = harness.exec_in(
+                server,
+                [
+                    "python3",
+                    "-c",
+                    verify_script,
+                    first_set,
+                    globals_files[0],
+                    json.dumps(apps_payload),
+                ],
+                check=False,
+                timeout=300,
+            )
+            self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
+            leftover_clusters = harness.exec_in(server, ["pg_lsclusters"], check=False).stdout
+            self.assertNotIn("logicalrestore", leftover_clusters)
+            self.assertNotIn("logicalrestore", self._repo_snapshot(harness, server))
+
+            # Incomplete directories are ignored by retention and health checks.
+            harness.exec_in(
                 server,
                 [
                     "sudo",
@@ -2108,26 +3501,37 @@ done
                     "postgres",
                     "sh",
                     "-c",
-                    verify_script,
-                    "verify",
-                    first_set,
-                    globals_files[0],
-                    MOUSEION_DB,
-                    dump_files[MOUSEION_DB],
-                    OTHER_DB,
-                    dump_files[OTHER_DB],
-                    LOGICAL_DUMP_MARKER,
+                    "set -eu; cd /srv/pgbackrest/logical; "
+                    "mkdir -p 20190101T000000Z 20990101T000000Z .tmp-leftover; "
+                    "printf 'old partial\\n' > 20190101T000000Z/partial; "
+                    "printf '' > 20990101T000000Z/manifest.sha256; "
+                    "printf 'temp\\n' > .tmp-leftover/data",
                 ],
-                check=False,
-                timeout=180,
             )
-            self.assertEqual(restored.returncode, 0, restored.stdout + restored.stderr)
-            leftover_restore = self._psql_value(
-                harness,
-                server,
-                "SELECT count(*) FROM pg_database WHERE datname = 'logical_restore'",
+            incomplete_prefixes = (
+                "20190101T000000Z/",
+                "20990101T000000Z/",
+                ".tmp-leftover/",
             )
-            self.assertEqual(leftover_restore, "0")
+            def selected_incomplete(snapshot: str) -> list[str]:
+                selected = []
+                for line in snapshot.splitlines():
+                    parts = line.split(" ", 2)
+                    if len(parts) < 2:
+                        continue
+                    relative = parts[1]
+                    if any(
+                        relative == prefix.rstrip("/")
+                        or relative.startswith(prefix)
+                        for prefix in incomplete_prefixes
+                    ):
+                        selected.append(line)
+                return selected
+
+            incomplete_before = selected_incomplete(
+                self._logical_dump_snapshot(harness, server)
+            )
+            self.assertTrue(incomplete_before, "incomplete fixtures were not created")
 
             observed_sets = [first_set]
             for _ in range(8):
@@ -2152,6 +3556,14 @@ done
             self.assertEqual(len(observed_sets), 9)
             self.assertEqual(len(expected_kept), 8)
             self.assertNotIn(first_set, expected_kept)
+            incomplete_after = selected_incomplete(
+                self._logical_dump_snapshot(harness, server)
+            )
+            self.assertEqual(
+                incomplete_after,
+                incomplete_before,
+                "retention must leave incomplete directories alone",
+            )
             before_failure = self._logical_dump_snapshot(harness, server)
 
             harness.exec_in(
@@ -2171,7 +3583,8 @@ done
             )
             failure_output = failed.stdout + failed.stderr
             self.assertNotIn(LOGICAL_DUMP_KEY, failure_output)
-            self.assertNotIn(LOGICAL_DUMP_MARKER, failure_output)
+            for marker in LOGICAL_DUMP_MARKERS.values():
+                self.assertNotIn(marker, failure_output)
             failed_state = harness.exec_in(
                 server,
                 ["systemctl", "is-failed", "alexandria-logical-dump.service"],
@@ -2197,20 +3610,8 @@ done
         server: str,
         *,
         timeout: float = 60,
-        path_prefix: str | None = None,
     ) -> tuple[subprocess.CompletedProcess[str], float]:
-        binary = "/usr/local/sbin/alexandria-healthcheck"
-        if path_prefix:
-            command = [
-                "sudo",
-                "-u",
-                "postgres",
-                "env",
-                f"PATH={path_prefix}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                binary,
-            ]
-        else:
-            command = ["sudo", "-u", "postgres", binary]
+        command = ["sudo", "-u", "postgres", "/usr/local/sbin/alexandria-healthcheck"]
         started = time.monotonic()
         result = harness.exec_in(server, command, check=False, timeout=timeout)
         elapsed = time.monotonic() - started
@@ -2224,13 +3625,14 @@ done
         *,
         fail: bool,
         context: str,
+        base_path: str = HEALTHCHECK_PATH,
     ) -> None:
         requests = stub.take()
         self.assertEqual(
             len(requests), 1, f"{context}: expected one ping, got {requests!r}"
         )
         request = requests[0]
-        expected_path = HEALTHCHECK_PATH + ("/fail" if fail else "")
+        expected_path = base_path.rstrip("/") + ("/fail" if fail else "")
         self.assertEqual(request.method, "GET", context)
         self.assertEqual(request.path, expected_path, context)
         self.assertNotIn("?", request.path, context)
@@ -2256,6 +3658,159 @@ done
                     f"{context}: ping header {name} contains {forbidden!r}",
                 )
 
+    def _served_cert_fingerprint(self, harness: DockerHarness, server: str) -> str:
+        script = (
+            "import hashlib, socket, ssl, struct, sys\n"
+            "raw = socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=3)\n"
+            "raw.settimeout(3)\n"
+            "raw.sendall(struct.pack('!II', 8, 80877103))\n"
+            "if raw.recv(1) != b'S':\n"
+            "    raise SystemExit(2)\n"
+            "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
+            "ctx.check_hostname = False\n"
+            "ctx.verify_mode = ssl.CERT_NONE\n"
+            "with ctx.wrap_socket(raw, server_hostname=None) as tls:\n"
+            "    cert = tls.getpeercert(binary_form=True)\n"
+            "print(hashlib.sha256(cert).hexdigest())\n"
+        )
+        result = harness.exec_in(
+            server,
+            [
+                "sudo",
+                "-u",
+                "postgres",
+                "python3",
+                "-c",
+                script,
+                harness.server_address,
+                "5432",
+            ],
+            timeout=30,
+        )
+        return result.stdout.strip()
+
+    def _reset_pgbackrest_repo(self, harness: DockerHarness, server: str) -> None:
+        result = harness.exec_in(
+            server,
+            [
+                "sudo",
+                "-u",
+                "postgres",
+                "sh",
+                "-c",
+                "rm -rf /srv/pgbackrest/pgbackrest && "
+                "pgbackrest --stanza=main stanza-create",
+            ],
+            check=False,
+            timeout=120,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def _fake_time_backup(
+        self,
+        harness: DockerHarness,
+        server: str,
+        offset: str,
+        backup_type: str,
+    ) -> None:
+        harness.exec_in(server, ["systemctl", "stop", "postgresql@19-main.service"])
+        harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                "find /var/run/postgresql -name '.s.PGSQL.5432*' -delete 2>/dev/null || true",
+            ],
+            check=False,
+        )
+        harness.exec_detached(
+            server,
+            [
+                "sudo",
+                "-u",
+                "postgres",
+                "faketime",
+                "-f",
+                offset,
+                "/usr/lib/postgresql/19/bin/postgres",
+                "-D",
+                "/srv/pgdata/19/main",
+                "-c",
+                "config_file=/etc/postgresql/19/main/postgresql.conf",
+            ],
+        )
+        deadline = time.monotonic() + 30.0
+        ready = None
+        while time.monotonic() < deadline:
+            ready = harness.exec_in(
+                server,
+                [
+                    "sudo",
+                    "-u",
+                    "postgres",
+                    "pg_isready",
+                    "-h",
+                    harness.server_address,
+                    "-p",
+                    "5432",
+                ],
+                check=False,
+            )
+            if ready.returncode == 0:
+                break
+            time.sleep(0.5)
+        self.assertIsNotNone(ready)
+        self.assertEqual(
+            ready.returncode,
+            0,
+            f"fake-clock PostgreSQL did not start: {ready.stdout}{ready.stderr}",
+        )
+        backup = harness.exec_in(
+            server,
+            [
+                "sudo",
+                "-u",
+                "postgres",
+                "pgbackrest",
+                "--stanza=main",
+                f"--type={backup_type}",
+                "backup",
+            ],
+            check=False,
+            timeout=180,
+        )
+        self.assertEqual(
+            backup.returncode,
+            0,
+            f"{offset} {backup_type} backup failed: {backup.stdout}{backup.stderr}",
+        )
+        pid_file = "/srv/pgdata/19/main/postmaster.pid"
+        pid = harness.exec_in(
+            server, ["sh", "-c", f"head -1 {pid_file} 2>/dev/null || true"]
+        ).stdout.strip()
+        if pid:
+            harness.exec_in(server, ["sh", "-c", f"kill -INT {pid}"], check=False)
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            gone = harness.exec_in(
+                server, ["sh", "-c", f"test ! -e {pid_file}"], check=False
+            )
+            if gone.returncode == 0:
+                break
+            time.sleep(0.25)
+        else:
+            self.fail("fake-clock PostgreSQL did not stop")
+        harness.exec_in(server, ["systemctl", "start", "postgresql@19-main.service"])
+        self._wait_for_postgres(harness, server)
+        self._wait_for_archive_idle(harness, server)
+
+    def _health_info(self, harness: DockerHarness, server: str) -> list[dict[str, object]]:
+        info = self._pgbackrest(
+            harness, server, "--stanza=main", "--output=json", "info"
+        )
+        self.assertEqual(info.returncode, 0, info.stdout + info.stderr)
+        return json.loads(info.stdout)
+
     def _wait_for_archive_idle(
         self,
         harness: DockerHarness,
@@ -2280,39 +3835,13 @@ done
             time.sleep(0.25)
         self.fail(f"PostgreSQL archive_status still had .ready files: {last}")
 
-    def _install_fake_pgbackrest_info(
-        self,
-        harness: DockerHarness,
-        server: str,
-        info: object,
-    ) -> str:
-        directory = "/tmp/hc-fake-bin"
-        payload = json.dumps(info)
-        script = (
-            "#!/bin/sh\n"
-            "cat <<'HEALTHCHECK_JSON'\n"
-            f"{payload}\n"
-            "HEALTHCHECK_JSON\n"
-        )
-        harness.exec_in(
-            server,
-            [
-                "sh",
-                "-c",
-                f"mkdir -p {directory} && "
-                f"cat > {directory}/pgbackrest && chmod 0755 {directory}/pgbackrest",
-            ],
-            input=script,
-        )
-        return directory
-
     def test_healthcheck_signals_pings_and_timer(self) -> None:
         harness = DockerHarness(image=self.image.name)
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
             baseline = self._run_baseline(harness, server)
-            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            self._assert_server_ok(baseline, server, context="healthcheck baseline")
             harness.start_nfs_share(server)
             harness.exec_in(
                 server,
@@ -2336,8 +3865,7 @@ done
                 first = self._run_database(
                     harness, server, extra_vars, verbosity=3
                 )
-                self.assertEqual(first.returncode, 0, first.diagnostics())
-                self.assertEqual(first.failed, 0, first.diagnostics())
+                self._assert_server_ok(first, server, context="healthcheck first run")
                 self.assertGreater(first.changed, 0, first.diagnostics())
                 first_output = first.stdout + first.stderr
                 for secret in (healthcheck_url, HEALTHCHECK_PATH_ID):
@@ -2407,19 +3935,18 @@ done
                         "User",
                         "-p",
                         "Type",
+                        "-p",
+                        "TimeoutStartUSec",
                     ],
                     check=False,
                 ).stdout
                 self.assertIn("User=postgres", service_show)
                 self.assertIn("Type=oneshot", service_show)
+                self.assertNotIn("infinity", service_show.lower())
 
                 second = self._run_database(harness, server, extra_vars)
-                self.assertEqual(second.returncode, 0, second.diagnostics())
-                self.assertEqual(second.failed, 0, second.diagnostics())
-                self.assertEqual(
-                    second.changed,
-                    0,
-                    f"second database playbook run must change nothing\n{second.diagnostics()}",
+                self._assert_zero_changes(
+                    second, server, context="second healthcheck playbook run"
                 )
 
                 # Stop the timer so background ticks cannot race ping assertions.
@@ -2431,11 +3958,11 @@ done
                     context: str,
                     should_pass: bool,
                     *,
-                    path_prefix: str | None = None,
+                    timeout: float = 60,
                 ) -> None:
                     stub.clear()
                     result, _ = self._run_healthcheck(
-                        harness, server, path_prefix=path_prefix
+                        harness, server, timeout=timeout
                     )
                     if should_pass:
                         self.assertEqual(
@@ -2497,26 +4024,142 @@ done
                 )
                 expect_run("baseline idle database pass", True)
 
-                # Mounts: wrong source and absent mount.
+                # Archive: fresh waiting WAL passes; older than 15 minutes fails.
+                ready_file = (
+                    "/srv/pgdata/19/main/pg_wal/archive_status/"
+                    "0000000100000000000000FE.ready"
+                )
+                harness.exec_in(
+                    server,
+                    ["sudo", "-u", "postgres", "sh", "-c", f"touch {ready_file}"],
+                )
+                try:
+                    expect_run("archive fresh ready WAL", True)
+                    harness.exec_in(
+                        server,
+                        [
+                            "sudo",
+                            "-u",
+                            "postgres",
+                            "sh",
+                            "-c",
+                            f"touch -d '20 minutes ago' {ready_file}",
+                        ],
+                    )
+                    expect_run("archive old ready WAL", False)
+                finally:
+                    harness.exec_in(
+                        server,
+                        ["sudo", "-u", "postgres", "rm", "-f", ready_file],
+                        check=False,
+                    )
+                expect_run("archive cleared", True)
+
+                # Backup age: fabricate real old backups through a fake PG clock.
+                faketime_install = harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "export DEBIAN_FRONTEND=noninteractive; "
+                        "apt-get install -y -qq --no-install-recommends faketime",
+                    ],
+                    check=False,
+                    timeout=300,
+                )
+                self.assertEqual(
+                    faketime_install.returncode,
+                    0,
+                    faketime_install.stdout + faketime_install.stderr,
+                )
+
+                self._reset_pgbackrest_repo(harness, server)
+                self._fake_time_backup(harness, server, "-28 hours", "full")
+                self._fake_time_backup(harness, server, "-27 hours", "diff")
+                old_success_info = self._health_info(harness, server)
+                old_success_backups = old_success_info[0].get("backup", [])
+                now = time.time()
+                last_success = max(
+                    float(backup["timestamp"]["stop"])
+                    for backup in old_success_backups
+                )
+                last_full = max(
+                    float(backup["timestamp"]["stop"])
+                    for backup in old_success_backups
+                    if backup.get("type") == "full"
+                )
+                self.assertGreater(now - last_success, 26 * 3600)
+                self.assertLess(now - last_full, 8 * 86400)
+                expect_run("backup last success older than 26 hours", False)
+
+                self._reset_pgbackrest_repo(harness, server)
+                self._fake_time_backup(harness, server, "-9 days", "full")
+                self._fake_time_backup(harness, server, "-1 hour", "diff")
+                old_full_info = self._health_info(harness, server)
+                old_full_backups = old_full_info[0].get("backup", [])
+                now = time.time()
+                last_success = max(
+                    float(backup["timestamp"]["stop"])
+                    for backup in old_full_backups
+                )
+                last_full = max(
+                    float(backup["timestamp"]["stop"])
+                    for backup in old_full_backups
+                    if backup.get("type") == "full"
+                )
+                self.assertLess(now - last_success, 26 * 3600)
+                self.assertGreater(now - last_full, 8 * 86400)
+                expect_run("backup last full older than 8 days", False)
+
+                self._reset_pgbackrest_repo(harness, server)
+                recent_full = harness.exec_in(
+                    server,
+                    ["systemctl", "start", "pgbackrest-full.service"],
+                    check=False,
+                    timeout=180,
+                )
+                self.assertEqual(
+                    recent_full.returncode, 0, recent_full.stdout + recent_full.stderr
+                )
+                self._wait_for_archive_idle(harness, server)
+                recent_info = self._health_info(harness, server)
+                recent_backups = recent_info[0].get("backup", [])
+                self.assertTrue(recent_backups, recent_info)
+                expect_run("backup recent restored", True)
+
+                # Mounts: wrong NFS source (NFS filesystem, wrong source), then absent.
                 harness.exec_in(server, ["umount", "/srv/pgbackrest"])
                 harness.exec_in(
                     server,
-                    ["mount", "--bind", NFS_SHARE_DIRECTORY, "/srv/pgbackrest"],
+                    [
+                        "mount",
+                        "-t",
+                        "nfs4",
+                        "-o",
+                        "vers=4.1,hard,noatime",
+                        f"127.0.0.1:{NFS_EXPORT_PATH}",
+                        "/srv/pgbackrest",
+                    ],
                 )
+                wrong_mount = harness.exec_in(
+                    server, ["findmnt", "-n", "-o", "FSTYPE,SOURCE", "/srv/pgbackrest"]
+                ).stdout
+                self.assertIn("nfs4", wrong_mount)
+                self.assertIn("127.0.0.1", wrong_mount)
                 try:
-                    expect_run("mounts wrong source", False)
+                    expect_run("mounts pgbackrest wrong NFS source", False)
                 finally:
                     harness.exec_in(
                         server, ["umount", "/srv/pgbackrest"], check=False
                     )
                     harness.exec_in(server, ["mount", "/srv/pgbackrest"])
-                expect_run("mounts restored", True)
+                expect_run("mounts pgbackrest restored", True)
                 harness.exec_in(server, ["umount", "/srv/pgbackrest"])
                 try:
-                    expect_run("mounts absent", False)
+                    expect_run("mounts pgbackrest absent", False)
                 finally:
                     harness.exec_in(server, ["mount", "/srv/pgbackrest"])
-                expect_run("mounts remounted", True)
+                expect_run("mounts pgbackrest remounted", True)
 
                 # pgdata absent; lazy detach keeps the running server's open files.
                 harness.exec_in(server, ["umount", "-l", "/srv/pgdata"])
@@ -2538,114 +4181,147 @@ done
                     "active",
                 )
                 try:
-                    expect_run("pgdata not mounted", False)
+                    expect_run("mounts pgdata absent", False)
                 finally:
                     harness.exec_in(server, ["mount", "/srv/pgdata"], check=False)
-                expect_run("pgdata remounted", True)
+                expect_run("mounts pgdata remounted", True)
 
-                # PostgreSQL.
-                harness.exec_in(
-                    server, ["systemctl", "stop", "postgresql@19-main.service"]
+                other_disk = harness.attach_loop_disk(
+                    size_bytes=64 * 1024 * 1024, name="hc-other-fs"
                 )
                 try:
-                    expect_run("postgresql stopped", False)
-                finally:
+                    self._mkfs_ext4(other_disk.device, "otherfs")
                     harness.exec_in(
-                        server, ["systemctl", "start", "postgresql@19-main.service"]
+                        server,
+                        [
+                            "sh",
+                            "-c",
+                            f"mkdir -p /mnt/hc-other && mount {other_disk.device} /mnt/hc-other && "
+                            "mkdir -p /mnt/hc-other/19/main/pg_wal/archive_status && "
+                            "chown -R postgres:postgres /mnt/hc-other/19 && "
+                            "umount /mnt/hc-other",
+                        ],
                     )
-                    self._wait_for_postgres(harness, server)
-                expect_run("postgresql restored", True)
+                    harness.exec_in(server, ["umount", "-l", "/srv/pgdata"])
+                    harness.exec_in(
+                        server, ["mount", other_disk.device, "/srv/pgdata"]
+                    )
+                    try:
+                        expect_run("mounts pgdata wrong identity", False)
+                    finally:
+                        harness.exec_in(
+                            server, ["umount", "/srv/pgdata"], check=False
+                        )
+                        harness.exec_in(
+                            server, ["mount", "/srv/pgdata"], check=False
+                        )
+                finally:
+                    harness.detach_loop_disk(other_disk)
+                expect_run("mounts pgdata identity restored", True)
 
-                # Archive: an old .ready file is a waiting WAL segment.
-                old_ready = (
-                    "/srv/pgdata/19/main/pg_wal/archive_status/"
-                    "0000000100000000000000FE.ready"
-                )
+                # PostgreSQL: smart shutdown rejects pg_isready while TLS stays healthy.
                 harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "rm -f /run/holdfifo; mkfifo /run/holdfifo; chmod 666 /run/holdfifo",
+                    ],
+                )
+                harness.exec_detached(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "exec 3<>/run/holdfifo; exec sudo -u postgres psql -X -d postgres < /run/holdfifo",
+                    ],
+                )
+                deadline = time.monotonic() + 15.0
+                held = "0"
+                while time.monotonic() < deadline:
+                    held = self._psql_value(
+                        harness,
+                        server,
+                        "SELECT count(*) FROM pg_stat_activity WHERE usename = 'postgres' "
+                        "AND pid <> pg_backend_pid()",
+                    )
+                    if held not in ("", "0"):
+                        break
+                    time.sleep(0.25)
+                self.assertNotEqual(held, "0", "idle SQL session was not established")
+                postmaster = harness.exec_in(
+                    server,
+                    ["sh", "-c", "head -1 /srv/pgdata/19/main/postmaster.pid"],
+                ).stdout.strip()
+                self.assertTrue(postmaster)
+                harness.exec_in(server, ["sh", "-c", f"kill -TERM {postmaster}"])
+                time.sleep(1.5)
+                rejecting = harness.exec_in(
                     server,
                     [
                         "sudo",
                         "-u",
                         "postgres",
-                        "sh",
-                        "-c",
-                        f"touch -d '20 minutes ago' {old_ready}",
+                        "pg_isready",
+                        "-h",
+                        harness.server_address,
+                        "-p",
+                        "5432",
                     ],
+                    check=False,
                 )
-                try:
-                    expect_run("archive old ready WAL", False)
-                finally:
+                self.assertNotEqual(rejecting.returncode, 0)
+                self.assertIn("rejecting connections", rejecting.stdout)
+                self.assertEqual(
                     harness.exec_in(
                         server,
-                        ["sudo", "-u", "postgres", "rm", "-f", old_ready],
+                        ["systemctl", "is-active", "postgresql@19-main.service"],
+                        check=False,
+                    ).stdout.strip(),
+                    "active",
+                )
+                self.assertTrue(self._served_cert_fingerprint(harness, server))
+                try:
+                    expect_run("postgresql rejecting connections", False)
+                finally:
+                    harness.exec_in(
+                        server, ["sh", "-c", f"kill -INT {postmaster}"], check=False
+                    )
+                    deadline = time.monotonic() + 20.0
+                    while time.monotonic() < deadline:
+                        state = harness.exec_in(
+                            server,
+                            ["systemctl", "is-active", "postgresql@19-main.service"],
+                            check=False,
+                        ).stdout.strip()
+                        if state != "active":
+                            break
+                        time.sleep(0.25)
+                    harness.exec_in(
+                        server,
+                        [
+                            "sh",
+                            "-c",
+                            "pkill -f '[h]oldfifo' || true; pkill -u postgres -x psql || true",
+                        ],
                         check=False,
                     )
-                expect_run("archive cleared", True)
-
-                # Backup: last success older than 26h, then last full older than 8d.
-                real_info = self._pgbackrest(
-                    harness, server, "--stanza=main", "--output=json", "info"
-                )
-                self.assertEqual(real_info.returncode, 0, real_info.stdout + real_info.stderr)
-                info_data = json.loads(real_info.stdout)
-                now = time.time()
-                old_success = json.loads(json.dumps(info_data))
-                for stanza in old_success:
-                    for backup in stanza.get("backup", []):
-                        timestamp = backup.setdefault("timestamp", {})
-                        timestamp["start"] = now - 27 * 3600 - 3600
-                        timestamp["stop"] = now - 27 * 3600
-                fake_dir = self._install_fake_pgbackrest_info(
-                    harness, server, old_success
-                )
-                try:
-                    expect_run(
-                        "backup success older than 26 hours",
-                        False,
-                        path_prefix=fake_dir,
+                    harness.exec_in(
+                        server, ["systemctl", "start", "postgresql@19-main.service"]
                     )
-                finally:
-                    harness.exec_in(server, ["rm", "-rf", fake_dir], check=False)
-                expect_run("backup recent restored", True)
+                    self._wait_for_postgres(harness, server)
+                    self._wait_for_archive_idle(harness, server)
+                expect_run("postgresql restored", True)
 
-                old_full = json.loads(json.dumps(info_data))
-                stanza = old_full[0]
-                full_entry = None
-                for backup in stanza.get("backup", []):
-                    if backup.get("type") == "full":
-                        full_entry = backup
-                        backup["timestamp"] = {
-                            "start": now - 9 * 86400 - 3600,
-                            "stop": now - 9 * 86400,
-                        }
-                self.assertIsNotNone(full_entry, real_info.stdout)
-                recent_diff = json.loads(json.dumps(full_entry))
-                recent_diff["type"] = "diff"
-                recent_diff["label"] = "20990101-000000F_00000000"
-                recent_diff["timestamp"] = {
-                    "start": now - 7200,
-                    "stop": now - 3600,
-                }
-                stanza.setdefault("backup", []).append(recent_diff)
-                fake_dir = self._install_fake_pgbackrest_info(
-                    harness, server, old_full
-                )
-                try:
-                    expect_run(
-                        "backup last full older than 8 days",
-                        False,
-                        path_prefix=fake_dir,
-                    )
-                finally:
-                    harness.exec_in(server, ["rm", "-rf", fake_dir], check=False)
-                expect_run("backup recent full restored", True)
-
-                # Logical dump: newest set older than 8 days.
+                # Logical dump: old newest set fails even when a newer incomplete set exists.
                 sets = self._logical_dump_sets(harness, server)
                 self.assertEqual(len(sets), 1, sets)
                 current_set = sets[0]
                 old_set = (
                     datetime.now(timezone.utc) - timedelta(days=9)
+                ).strftime("%Y%m%dT%H%M%SZ")
+                incomplete_set = (
+                    datetime.now(timezone.utc) + timedelta(days=1)
                 ).strftime("%Y%m%dT%H%M%SZ")
                 harness.exec_in(
                     server,
@@ -2655,13 +4331,26 @@ done
                         "postgres",
                         "sh",
                         "-c",
-                        "cd /srv/pgbackrest/logical && "
-                        f"mv {current_set} {old_set} && "
-                        f"touch -d '9 days ago' {old_set}",
+                        "set -eu; cd /srv/pgbackrest/logical; "
+                        f"mv {current_set} {old_set}; "
+                        f"mkdir -p {incomplete_set}",
                     ],
                 )
                 try:
                     expect_run("logical dump older than 8 days", False)
+                    harness.exec_in(
+                        server,
+                        [
+                            "sudo",
+                            "-u",
+                            "postgres",
+                            "sh",
+                            "-c",
+                            "set -eu; cd /srv/pgbackrest/logical; "
+                            f"mv {old_set} {current_set}",
+                        ],
+                    )
+                    expect_run("logical dump recent with incomplete dir", True)
                 finally:
                     harness.exec_in(
                         server,
@@ -2671,9 +4360,11 @@ done
                             "postgres",
                             "sh",
                             "-c",
-                            "cd /srv/pgbackrest/logical && "
-                            f"mv {old_set} {current_set} && touch {current_set}",
+                            "set -eu; cd /srv/pgbackrest/logical; "
+                            f"rm -rf {incomplete_set} {old_set}; "
+                            f"test -d {current_set} || mv {old_set} {current_set} 2>/dev/null || true",
                         ],
+                        check=False,
                     )
                 expect_run("logical dump restored recent", True)
 
@@ -2692,30 +4383,54 @@ done
                     harness.exec_in(server, ["rm", "-f", "/mnt/hc-cap/fill"])
                 expect_run("capacity below 70 percent", True)
 
-                # TLS: install a short-lived certificate on the live server.
+                # TLS: a valid, trusted, correctly named short-lived certificate fails.
+                short_cert, short_key = self._issue_short_lived_cert(
+                    harness.server_address, days=5
+                )
+                expected_short_fp = hashlib.sha256(
+                    ssl.PEM_cert_to_DER_cert(short_cert)
+                ).hexdigest()
+                original_fp = self._served_cert_fingerprint(harness, server)
+                self.assertNotEqual(expected_short_fp, original_fp)
                 harness.exec_in(
                     server,
                     [
                         "sh",
                         "-c",
                         "cp -a /etc/postgresql/19/main/server.crt /root/hc-orig.crt && "
-                        "cp -a /etc/postgresql/19/main/server.key /root/hc-orig.key && "
-                        "openssl req -x509 -newkey rsa:2048 -nodes -sha256 -days 5 "
-                        "-subj /CN=test.invalid -keyout /root/hc-short.key "
-                        "-out /root/hc-short.crt >/dev/null 2>&1 && "
+                        "cp -a /etc/postgresql/19/main/server.key /root/hc-orig.key",
+                    ],
+                )
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", "cat > /root/hc-short.crt && chmod 0600 /root/hc-short.crt"],
+                    input=short_cert,
+                )
+                harness.exec_in(
+                    server,
+                    ["sh", "-c", "cat > /root/hc-short.key && chmod 0600 /root/hc-short.key"],
+                    input=short_key,
+                )
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
                         "install -o postgres -g postgres -m 0644 /root/hc-short.crt "
                         "/etc/postgresql/19/main/server.crt && "
                         "install -o postgres -g postgres -m 0600 /root/hc-short.key "
-                        "/etc/postgresql/19/main/server.key",
+                        "/etc/postgresql/19/main/server.key && "
+                        "pg_ctlcluster 19 main reload",
                     ],
-                    timeout=120,
                 )
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline:
+                    if self._served_cert_fingerprint(harness, server) == expected_short_fp:
+                        break
+                    time.sleep(0.25)
+                else:
+                    self.fail("PostgreSQL did not reload the short-lived certificate")
                 try:
-                    harness.exec_in(
-                        server,
-                        ["systemctl", "restart", "postgresql@19-main.service"],
-                    )
-                    self._wait_for_postgres(harness, server)
                     expect_run("TLS certificate expires within 30 days", False)
                 finally:
                     harness.exec_in(
@@ -2726,14 +4441,17 @@ done
                             "install -o postgres -g postgres -m 0644 /root/hc-orig.crt "
                             "/etc/postgresql/19/main/server.crt && "
                             "install -o postgres -g postgres -m 0600 /root/hc-orig.key "
-                            "/etc/postgresql/19/main/server.key",
+                            "/etc/postgresql/19/main/server.key && "
+                            "pg_ctlcluster 19 main reload",
                         ],
                     )
-                    harness.exec_in(
-                        server,
-                        ["systemctl", "restart", "postgresql@19-main.service"],
-                    )
-                    self._wait_for_postgres(harness, server)
+                    deadline = time.monotonic() + 15.0
+                    while time.monotonic() < deadline:
+                        if self._served_cert_fingerprint(harness, server) == original_fp:
+                            break
+                        time.sleep(0.25)
+                    else:
+                        self.fail("PostgreSQL did not restore the original certificate")
                 self._wait_for_archive_idle(harness, server)
                 expect_run("TLS certificate restored", True)
         self.assertEqual(harness.remaining_resources(), [])
@@ -2744,7 +4462,7 @@ done
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
             baseline = self._run_baseline(harness, server)
-            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            self._assert_server_ok(baseline, server, context="nfs healthcheck baseline")
             harness.start_nfs_share(server)
             harness.exec_in(
                 server,
@@ -2757,7 +4475,8 @@ done
                 ],
             )
             with HttpStub(harness) as stub:
-                healthcheck_url = f"{stub.base_url}{HEALTHCHECK_PATH}"
+                base_path = HEALTHCHECK_PATH + "/"
+                healthcheck_url = f"{stub.base_url}{base_path}"
                 extra_vars = self._database_vars(harness, disk.device)
                 extra_vars.update(
                     {
@@ -2766,16 +4485,21 @@ done
                     }
                 )
                 first = self._run_database(harness, server, extra_vars)
-                self.assertEqual(first.returncode, 0, first.diagnostics())
+                self._assert_server_ok(first, server, context="nfs healthcheck first run")
                 harness.exec_in(
                     server, ["systemctl", "stop", "alexandria-healthcheck.timer"]
                 )
                 mounted = harness.exec_in(
                     server,
-                    ["findmnt", "-n", "-o", "TARGET", "--mountpoint", "/srv/pgbackrest"],
+                    ["findmnt", "-n", "-o", "TARGET,FSTYPE", "--mountpoint", "/srv/pgbackrest"],
                     check=False,
                 )
                 self.assertEqual(mounted.returncode, 0, mounted.stdout + mounted.stderr)
+                self.assertIn("nfs4", mounted.stdout)
+                share_before = harness.exec_in(
+                    server,
+                    ["sh", "-c", f"find {NFS_SHARE_DIRECTORY} -mindepth 1 -print | sort"],
+                ).stdout
                 harness.exec_in(server, ["systemctl", "stop", "nfs-server.service"])
                 self.assertFalse(
                     harness.tcp_connect(server, "127.0.0.1", 2049, timeout=1.0),
@@ -2794,7 +4518,61 @@ done
                     result.returncode, 0, "health check must fail with NFS unreachable"
                 )
                 self._expect_healthcheck_ping(
-                    stub, fail=True, context="NFS unreachable"
+                    stub,
+                    fail=True,
+                    context="NFS unreachable",
+                    base_path=base_path,
+                )
+
+                for unit in (
+                    "pgbackrest-full.service",
+                    "alexandria-logical-dump.service",
+                ):
+                    started_at = time.monotonic()
+                    job = harness.exec_in(
+                        server,
+                        ["systemctl", "start", unit],
+                        check=False,
+                        timeout=45,
+                    )
+                    job_elapsed = time.monotonic() - started_at
+                    self.assertNotEqual(
+                        job.returncode,
+                        0,
+                        f"{unit} must fail loudly when the mounted share is unreachable",
+                    )
+                    self.assertLess(
+                        job_elapsed,
+                        30.0,
+                        f"{unit} took {job_elapsed:.1f}s with unreachable NFS",
+                    )
+                    failed_state = harness.exec_in(
+                        server,
+                        ["systemctl", "is-failed", unit],
+                        check=False,
+                    )
+                    self.assertEqual(
+                        failed_state.stdout.strip(),
+                        "failed",
+                        f"{unit}: {failed_state.stdout}{failed_state.stderr}",
+                    )
+                    journal = harness.exec_in(
+                        server,
+                        ["journalctl", "--no-pager", "-n", "10", "-u", unit],
+                        check=False,
+                    ).stdout.lower()
+                    self.assertTrue(
+                        "unavailable" in journal or "unexpected source" in journal,
+                        f"{unit} did not record a clear failure: {journal}",
+                    )
+                share_after = harness.exec_in(
+                    server,
+                    ["sh", "-c", f"find {NFS_SHARE_DIRECTORY} -mindepth 1 -print | sort"],
+                ).stdout
+                self.assertEqual(
+                    share_after,
+                    share_before,
+                    "unreachable scheduled jobs must not write to the backup share",
                 )
         self.assertEqual(harness.remaining_resources(), [])
 

@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import shutil
 import stat
 import subprocess
 import tempfile
@@ -22,17 +21,21 @@ VAULT_NAMES = (
 
 
 class PostgresqlCertificateTests(unittest.TestCase):
-    def run_script(self, *args: object, cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
+    def run_script(
+        self, *args: object, cwd: Path = ROOT, script: Path = SCRIPT
+    ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(SCRIPT), *(str(arg) for arg in args)],
+            [str(script), *(str(arg) for arg in args)],
             cwd=cwd,
             capture_output=True,
             text=True,
             check=False,
         )
 
-    def run_ok(self, *args: object, cwd: Path = ROOT) -> subprocess.CompletedProcess[str]:
-        result = self.run_script(*args, cwd=cwd)
+    def run_ok(
+        self, *args: object, cwd: Path = ROOT, script: Path = SCRIPT
+    ) -> subprocess.CompletedProcess[str]:
+        result = self.run_script(*args, cwd=cwd, script=script)
         self.assertEqual(result.returncode, 0, result.stderr)
         return result
 
@@ -184,8 +187,22 @@ class PostgresqlCertificateTests(unittest.TestCase):
                 self.assertEqual(stat.S_IMODE(key.stat().st_mode), 0o600, str(key))
             self.assertEqual(stat.S_IMODE(ca_dir.stat().st_mode), 0o700)
             self.assertEqual(stat.S_IMODE(server_dir.stat().st_mode), 0o700)
+            self.assertEqual(stat.S_IMODE((ca_dir / "ca.srl").stat().st_mode), 0o600)
+            self.assertEqual(
+                sorted(path.name for path in ca_dir.iterdir()),
+                ["ca.crt", "ca.key", "ca.srl"],
+            )
+            self.assertEqual(
+                sorted(path.name for path in server_dir.iterdir()),
+                ["server.crt", "server.key"],
+            )
 
-            output = init_result.stdout + init_result.stderr + issue_result.stdout + issue_result.stderr
+            output = (
+                init_result.stdout
+                + init_result.stderr
+                + issue_result.stdout
+                + issue_result.stderr
+            )
             self.assertNotIn("PRIVATE KEY", output)
             for key in (ca_dir / "ca.key", server_dir / "server.key"):
                 for line in key.read_text().splitlines():
@@ -218,42 +235,253 @@ class PostgresqlCertificateTests(unittest.TestCase):
                 other = "server.crt" if name == "server.key" else "server.key"
                 self.assertFalse((out_dir / other).exists())
 
+            directory_target = work / "existing-directory-target"
+            directory_target.mkdir()
+            (directory_target / "server.key").mkdir()
+            result = self.issue(ca_dir, directory_target)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertTrue((directory_target / "server.key").is_dir())
+            self.assertFalse((directory_target / "server.crt").exists())
+
+    def test_symlink_targets_are_refused_and_untouched(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            ca_dir = self.init_ca(work)
+            sentinel = "do not overwrite\n"
+
+            for name in ("server.key", "server.crt"):
+                out_dir = work / f"symlink-{name}"
+                out_dir.mkdir()
+                victim = work / f"victim-{name}"
+                victim.write_text(sentinel)
+                (out_dir / name).symlink_to(victim)
+                result = self.issue(ca_dir, out_dir)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(victim.read_text(), sentinel)
+                self.assertTrue((out_dir / name).is_symlink())
+                other = "server.crt" if name == "server.key" else "server.key"
+                self.assertFalse((out_dir / other).exists())
+                self.assertFalse((out_dir / other).is_symlink())
+
+            out_dir = work / "symlink-dangling"
+            out_dir.mkdir()
+            missing_victim = work / "missing-victim"
+            (out_dir / "server.key").symlink_to(missing_victim)
+            result = self.issue(ca_dir, out_dir)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(missing_victim.exists())
+            self.assertTrue((out_dir / "server.key").is_symlink())
+
+            init_dir = work / "symlink-ca"
+            init_dir.mkdir()
+            ca_victim = work / "ca-victim"
+            ca_victim.write_text(sentinel)
+            (init_dir / "ca.key").symlink_to(ca_victim)
+            result = self.run_script("init-ca", "--out", init_dir)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(ca_victim.read_text(), sentinel)
+            self.assertTrue((init_dir / "ca.key").is_symlink())
+            self.assertFalse((init_dir / "ca.crt").exists())
+
+    def test_unusable_ca_state_is_refused(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            ca_dir = self.init_ca(work)
+            serial = ca_dir / "ca.srl"
+            self.assertFalse(serial.exists())
+
+            victim = work / "serial-victim"
+            victim.write_text("deadbeef\n")
+            serial.symlink_to(victim)
+            out_dir = work / "out-symlink-serial"
+            result = self.issue(ca_dir, out_dir)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("symlink", result.stderr)
+            self.assertEqual(victim.read_text(), "deadbeef\n")
+            self.assertTrue(serial.is_symlink())
+            self.assertFalse(out_dir.exists())
+
+            serial.unlink()
+            serial.mkdir()
+            out_dir = work / "out-dir-serial"
+            result = self.issue(ca_dir, out_dir)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("regular file", result.stderr)
+            self.assertFalse(out_dir.exists())
+
+            serial.rmdir()
+            serial.write_text("01\n")
+            serial.chmod(0o666)
+            out_dir = work / "out-open-serial"
+            result = self.issue(ca_dir, out_dir)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("permissions", result.stderr)
+            self.assertEqual(serial.read_text(), "01\n")
+            self.assertFalse(out_dir.exists())
+            serial.unlink()
+
+            real_key = work / "real-ca.key"
+            (ca_dir / "ca.key").rename(real_key)
+            (ca_dir / "ca.key").symlink_to(real_key)
+            out_dir = work / "out-key-symlink"
+            result = self.issue(ca_dir, out_dir)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("symlink", result.stderr)
+            self.assertTrue(real_key.is_file())
+            self.assertFalse(out_dir.exists())
+
+            second_parent = work / "second-ca-parent"
+            second_parent.mkdir()
+            second_ca = self.init_ca(second_parent)
+            real_cert = second_parent / "real-ca.crt"
+            (second_ca / "ca.crt").rename(real_cert)
+            (second_ca / "ca.crt").symlink_to(real_cert)
+            out_dir = work / "out-cert-symlink"
+            result = self.issue(second_ca, out_dir)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("symlink", result.stderr)
+            self.assertTrue(real_cert.is_file())
+            self.assertFalse(out_dir.exists())
+
+    def test_concurrent_issuance_publishes_one_pair_without_overwrite(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            first_parent = work / "ca-a-parent"
+            first_parent.mkdir()
+            first_ca = self.init_ca(first_parent)
+            second_parent = work / "ca-b-parent"
+            second_parent.mkdir()
+            second_ca = self.init_ca(second_parent)
+            out_dir = work / "shared"
+
+            processes = [
+                subprocess.Popen(
+                    [str(SCRIPT), "issue", "--ca-dir", str(ca_dir), "--out", str(out_dir)],
+                    cwd=ROOT,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for ca_dir in (first_ca, second_ca)
+            ]
+            results = [process.communicate(timeout=60) for process in processes]
+            codes = [process.returncode for process in processes]
+            self.assertEqual(sum(code == 0 for code in codes), 1, (codes, results))
+            self.assertEqual(sum(code != 0 for code in codes), 1, (codes, results))
+
+            winner_ca = first_ca if codes[0] == 0 else second_ca
+            self.assertEqual(
+                self.verify(
+                    winner_ca / "ca.crt", out_dir / "server.crt", hostname=DEFAULT_NAME
+                ).returncode,
+                0,
+            )
+            self.assertEqual(
+                self.verify(
+                    winner_ca / "ca.crt", out_dir / "server.crt", ip=DEFAULT_ADDRESS
+                ).returncode,
+                0,
+            )
+            cert_pub = self.run_openssl(
+                "x509", "-in", out_dir / "server.crt", "-noout", "-pubkey"
+            )
+            key_pub = self.run_openssl(
+                "pkey", "-in", out_dir / "server.key", "-pubout"
+            )
+            self.assertEqual(cert_pub.returncode, 0, cert_pub.stderr)
+            self.assertEqual(key_pub.returncode, 0, key_pub.stderr)
+            self.assertEqual(cert_pub.stdout, key_pub.stdout)
+            self.assertEqual(
+                sorted(path.name for path in out_dir.iterdir()),
+                ["server.crt", "server.key"],
+            )
+
     def test_output_and_ca_directories_inside_repository_are_refused(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
             ca_dir = self.init_ca(work)
 
             refused_out = ROOT / "tests" / ".certificate-test-output"
-            self.addCleanup(shutil.rmtree, refused_out, True)
+            self.assertFalse(refused_out.exists())
             result = self.run_script("init-ca", "--out", refused_out)
             self.assertNotEqual(result.returncode, 0)
+            self.assertIn("inside the repository", result.stderr)
             self.assertFalse(refused_out.exists())
 
             result = self.run_script("issue", "--ca-dir", ca_dir, "--out", refused_out)
             self.assertNotEqual(result.returncode, 0)
+            self.assertIn("inside the repository", result.stderr)
             self.assertFalse(refused_out.exists())
 
             refused_ca = ROOT / "tests" / ".certificate-test-ca"
-            self.addCleanup(shutil.rmtree, refused_ca, True)
+            self.assertFalse(refused_ca.exists())
             outside_out = work / "outside-out"
             result = self.run_script("issue", "--ca-dir", refused_ca, "--out", outside_out)
             self.assertNotEqual(result.returncode, 0)
+            self.assertIn("inside the repository", result.stderr)
             self.assertFalse(refused_ca.exists())
             self.assertFalse(outside_out.exists())
 
             link = work / "repo-link"
             link.symlink_to(ROOT / "tests", target_is_directory=True)
             linked_out = link / ".certificate-symlink-output"
-            self.addCleanup(shutil.rmtree, ROOT / "tests" / ".certificate-symlink-output", True)
+            repo_linked_target = ROOT / "tests" / ".certificate-symlink-output"
+            self.assertFalse(repo_linked_target.exists())
             result = self.run_script("init-ca", "--out", linked_out)
             self.assertNotEqual(result.returncode, 0)
-            self.assertFalse((ROOT / "tests" / ".certificate-symlink-output").exists())
+            self.assertIn("inside the repository", result.stderr)
+            self.assertFalse(repo_linked_target.exists())
+
+            relative_refused = ROOT / "tests" / ".certificate-relative-output"
+            self.assertFalse(relative_refused.exists())
+            result = self.run_script(
+                "init-ca",
+                "--out",
+                "../tests/.certificate-relative-output",
+                cwd=ROOT / "tests",
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("inside the repository", result.stderr)
+            self.assertFalse(relative_refused.exists())
+
+    def test_symlinked_invocation_still_identifies_repository_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            bin_dir = work / "bin"
+            bin_dir.mkdir()
+            link = bin_dir / "issue-postgresql-certificate.sh"
+            link.symlink_to(SCRIPT)
+
+            refused_ca = ROOT / "tests" / ".certificate-symlink-invocation-ca"
+            self.assertFalse(refused_ca.exists())
+            outside_out = work / "outside-out"
+            result = self.run_script(
+                "issue", "--ca-dir", refused_ca, "--out", outside_out, script=link
+            )
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("inside the repository", result.stderr)
+            self.assertFalse(refused_ca.exists())
+            self.assertFalse(outside_out.exists())
+
+            ca_dir = work / "ca-via-link"
+            result = self.run_script("init-ca", "--out", ca_dir, script=link)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertTrue((ca_dir / "ca.key").is_file())
 
     def test_help_documents_file_names(self) -> None:
         result = self.run_script("--help")
         self.assertEqual(result.returncode, 0)
         for name in ("ca.key", "ca.crt", "ca.srl", "server.key", "server.crt"):
             self.assertIn(name, result.stdout)
+
+    def test_errors_for_bad_arguments(self) -> None:
+        self.assertNotEqual(self.run_script().returncode, 0)
+        self.assertNotEqual(self.run_script("unknown-subcommand").returncode, 0)
+        self.assertNotEqual(self.run_script("init-ca", "--bogus").returncode, 0)
+        self.assertNotEqual(
+            self.run_script("issue", "--ca-dir", ROOT, "--unknown-option").returncode,
+            0,
+        )
 
     def test_procedures_document_script_and_vault_storage(self) -> None:
         provisioning = (DOCS / "provisioning.md").read_text()
@@ -265,6 +493,10 @@ class PostgresqlCertificateTests(unittest.TestCase):
         self.assertIn("ansible/files/postgresql-ca.crt", provisioning)
         for name in ("ca.key", "ca.crt", "ca.srl", "server.key", "server.crt"):
             self.assertIn(name, provisioning)
+
+        rotation = operations.split("## Certificate rotation", 1)[1].split("\n## ", 1)[0]
+        for term in ("fresh", "reload", "Hard stop", "Rollback", "docs/evidence/"):
+            self.assertIn(term, rotation)
 
 
 if __name__ == "__main__":

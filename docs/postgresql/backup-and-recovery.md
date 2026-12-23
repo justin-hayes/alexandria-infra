@@ -115,10 +115,61 @@ Then choose the path that fits:
 - **One app lost data:** `pg_dump` its database from the scratch cluster, restore
   it on the live server under a temporary name, stop the app, and rename. Other
   apps are unaffected.
-- **The whole server is lost:** rebuild `db01` through
-  [provisioning](provisioning.md), restore into the empty `main` cluster with
-  archiving left on, reapply the current passwords
-  ([P7](provisioning.md#p7-passwords)), and take a full backup.
+- **The whole server is lost:**
+  1. Rebuild `db01` through [provisioning](provisioning.md). With the retained
+     backup repository, provisioning stops in its restore-ready state: the
+     data disk and backup share are mounted, PostgreSQL 19 and pgBackRest are
+     installed and configured for stanza `main`, and no `main` cluster is
+     created or started. It does not create the stanza, run
+     `pgbackrest check`, or archive fresh WAL into the retained repository.
+  2. Restore into the scratch cluster with `--archive-mode=off` and validate it
+     with the four checks above. `--archive-mode=off` keeps the promoted
+     scratch cluster from writing WAL into the live repository, so the whole
+     validation run leaves the repository unchanged. Record the validation
+     result, then remove the scratch cluster as described below so two copies
+     do not take `/srv/pgdata` past the 70 percent hard stop.
+  3. Make the replacement `main` cluster serve the validated restore. Create
+     an empty stopped cluster on the data disk and restore the same backup and
+     target into it, this time with archiving enabled (omit
+     `--archive-mode=off`):
+
+     ```bash
+     sudo pg_createcluster 19 main --datadir=/srv/pgdata/19/main \
+       --locale=en_US.UTF-8
+     sudo -u postgres pgbackrest --stanza=main --pg1-path=/srv/pgdata/19/main \
+       --delta --type=time --target="<YYYY-MM-DD HH:MM:SS+00>" \
+       --target-action=promote restore
+     ```
+
+     If the scratch validation restored the latest archived commit, omit
+     `--type`, `--target`, and `--target-action` here too. Restoring from
+     stanza `main` restores the original system identifier, so new WAL
+     continues in the existing repository instead of contaminating it.
+  4. Run [provisioning](provisioning.md) again through the database playbook:
+
+     ```bash
+     cd ansible
+     ansible-playbook playbooks/database.yml
+     ```
+
+     It writes P5's `archive_mode = on` and
+     `archive_command = 'pgbackrest --stanza=main archive-push %p'`, installs
+     TLS, starts PostgreSQL on the restored data and promotes it, keeps the
+     existing stanza and verifies it with `pgbackrest check`, and reapplies
+     the current passwords from Bitwarden
+     ([P7](provisioning.md#p7-passwords)).
+  5. Confirm recovery is finished and the restored state matches the validated
+     scratch result, then take a full backup and confirm the stanza is healthy:
+
+     ```bash
+     sudo -u postgres psql -Atqc 'select pg_is_in_recovery()'
+     sudo -u postgres pgbackrest --stanza=main --type=full backup
+     sudo -u postgres pgbackrest --stanza=main check
+     ```
+
+     `pg_is_in_recovery()` returns `f`; confirm the
+     [P8](provisioning.md#p8-client-admission) check from dev01 passes, and
+     retain sanitized evidence under `docs/evidence/`.
 
 Remove the scratch cluster with `pg_dropcluster --stop 19 scratch` afterwards.
 
