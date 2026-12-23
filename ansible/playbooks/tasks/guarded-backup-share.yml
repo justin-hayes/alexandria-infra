@@ -1,0 +1,196 @@
+---
+- name: Guard the backup share mount
+  vars:
+    guarded_share_mountinfo_at_target_script: |
+      import json
+      import sys
+
+      def unescape(value):
+          return (
+              value.replace("\\040", " ")
+              .replace("\\011", "\t")
+              .replace("\\012", "\n")
+              .replace("\\134", "\\")
+          )
+
+      target = sys.argv[1]
+      found = []
+      with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+          for line in handle:
+              left, separator, right = line.partition(" - ")
+              if not separator:
+                  continue
+              fields = left.split()
+              tail = right.split()
+              if len(fields) < 5 or len(tail) < 2:
+                  continue
+              mount_target = unescape(fields[4])
+              if mount_target == target:
+                  found.append(
+                      {
+                          "target": mount_target,
+                          "device": fields[2],
+                          "fstype": tail[0],
+                          "source": unescape(tail[1]),
+                      }
+                  )
+      print(json.dumps(found))
+    guarded_share_tcp_probe_script: |
+      import socket
+      import sys
+
+      sock = socket.socket()
+      sock.settimeout(3)
+      try:
+          sock.connect((sys.argv[1], int(sys.argv[2])))
+      except OSError:
+          raise SystemExit(1)
+      finally:
+          sock.close()
+  block:
+    - name: Write the {{ guarded_share_service_name }} share readiness helper
+      ansible.builtin.copy:
+        dest: "{{ guarded_share_readiness_helper_path }}"
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import socket
+          import sys
+
+          TARGET = {{ guarded_share_mount_path | to_json }}
+          EXPECTED_SOURCE = {{ (guarded_share_server ~ ':' ~ guarded_share_export_path) | to_json }}
+          SERVER = {{ guarded_share_server | to_json }}
+          PORT = 2049
+
+          def unescape(value):
+              return (
+                  value.replace("\\040", " ")
+                  .replace("\\011", "\t")
+                  .replace("\\012", "\n")
+                  .replace("\\134", "\\")
+              )
+
+          def fail(message):
+              print({{ ((guarded_share_readiness_helper_path | basename) ~ ': ') | to_json }} + message, file=sys.stderr)
+              raise SystemExit(1)
+
+          mounts = []
+          try:
+              with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+                  for line in handle:
+                      left, separator, right = line.partition(" - ")
+                      if not separator:
+                          continue
+                      fields = left.split()
+                      tail = right.split()
+                      if len(fields) < 5 or len(tail) < 2:
+                          continue
+                      if unescape(fields[4]) == TARGET:
+                          mounts.append((tail[0], unescape(tail[1])))
+          except OSError as error:
+              fail("cannot inspect mounts: " + str(error))
+          if len(mounts) == 0:
+              fail("no filesystem is mounted at " + TARGET)
+          if len(mounts) > 1:
+              fail("multiple filesystems are mounted at " + TARGET)
+          fstype, source = mounts[0]
+          if fstype not in ("nfs", "nfs4"):
+              fail("filesystem at " + TARGET + " is not NFS")
+          if source != EXPECTED_SOURCE:
+              fail("filesystem at " + TARGET + " is mounted from an unexpected source")
+          sock = socket.socket()
+          sock.settimeout(3)
+          try:
+              sock.connect((SERVER, PORT))
+          except OSError:
+              fail("NFS server is unreachable on port 2049")
+          finally:
+              sock.close()
+          raise SystemExit(0)
+
+    - name: Inspect whether {{ guarded_share_mount_path }} is mounted
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ guarded_share_mountinfo_at_target_script }}"
+          - "{{ guarded_share_mount_path }}"
+      register: guarded_share_mount_inspection
+      changed_when: false
+
+    - name: Record current {{ guarded_share_mount_path }} mounts
+      ansible.builtin.set_fact:
+        guarded_share_mounts: "{{ guarded_share_mount_inspection.stdout | from_json }}"
+
+    - name: Refuse ambiguous stacked {{ guarded_share_mount_path }} mounts
+      ansible.builtin.fail:
+        msg: >-
+          Multiple filesystems are mounted at {{ guarded_share_mount_path }}; refusing to
+          write to the backup share
+      when: guarded_share_mounts | length > 1
+
+    - name: Refuse a foreign mount at {{ guarded_share_mount_path }}
+      ansible.builtin.fail:
+        msg: >-
+          {{ guarded_share_mount_path }} is mounted from {{ item.source }} ({{ item.fstype }});
+          expected {{ guarded_share_server }}:{{ guarded_share_export_path }}
+          over NFS; refusing to write to it
+      loop: "{{ guarded_share_mounts }}"
+      loop_control:
+        label: "{{ guarded_share_mount_path }}"
+      when: >-
+        item.source != (guarded_share_server ~ ':' ~ guarded_share_export_path) or
+        item.fstype not in ['nfs', 'nfs4']
+
+    - name: Protect the {{ guarded_share_service_name }} mountpoint with mode 0000 before mounting
+      ansible.builtin.file:
+        path: "{{ guarded_share_mount_path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0000"
+      when: guarded_share_mounts | length == 0
+
+    - name: Probe the backup NFS server before mounting
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ guarded_share_tcp_probe_script }}"
+          - "{{ guarded_share_server }}"
+          - "2049"
+      register: guarded_share_nfs_probe
+      changed_when: false
+      failed_when: false
+      when: guarded_share_mounts | length == 0
+
+    - name: Refuse to mount an unavailable backup NFS server
+      ansible.builtin.fail:
+        msg: >-
+          Backup share server {{ guarded_share_server }} is
+          unreachable on port 2049; refusing to mount or write {{ guarded_share_mount_path }}
+      when:
+        - guarded_share_mounts | length == 0
+        - (guarded_share_nfs_probe.rc | default(1)) != 0
+
+    - name: Mount the {{ guarded_share_service_name }} NFS share
+      ansible.posix.mount:
+        path: "{{ guarded_share_mount_path }}"
+        src: "{{ guarded_share_server }}:{{ guarded_share_export_path }}"
+        fstype: nfs4
+        opts: vers=4.1,_netdev,hard,noatime,nofail
+        state: mounted
+      register: guarded_share_mount
+
+    - name: Reload systemd after configuring the {{ guarded_share_service_name }} mount
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: guarded_share_mount.changed
+
+    - name: Verify the {{ guarded_share_service_name }} backup share mount and reachability
+      ansible.builtin.command:
+        argv:
+          - "{{ guarded_share_readiness_helper_path }}"
+      changed_when: false
