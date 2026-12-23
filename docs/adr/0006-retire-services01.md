@@ -1,5 +1,7 @@
 # Retire `services01` and leave Garage's host open
 
+**Status: partly superseded by [ADR 0007](0007-garage-on-obj01.md) §1.** Garage is no longer undecided; the rest of this record stands.
+
 `services01` is a Standalone VM with nothing left to do. Its only service was the JIT controller for `ci01`, and both are retired ([ADR 0005](0005-no-self-hosted-ci-runner.md)). ADR 0005 retained it with the Standalone VM baseline, and [ADR 0004](0004-shared-postgresql-on-db01.md) named it as Garage's intended home, but Garage has not moved there. We retire the VM and choose Garage's host separately.
 
 ## Decision
