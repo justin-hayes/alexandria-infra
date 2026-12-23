@@ -69,20 +69,23 @@ when an operator [upgrades it](operations.md#minor-upgrade).
 
 ## P4: PKI
 
-A private CA signs one server certificate per year (`DATA-06`). Sign on the
-control machine with `scripts/issue-postgresql-certificate.sh`; the CA private
-key lives in Ansible Vault and never reaches `db01`. The harness, commissioning,
-and every renewal use the same script.
+A private CA shared by PostgreSQL and the object store signs one server
+certificate per service per year (`DATA-06`). Sign on the control machine with
+`scripts/issue-postgresql-certificate.sh`; the CA private key lives in Ansible
+Vault and never reaches `db01` or `obj01`. The harness, commissioning, and every
+renewal use the same script.
 
 | Item | Location |
 | --- | --- |
 | Public CA certificate | `ansible/files/postgresql-ca.crt`, committed |
 | CA private key | Ansible Vault, `vault_postgresql_ca_key` |
-| Server certificate | Ansible Vault, `vault_postgresql_server_cert` |
-| Server private key | Ansible Vault, `vault_postgresql_server_key` |
+| PostgreSQL server certificate | Ansible Vault, `vault_postgresql_server_cert` |
+| PostgreSQL server private key | Ansible Vault, `vault_postgresql_server_key` |
+| Object store server certificate | Ansible Vault, `vault_object_store_server_cert` |
+| Object store server private key | Ansible Vault, `vault_object_store_server_key` |
 
-Create the CA and issue the server certificate, keeping both directories
-outside the repository:
+Create the CA and issue the PostgreSQL server certificate, keeping both
+directories outside the repository:
 
 ```bash
 scripts/issue-postgresql-certificate.sh init-ca --out /path/to/postgresql-ca
@@ -97,14 +100,23 @@ serial in `ca.srl` in the CA directory. Both directories are created with mode
 `0700`. The script refuses output and CA directories inside the repository,
 never overwrites existing files, and never prints a private key. `--name` and
 `--address` override the defaults `postgres.infra.justinhayes.me` and
-`192.168.0.15`.
+`192.168.0.15`. The same CA and script issue the object store certificate for
+`s3.infra.justinhayes.me` at `192.168.0.16`; see
+[G4](../garage/provisioning.md#g4-tls).
 
 - CA certificate: `CA:TRUE`, `keyCertSign`, and `cRLSign`; commit only the public
   certificate at `ansible/files/postgresql-ca.crt`.
-- Server certificate: `CA:FALSE`, `digitalSignature`, `serverAuth`, and Subject
-  Alternative Names `DNS:postgres.infra.justinhayes.me` and `IP:192.168.0.15`.
-- Key on `db01`: EC P-256, mode `0600`, owner `postgres`.
-- Files: `/etc/postgresql/19/main/server.crt` and `server.key`.
+- PostgreSQL server certificate: `CA:FALSE`, `digitalSignature`, `serverAuth`,
+  and Subject Alternative Names `DNS:postgres.infra.justinhayes.me` and
+  `IP:192.168.0.15`.
+- Object store server certificate: `CA:FALSE`, `digitalSignature` and
+  `serverAuth`, and Subject Alternative Names `DNS:s3.infra.justinhayes.me` and
+  `IP:192.168.0.16`.
+- PostgreSQL key on `db01`: EC P-256, mode `0600`, owner `postgres`.
+- Object store key on `obj01`: EC P-256, mode `0600`, owner `root`.
+- Files on `db01`: `/etc/postgresql/19/main/server.crt` and `server.key`.
+- Files on `obj01`: `/etc/ssl/alexandria/object-store.crt` and
+  `object-store.key`.
 
 Hard stop: a private key is written inside the repository.
 

@@ -6,6 +6,11 @@ object_store_data_mount_path: /srv/garage
 object_store_data_guard_path: /usr/local/sbin/alexandria-garage-disk-check
 object_store_listen_address: 192.168.0.16
 object_store_hostname: s3.infra.justinhayes.me
+object_store_apps:
+  - name: mouseion
+    clients:
+      - name: dev01
+        address: 192.168.0.100
 object_store_garage_version: "2.6.0"
 object_store_garage_download_url: https://garagehq.deuxfleurs.fr/_releases/v2.6.0/x86_64-unknown-linux-musl/garage
 object_store_garage_sha256: c270bd65431ca32f0b0d5df23bab71e3b64a08517fdf9037968f146ed17c51c7

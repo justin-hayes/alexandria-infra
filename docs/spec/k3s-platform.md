@@ -328,9 +328,10 @@ to the stable requirement IDs defined here.
   `postgres.infra.justinhayes.me`. It has no public DNS record; each client
   environment maps it to an address. The Reconciled platform owns the in-cluster
   mapping.
-- **DATA-06:** Ansible owns the private PostgreSQL CA and one-year server
-  certificate; only the public CA is committed for application trust. The local
-  `postgres` administrator has no TCP login.
+- **DATA-06:** Ansible owns the private CA shared by PostgreSQL and the object
+  store, and one-year server certificates for both services; only the public CA
+  is committed for application trust. The local `postgres` administrator has no
+  TCP login.
 - **DATA-07:** Each app has one non-superuser login that owns only its App
   database. Mouseion's login runs its embedded application and River migrations.
   Its pool holds at most 10 connections, its role at most 20, and the server at
