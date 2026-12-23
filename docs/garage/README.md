@@ -19,9 +19,9 @@ Status: `obj01` does not exist yet. The decisions are in
 `obj01` runs one Garage server and its backup, TLS, and monitoring tools, and
 nothing else. It shares the Proxmox failure domain with every other VM and makes
 no high-availability claim (`OBJ-01`). It holds every **App bucket** on a 50 GiB
-local data disk, with an encrypted backup mirror to Synology. The objective is
-verified restoration within eight hours and no more than 15 minutes of lost
-files (`OBJ-02`).
+local data disk, with encrypted snapshots in a repository on Synology. The
+objective is verified restoration within eight hours and no more than 15
+minutes of lost files (`OBJ-02`).
 
 Mouseion on dev01 is the first app: one `mouseion` bucket limited to 15 GiB,
 with no expiry rule and the default backup retention. The k3s Nodes are not
