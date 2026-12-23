@@ -3,10 +3,11 @@
 Issue: #126. Times are UTC. Run from dev01 against the live `db01`, at revision
 `f5c73bb`. The live Mouseion stack kept running throughout.
 
-**Verdict: pass, on a pre-release build.** The release that will be deployed did
-not exist yet: justin-hayes/mouseion#4377 and justin-hayes/mouseion#4378 were
-open. The rehearsal used Mouseion `main` at `aff1b418e` with the overlay copied
-from the text of #4378, and without the connection pool cap.
+**Verdict: pass.** There were two runs. The first used a pre-release build,
+Mouseion `main` at `aff1b418e`, with the overlay copied from the text of
+justin-hayes/mouseion#4378 and no connection pool cap. The
+[second](#second-run-the-build-to-be-deployed) used the build to be deployed.
+Sections before it describe the first run.
 
 ## Outage estimate
 
@@ -64,8 +65,38 @@ check` and the five-minute check pass. The live containers did not restart.
 The rehearsal's changes were archived as WAL, so the backup repository holds
 Mouseion's data, encrypted, until that WAL expires.
 
+## Second run: the build to be deployed
+
+Mouseion `478cc450a`, the commit the live app has run on its old database since
+18:21, with its own `compose.external-db.yaml` and
+`MOUSEION_DATABASE_MAX_CONNS=10`. It used a new dump, taken at 18:20, and new
+copies of the Garage volumes.
+
+| Step | Time |
+| --- | --- |
+| `pg_dump` | 6.1 s |
+| `pg_restore` | 20.0 s |
+| `ANALYZE` | 0.9 s |
+| Count rows in every table | 0.1 s |
+| Start the stack until `web` is healthy | 17.2 s |
+| **Total** | **about 45 s** |
+
+All 96 tables (3,139,088 rows) matched a second restore of the same dump.
+Sign-in, a book, and its cover worked, and so did 200 page loads, 40 at a time.
+78 background jobs completed and none failed; `study_day_rollover` took 0.3 s.
+The same removal steps were repeated, with the same result.
+
+### Counting connections
+
+Under load, `pg_stat_activity` showed up to 18 `mouseion` rows: 11 client
+connections and up to 7 parallel query workers. The 11 are the pool of 10 and
+one that River takes out of the pool to listen for jobs. Parallel workers do not
+count towards the login's limit of 20.
+
+To check the cap, count only rows with `backend_type = 'client backend'`, and
+expect at most 11 once startup has finished.
+
 ## Not covered
 
-- The released build, its own overlay file, and `MOUSEION_DATABASE_MAX_CONNS`.
 - Access through Tailscale. The rehearsal was reached on dev01's loopback.
 - LLM features, which were disabled.
