@@ -48,6 +48,8 @@ OTHER_ACCESS_KEY_ID_KEY = "otherapp.object-store.access-key-id"
 OTHER_SECRET_ACCESS_KEY_KEY = "otherapp.object-store.secret-access-key"
 OTHER_ACCESS_KEY_ID = "GK222222222222222222222222"
 OTHER_SECRET_KEY = "otherapp-object-secret-fedcba9876543210fedcba9876543210"
+RESTIC_PASSWORD = "test-object-restic-password-160"
+NFS_EXPORT_PATH = "/nfs-share"
 
 
 class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
@@ -162,6 +164,9 @@ class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             "object_store_apps": apps,
             "object_store_bws_command": str(stub),
             "object_store_bws_server_url": BWS_SERVER_URL,
+            "object_store_backup_share_server": harness.server_address,
+            "object_store_backup_share_path": NFS_EXPORT_PATH,
+            "vault_object_store_restic_password": RESTIC_PASSWORD,
             MOUSEION_TOKEN_VAR: BWS_TEST_TOKEN,
             OTHER_TOKEN_VAR: BWS_OTHER_TOKEN,
         }
@@ -572,6 +577,7 @@ print(len(body))
             )
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
 
             extra_vars = self._object_store_vars(
                 harness,
@@ -661,10 +667,13 @@ print(len(body))
                 "port 80 must be closed",
             )
 
+            harness.stop_nfs_share(server)
             self._docker("restart", server, timeout=120)
             self._wait_for_systemd(harness, server)
             self._wait_for_garage(harness, server)
             self._wait_for_nginx(harness, server)
+            harness.start_nfs_share(server)
+            harness.exec_in(server, ["mount", "/srv/garage-backup"])
             after_restart = self._s3_over_tls(
                 harness,
                 allowed,
@@ -692,6 +701,7 @@ print(len(body))
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
             extra_vars = self._object_store_vars(harness, disk.device)
 
             first = self._run_object_store(harness, server, extra_vars)
@@ -772,6 +782,7 @@ print(len(body))
             refused = harness.start_client("refused", address=harness.address(21))
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
 
             extra_vars = self._object_store_vars(
                 harness,
@@ -832,6 +843,7 @@ print(len(body))
             client = harness.start_client("client", address=harness.client_address)
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
             extra_vars = self._object_store_vars(harness, disk.device)
 
             first = self._run_object_store(
@@ -969,6 +981,7 @@ print(len(body))
 
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
             result = self._run_object_store(
                 harness,
                 server,
@@ -1005,6 +1018,7 @@ print(len(body))
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
             extra_vars = self._object_store_vars(harness, disk.device)
 
             first = self._run_object_store(harness, server, extra_vars)
@@ -1020,6 +1034,7 @@ print(len(body))
             )
             self.assertEqual(body, OBJECT_PAYLOAD)
 
+            harness.stop_nfs_share(server)
             self._docker("restart", server, timeout=120)
             self._wait_for_systemd(harness, server)
             self._wait_for_garage(harness, server)
@@ -1093,6 +1108,7 @@ print(len(body))
             client = self._start_s3_client(harness)
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
             extra_vars = self._object_store_vars(
                 harness,
                 disk.device,
@@ -1156,6 +1172,7 @@ print(len(body))
             client = self._start_s3_client(harness)
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
             extra_vars = self._object_store_vars(
                 harness,
                 disk.device,
@@ -1254,6 +1271,7 @@ print(len(body))
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
             extra_vars = self._object_store_vars(
                 harness,
                 disk.device,
@@ -1588,6 +1606,7 @@ except ClientError as error:
             client = self._start_s3_client(harness)
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
             extra_vars = self._object_store_vars(
                 harness,
                 disk.device,
@@ -1652,6 +1671,7 @@ except ClientError as error:
             client = self._start_s3_client(harness)
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
             extra_vars = self._object_store_vars(
                 harness,
                 disk.device,
@@ -1849,6 +1869,638 @@ except ClientError as error:
             second = self._run_object_store(harness, server, extra_vars)
             self._assert_zero_changes(second, server, context="drift second run")
         self.assertEqual(harness.remaining_resources(), [])
+
+    def _run_backup(
+        self, harness: DockerHarness, server: str, *args: object
+    ):
+        return harness.exec_in(
+            server,
+            ["/usr/local/sbin/alexandria-object-backup", *[str(arg) for arg in args]],
+            check=False,
+            timeout=300,
+        )
+
+    def _restic(
+        self,
+        harness: DockerHarness,
+        server: str,
+        *args: object,
+        password: str | None = None,
+    ):
+        env = {
+            "RESTIC_REPOSITORY": "/srv/garage-backup/restic",
+            "TZ": "UTC",
+        }
+        if password is None:
+            env["RESTIC_PASSWORD_FILE"] = "/etc/alexandria/object-restic-password"
+        else:
+            env["RESTIC_PASSWORD"] = password
+        return harness.exec_in(
+            server,
+            ["restic", *[str(arg) for arg in args]],
+            check=False,
+            timeout=300,
+            env=env,
+        )
+
+    def _snapshots(
+        self,
+        harness: DockerHarness,
+        server: str,
+        bucket: str,
+        *,
+        password: str | None = None,
+    ) -> list[dict[str, object]]:
+        result = self._restic(
+            harness,
+            server,
+            "snapshots",
+            "--host",
+            "obj01",
+            "--tag",
+            f"bucket={bucket}",
+            "--json",
+            password=password,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout or "[]")
+
+    def _snapshot_has_files(
+        self, harness: DockerHarness, server: str, snapshot_id: str
+    ) -> bool:
+        result = self._restic(harness, server, "ls", "--json", snapshot_id)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        for line in result.stdout.splitlines():
+            line = line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            if item.get("struct_type") == "node" and item.get("type") == "file":
+                return True
+        return False
+
+    def _backup_key_secret(self, harness: DockerHarness, server: str) -> str:
+        result = self._garage_cli(
+            harness, server, "key", "info", "--secret-key", "alexandria-backup"
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        secret = result.stdout.strip()
+        self.assertTrue(secret)
+        return secret
+
+    def _restore_objects(
+        self, harness: DockerHarness, server: str, snapshot_id: str
+    ) -> dict[str, dict[str, object]]:
+        harness.exec_in(server, ["rm", "-rf", "/root/restore-check"])
+        restore = self._restic(
+            harness,
+            server,
+            "restore",
+            snapshot_id,
+            "--target",
+            "/root/restore-check",
+        )
+        self.assertEqual(restore.returncode, 0, restore.stdout + restore.stderr)
+        script = """
+import hashlib
+import json
+import os
+import sys
+
+root = sys.argv[1]
+objects = None
+for current, dirs, files in os.walk(root):
+    if os.path.basename(current) == "objects":
+        objects = current
+        break
+if objects is None:
+    raise SystemExit("restored snapshot has no objects directory")
+result = {}
+for current, dirs, files in os.walk(objects):
+    for name in files:
+        path = os.path.join(current, name)
+        with open(path, "rb") as handle:
+            data = handle.read()
+        result[os.path.relpath(path, objects)] = {
+            "sha256": hashlib.sha256(data).hexdigest(),
+            "size": len(data),
+        }
+print(json.dumps(result))
+"""
+        scan = harness.exec_in(
+            server, ["python3", "-c", script, "/root/restore-check"]
+        )
+        return json.loads(scan.stdout)
+
+    def _s3_put_multipart(
+        self,
+        harness: DockerHarness,
+        client: str,
+        access_key: str,
+        secret_key: str,
+        *,
+        bucket: str,
+        key: str,
+        marker: str,
+    ) -> dict[str, object]:
+        script = """
+import hashlib
+import json
+import os
+import boto3
+from boto3.s3.transfer import TransferConfig
+from botocore.config import Config
+
+unit = (os.environ["S3_MARKER"] + "-multipart-payload-").encode()
+size = 6 * 1024 * 1024
+data = (unit * (size // len(unit) + 1))[:size]
+path = "/tmp/s3-multipart-payload"
+with open(path, "wb") as handle:
+    handle.write(data)
+client = boto3.client(
+    "s3",
+    endpoint_url="https://s3.infra.justinhayes.me:443",
+    region_name="garage",
+    aws_access_key_id=os.environ["S3_ACCESS_KEY"],
+    aws_secret_access_key=os.environ["S3_SECRET_KEY"],
+    verify="/tmp/object-store-ca.crt",
+    config=Config(
+        signature_version="s3v4",
+        s3={"addressing_style": "path"},
+        connect_timeout=10,
+        read_timeout=300,
+        retries={"max_attempts": 1},
+    ),
+)
+client.upload_file(
+    path,
+    os.environ["S3_BUCKET"],
+    os.environ["S3_KEY"],
+    Config=TransferConfig(
+        multipart_threshold=5 * 1024 * 1024,
+        multipart_chunksize=5 * 1024 * 1024,
+        max_concurrency=1,
+    ),
+)
+print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size": size}))
+"""
+        result = harness.exec_in(
+            client,
+            ["python3", "-c", script],
+            check=False,
+            timeout=300,
+            env={
+                "S3_ACCESS_KEY": access_key,
+                "S3_SECRET_KEY": secret_key,
+                "S3_BUCKET": bucket,
+                "S3_KEY": key,
+                "S3_MARKER": marker,
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout.strip() or "{}")
+
+    def _start_backup_ready(
+        self,
+        harness: DockerHarness,
+        server: str,
+        *,
+        apps: list[dict[str, object]] | None = None,
+        verbosity: int = 0,
+    ):
+        disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+        baseline = self._run_baseline(harness, server)
+        self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+        harness.start_nfs_share(server)
+        extra_vars = self._object_store_vars(harness, disk.device, apps=apps)
+        result = self._run_object_store(
+            harness, server, extra_vars, verbosity=verbosity
+        )
+        self._assert_server_ok(result, server, context="backup setup")
+        self._wait_for_garage(harness, server)
+        return disk, extra_vars, result
+
+    def test_snapshots_are_complete_and_encrypted(self) -> None:
+        marker = "backup-secret-marker-160-8f3c2b"
+        plain_payload = f"plain book content with {marker}\n"
+        unicode_key = "covers/naïve book (1).txt"
+        unicode_payload = "cover payload with spaces and unicode\n"
+        multipart_key = "large/book.bin"
+        multipart_marker = "multipart-marker-160"
+
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk, extra_vars, first = self._start_backup_ready(
+                harness, server, verbosity=3
+            )
+            timer_state = harness.exec_in(
+                server,
+                ["systemctl", "is-active", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            self.assertEqual(timer_state.stdout.strip(), "active")
+            second = self._run_object_store(
+                harness, server, extra_vars, verbosity=3
+            )
+            self._assert_zero_changes(second, server, context="backup second run")
+            secret = self._backup_key_secret(harness, server)
+            for result in (first, second):
+                output = result.stdout + result.stderr
+                self.assertNotIn(secret, output)
+                self.assertNotIn(RESTIC_PASSWORD, output)
+
+            self._wait_for_nginx(harness, server)
+            client = self._start_s3_client(harness)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+
+            for key, payload in (
+                ("plain.txt", plain_payload),
+                (unicode_key, unicode_payload),
+            ):
+                put = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "put",
+                    bucket=MOUSEION_BUCKET,
+                    key=key,
+                    payload=payload,
+                )
+                self.assertTrue(put.get("ok"), put)
+            multipart = self._s3_put_multipart(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                bucket=MOUSEION_BUCKET,
+                key=multipart_key,
+                marker=multipart_marker,
+            )
+            self.assertTrue(multipart.get("ok"), multipart)
+
+            poller = (
+                "rm -f /root/cmdline-scan.log /run/cmdline-poller.pid\n"
+                "nohup sh -c 'i=0; while [ $i -lt 600 ]; do "
+                "for p in /proc/[0-9]*; do cat \"$p/cmdline\" "
+                "2>/dev/null >> /root/cmdline-scan.log; echo >> "
+                "/root/cmdline-scan.log; done; i=$((i+1)); sleep 0.05; "
+                "done' >/dev/null 2>&1 &\n"
+                "echo $! > /run/cmdline-poller.pid\n"
+            )
+            harness.exec_in(server, ["sh", "-c", poller])
+            try:
+                backup = self._run_backup(harness, server)
+            finally:
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "kill $(cat /run/cmdline-poller.pid) 2>/dev/null || true",
+                    ],
+                    check=False,
+                )
+            self.assertEqual(backup.returncode, 0, backup.stdout + backup.stderr)
+            self.assertNotIn(secret, backup.stdout + backup.stderr)
+            process_arguments = harness.exec_in(
+                server, ["cat", "/root/cmdline-scan.log"], check=False
+            ).stdout
+            self.assertNotIn(secret, process_arguments)
+
+            snaps = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertTrue(snaps, "backup must create a snapshot")
+            snapshot_id = max(snaps, key=lambda item: str(item["time"]))["id"]
+            restored = self._restore_objects(harness, server, snapshot_id)
+            expected = {
+                "plain.txt": hashlib.sha256(plain_payload.encode()).hexdigest(),
+                unicode_key: hashlib.sha256(unicode_payload.encode()).hexdigest(),
+                multipart_key: multipart["sha256"],
+            }
+            for key, digest in expected.items():
+                self.assertIn(key, restored, restored)
+                self.assertEqual(restored[key]["sha256"], digest, key)
+
+            scan = harness.exec_in(
+                server,
+                [
+                    "python3",
+                    "-c",
+                    (
+                        "import pathlib, sys\n"
+                        "root = pathlib.Path('/srv/garage-backup')\n"
+                        "needle = sys.argv[1].encode()\n"
+                        "for path in root.rglob('*'):\n"
+                        "    if path.is_file() and needle in path.read_bytes():\n"
+                        "        print(path)\n"
+                        "        raise SystemExit(1)\n"
+                    ),
+                    marker,
+                ],
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(
+                scan.returncode,
+                0,
+                f"plaintext marker found in backup share: {scan.stdout}{scan.stderr}",
+            )
+            wrong = self._restic(
+                harness,
+                server,
+                "snapshots",
+                password="wrong-restic-password-160",
+            )
+            self.assertNotEqual(
+                wrong.returncode,
+                0,
+                "the repository must be unreadable with the wrong password",
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_empty_bucket_is_backed_up(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            backup = self._run_backup(harness, server)
+            self.assertEqual(backup.returncode, 0, backup.stdout + backup.stderr)
+            snaps = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertEqual(len(snaps), 1, snaps)
+            self.assertFalse(
+                self._snapshot_has_files(harness, server, str(snaps[0]["id"]))
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_emptied_bucket_fails_and_keeps_its_snapshot(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            self._wait_for_nginx(harness, server)
+            client = self._start_s3_client(harness)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            put = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="book.txt",
+                payload="keep this book",
+            )
+            self.assertTrue(put.get("ok"), put)
+            first = self._run_backup(harness, server)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            before = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertEqual(len(before), 1, before)
+            snapshot_id = str(before[0]["id"])
+
+            deleted = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "delete",
+                bucket=MOUSEION_BUCKET,
+                key="book.txt",
+            )
+            self.assertTrue(deleted.get("ok"), deleted)
+
+            failed = self._run_backup(harness, server)
+            self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+            self.assertIn("empty", failed.stderr)
+            self.assertIn("--allow-empty", failed.stderr)
+            after_failure = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertEqual(len(after_failure), 1, after_failure)
+            self.assertEqual(str(after_failure[0]["id"]), snapshot_id)
+
+            allowed = self._run_backup(
+                harness, server, "--allow-empty", MOUSEION_BUCKET
+            )
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            after_allow = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertEqual(len(after_allow), 2, after_allow)
+            self.assertIn(snapshot_id, [str(item["id"]) for item in after_allow])
+            newest = max(after_allow, key=lambda item: str(item["time"]))
+            self.assertFalse(
+                self._snapshot_has_files(harness, server, str(newest["id"]))
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_incomplete_copy_takes_no_snapshot(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(
+                harness,
+                server,
+                apps=[self._mouseion_app(harness), self._other_app(harness)],
+            )
+            self._wait_for_nginx(harness, server)
+            client = self._start_s3_client(harness)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            put_other = self._s3_client_operation(
+                harness,
+                client,
+                OTHER_ACCESS_KEY_ID,
+                OTHER_SECRET_KEY,
+                "put",
+                bucket=OTHER_BUCKET,
+                key="ok.txt",
+                payload="other app file",
+            )
+            self.assertTrue(put_other.get("ok"), put_other)
+            put_dir = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="dir/",
+                payload="",
+            )
+            self.assertTrue(put_dir.get("ok"), put_dir)
+
+            backup = self._run_backup(harness, server)
+            self.assertNotEqual(backup.returncode, 0, backup.stdout + backup.stderr)
+            self.assertIn("mouseion", backup.stderr)
+            self.assertEqual(
+                self._snapshots(harness, server, MOUSEION_BUCKET),
+                [],
+                "an incomplete copy must not take a snapshot",
+            )
+            other_snaps = self._snapshots(harness, server, OTHER_BUCKET)
+            self.assertEqual(len(other_snaps), 1, other_snaps)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_absent_share_fails_safely(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            self._wait_for_nginx(harness, server)
+            client = self._start_s3_client(harness)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            put = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="live.txt",
+                payload="live object",
+            )
+            self.assertTrue(put.get("ok"), put)
+            first = self._run_backup(harness, server)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+
+            harness.stop_nfs_share(server)
+            failed = self._run_backup(harness, server)
+            self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+            self.assertIn("share", failed.stderr.lower())
+            contents = harness.exec_in(
+                server,
+                ["python3", "-c", "import os; print(os.listdir('/srv/garage-backup'))"],
+                check=False,
+            )
+            self.assertEqual(
+                contents.stdout.strip(),
+                "[]",
+                "an unmounted share must receive no files on the system disk",
+            )
+
+            self._docker("restart", server, timeout=120)
+            self._wait_for_systemd(harness, server)
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+            mounted = harness.exec_in(
+                server, ["findmnt", "-n", "/srv/garage-backup"], check=False
+            )
+            self.assertNotEqual(mounted.returncode, 0)
+            fetched = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "get",
+                bucket=MOUSEION_BUCKET,
+                key="live.txt",
+            )
+            self.assertTrue(fetched.get("ok"), fetched)
+            self.assertEqual(fetched.get("body"), "live object")
+            still_failed = self._run_backup(harness, server)
+            self.assertNotEqual(still_failed.returncode, 0)
+            contents = harness.exec_in(
+                server,
+                ["python3", "-c", "import os; print(os.listdir('/srv/garage-backup'))"],
+                check=False,
+            )
+            self.assertEqual(contents.stdout.strip(), "[]")
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_existing_repository_is_reused(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk, extra_vars, _ = self._start_backup_ready(harness, server)
+            self._wait_for_nginx(harness, server)
+            client = self._start_s3_client(harness)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            put = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="kept.txt",
+                payload="kept before wipe",
+            )
+            self.assertTrue(put.get("ok"), put)
+            first = self._run_backup(harness, server)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            before = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertEqual(len(before), 1, before)
+            snapshot_id = str(before[0]["id"])
+
+            wrong_vars = dict(extra_vars)
+            wrong_vars["vault_object_store_restic_password"] = "wrong-restic-password"
+            wrong = self._run_object_store(harness, server, wrong_vars)
+            self.assertNotEqual(wrong.returncode, 0, wrong.diagnostics())
+            after_wrong = self._snapshots(
+                harness, server, MOUSEION_BUCKET, password=RESTIC_PASSWORD
+            )
+            self.assertEqual(len(after_wrong), 1, after_wrong)
+
+            repaired = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(repaired, server, context="restored password")
+
+            harness.exec_in(server, ["systemctl", "stop", "garage.service"])
+            unmounted = harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "for _ in $(seq 30); do umount /srv/garage && exit 0; sleep 0.5; done; exit 1",
+                ],
+                check=False,
+            )
+            self.assertEqual(unmounted.returncode, 0, unmounted.stdout + unmounted.stderr)
+            harness.detach_loop_disk(disk)
+            blank_disk = harness.attach_loop_disk(size_gib=50, name="garage-data-blank")
+            blank_vars = dict(extra_vars)
+            blank_vars["object_store_data_device"] = blank_disk.device
+            rebuilt = self._run_object_store(harness, server, blank_vars)
+            self._assert_server_ok(rebuilt, server, context="blank data disk")
+            self._wait_for_garage(harness, server)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+
+            kept = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertEqual(len(kept), 1, kept)
+            self.assertEqual(str(kept[0]["id"]), snapshot_id)
+
+            next_run = self._run_backup(harness, server)
+            self.assertNotEqual(next_run.returncode, 0, next_run.stdout + next_run.stderr)
+            self.assertIn("empty", next_run.stderr)
+            still = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertEqual(len(still), 1, still)
+            self.assertEqual(str(still[0]["id"]), snapshot_id)
+        self.assertEqual(harness.remaining_resources(), [])
+
 
 if __name__ == "__main__":
     unittest.main()
