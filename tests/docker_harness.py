@@ -18,7 +18,8 @@ Public API
 ``ServerImage(label=None, base_image="debian:trixie")``
     Build and remove one derived image (``.name``) with ``systemd``,
     ``systemd-sysv``, ``udev``, ``python3``, ``sudo``, ``openssh-server`` and
-    ``util-linux``. Use it as a context manager or call ``build()`` and
+    ``util-linux``, and with shortened systemd default start and device
+    timeouts. Use it as a context manager or call ``build()`` and
     ``close()``. Share one image across test classes/methods with
     ``unittest.TestCase.addClassCleanup(image.close)``. An existing tag with
     this image's name is never overwritten or removed, and a base image that
@@ -153,6 +154,9 @@ vers3=n
 grace-time=10
 lease-time=10
 """
+# Tests boot the server with its backup share or data disk deliberately missing.
+# The systemd defaults would wait 90 seconds for each before finishing the boot.
+_SYSTEMD_TIMEOUT_CONFIG = r"[Manager]\nDefaultDeviceTimeoutSec=10s\nDefaultTimeoutStartSec=20s\n"
 _NFS_EXPORTS = f"{NFS_EXPORT_ROOT} *(rw,sync,no_subtree_check,no_root_squash,insecure,fsid=0)\n"
 # Runs inside a container that is about to be killed. A process that exits while
 # it holds a hard NFS mount whose server is gone waits for that server forever,
@@ -471,7 +475,9 @@ class ServerImage:
             + " ".join(SERVER_PACKAGES)
             + "; rm -rf /var/lib/apt/lists/*; "
             "rm -f /etc/systemd/system/multi-user.target.wants/nfs-server.service "
-            "/etc/systemd/system/multi-user.target.wants/rpcbind.service"
+            "/etc/systemd/system/multi-user.target.wants/rpcbind.service; "
+            "mkdir -p /etc/systemd/system.conf.d; "
+            f"printf '{_SYSTEMD_TIMEOUT_CONFIG}' > /etc/systemd/system.conf.d/harness-timeouts.conf"
         )
         committed = False
         try:
@@ -1483,6 +1489,7 @@ class DockerHarness:
                 "ANSIBLE_NOCOLOR": "1",
                 "ANSIBLE_FORCE_COLOR": "0",
                 "ANSIBLE_RETRY_FILES_ENABLED": "0",
+                "ANSIBLE_PIPELINING": "1",
             }
         )
         if extra_env:

@@ -12,6 +12,13 @@ The gate performs these checks:
 - repository policy checks for committed secrets, mutable component references, and ownership overlap;
 - the complete Python test suite, including negative policy fixtures.
 
+The database playbook tests run in four parallel jobs, and only when `ansible/`,
+`tests/`, `scripts/`, or the workflow itself changes. `DATABASE_TEST_SHARD=1/4`
+selects one job's share locally; without it, every test runs. A new test joins a
+shard automatically; add its duration to `TEST_SECONDS` in
+`tests/test_database_playbook.py` to keep the shards balanced. A new commit
+cancels the pull request's older run.
+
 Run the local equivalent from the repository root:
 
 ```bash
