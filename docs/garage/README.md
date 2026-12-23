@@ -7,8 +7,7 @@ Status: `obj01` does not exist yet. The decisions are in
 
 ## Contents
 
-- `provisioning.md` (not yet written): VM, data disk, Garage, TLS, app buckets,
-  keys, and expiry.
+- `provisioning.md`: VM, data disk, Garage, TLS, app buckets, keys, and expiry.
 - `backup-and-recovery.md` (not yet written): snapshots, retention, weekly
   check, health check, restore, and recovery exercises.
 - `operations.md` (not yet written): Garage upgrades, certificate renewal, key
