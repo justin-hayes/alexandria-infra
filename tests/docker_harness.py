@@ -11,19 +11,26 @@ Public API
 ``require_docker()``
     Check that the Docker CLI and daemon are usable. Outside CI this raises
     ``unittest.SkipTest`` with a clear message; when the ``CI`` environment
-    variable is set it raises ``RuntimeError`` instead so CI fails.
+    variable is present (even if empty) it raises ``RuntimeError`` instead so
+    CI fails. A timed-out ``docker info`` is treated like any other unavailable
+    daemon.
 
 ``ServerImage(label=None, base_image="debian:trixie")``
     Build and remove one derived image (``.name``) with ``systemd``,
     ``systemd-sysv``, ``udev``, ``python3``, ``sudo``, ``openssh-server`` and
     ``util-linux``. Use it as a context manager or call ``build()`` and
     ``close()``. Share one image across test classes/methods with
-    ``unittest.TestCase.addClassCleanup(image.close)``.
+    ``unittest.TestCase.addClassCleanup(image.close)``. An existing tag with
+    this image's name is never overwritten or removed, and a base image that
+    already existed is never removed.
 
 ``DockerHarness(label=None, image=None, work_dir=None, subnet=None,
 hostname="standalone-vm", repo_root=None)``
-    Context manager owning one unique run label, scratch directory, Docker
-    bridge network, ``/srv`` volume, containers and loop devices. The network is
+    Context manager owning one unique run id, scratch directory, Docker bridge
+    network, ``/srv`` volume, containers and loop devices. Every resource it
+    creates carries a per-run label and is only created when no resource with
+    that name exists; cleanup only removes resources proven by that run label
+    to belong to this harness. The network is
     created on entry from the first free ``/24`` of ``172.31.0.0/16``. Read
     ``subnet``, ``server_address``, ``client_address``, ``gateway_address`` or
     ``address(host)`` from the entered harness; never hard-code an address. If ``image`` is omitted the harness builds and removes its
@@ -55,8 +62,9 @@ hostname="standalone-vm", repo_root=None)``
       mounted and disables/stops the NFS server so the next container boot has
       no backup share. Call it before restarting or stopping the container.
     - ``run_playbook(playbook, groups=None, extra_vars=None, limit=None,
-      timeout=600, extra_env=None, verbosity=0)`` writes a temporary inventory
-      using the ``community.docker.docker`` connection, includes
+      timeout=600, extra_env=None, verbosity=0, remote_user="root")`` writes a
+      temporary inventory using the ``community.docker.docker`` connection and
+      ``ansible_user=remote_user``, includes
       ``ansible/group_vars/all/vars.yml`` and (when present)
       ``ansible/group_vars/database.yml`` as extra variables, then applies
       ``extra_vars`` overrides (including ``lan_cidr``) after them. By default
@@ -225,6 +233,8 @@ if mounts():
     sys.exit("NFS mounts remain: " + ", ".join(mounts()))
 """
 LABEL_KEY = "alexandria.harness"
+RUN_LABEL_KEY = "alexandria.harness.run"
+_BUILD_LABEL_KEY = "alexandria.harness.build"
 _REMOVE_TIMEOUT = 60.0
 _LABEL_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 _RECAP_RE = re.compile(
@@ -317,6 +327,44 @@ def _image_exists(name: str) -> bool:
     return result.returncode == 0
 
 
+def _image_id(name: str) -> str | None:
+    result = _run(["docker", "image", "inspect", "--format", "{{.Id}}", name], timeout=60)
+    if result.returncode != 0:
+        return None
+    value = result.stdout.strip()
+    return value or None
+
+
+def _resource_labels(kind: str, name: str) -> dict[str, str] | None:
+    """Return a container/network/volume's labels, or None when it is absent."""
+    if kind == "container":
+        command = ["docker", "container", "inspect", "--format", "{{json .Config.Labels}}", name]
+    elif kind == "network":
+        command = ["docker", "network", "inspect", "--format", "{{json .Labels}}", name]
+    elif kind == "volume":
+        command = ["docker", "volume", "inspect", "--format", "{{json .Labels}}", name]
+    else:
+        raise ValueError(f"unknown Docker resource kind {kind!r}")
+    result = _run(command, timeout=30)
+    if result.returncode != 0:
+        return None
+    text = result.stdout.strip()
+    if not text or text == "null":
+        return {}
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _label_args(*labels: tuple[str, str]) -> list[str]:
+    args: list[str] = []
+    for key, value in labels:
+        args.extend(["--label", f"{key}={value}"])
+    return args
+
+
 def require_docker() -> None:
     """Require Docker; skip locally when unavailable and fail when ``CI`` is set."""
     reason: str | None = None
@@ -324,14 +372,20 @@ def require_docker() -> None:
     if docker is None:
         reason = "the docker CLI is not on PATH"
     else:
-        result = _run([docker, "info"], timeout=60)
-        if result.returncode != 0:
-            detail = (result.stderr or result.stdout).strip().splitlines()
-            reason = "docker info failed" + (f": {detail[-1]}" if detail else "")
+        try:
+            result = _run([docker, "info"], timeout=60)
+        except subprocess.TimeoutExpired:
+            reason = "docker info timed out after 60s"
+        except OSError as error:
+            reason = f"docker info could not run: {error}"
+        else:
+            if result.returncode != 0:
+                detail = (result.stderr or result.stdout).strip().splitlines()
+                reason = "docker info failed" + (f": {detail[-1]}" if detail else "")
     if reason is None:
         return
     message = f"Docker is unavailable ({reason})"
-    if os.environ.get("CI"):
+    if "CI" in os.environ:
         raise RuntimeError(
             f"{message}; Docker is required in CI so the container harness tests cannot be skipped"
         )
@@ -381,14 +435,28 @@ class ServerImage:
         _validate_label(self.label)
         self.base_image = base_image
         self.name = f"{self.label}:server"
+        self._build_id = uuid.uuid4().hex
         self._build_container = f"{self.label}-build"
         self._pulled_base = False
         self._built = False
+        self._built_image_id: str | None = None
+
+    def _build_container_owned(self) -> bool:
+        labels = _resource_labels("container", self._build_container)
+        return bool(labels and labels.get(_BUILD_LABEL_KEY) == self._build_id)
 
     def build(self) -> str:
         if self._built:
             return self.name
         require_docker()
+        if _image_exists(self.name):
+            raise RuntimeError(
+                f"Docker image tag {self.name!r} already exists; refusing to overwrite or remove it"
+            )
+        if _resource_labels("container", self._build_container) is not None:
+            raise RuntimeError(
+                f"build container {self._build_container!r} already exists; refusing to reuse or remove it"
+            )
         if not _image_exists(self.base_image):
             pull = _run(["docker", "pull", self.base_image], timeout=900)
             if pull.returncode != 0:
@@ -405,6 +473,7 @@ class ServerImage:
             "rm -f /etc/systemd/system/multi-user.target.wants/nfs-server.service "
             "/etc/systemd/system/multi-user.target.wants/rpcbind.service"
         )
+        committed = False
         try:
             result = _run(
                 [
@@ -412,8 +481,10 @@ class ServerImage:
                     "run",
                     "--name",
                     self._build_container,
-                    "--label",
-                    f"{LABEL_KEY}.image={self.label}",
+                    *_label_args(
+                        (LABEL_KEY, self.label),
+                        (_BUILD_LABEL_KEY, self._build_id),
+                    ),
                     self.base_image,
                     "sh",
                     "-c",
@@ -425,6 +496,10 @@ class ServerImage:
                 raise RuntimeError(
                     f"failed to build the server image from {self.base_image}:\n{_output(result)}"
                 )
+            if _image_exists(self.name):
+                raise RuntimeError(
+                    f"Docker image tag {self.name!r} appeared during the build; refusing to overwrite it"
+                )
             commit = _run(
                 ["docker", "commit", self._build_container, self.name],
                 timeout=120,
@@ -433,13 +508,23 @@ class ServerImage:
                 raise RuntimeError(
                     f"failed to commit the server image {self.name}:\n{_output(commit)}"
                 )
+            committed = True
+            image_id = _image_id(self.name)
+            if image_id is None:
+                _run(["docker", "image", "rm", "-f", self.name], timeout=120)
+                raise RuntimeError(f"failed to inspect the new server image {self.name}")
             self._built = True
+            self._built_image_id = image_id
             return self.name
         except Exception:
-            _run(["docker", "image", "rm", "-f", self.name], timeout=120)
+            if committed and self._built_image_id is None:
+                current = _image_id(self.name)
+                if current is not None:
+                    _run(["docker", "image", "rm", "-f", self.name], timeout=120)
             raise
         finally:
-            _run(["docker", "rm", "-f", self._build_container], timeout=60)
+            if self._build_container_owned():
+                _run(["docker", "rm", "-f", self._build_container], timeout=60)
 
     def __enter__(self) -> "ServerImage":
         self.build()
@@ -451,19 +536,54 @@ class ServerImage:
     def close(self) -> None:
         errors: list[str] = []
         if self._built:
-            try:
-                _docker_remove("image", self.name, "image", "rm")
+            current = _image_id(self.name)
+            if current is not None and current != self._built_image_id:
+                errors.append(
+                    f"image tag {self.name!r} no longer points at this build; refusing to remove it"
+                )
                 self._built = False
-            except RuntimeError as error:
-                errors.append(str(error))
+            else:
+                if current is not None:
+                    try:
+                        _docker_remove("image", self.name, "image", "rm")
+                    except RuntimeError as error:
+                        errors.append(str(error))
+                    else:
+                        self._built = False
+                else:
+                    self._built = False
         if self._pulled_base:
             try:
-                _docker_remove("pulled base image", self.base_image, "image", "rm")
+                result = _run(["docker", "image", "rm", self.base_image], timeout=120)
+                detail = _output(result)
+                if result.returncode != 0 and not re.search(
+                    "no such|not found|image is being used|conflict|in use",
+                    detail,
+                    re.IGNORECASE,
+                ):
+                    try:
+                        _docker_remove("pulled base image", self.base_image, "image", "rm")
+                    except RuntimeError as error:
+                        errors.append(str(error))
+                        raise
                 self._pulled_base = False
             except RuntimeError as error:
-                errors.append(str(error))
+                if str(error) not in errors:
+                    errors.append(str(error))
         if errors:
             raise RuntimeError("failed to clean up the server image: " + "; ".join(errors))
+
+
+def _parse_loops(text: str) -> dict[str, str]:
+    loops: dict[str, str] = {}
+    for line in text.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parts = stripped.split(None, 1)
+        if parts and parts[0].startswith("/dev/"):
+            loops[parts[0]] = parts[1].strip() if len(parts) > 1 else ""
+    return loops
 
 
 @dataclass
@@ -653,6 +773,7 @@ class DockerHarness:
         require_docker()
         self.label = label or f"ai-harness-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         _validate_label(self.label)
+        self._run_id = uuid.uuid4().hex
         self.image = image
         self._requested_subnet = subnet
         self._subnet: str | None = None
@@ -678,12 +799,12 @@ class DockerHarness:
     def __enter__(self) -> "DockerHarness":
         if self.image is None:
             self._own_image = ServerImage(label=f"{self.label}-image")
-            self._owned_images.append(self._own_image.name)
             try:
                 self._own_image.build()
             except Exception:
                 self.cleanup()
                 raise
+            self._owned_images.append(self._own_image.name)
             self.image = self._own_image.name
         elif not _image_exists(self.image):
             self.cleanup()
@@ -746,10 +867,24 @@ class DockerHarness:
         return self._server_name
 
     def _label_filter(self) -> str:
-        return f"label={LABEL_KEY}={self.label}"
+        return f"label={RUN_LABEL_KEY}={self._run_id}"
+
+    def _run_labels(self) -> tuple[tuple[str, str], ...]:
+        return ((LABEL_KEY, self.label), (RUN_LABEL_KEY, self._run_id))
+
+    def _owned(self, kind: str, name: str) -> bool:
+        labels = _resource_labels(kind, name)
+        return bool(labels and labels.get(RUN_LABEL_KEY) == self._run_id)
+
+    def _ensure_name_free(self, kind: str, name: str) -> None:
+        if _resource_labels(kind, name) is not None:
+            raise RuntimeError(
+                f"Docker {kind} {name!r} already exists; refusing to reuse or remove it"
+            )
 
     def _create_network(self) -> None:
         network = f"{self.label}-net"
+        self._ensure_name_free("network", network)
         if self._requested_subnet is not None:
             candidates = [str(ipaddress.ip_network(self._requested_subnet))]
         else:
@@ -759,7 +894,6 @@ class DockerHarness:
                 for candidate in ipaddress.ip_network(SUBNET_POOL).subnets(new_prefix=24)
                 if not any(candidate.overlaps(used) for used in in_use)
             ]
-        self._networks.append(network)
         for candidate in candidates:
             result = _run(
                 [
@@ -770,16 +904,22 @@ class DockerHarness:
                     "bridge",
                     "--subnet",
                     candidate,
-                    "--label",
-                    f"{LABEL_KEY}={self.label}",
+                    *_label_args(*self._run_labels()),
                     network,
                 ],
                 timeout=60,
             )
             if result.returncode == 0:
+                if not self._owned("network", network):
+                    raise RuntimeError(
+                        f"Docker network {network!r} was not created with this harness run id"
+                    )
+                self._networks.append(network)
                 self._subnet = candidate
                 return
             if "overlaps" not in result.stderr:  # else another run took it first
+                if self._owned("network", network):
+                    self._networks.append(network)
                 raise RuntimeError(f"failed to create Docker network {network}:\n{_output(result)}")
         raise RuntimeError(f"no free subnet for Docker network {network} (tried {len(candidates)})")
 
@@ -787,20 +927,26 @@ class DockerHarness:
         if self._volumes:
             return self._volumes[0]
         volume = f"{self.label}-srv"
-        self._volumes.append(volume)
+        self._ensure_name_free("volume", volume)
         result = _run(
             [
                 "docker",
                 "volume",
                 "create",
-                "--label",
-                f"{LABEL_KEY}={self.label}",
+                *_label_args(*self._run_labels()),
                 volume,
             ],
             timeout=60,
         )
         if result.returncode != 0:
+            if self._owned("volume", volume):
+                self._volumes.append(volume)
             raise RuntimeError(f"failed to create Docker volume {volume}:\n{_output(result)}")
+        if not self._owned("volume", volume):
+            raise RuntimeError(
+                f"Docker volume {volume!r} was not created with this harness run id"
+            )
+        self._volumes.append(volume)
         return volume
 
     def _reserve_address(self, address: str) -> str:
@@ -872,6 +1018,7 @@ class DockerHarness:
         if address is None:
             address = self.server_address
         container = f"{self.label}-{name}"
+        self._ensure_name_free("container", container)
         network = self._networks[0]
         volume = self._ensure_volume()
         command = [
@@ -882,8 +1029,7 @@ class DockerHarness:
             container,
             "--hostname",
             self.hostname,
-            "--label",
-            f"{LABEL_KEY}={self.label}",
+            *_label_args(*self._run_labels()),
             "--label",
             f"{LABEL_KEY}.role=server",
             "--network",
@@ -906,10 +1052,16 @@ class DockerHarness:
             image,
         ]
         self._reserve_address(address)
-        self._containers.append(container)
         result = _run(command, timeout=120)
         if result.returncode != 0:
+            if self._owned("container", container):
+                self._containers.append(container)
             raise RuntimeError(f"failed to start server container {container}:\n{_output(result)}")
+        if not self._owned("container", container):
+            raise RuntimeError(
+                f"server container {container!r} was not created with this harness run id"
+            )
+        self._containers.append(container)
         self._container_addresses[container] = address
         self._server_name = container
         self._wait_for_systemd(container)
@@ -933,6 +1085,7 @@ class DockerHarness:
         container = f"{self.label}-{name}"
         if container in self._containers:
             raise RuntimeError(f"container {container} is already running")
+        self._ensure_name_free("container", container)
         network = self._networks[0]
         command = [
             "docker",
@@ -942,8 +1095,7 @@ class DockerHarness:
             container,
             "--hostname",
             name,
-            "--label",
-            f"{LABEL_KEY}={self.label}",
+            *_label_args(*self._run_labels()),
             "--label",
             f"{LABEL_KEY}.role=client",
             "--network",
@@ -957,10 +1109,16 @@ class DockerHarness:
             "infinity",
         ]
         self._reserve_address(address)
-        self._containers.append(container)
         result = _run(command, timeout=120)
         if result.returncode != 0:
+            if self._owned("container", container):
+                self._containers.append(container)
             raise RuntimeError(f"failed to start client container {container}:\n{_output(result)}")
+        if not self._owned("container", container):
+            raise RuntimeError(
+                f"client container {container!r} was not created with this harness run id"
+            )
+        self._containers.append(container)
         self._container_addresses[container] = address
         return container
 
@@ -1111,6 +1269,27 @@ class DockerHarness:
         )
         return result.returncode == 0
 
+    def _recover_loop_after_failure(self, path: Path, size_bytes: int) -> None:
+        """Find and clean up a loop device that this backing file was attached to."""
+        try:
+            loops = _parse_loops(_list_loops())
+        except RuntimeError:
+            loops = {}
+        device = next((name for name, backing in loops.items() if backing == str(path)), None)
+        if device is None:
+            try:
+                path.unlink(missing_ok=True)
+            except OSError:
+                pass
+            return
+        disk = LoopDisk(path=path, device=device, size_bytes=size_bytes)
+        self._loops.append(disk)
+        try:
+            self.detach_loop_disk(disk)
+        except Exception:
+            # Leave the tracked disk and backing file for cleanup() to retry.
+            pass
+
     def attach_loop_disk(
         self,
         *,
@@ -1136,12 +1315,18 @@ class DockerHarness:
         with open(path, "wb") as handle:
             handle.truncate(total)
         prefix = _losetup_prefix()
-        result = _run(
-            [*prefix, "losetup", "--find", "--show", str(path)],
-            timeout=60,
-        )
+        try:
+            result = _run(
+                [*prefix, "losetup", "--find", "--show", str(path)],
+                timeout=60,
+            )
+        except subprocess.TimeoutExpired as error:
+            self._recover_loop_after_failure(path, total)
+            raise RuntimeError(
+                f"losetup timed out attaching backing file {path}; refusing to leak it"
+            ) from error
         if result.returncode != 0:
-            path.unlink(missing_ok=True)
+            self._recover_loop_after_failure(path, total)
             hint = ""
             if os.geteuid() != 0 and not prefix:
                 hint = " (run as root or allow passwordless sudo for losetup)"
@@ -1152,7 +1337,7 @@ class DockerHarness:
         lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
         device = lines[-1] if lines else ""
         if not device.startswith("/dev/"):
-            path.unlink(missing_ok=True)
+            self._recover_loop_after_failure(path, total)
             raise RuntimeError(
                 f"losetup returned an unexpected device path for {path}: {result.stdout!r}"
             )
@@ -1161,14 +1346,22 @@ class DockerHarness:
         return disk
 
     def detach_loop_disk(self, disk: LoopDisk) -> None:
+        try:
+            loops = _parse_loops(_list_loops())
+        except RuntimeError as error:
+            raise RuntimeError(f"could not inspect loop devices before detaching: {error}") from error
+        if disk.device in loops and loops[disk.device] != str(disk.path):
+            raise RuntimeError(
+                f"refusing to detach loop device {disk.device}: it now backs {loops[disk.device]!r}"
+            )
         prefix = _losetup_prefix()
         deadline = time.monotonic() + 5.0
-        while True:
+        while disk.device in loops:
             result = _run([*prefix, "losetup", "--detach", disk.device], timeout=30)
             if result.returncode == 0:
                 break
-            listed = _list_loops()
-            if disk.device not in listed:
+            loops = _parse_loops(_list_loops())
+            if disk.device not in loops:
                 break
             if time.monotonic() >= deadline:
                 raise RuntimeError(
@@ -1191,7 +1384,9 @@ class DockerHarness:
             return str(sibling)
         raise RuntimeError("ansible-playbook is not available on PATH or beside the Python interpreter")
 
-    def _render_inventory(self, groups: Mapping[str, Sequence[str]]) -> str:
+    def _render_inventory(self, groups: Mapping[str, Sequence[str]], remote_user: str = "root") -> str:
+        if not re.match(r"^[a-z_][a-z0-9_-]*$", remote_user):
+            raise RuntimeError(f"invalid remote user name {remote_user!r}")
         for group, hosts in groups.items():
             if not _LABEL_RE.match(group):
                 raise RuntimeError(f"invalid inventory group name {group!r}")
@@ -1200,7 +1395,7 @@ class DockerHarness:
         lines = [
             "[all:vars]",
             "ansible_connection=community.docker.docker",
-            "ansible_user=root",
+            f"ansible_user={remote_user}",
             "ansible_python_interpreter=/usr/bin/python3",
             "",
         ]
@@ -1221,6 +1416,7 @@ class DockerHarness:
         timeout: float = 600,
         extra_env: Mapping[str, str] | None = None,
         verbosity: int = 0,
+        remote_user: str = "root",
     ) -> PlaybookResult:
         playbook_path = Path(playbook)
         if not playbook_path.is_absolute():
@@ -1249,7 +1445,9 @@ class DockerHarness:
             limit = ",".join(str(item) for item in limit)
         self._inventory_counter += 1
         inventory = self.work_dir / f"inventory-{self._inventory_counter}.ini"
-        inventory.write_text(self._render_inventory(validated_groups), encoding="utf-8")
+        inventory.write_text(
+            self._render_inventory(validated_groups, remote_user), encoding="utf-8"
+        )
         overrides: dict[str, Any] = {"lan_cidr": self.lan_cidr}
         if extra_vars:
             overrides.update({str(key): value for key, value in extra_vars.items()})
@@ -1325,10 +1523,16 @@ class DockerHarness:
         except RuntimeError as error:
             remaining.append(f"loop-query-failed:{error}")
         else:
-            for line in loops.splitlines():
-                stripped = line.strip()
-                if stripped and (self.label in stripped or str(self.work_dir) in stripped):
-                    remaining.append(f"loop:{stripped}")
+            tracked_devices = {disk.device for disk in self._loops}
+            tracked_paths = {str(disk.path) for disk in self._loops}
+            work_prefix = str(self.work_dir) + os.sep
+            for device, backing in _parse_loops(loops).items():
+                if (
+                    device in tracked_devices
+                    or backing in tracked_paths
+                    or backing.startswith(work_prefix)
+                ):
+                    remaining.append(f"loop:{device} {backing}")
         if self.work_dir.exists():
             remaining.append(f"work_dir:{self.work_dir}")
         return remaining
@@ -1346,13 +1550,19 @@ class DockerHarness:
                 errors.append(str(error))
 
         for container in reversed(self._containers):
+            if not self._owned("container", container):
+                continue
             attempt(self._release_nfs, container)
             attempt(_docker_remove, "container", container, "rm", "-f", "-v")
         for disk in list(reversed(self._loops)):
             attempt(self.detach_loop_disk, disk)
         for network in reversed(self._networks):
+            if not self._owned("network", network):
+                continue
             attempt(_docker_remove, "network", network, "network", "rm")
         for volume in reversed(self._volumes):
+            if not self._owned("volume", volume):
+                continue
             attempt(_docker_remove, "volume", volume, "volume", "rm")
         if self._own_image is not None:
             attempt(self._own_image.close)
