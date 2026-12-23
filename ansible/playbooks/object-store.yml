@@ -149,6 +149,8 @@
           User={{ object_store_garage_user }}
           Group={{ object_store_garage_user }}
           Environment=GARAGE_CONFIG_FILE={{ object_store_garage_config }}
+          # Garage requires 0600 for secret files; the RPC secret is kept
+          # root:garage 0640 so only garage and root can read it.
           Environment=GARAGE_ALLOW_WORLD_READABLE_SECRETS=true
           ExecStart={{ object_store_garage_binary }} server --single-node
 
