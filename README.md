@@ -13,6 +13,7 @@ Currently provisions a 3-node k3s cluster (1 master + 2 workers) cloned from a P
 - `docs/spec/` — infrastructure build runbook and the k3s platform implementation specification
 - `docs/platform-repository.md` — the private Desired-state repository and published platform ticket index
 - `docs/postgresql/` — PostgreSQL deployment and recovery contract for `db01`
+- `docs/garage/` — Garage object storage contract for `obj01`
 - `docs/validation/` — pull-request validation procedure and ownership policy
 - `docs/research/` — research findings behind the chosen approach
 - `CONTEXT.md` — domain vocabulary

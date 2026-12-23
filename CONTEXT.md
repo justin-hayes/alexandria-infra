@@ -17,7 +17,7 @@ A node running the k3s agent. Two per cluster.
 
 **Standalone VM**:
 A VM managed independently from the k3s cluster. Standalone VMs use the same Template but do not join the k3s inventory or cluster. Not a Node.
-_Examples_: `db01`
+_Examples_: `db01`, `obj01`
 _Avoid_: node, host, server
 
 **Database VM**:
@@ -27,6 +27,14 @@ _Avoid_: database server, Postgres host
 **App database**:
 One app's database on the **Database VM**, owned by a login that can reach no other app's database. Development and test databases are not App databases.
 _Avoid_: tenant, instance
+
+**Object store VM**:
+The **Standalone VM** `obj01`, which runs the shared Garage object store and nothing else. It holds every **App bucket**.
+_Avoid_: storage server, S3 host, Garage host
+
+**App bucket**:
+One app's bucket on the **Object store VM**, reachable only with that app's key.
+_Avoid_: tenant bucket, S3 bucket, bucket store
 
 **Template**:
 The default Proxmox VM template (`debian-13-cloud`, VMID 9000) used for VMs in this repo. Cloud-init wired, Debian 13 (trixie).
