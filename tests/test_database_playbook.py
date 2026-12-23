@@ -67,6 +67,49 @@ HEALTHCHECK_PATH_ID = "hc-check-id-78d3a1"
 HEALTHCHECK_PATH = f"/{HEALTHCHECK_PATH_ID}"
 HEALTHCHECK_DEFAULT_URL = "http://healthchecks.invalid/token"
 
+# Approximate seconds per test, used only to balance CI shards. A test missing
+# here still runs; it is just assumed to be of average length.
+TEST_SECONDS = {
+    "test_server_tls_admission_restart_and_idempotence": 280,
+    "test_mouseion_app_database_logins_and_passwords": 270,
+    "test_pgbackrest_backup_encryption_point_in_time_restore_and_share_boot": 215,
+    "test_healthcheck_signals_pings_and_timer": 180,
+    "test_weekly_encrypted_logical_dumps_retention_and_failure": 145,
+    "test_labelled_pgdata_disk_is_mounted_without_formatting": 115,
+    "test_healthcheck_nfs_unreachable_finishes_and_fails": 85,
+    "test_bad_pgdata_mount_and_absent_disk_keep_postgres_stopped": 55,
+    "test_non_exact_client_addresses_are_refused": 30,
+    "test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere": 25,
+    "test_missing_backup_share_and_cipher_variables_are_named": 20,
+    "test_missing_certificate_vault_variables_are_named": 5,
+}
+DEFAULT_TEST_SECONDS = 120
+
+
+def _shard_names(names: list[str], shard: str) -> set[str]:
+    """Return the test names in ``shard`` ("INDEX/COUNT", counting from 1)."""
+    index, count = (int(part) for part in shard.split("/"))
+    if not 1 <= index <= count:
+        raise ValueError(f"invalid DATABASE_TEST_SHARD {shard!r}")
+    shards: list[set[str]] = [set() for _ in range(count)]
+    totals = [0] * count
+    for name in sorted(names, key=lambda name: (-TEST_SECONDS.get(name, DEFAULT_TEST_SECONDS), name)):
+        shortest = totals.index(min(totals))
+        shards[shortest].add(name)
+        totals[shortest] += TEST_SECONDS.get(name, DEFAULT_TEST_SECONDS)
+    return shards[index - 1]
+
+
+def load_tests(
+    loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None
+) -> unittest.TestSuite:
+    """Run every test, or only one shard when ``DATABASE_TEST_SHARD`` is set."""
+    shard = os.environ.get("DATABASE_TEST_SHARD")
+    if not shard:
+        return tests
+    selected = _shard_names(loader.getTestCaseNames(DatabasePlaybookTests), shard)
+    return unittest.TestSuite(DatabasePlaybookTests(name) for name in sorted(selected))
+
 
 class DatabasePlaybookTests(unittest.TestCase):
     @classmethod
