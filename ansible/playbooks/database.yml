@@ -317,12 +317,10 @@
       loop_control:
         label: "{{ item.name | default('app') }}"
 
-    - name: Initialize app role specifications and Bitwarden password facts
+    - name: Initialize app role specifications and Bitwarden lookup inputs
       ansible.builtin.set_fact:
         postgresql_app_role_specs: []
-        postgresql_app_secret_maps: {}
-        postgresql_missing_bws_token_vars: []
-        postgresql_missing_bws_keys: []
+        app_secrets_apps: []
       no_log: true
 
     - name: Build app role specifications
@@ -371,127 +369,27 @@
           postgresql_apps entries must have unique names, databases, token_var
           values, and logins across owners and read-only logins
 
-    - name: Require the Bitwarden CLI command and server URL
-      ansible.builtin.assert:
-        that:
-          - >-
-            postgresql_bws_command is defined and
-            postgresql_bws_command is string and
-            postgresql_bws_command | trim | length > 0
-          - >-
-            postgresql_bws_server_url is defined and
-            postgresql_bws_server_url is string and
-            postgresql_bws_server_url | trim | length > 0
-        fail_msg: "postgresql_bws_command and postgresql_bws_server_url must be non-empty"
-      when: postgresql_app_role_specs | length > 0
-
-    - name: Find missing per-app Bitwarden machine-account token variables
+    - name: Build the app list for the shared Bitwarden lookup
       ansible.builtin.set_fact:
-        postgresql_missing_bws_token_vars: >-
-          {{ postgresql_missing_bws_token_vars + [item.token_var] }}
-      loop: "{{ postgresql_apps }}"
-      when: item.token_var not in vars or (vars[item.token_var] | string | trim | length) == 0
-      no_log: true
-
-    - name: Require each app's Bitwarden machine-account token
-      ansible.builtin.fail:
-        msg: >-
-          Missing required Ansible Vault variable(s):
-          {{ postgresql_missing_bws_token_vars | unique | join(', ') }}
-      when:
-        - postgresql_app_role_specs | length > 0
-        - postgresql_missing_bws_token_vars | length > 0
-
-    - name: Fetch Bitwarden secrets for each app on the control machine
-      ansible.builtin.command:
-        argv:
-          - /bin/sh
-          - -c
-          - |
-            set -eu
-            IFS= read -r BWS_ACCESS_TOKEN
-            export BWS_ACCESS_TOKEN
-            exec "$@"
-          - bws-wrapper
-          - "{{ postgresql_bws_command }}"
-          - --server-url
-          - "{{ postgresql_bws_server_url }}"
-          - secret
-          - list
-          - -o
-          - json
-        stdin: "{{ vars[app_item.token_var] }}"
-      delegate_to: localhost
-      become: false
-      vars:
-        ansible_connection: local
-        ansible_python_interpreter: "{{ ansible_playbook_python }}"
-      loop: "{{ postgresql_apps }}"
-      loop_control:
-        loop_var: app_item
-        label: "{{ app_item.name }}"
-      register: postgresql_bws_results
-      changed_when: false
-      failed_when: false
-      when: postgresql_app_role_specs | length > 0
-      no_log: true
-
-    - name: Fail when a Bitwarden query fails
-      ansible.builtin.fail:
-        msg: >-
-          Bitwarden secret list command failed for app
-          {{ bws_result.app_item.name | default('unknown') }} with exit code
-          {{ bws_result.rc | default('unknown') }}
-      loop: "{{ postgresql_bws_results.results | default([]) }}"
-      loop_control:
-        loop_var: bws_result
-        label: "{{ bws_result.app_item.name | default('app') }}"
-      when:
-        - postgresql_app_role_specs | length > 0
-        - (bws_result.rc | default(1)) != 0
-      no_log: true
-
-    - name: Index per-app Bitwarden secrets by key
-      ansible.builtin.set_fact:
-        postgresql_app_secret_maps: >-
-          {{ postgresql_app_secret_maps | combine({
-            bws_result.app_item.name: (
-              (bws_result.stdout | from_json)
-              | items2dict(key_name='key', value_name='value')
+        app_secrets_apps: >-
+          {{ app_secrets_apps + [{
+            'name': item.name,
+            'token_var': item.token_var,
+            'keys': [item.password_key] + (
+              [item.read_only.password_key]
+              if item.read_only is defined and item.read_only.password_key is defined
+              else []
             )
-          }) }}
-      loop: "{{ postgresql_bws_results.results | default([]) }}"
+          }] }}
+      loop: "{{ postgresql_apps }}"
       loop_control:
-        loop_var: bws_result
-        label: "{{ bws_result.app_item.name | default('app') }}"
-      when:
-        - postgresql_app_role_specs | length > 0
-        - (bws_result.rc | default(1)) == 0
-      no_log: true
+        label: "{{ item.name }}"
 
-    - name: Identify missing Bitwarden keys
-      ansible.builtin.set_fact:
-        postgresql_missing_bws_keys: >-
-          {{ postgresql_missing_bws_keys + ([item.app_name ~ ':' ~ item.password_key] if (
-            item.app_name not in postgresql_app_secret_maps or
-            item.password_key not in postgresql_app_secret_maps[item.app_name] or
-            (postgresql_app_secret_maps[item.app_name][item.password_key] | default('') | string | length) == 0
-          ) else []) }}
-      loop: "{{ postgresql_app_role_specs }}"
-      loop_control:
-        label: "{{ item.login }}"
-      when:
-        - postgresql_app_role_specs | length > 0
-      no_log: true
-
-    - name: Fail when required Bitwarden keys are missing
-      ansible.builtin.fail:
-        msg: >-
-          Missing required Bitwarden key(s):
-          {{ postgresql_missing_bws_keys | unique | join(', ') }}
-      when:
-        - postgresql_app_role_specs | length > 0
-        - postgresql_missing_bws_keys | default([]) | length > 0
+    - name: Look up app secrets in Bitwarden
+      ansible.builtin.include_tasks: tasks/bitwarden-app-secrets.yml
+      vars:
+        app_secrets_command: "{{ postgresql_bws_command }}"
+        app_secrets_server_url: "{{ postgresql_bws_server_url }}"
 
   tasks:
     - name: Inspect the data device path
@@ -3117,7 +3015,7 @@
           - "{{ postgresql_scram_check_script }}"
         stdin: >-
           {{ {
-            'password': postgresql_app_secret_maps[password_state.role_spec.app_name][password_state.role_spec.password_key],
+            'password': app_secrets_values[password_state.role_spec.app_name][password_state.role_spec.password_key],
             'verifier': password_state.stdout | trim
           } | to_json }}
       register: postgresql_role_password_checks
@@ -3143,7 +3041,7 @@
           - -q
         stdin: >-
           ALTER ROLE "{{ password_check.password_state.role_spec.login }}" PASSWORD
-          '{{ postgresql_app_secret_maps[password_check.password_state.role_spec.app_name][password_check.password_state.role_spec.password_key] | replace("'", "''") }}';
+          '{{ app_secrets_values[password_check.password_state.role_spec.app_name][password_check.password_state.role_spec.password_key] | replace("'", "''") }}';
       become_user: postgres
       loop: "{{ postgresql_role_password_checks.results }}"
       loop_control:
