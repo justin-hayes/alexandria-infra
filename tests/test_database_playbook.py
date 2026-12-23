@@ -2374,7 +2374,7 @@ class DatabasePlaybookTests(unittest.TestCase):
             server = harness.start_server()
             base = self._database_vars(harness, "/dev/does-not-exist")
             missing = dict(base)
-            missing.pop("postgresql_backup_share_server")
+            missing["postgresql_backup_share_server"] = ""
             missing["postgresql_backup_share_path"] = ""
             missing.pop("vault_pgbackrest_cipher_pass")
             result = self._run_database(harness, server, missing)
