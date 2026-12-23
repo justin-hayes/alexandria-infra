@@ -10,7 +10,7 @@ import yaml
 
 
 ROOT = Path(__file__).parents[1]
-PLAYBOOK = ROOT / "ansible/playbooks/database.yml"
+PREPARE = ROOT / "ansible/playbooks/tasks/guarded-data-disk/prepare.yml"
 GUARD = "/usr/local/sbin/alexandria-pgdata-check"
 DEVICE = "/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1"
 
@@ -23,21 +23,31 @@ class DatabaseBootGuardTests(unittest.TestCase):
     """
 
     def test_guard_keeps_the_stable_device_path(self) -> None:
-        tasks = yaml.safe_load(PLAYBOOK.read_text())[0]["tasks"]
-        guard = next(
-            task["ansible.builtin.copy"]["content"]
-            for task in tasks
-            if task.get("ansible.builtin.copy", {}).get("dest") == GUARD
-        )
+        tasks = yaml.safe_load(PREPARE.read_text())
         environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
         environment.filters["to_json"] = json.dumps
         environment.filters["trim"] = str.strip
-        rendered = environment.from_string(guard).render(
-            postgresql_data_root="/srv/pgdata",
-            postgresql_data_device=DEVICE,
-            postgresql_data_device_resolved={"stdout": "/dev/sdb"},
-            postgresql_data_device_uuid={"stdout": "cabd6825-91f9-47d0-b284-faa52e295c46"},
+        values = {
+            "guarded_disk_device": DEVICE,
+            "guarded_disk_expected_size_bytes": "53687091200",
+            "guarded_disk_label": "pgdata",
+            "guarded_disk_mount_path": "/srv/pgdata",
+            "guarded_disk_boot_guard_path": GUARD,
+            "guarded_disk_service_name": "PostgreSQL",
+            "guarded_disk_data_device_uuid": {
+                "stdout": "cabd6825-91f9-47d0-b284-faa52e295c46"
+            },
+        }
+        guard = next(
+            task["ansible.builtin.copy"]["content"]
+            for task in tasks
+            if task.get("ansible.builtin.copy", {}).get("dest")
+            and environment.from_string(task["ansible.builtin.copy"]["dest"]).render(
+                **values
+            )
+            == GUARD
         )
+        rendered = environment.from_string(guard).render(**values)
         match = re.search(r"^EXPECTED_DEVICE = (.+)$", rendered, re.MULTILINE)
         self.assertIsNotNone(match)
         self.assertEqual(json.loads(match.group(1)), DEVICE)
