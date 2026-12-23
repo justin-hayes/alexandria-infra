@@ -8,6 +8,11 @@ object_store_listen_address: 192.168.0.16
 object_store_hostname: s3.infra.justinhayes.me
 object_store_apps:
   - name: mouseion
+    bucket: mouseion
+    max_size_gib: 15
+    token_var: vault_bitwarden_mouseion_machine_account_token
+    access_key_id_key: mouseion.object-store.access-key-id
+    secret_access_key_key: mouseion.object-store.secret-access-key
     clients:
       - name: dev01
         address: 192.168.0.100

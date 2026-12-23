@@ -139,3 +139,66 @@ missing, ambiguous, or corrupt, stop and rebuild it through
 Retained evidence: record the date, certificate serial and expiry, commands run,
 verification result, and rollback decision under `docs/evidence/`; never include
 private keys or Ansible Vault values.
+
+## Key rotation
+
+Rotate an app's key when needed or after suspected exposure (`OBJ-06`). Garage
+cannot change the secret of an existing key ID, so rotation adds a new pair,
+moves the app, and then retires the old ID.
+
+Prerequisites and authoritative inputs:
+
+- The app's entry in `ansible/group_vars/object_store.yml`, its token variable
+  in Ansible Vault, and its current key ID and secret in Bitwarden Secrets
+  Manager.
+- The control machine with this repository, Ansible Vault access, Bitwarden
+  access, the app's client environment, and access to apply
+  `ansible/playbooks/object-store.yml`.
+
+1. Choose a new access key ID and secret and store them in Bitwarden Secrets
+   Manager under the app's configured `access_key_id_key` and
+   `secret_access_key_key` names, replacing the old values. Garage accepts an
+   imported key ID of at least 8 ASCII letters, digits, `-`, `_`, or `.`
+   characters, and a secret of at least 16 graphic ASCII characters; for
+   example, generate them with `openssl rand -hex 12` prefixed with `GK` and
+   `openssl rand -hex 32`. Never print, commit, or log the secret values. Keep
+   the old pair recoverable until the app has moved and works.
+2. Apply the playbook:
+
+   ```bash
+   cd ansible
+   ansible-playbook playbooks/object-store.yml --limit 192.168.0.16
+   ```
+
+   It imports the new key and grants it read and write on the app's bucket
+   only. The old key stays valid until it is retired.
+3. Move the app to the new key ID and secret in its own configuration and
+   confirm it reads and writes its bucket. Do not retire the old key yet.
+4. Add the old key ID to the app's `retired_access_key_ids` in
+   `ansible/group_vars/object_store.yml` and apply the playbook again:
+
+   ```bash
+   cd ansible
+   ansible-playbook playbooks/object-store.yml --limit 192.168.0.16
+   ```
+
+   The playbook deletes the old key ID. Removing a key that is already absent
+   is a no-op, so a later run still reports `changed=0`.
+5. Verify that the new key works, the old key receives 403, and a second
+   playbook run reports `changed=0`.
+
+Hard stops: if an existing key ID has a different secret, the playbook fails
+and names the app; do not overwrite or reuse an existing key ID. Do not add the
+old ID to `retired_access_key_ids` until every client uses the new pair, or the
+app loses access. Never delete a bucket or object to complete a rotation.
+
+Rollback: before the old ID is retired, restore the old pair in Bitwarden or
+move the app back to it and rerun the playbook; the old key remains valid until
+it is deleted. After the old key is deleted, its secret cannot be restored in
+Garage; start another rotation with a fresh pair. If an app's data is in doubt,
+restore its bucket through the recovery procedure instead of repairing it in
+place.
+
+Retained evidence: record the app, key ID, commands run, new key
+verification, old key rejection, and rollback decision under `docs/evidence/`;
+never include secret values or Ansible Vault values.

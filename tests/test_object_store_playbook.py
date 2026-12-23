@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import ssl
 import subprocess
@@ -20,7 +21,16 @@ from docker_harness import (  # noqa: E402
     ServerImage,
     require_docker,
 )
-from playbook_test_support import PlaybookTestSupport  # noqa: E402
+from playbook_test_support import (  # noqa: E402
+    BWS_CANARY,
+    BWS_OTHER_TOKEN,
+    BWS_SERVER_URL,
+    BWS_TEST_TOKEN,
+    MOUSEION_TOKEN_VAR,
+    OTHER_APP,
+    OTHER_TOKEN_VAR,
+    PlaybookTestSupport,
+)
 
 
 S3_CERT_NAME = "s3.infra.justinhayes.me"
@@ -28,6 +38,16 @@ OBJECT_KEY = "loopback-object.txt"
 OBJECT_PAYLOAD = "garage-loopback-object-payload-2d1f9c"
 TEST_BUCKET = "playbook-test"
 TEST_KEY_NAME = "playbook-test-key"
+MOUSEION_BUCKET = "mouseion"
+MOUSEION_ACCESS_KEY_ID_KEY = "mouseion.object-store.access-key-id"
+MOUSEION_SECRET_ACCESS_KEY_KEY = "mouseion.object-store.secret-access-key"
+MOUSEION_ACCESS_KEY_ID = "GK111111111111111111111111"
+MOUSEION_SECRET_KEY = "mouseion-object-secret-0123456789abcdef0123456789abcdef"
+OTHER_BUCKET = "otherapp-books"
+OTHER_ACCESS_KEY_ID_KEY = "otherapp.object-store.access-key-id"
+OTHER_SECRET_ACCESS_KEY_KEY = "otherapp.object-store.secret-access-key"
+OTHER_ACCESS_KEY_ID = "GK222222222222222222222222"
+OTHER_SECRET_KEY = "otherapp-object-secret-fedcba9876543210fedcba9876543210"
 
 
 class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
@@ -74,29 +94,76 @@ class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
         cls.server_cert = (server_dir / "server.crt").read_text(encoding="utf-8")
         cls.server_key = (server_dir / "server.key").read_text(encoding="utf-8")
 
+    def _mouseion_app(self, harness: DockerHarness, **overrides: object) -> dict[str, object]:
+        app: dict[str, object] = {
+            "name": "mouseion",
+            "bucket": MOUSEION_BUCKET,
+            "max_size_gib": 15,
+            "token_var": MOUSEION_TOKEN_VAR,
+            "access_key_id_key": MOUSEION_ACCESS_KEY_ID_KEY,
+            "secret_access_key_key": MOUSEION_SECRET_ACCESS_KEY_KEY,
+            "clients": [{"name": "testclient", "address": harness.client_address}],
+        }
+        app.update(overrides)
+        return app
+
+    def _other_app(self, harness: DockerHarness, **overrides: object) -> dict[str, object]:
+        app: dict[str, object] = {
+            "name": OTHER_APP,
+            "bucket": OTHER_BUCKET,
+            "max_size_gib": 2,
+            "token_var": OTHER_TOKEN_VAR,
+            "access_key_id_key": OTHER_ACCESS_KEY_ID_KEY,
+            "secret_access_key_key": OTHER_SECRET_ACCESS_KEY_KEY,
+            "clients": [{"name": "testclient", "address": harness.client_address}],
+        }
+        app.update(overrides)
+        return app
+
+    def _object_store_token_secrets(
+        self,
+        *,
+        mouseion_access_key_id: str = MOUSEION_ACCESS_KEY_ID,
+        mouseion_secret_key: str = MOUSEION_SECRET_KEY,
+        other_access_key_id: str = OTHER_ACCESS_KEY_ID,
+        other_secret_key: str = OTHER_SECRET_KEY,
+    ) -> dict[str, dict[str, str]]:
+        return {
+            BWS_TEST_TOKEN: {
+                MOUSEION_ACCESS_KEY_ID_KEY: mouseion_access_key_id,
+                MOUSEION_SECRET_ACCESS_KEY_KEY: mouseion_secret_key,
+                "mouseion.canary.value": BWS_CANARY,
+            },
+            BWS_OTHER_TOKEN: {
+                OTHER_ACCESS_KEY_ID_KEY: other_access_key_id,
+                OTHER_SECRET_ACCESS_KEY_KEY: other_secret_key,
+            },
+        }
+
     def _object_store_vars(
         self,
         harness: DockerHarness,
         data_device: str,
         *,
         apps: list[dict[str, object]] | None = None,
+        token_secrets: dict[str, dict[str, str]] | None = None,
         include_cert: bool = True,
         include_key: bool = True,
         **overrides: object,
     ) -> dict[str, object]:
         if apps is None:
-            apps = [
-                {
-                    "name": "mouseion",
-                    "clients": [
-                        {"name": "testclient", "address": harness.client_address}
-                    ],
-                }
-            ]
+            apps = [self._mouseion_app(harness)]
+        stub, _, _ = self._write_bws_stub(
+            harness, token_secrets or self._object_store_token_secrets()
+        )
         values: dict[str, object] = {
             "object_store_data_device": data_device,
             "object_store_listen_address": harness.server_address,
             "object_store_apps": apps,
+            "object_store_bws_command": str(stub),
+            "object_store_bws_server_url": BWS_SERVER_URL,
+            MOUSEION_TOKEN_VAR: BWS_TEST_TOKEN,
+            OTHER_TOKEN_VAR: BWS_OTHER_TOKEN,
         }
         if include_cert:
             values["vault_object_store_server_cert"] = self.server_cert
@@ -115,6 +182,14 @@ class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
         verbosity: int = 0,
         extra_env: dict[str, str] | None = None,
     ):
+        stub_dir = harness.work_dir / "bws-stub"
+        env: dict[str, str] = {}
+        if (stub_dir / "tokens.json").is_file():
+            env.update(
+                self._bws_env(stub_dir / "tokens.json", stub_dir / "calls.log")
+            )
+        if extra_env:
+            env.update(extra_env)
         return harness.run_playbook(
             "ansible/playbooks/object-store.yml",
             groups={"standalone": [server], "object_store": [server]},
@@ -122,7 +197,7 @@ class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             extra_vars=extra_vars,
             timeout=timeout,
             verbosity=verbosity,
-            extra_env=extra_env,
+            extra_env=env or None,
         )
 
     def _garage_cli(self, harness: DockerHarness, server: str, *args: object):
@@ -328,12 +403,10 @@ print(body)
                         harness,
                         "/dev/does-not-exist",
                         apps=[
-                            {
-                                "name": "mouseion",
-                                "clients": [
-                                    {"name": "dev01", "address": address}
-                                ],
-                            }
+                            self._mouseion_app(
+                                harness,
+                                clients=[{"name": "dev01", "address": address}],
+                            )
                         ],
                     ),
                 )
@@ -349,15 +422,15 @@ print(body)
                     harness,
                     "/dev/does-not-exist",
                     apps=[
-                        {
-                            "name": "mouseion",
-                            "clients": [
+                        self._mouseion_app(
+                            harness,
+                            clients=[
                                 {
                                     "name": "dev01",
                                     "address": harness.client_address + "/32",
                                 }
                             ],
-                        }
+                        )
                     ],
                 ),
             )
@@ -504,12 +577,12 @@ print(len(body))
                 harness,
                 disk.device,
                 apps=[
-                    {
-                        "name": "mouseion",
-                        "clients": [
+                    self._mouseion_app(
+                        harness,
+                        clients=[
                             {"name": "dev01", "address": harness.client_address}
                         ],
-                    }
+                    )
                 ],
             )
             first = self._run_object_store(harness, server, extra_vars, verbosity=3)
@@ -704,12 +777,12 @@ print(len(body))
                 harness,
                 disk.device,
                 apps=[
-                    {
-                        "name": "mouseion",
-                        "clients": [
+                    self._mouseion_app(
+                        harness,
+                        clients=[
                             {"name": "dev01", "address": harness.client_address}
                         ],
-                    }
+                    )
                 ],
             )
             first = self._run_object_store(harness, server, extra_vars)
@@ -732,7 +805,7 @@ print(len(body))
 
             removed_vars = dict(extra_vars)
             removed_vars["object_store_apps"] = [
-                {"name": "mouseion", "clients": []}
+                self._mouseion_app(harness, clients=[])
             ]
             removed = self._run_object_store(harness, server, removed_vars)
             self._assert_server_ok(removed, server, context="client removal")
@@ -1012,6 +1085,770 @@ print(len(body))
             )
         self.assertEqual(harness.remaining_resources(), [])
 
+    def test_removed_app_keeps_its_bucket(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            client = self._start_s3_client(harness)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            extra_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[self._mouseion_app(harness), self._other_app(harness)],
+            )
+            first = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(first, server, context="removed app setup")
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+
+            kept = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="kept.txt",
+                payload="kept-after-removal",
+            )
+            self.assertTrue(kept.get("ok"), kept)
+
+            removed_vars = dict(extra_vars)
+            removed_vars["object_store_apps"] = [self._other_app(harness)]
+            removed = self._run_object_store(harness, server, removed_vars)
+            self._assert_server_ok(removed, server, context="removed app second run")
+
+            fetched = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "get",
+                bucket=MOUSEION_BUCKET,
+                key="kept.txt",
+            )
+            self.assertTrue(
+                fetched.get("ok"),
+                f"removed app must keep its bucket, key, and objects: {fetched}",
+            )
+            self.assertEqual(fetched.get("body"), "kept-after-removal")
+            listed = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "list",
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertTrue(listed.get("ok"), listed)
+            self.assertIn("kept.txt", listed.get("keys", []))
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_key_rotation(self) -> None:
+        new_access_key_id = "GK333333333333333333333333"
+        new_secret_key = "mouseion-rotated-secret-abcdef0123456789abcdef0123456789"
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            client = self._start_s3_client(harness)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            extra_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[self._mouseion_app(harness)],
+            )
+            first = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(first, server, context="key rotation setup")
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+
+            old_put = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="old.txt",
+                payload="old-key",
+            )
+            self.assertTrue(old_put.get("ok"), old_put)
+
+            self._write_bws_stub(
+                harness,
+                self._object_store_token_secrets(
+                    mouseion_access_key_id=new_access_key_id,
+                    mouseion_secret_key=new_secret_key,
+                ),
+            )
+            rotated = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(rotated, server, context="key rotation add new")
+            self.assertGreater(rotated.changed, 0, rotated.diagnostics())
+
+            for key_id, secret, object_key in (
+                (MOUSEION_ACCESS_KEY_ID, MOUSEION_SECRET_KEY, "old-still.txt"),
+                (new_access_key_id, new_secret_key, "new-works.txt"),
+            ):
+                result = self._s3_client_operation(
+                    harness,
+                    client,
+                    key_id,
+                    secret,
+                    "put",
+                    bucket=MOUSEION_BUCKET,
+                    key=object_key,
+                    payload=object_key,
+                )
+                self.assertTrue(
+                    result.get("ok"),
+                    f"both keys must work before retirement: {result}",
+                )
+
+            retire_vars = dict(extra_vars)
+            retire_vars["object_store_apps"] = [
+                self._mouseion_app(
+                    harness,
+                    retired_access_key_ids=[MOUSEION_ACCESS_KEY_ID],
+                )
+            ]
+            retired = self._run_object_store(harness, server, retire_vars)
+            self._assert_server_ok(retired, server, context="key rotation retire old")
+            self.assertGreater(retired.changed, 0, retired.diagnostics())
+
+            new_put = self._s3_client_operation(
+                harness,
+                client,
+                new_access_key_id,
+                new_secret_key,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="after-retire.txt",
+                payload="new-key",
+            )
+            self.assertTrue(new_put.get("ok"), new_put)
+            old_put = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="after-retire-old.txt",
+                payload="old-key",
+            )
+            self.assertFalse(old_put.get("ok"), old_put)
+            self.assertEqual(old_put.get("status"), 403, old_put)
+
+            again = self._run_object_store(harness, server, retire_vars)
+            self._assert_zero_changes(again, server, context="key rotation second run")
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_app_secrets_are_required_and_hidden(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            extra_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[self._mouseion_app(harness)],
+            )
+            first = self._run_object_store(
+                harness, server, extra_vars, verbosity=3
+            )
+            self._assert_server_ok(first, server, context="secrets first run")
+            output = first.stdout + first.stderr
+            hidden_values = (
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                OTHER_ACCESS_KEY_ID,
+                OTHER_SECRET_KEY,
+                BWS_TEST_TOKEN,
+                BWS_OTHER_TOKEN,
+                BWS_CANARY,
+            )
+            for value in hidden_values:
+                self.assertNotIn(
+                    value,
+                    output,
+                    "object store secrets must not appear at verbosity 3",
+                )
+
+            missing_secrets = self._object_store_token_secrets()
+            del missing_secrets[BWS_TEST_TOKEN][MOUSEION_SECRET_ACCESS_KEY_KEY]
+            self._write_bws_stub(harness, missing_secrets)
+            missing = self._run_object_store(harness, server, extra_vars)
+            self.assertNotEqual(missing.returncode, 0, missing.diagnostics())
+            missing_output = missing.stdout + missing.stderr
+            self.assertIn("mouseion", missing_output)
+            self.assertIn(MOUSEION_SECRET_ACCESS_KEY_KEY, missing_output)
+            for value in hidden_values:
+                self.assertNotIn(value, missing_output)
+
+            changed_secret = "test-changed-mouseion-object-secret-9876543210abcdef"
+            self._write_bws_stub(
+                harness,
+                self._object_store_token_secrets(
+                    mouseion_secret_key=changed_secret
+                ),
+            )
+            mismatch = self._run_object_store(harness, server, extra_vars)
+            self.assertNotEqual(mismatch.returncode, 0, mismatch.diagnostics())
+            mismatch_output = mismatch.stdout + mismatch.stderr
+            self.assertIn("mouseion", mismatch_output)
+            self.assertIn("different secret", mismatch_output)
+            for value in (
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                changed_secret,
+                BWS_TEST_TOKEN,
+                BWS_CANARY,
+            ):
+                self.assertNotIn(value, mismatch_output)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_invalid_app_configuration_is_refused(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            base = self._mouseion_app(harness)
+            cases = [
+                (
+                    "duplicate app name",
+                    [base, self._other_app(harness, name="mouseion")],
+                    "unique app names and bucket names",
+                ),
+                (
+                    "duplicate bucket",
+                    [base, self._other_app(harness, bucket=MOUSEION_BUCKET)],
+                    "unique app names and bucket names",
+                ),
+                (
+                    "restore bucket suffix",
+                    [self._mouseion_app(harness, bucket="mouseion-restore")],
+                    "not ending in -restore",
+                ),
+                (
+                    "invalid bucket characters",
+                    [self._mouseion_app(harness, bucket="Mouseion")],
+                    "object_store_apps entries",
+                ),
+                (
+                    "bucket with surrounding whitespace",
+                    [self._mouseion_app(harness, bucket=" mouseion ")],
+                    "object_store_apps entries",
+                ),
+                (
+                    "zero size limit",
+                    [self._mouseion_app(harness, max_size_gib=0)],
+                    "whole max_size_gib of at least 1",
+                ),
+                (
+                    "fractional size limit",
+                    [self._mouseion_app(harness, max_size_gib=1.5)],
+                    "whole max_size_gib of at least 1",
+                ),
+                (
+                    "empty token variable",
+                    [self._mouseion_app(harness, token_var="")],
+                    "object_store_apps entries",
+                ),
+                (
+                    "empty secret key name",
+                    [self._mouseion_app(harness, secret_access_key_key=" ")],
+                    "object_store_apps entries",
+                ),
+                (
+                    "retired ids string",
+                    [self._mouseion_app(harness, retired_access_key_ids="old-key")],
+                    "retired_access_key_ids",
+                ),
+                (
+                    "retired ids empty entry",
+                    [self._mouseion_app(harness, retired_access_key_ids=[""])],
+                    "retired_access_key_ids",
+                ),
+            ]
+            for label, apps, expected in cases:
+                result = self._run_object_store(
+                    harness,
+                    server,
+                    self._object_store_vars(
+                        harness,
+                        "/dev/does-not-exist",
+                        apps=apps,
+                    ),
+                )
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}\n{result.diagnostics()}"
+                )
+                output = result.stdout + result.stderr
+                self.assertIn(expected, output, f"{label}\n{output}")
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def _garage_json_api(
+        self,
+        harness: DockerHarness,
+        server: str,
+        endpoint: str,
+        payload: object | None = None,
+    ):
+        argv = ["/usr/local/bin/garage", "json-api", endpoint]
+        stdin = None
+        if payload is not None:
+            argv.append("-")
+            stdin = json.dumps(payload)
+        return harness.exec_in(
+            server,
+            argv,
+            check=False,
+            timeout=60,
+            input=stdin,
+        )
+
+    def _start_s3_client(self, harness: DockerHarness) -> str:
+        client = harness.start_client(
+            "client",
+            address=harness.client_address,
+            extra_args=(
+                "--add-host",
+                f"{S3_CERT_NAME}:{harness.server_address}",
+            ),
+        )
+        self._install_s3_client_tools(harness, client)
+        self._write_trusted_ca(harness, client)
+        return client
+
+    def _s3_client_operation(
+        self,
+        harness: DockerHarness,
+        client: str,
+        access_key: str,
+        secret_key: str,
+        operation: str,
+        *,
+        bucket: str = "",
+        key: str = "",
+        payload: str = "",
+    ) -> dict[str, object]:
+        script = """
+import json
+import os
+import boto3
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+client = boto3.client(
+    "s3",
+    endpoint_url="https://s3.infra.justinhayes.me:443",
+    region_name="garage",
+    aws_access_key_id=os.environ["S3_ACCESS_KEY"],
+    aws_secret_access_key=os.environ["S3_SECRET_KEY"],
+    verify="/tmp/object-store-ca.crt",
+    config=Config(
+        signature_version="s3v4",
+        s3={"addressing_style": "path"},
+        connect_timeout=10,
+        read_timeout=300,
+        retries={"max_attempts": 1},
+    ),
+)
+operation = os.environ["S3_OP"]
+bucket = os.environ["S3_BUCKET"]
+key = os.environ["S3_KEY"]
+result = {"ok": True}
+try:
+    if operation == "put":
+        client.put_object(
+            Bucket=bucket,
+            Key=key,
+            Body=os.environ["S3_PAYLOAD"].encode(),
+        )
+    elif operation == "get":
+        body = client.get_object(Bucket=bucket, Key=key)["Body"].read()
+        result["body"] = body.decode()
+    elif operation == "list":
+        response = client.list_objects_v2(Bucket=bucket)
+        result["keys"] = [item["Key"] for item in response.get("Contents", [])]
+    elif operation == "delete":
+        client.delete_object(Bucket=bucket, Key=key)
+    elif operation == "delete_bucket":
+        client.delete_bucket(Bucket=bucket)
+    else:
+        raise SystemExit(f"unknown operation: {operation}")
+except ClientError as error:
+    result = {"ok": False}
+    result["code"] = error.response.get("Error", {}).get("Code", "")
+    result["status"] = error.response.get("ResponseMetadata", {}).get(
+        "HTTPStatusCode"
+    )
+print(json.dumps(result))
+"""
+        result = harness.exec_in(
+            client,
+            ["python3", "-c", script],
+            check=False,
+            timeout=180,
+            env={
+                "S3_ACCESS_KEY": access_key,
+                "S3_SECRET_KEY": secret_key,
+                "S3_OP": operation,
+                "S3_BUCKET": bucket,
+                "S3_KEY": key,
+                "S3_PAYLOAD": payload,
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout.strip() or "{}")
+
+    def _s3_put_sparse_object(
+        self,
+        harness: DockerHarness,
+        client: str,
+        access_key: str,
+        secret_key: str,
+        *,
+        bucket: str,
+        key: str,
+        size: int,
+    ) -> dict[str, object]:
+        script = """
+import json
+import os
+import boto3
+from boto3.s3.transfer import TransferConfig
+from botocore.config import Config
+from botocore.exceptions import ClientError
+
+path = "/tmp/s3-large-payload"
+with open(path, "wb") as handle:
+    handle.truncate(int(os.environ["S3_SIZE"]))
+client = boto3.client(
+    "s3",
+    endpoint_url="https://s3.infra.justinhayes.me:443",
+    region_name="garage",
+    aws_access_key_id=os.environ["S3_ACCESS_KEY"],
+    aws_secret_access_key=os.environ["S3_SECRET_KEY"],
+    verify="/tmp/object-store-ca.crt",
+    config=Config(
+        signature_version="s3v4",
+        s3={"addressing_style": "path"},
+        connect_timeout=10,
+        read_timeout=600,
+        retries={"max_attempts": 1},
+    ),
+)
+try:
+    client.upload_file(
+        path,
+        os.environ["S3_BUCKET"],
+        os.environ["S3_KEY"],
+        Config=TransferConfig(
+            multipart_threshold=64 * 1024 * 1024,
+            multipart_chunksize=64 * 1024 * 1024,
+            max_concurrency=2,
+        ),
+    )
+    print(json.dumps({"ok": True}))
+except ClientError as error:
+    result = {"ok": False}
+    result["code"] = error.response.get("Error", {}).get("Code", "")
+    result["status"] = error.response.get("ResponseMetadata", {}).get(
+        "HTTPStatusCode"
+    )
+    print(json.dumps(result))
+"""
+        result = harness.exec_in(
+            client,
+            ["python3", "-c", script],
+            check=False,
+            timeout=600,
+            env={
+                "S3_ACCESS_KEY": access_key,
+                "S3_SECRET_KEY": secret_key,
+                "S3_BUCKET": bucket,
+                "S3_KEY": key,
+                "S3_SIZE": str(size),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return json.loads(result.stdout.strip() or "{}")
+
+    def test_bucket_limit_refuses_writes(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            client = self._start_s3_client(harness)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            extra_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[self._mouseion_app(harness, max_size_gib=1)],
+            )
+            first = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(first, server, context="bucket limit setup")
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+
+            filled = self._s3_put_sparse_object(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                bucket=MOUSEION_BUCKET,
+                key="full.bin",
+                size=1024 * 1024 * 1024,
+            )
+            self.assertTrue(filled.get("ok"), f"1 GiB object must fit: {filled}")
+
+            over_limit = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="over-limit.txt",
+                payload="passes the quota",
+            )
+            self.assertFalse(over_limit.get("ok"), over_limit)
+            self.assertEqual(over_limit.get("status"), 403, over_limit)
+
+            raised_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[self._mouseion_app(harness, max_size_gib=2)],
+            )
+            raised = self._run_object_store(harness, server, raised_vars)
+            self._assert_server_ok(raised, server, context="bucket limit raised")
+            self.assertGreater(raised.changed, 0, raised.diagnostics())
+
+            allowed = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="over-limit.txt",
+                payload="passes the quota",
+            )
+            self.assertTrue(allowed.get("ok"), allowed)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_app_keys_reach_only_their_own_bucket(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            client = self._start_s3_client(harness)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            extra_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[self._mouseion_app(harness), self._other_app(harness)],
+            )
+
+            first = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(first, server, context="app key isolation setup")
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+
+            credentials = {
+                "mouseion": (
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    MOUSEION_BUCKET,
+                    OTHER_BUCKET,
+                ),
+                OTHER_APP: (
+                    OTHER_ACCESS_KEY_ID,
+                    OTHER_SECRET_KEY,
+                    OTHER_BUCKET,
+                    MOUSEION_BUCKET,
+                ),
+            }
+            for app_name, (key_id, secret, own_bucket, other_bucket) in credentials.items():
+                object_key = f"{app_name}-object.txt"
+                payload = f"payload-for-{app_name}"
+                put = self._s3_client_operation(
+                    harness,
+                    client,
+                    key_id,
+                    secret,
+                    "put",
+                    bucket=own_bucket,
+                    key=object_key,
+                    payload=payload,
+                )
+                self.assertTrue(put.get("ok"), f"{app_name} own bucket write: {put}")
+                get = self._s3_client_operation(
+                    harness,
+                    client,
+                    key_id,
+                    secret,
+                    "get",
+                    bucket=own_bucket,
+                    key=object_key,
+                )
+                self.assertTrue(get.get("ok"), f"{app_name} own bucket read: {get}")
+                self.assertEqual(get.get("body"), payload)
+                listed = self._s3_client_operation(
+                    harness,
+                    client,
+                    key_id,
+                    secret,
+                    "list",
+                    bucket=own_bucket,
+                )
+                self.assertTrue(listed.get("ok"), f"{app_name} own bucket list: {listed}")
+                self.assertIn(object_key, listed.get("keys", []))
+                deleted = self._s3_client_operation(
+                    harness,
+                    client,
+                    key_id,
+                    secret,
+                    "delete",
+                    bucket=own_bucket,
+                    key=object_key,
+                )
+                self.assertTrue(deleted.get("ok"), f"{app_name} own bucket delete: {deleted}")
+
+                cross_put = self._s3_client_operation(
+                    harness,
+                    client,
+                    key_id,
+                    secret,
+                    "put",
+                    bucket=other_bucket,
+                    key="cross-bucket.txt",
+                    payload="not-allowed",
+                )
+                self.assertFalse(cross_put.get("ok"), cross_put)
+                self.assertEqual(cross_put.get("status"), 403, cross_put)
+                cross_list = self._s3_client_operation(
+                    harness,
+                    client,
+                    key_id,
+                    secret,
+                    "list",
+                    bucket=other_bucket,
+                )
+                self.assertFalse(cross_list.get("ok"), cross_list)
+                self.assertEqual(cross_list.get("status"), 403, cross_list)
+                delete_bucket = self._s3_client_operation(
+                    harness,
+                    client,
+                    key_id,
+                    secret,
+                    "delete_bucket",
+                    bucket=own_bucket,
+                )
+                self.assertFalse(delete_bucket.get("ok"), delete_bucket)
+                self.assertEqual(delete_bucket.get("status"), 403, delete_bucket)
+
+            # Drift the mouseion key: make it owner on its own bucket, remove
+            # its own read/write, and grant it owner on an unrelated bucket.
+            drift_bucket = "drifted-other"
+            created = self._garage_cli(harness, server, "bucket", "create", drift_bucket)
+            self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
+            granted = self._garage_cli(
+                harness,
+                server,
+                "bucket",
+                "allow",
+                "--read",
+                "--write",
+                "--owner",
+                "--key",
+                MOUSEION_ACCESS_KEY_ID,
+                drift_bucket,
+            )
+            self.assertEqual(granted.returncode, 0, granted.stdout + granted.stderr)
+            denied = self._garage_cli(
+                harness,
+                server,
+                "bucket",
+                "deny",
+                "--read",
+                "--write",
+                "--key",
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_BUCKET,
+            )
+            self.assertEqual(denied.returncode, 0, denied.stdout + denied.stderr)
+            owner = self._garage_cli(
+                harness,
+                server,
+                "bucket",
+                "allow",
+                "--owner",
+                "--key",
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_BUCKET,
+            )
+            self.assertEqual(owner.returncode, 0, owner.stdout + owner.stderr)
+
+            reconciled = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(reconciled, server, context="drift reconciliation")
+            self.assertGreater(reconciled.changed, 0, reconciled.diagnostics())
+
+            own_put = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="after-drift.txt",
+                payload="drift-fixed",
+            )
+            self.assertTrue(own_put.get("ok"), own_put)
+            drift_list = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "list",
+                bucket=drift_bucket,
+            )
+            self.assertFalse(drift_list.get("ok"), drift_list)
+            self.assertEqual(drift_list.get("status"), 403, drift_list)
+
+            key_info = self._garage_json_api(
+                harness, server, "GetKeyInfo", {"id": MOUSEION_ACCESS_KEY_ID}
+            )
+            self.assertEqual(key_info.returncode, 0, key_info.stdout + key_info.stderr)
+            info = json.loads(key_info.stdout)
+            own = next(
+                bucket
+                for bucket in info["buckets"]
+                if MOUSEION_BUCKET in bucket["globalAliases"]
+            )
+            self.assertEqual(
+                own["permissions"],
+                {"owner": False, "read": True, "write": True},
+            )
+            self.assertFalse(
+                any(
+                    drift_bucket in bucket["globalAliases"]
+                    for bucket in info["buckets"]
+                ),
+                "the drifted grant on another bucket must be revoked",
+            )
+
+            second = self._run_object_store(harness, server, extra_vars)
+            self._assert_zero_changes(second, server, context="drift second run")
+        self.assertEqual(harness.remaining_resources(), [])
 
 if __name__ == "__main__":
     unittest.main()

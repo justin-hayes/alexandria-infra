@@ -9,9 +9,119 @@
       ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$
     object_store_client_ipv4_regex: >-
       ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/32)?$
+    object_store_bucket_name_regex: >-
+      ^[a-z0-9][a-z0-9-]{1,62}$
     object_store_required_vars:
       - vault_object_store_server_cert
       - vault_object_store_server_key
+    object_store_secret_compare_script: |
+      import json
+      import sys
+
+      data = json.load(sys.stdin)
+      expected = data.get("expected") or ""
+      actual = data.get("actual") or ""
+      raise SystemExit(0 if expected and expected == actual else 1)
+    object_store_access_plan_script: |
+      import json
+      import sys
+
+      data = json.load(sys.stdin)
+      apps = data["apps"]
+      buckets_by_alias = {}
+      for bucket in data["buckets"]:
+          for alias in bucket.get("globalAliases", []):
+              buckets_by_alias[alias] = bucket
+      keys_by_id = {key["accessKeyId"]: key for key in data["keys"]}
+
+      quota_updates = []
+      allow_own = []
+      deny_own_owner = []
+      revoke_other = []
+      delete_keys = []
+      errors = []
+
+      for app in apps:
+          bucket = buckets_by_alias.get(app["bucket"])
+          if bucket is None:
+              errors.append(
+                  f"bucket missing for app {app['name']}: {app['bucket']}"
+              )
+              continue
+          bucket_id = bucket["id"]
+          quotas = bucket.get("quotas") or {}
+          if (
+              quotas.get("maxSize") != app["max_size_bytes"]
+              or quotas.get("maxObjects") is not None
+          ):
+              quota_updates.append(
+                  {
+                      "app": app["name"],
+                      "bucket_id": bucket_id,
+                      "max_size_bytes": app["max_size_bytes"],
+                  }
+              )
+
+          key = keys_by_id.get(app["access_key_id"])
+          if key is None:
+              errors.append(f"key missing after import for app {app['name']}")
+              continue
+          own_permissions = None
+          for key_bucket in key.get("buckets", []):
+              permissions = key_bucket.get("permissions") or {}
+              if key_bucket["id"] == bucket_id:
+                  own_permissions = permissions
+              elif any(
+                  permissions.get(flag) for flag in ("read", "write", "owner")
+              ):
+                  revoke_other.append(
+                      {
+                          "app": app["name"],
+                          "bucket_id": key_bucket["id"],
+                          "access_key_id": app["access_key_id"],
+                      }
+                  )
+          own_permissions = own_permissions or {
+              "read": False,
+              "write": False,
+              "owner": False,
+          }
+          if own_permissions.get("owner"):
+              deny_own_owner.append(
+                  {
+                      "app": app["name"],
+                      "bucket_id": bucket_id,
+                      "access_key_id": app["access_key_id"],
+                  }
+              )
+          if not (
+              own_permissions.get("read")
+              and own_permissions.get("write")
+          ):
+              allow_own.append(
+                  {
+                      "app": app["name"],
+                      "bucket_id": bucket_id,
+                      "access_key_id": app["access_key_id"],
+                  }
+              )
+
+          for retired in app.get("retired_access_key_ids", []):
+              if retired in keys_by_id:
+                  delete_keys.append({"app": app["name"], "key_id": retired})
+
+      print(
+          json.dumps(
+              {
+                  "quota_updates": quota_updates,
+                  "allow_own": allow_own,
+                  "deny_own_owner": deny_own_owner,
+                  "revoke_other": revoke_other,
+                  "delete_keys": delete_keys,
+                  "errors": errors,
+              }
+          )
+      )
 
   pre_tasks:
     - name: Find missing required object store variables
@@ -56,11 +166,57 @@
           - item.clients is defined
           - item.clients is not string
           - item.clients is sequence
+          - item.bucket is defined and item.bucket is string
+          - >-
+            item.bucket is string and
+            item.bucket is match(object_store_bucket_name_regex)
+          - >-
+            item.bucket is string and not item.bucket.endswith('-restore')
+          - >-
+            item.max_size_gib is defined and
+            (item.max_size_gib | string) is match('^[1-9][0-9]*$')
+          - >-
+            item.token_var is defined and item.token_var is string and
+            item.token_var | trim | length > 0
+          - >-
+            item.access_key_id_key is defined and
+            item.access_key_id_key is string and
+            item.access_key_id_key | trim | length > 0
+          - >-
+            item.secret_access_key_key is defined and
+            item.secret_access_key_key is string and
+            item.secret_access_key_key | trim | length > 0
+          - >-
+            (item.retired_access_key_ids | default([])) is not string and
+            (item.retired_access_key_ids | default([])) is sequence
+          - >-
+            ((item.retired_access_key_ids | default([]))
+             | reject('string') | list | length) == 0 and
+            ((item.retired_access_key_ids | default([]))
+             | select('string') | map('trim')
+             | reject('equalto', '') | list | length)
+            == ((item.retired_access_key_ids | default([])) | length)
         fail_msg: >-
-          object_store_apps entries must name an app and list its clients
+          object_store_apps entries must name an app and list its clients,
+          define a bucket name of lowercase letters, digits and hyphens
+          (not ending in -restore), a whole max_size_gib of at least 1, and
+          non-empty token_var, access_key_id_key, and secret_access_key_key;
+          retired_access_key_ids must be an optional list of non-empty strings
       loop: "{{ object_store_apps }}"
       loop_control:
         label: "{{ item.name | default('app') }}"
+
+    - name: Require unique object store app names and buckets
+      ansible.builtin.assert:
+        that:
+          - >-
+            object_store_apps | map(attribute='name') | list | unique | length
+            == object_store_apps | length
+          - >-
+            object_store_apps | map(attribute='bucket') | list | unique | length
+            == object_store_apps | length
+        fail_msg: >-
+          object_store_apps entries must have unique app names and bucket names
 
     - name: Validate object store client entries
       ansible.builtin.assert:
@@ -103,6 +259,30 @@
       loop: "{{ object_store_clients_normalized | groupby('ip') }}"
       loop_control:
         label: "{{ item.0 }}"
+
+    - name: Initialize object store app Bitwarden lookup inputs
+      ansible.builtin.set_fact:
+        app_secrets_apps: []
+      no_log: true
+
+    - name: Build the app list for the shared Bitwarden lookup
+      ansible.builtin.set_fact:
+        app_secrets_apps: >-
+          {{ app_secrets_apps + [{
+            'name': item.name,
+            'token_var': item.token_var,
+            'keys': [item.access_key_id_key, item.secret_access_key_key]
+          }] }}
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Look up app secrets in Bitwarden
+      ansible.builtin.include_tasks: tasks/bitwarden-app-secrets.yml
+      vars:
+        app_secrets_command: "{{ object_store_bws_command }}"
+        app_secrets_server_url: "{{ object_store_bws_server_url }}"
 
   tasks:
     - name: Inspect the guarded data disk
@@ -297,6 +477,328 @@
 
     - name: Apply pending Garage configuration handlers
       ansible.builtin.meta: flush_handlers
+
+    - name: Read existing Garage key information for each app
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - GetKeyInfo
+          - "-"
+        stdin: >-
+          {{ {
+            'id': app_secrets_values[item.name][item.access_key_id_key],
+            'showSecretKey': true
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_key_info_results
+      changed_when: false
+      failed_when: false
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: object_store_apps | length > 0
+      no_log: true
+
+    - name: Check existing Garage key secrets against Bitwarden values
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ object_store_secret_compare_script }}"
+        stdin: >-
+          {{ {
+            'expected': app_secrets_values[key_state.item.name][key_state.item.secret_access_key_key],
+            'actual': ((key_state.stdout | from_json).secretAccessKey | default('')) if key_state.rc == 0 else ''
+          } | to_json }}
+      register: object_store_key_secret_checks
+      changed_when: false
+      failed_when: false
+      loop: "{{ object_store_key_info_results.results | default([]) }}"
+      loop_control:
+        loop_var: key_state
+        label: "{{ key_state.item.name }}"
+      when:
+        - object_store_apps | length > 0
+        - key_state.rc == 0
+      no_log: true
+
+    - name: Initialize mismatched Garage key secret list
+      ansible.builtin.set_fact:
+        object_store_key_mismatches: []
+      no_log: true
+
+    - name: Identify apps whose existing Garage key secret differs
+      ansible.builtin.set_fact:
+        object_store_key_mismatches: >-
+          {{ object_store_key_mismatches + ([secret_check.key_state.item.name] if (
+            secret_check.rc | default(0)
+          ) != 0 else []) }}
+      loop: "{{ object_store_key_secret_checks.results | default([]) }}"
+      loop_control:
+        loop_var: secret_check
+        label: "{{ secret_check.key_state.item.name | default('app') }}"
+      when:
+        - object_store_apps | length > 0
+      no_log: true
+
+    - name: Refuse a changed secret for an existing Garage key
+      ansible.builtin.fail:
+        msg: >-
+          Existing Garage key ID for app {{ item }} has a different secret
+          than Bitwarden; Garage cannot change an existing key's secret, so
+          add a new key pair and retire the old key ID
+      loop: "{{ object_store_key_mismatches | default([]) }}"
+      loop_control:
+        label: "{{ item }}"
+      when: object_store_apps | length > 0
+
+    - name: Import missing Garage app keys from Bitwarden
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - ImportKey
+          - "-"
+        stdin: >-
+          {{ {
+            'accessKeyId': app_secrets_values[key_import.item.name][key_import.item.access_key_id_key],
+            'secretAccessKey': app_secrets_values[key_import.item.name][key_import.item.secret_access_key_key],
+            'name': key_import.item.name
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_key_info_results.results | default([]) }}"
+      loop_control:
+        loop_var: key_import
+        label: "{{ key_import.item.name }}"
+      when:
+        - object_store_apps | length > 0
+        - (key_import.rc | default(1)) != 0
+      no_log: true
+
+    - name: List existing Garage buckets
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - ListBuckets
+          - "-"
+        stdin: "{}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_bucket_list_before
+      changed_when: false
+
+    - name: Initialize missing Garage app bucket list
+      ansible.builtin.set_fact:
+        object_store_missing_buckets: []
+
+    - name: Find missing Garage app buckets
+      ansible.builtin.set_fact:
+        object_store_missing_buckets: >-
+          {{ object_store_missing_buckets + ([item] if item.bucket not in (
+            object_store_bucket_list_before.stdout | from_json
+            | map(attribute='globalAliases') | flatten
+          ) else []) }}
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Create missing Garage app buckets
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - CreateBucket
+          - "-"
+        stdin: "{{ {'globalAlias': item.bucket} | to_json }}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_missing_buckets }}"
+      loop_control:
+        label: "{{ item.bucket }}"
+
+    - name: List Garage bucket details for app reconciliation
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - ListBucketsInfo
+          - "-"
+        stdin: "{}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_bucket_info_list
+      changed_when: false
+
+    - name: List Garage key permissions for app reconciliation
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - ListKeysInfo
+          - "-"
+        stdin: "{}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_key_info_list
+      changed_when: false
+      no_log: true
+
+    - name: Initialize object store app reconciliation inputs
+      ansible.builtin.set_fact:
+        object_store_app_keys: []
+      no_log: true
+
+    - name: Build object store app reconciliation inputs
+      ansible.builtin.set_fact:
+        object_store_app_keys: >-
+          {{ object_store_app_keys + [{
+            'name': item.name,
+            'bucket': item.bucket,
+            'max_size_bytes': (item.max_size_gib | int) * 1073741824,
+            'access_key_id': app_secrets_values[item.name][item.access_key_id_key],
+            'retired_access_key_ids': item.retired_access_key_ids | default([])
+          }] }}
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Compute Garage app access plan
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ object_store_access_plan_script }}"
+        stdin: >-
+          {{ {
+            'apps': object_store_app_keys,
+            'buckets': object_store_bucket_info_list.stdout | from_json,
+            'keys': object_store_key_info_list.stdout | from_json
+          } | to_json }}
+      register: object_store_plan_result
+      changed_when: false
+      no_log: true
+
+    - name: Record Garage app access plan
+      ansible.builtin.set_fact:
+        object_store_plan: "{{ object_store_plan_result.stdout | from_json }}"
+      no_log: true
+
+    - name: Refuse incomplete Garage app reconciliation
+      ansible.builtin.fail:
+        msg: >-
+          Garage app reconciliation failed:
+          {{ object_store_plan.errors | default([]) | join('; ') }}
+      when: object_store_plan.errors | default([]) | length > 0
+
+    - name: Set Garage app bucket size limits
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - UpdateBucket
+          - "-"
+        stdin: >-
+          {{ {
+            'id': item.bucket_id,
+            'body': {
+              'quotas': {
+                'maxSize': item.max_size_bytes,
+                'maxObjects': none
+              }
+            }
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.quota_updates | default([]) }}"
+      loop_control:
+        label: "{{ item.app }}"
+
+    - name: Revoke owner permission on app's own Garage bucket
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - DenyBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': item.access_key_id,
+            'permissions': {'owner': true, 'read': false, 'write': false}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.deny_own_owner | default([]) }}"
+      loop_control:
+        label: "{{ item.app }}"
+      no_log: true
+
+    - name: Revoke app key grants on other Garage buckets
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - DenyBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': item.access_key_id,
+            'permissions': {'owner': true, 'read': true, 'write': true}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.revoke_other | default([]) }}"
+      loop_control:
+        label: "{{ item.app }}"
+      no_log: true
+
+    - name: Grant each app key read and write on its own Garage bucket
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - AllowBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': item.access_key_id,
+            'permissions': {'owner': false, 'read': true, 'write': true}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.allow_own | default([]) }}"
+      loop_control:
+        label: "{{ item.app }}"
+      no_log: true
+
+    - name: Delete retired Garage app keys
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - DeleteKey
+          - "-"
+        stdin: "{{ {'id': item.key_id} | to_json }}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.delete_keys | default([]) }}"
+      loop_control:
+        label: "{{ item.app }}"
+      no_log: true
 
     - name: Install nginx
       ansible.builtin.apt:

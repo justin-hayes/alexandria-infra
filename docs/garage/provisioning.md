@@ -189,3 +189,71 @@ range or hostname.
 
 Retained evidence: record the admission run result under `docs/evidence/`;
 never include secret material.
+
+## G6: app buckets and keys
+
+Each entry in `object_store_apps` gives one app a private **App bucket** and
+key on `obj01` (`OBJ-06`, ADR 0007 §2). An entry has:
+
+- `name`: a unique non-empty app name.
+- `bucket`: a unique bucket name of lowercase letters, digits, and hyphens
+  (`^[a-z0-9][a-z0-9-]{1,62}$`), never ending in `-restore`, which restores use.
+- `max_size_gib`: a whole number of GiB, at least 1.
+- `token_var`: the Ansible Vault variable holding the app's Bitwarden
+  machine-account token.
+- `access_key_id_key` and `secret_access_key_key`: the Bitwarden secret names
+  for the app's key ID and secret.
+- `clients`: the exact client addresses admitted by [G5](#g5-client-admission).
+- `retired_access_key_ids`: an optional list of non-empty key IDs to delete
+  after a key rotation.
+
+The shipped entry is `mouseion`: bucket `mouseion`, `max_size_gib: 15`,
+`token_var: vault_bitwarden_mouseion_machine_account_token`,
+`access_key_id_key: mouseion.object-store.access-key-id`, and
+`secret_access_key_key: mouseion.object-store.secret-access-key`.
+
+Prerequisites and authoritative inputs:
+
+- Garage from [G3](#g3-install-garage) and the TLS and client rules from
+  [G4](#g4-tls) and [G5](#g5-client-admission).
+- The desired `object_store_apps` list in
+  `ansible/group_vars/object_store.yml`.
+- Each app's token in Ansible Vault under its `token_var`, and its key ID and
+  secret in Bitwarden Secrets Manager under the configured key names.
+
+Apply the playbook as in [G4](#g4-tls).
+
+The playbook reads each app's token and key values with the shared Bitwarden
+tasks, passes secrets only on standard input, and sets `no_log` on every task
+that handles them. It talks to Garage with `garage json-api <endpoint> -` and
+sends the JSON payload on standard input, never as command arguments. For each
+app it:
+
+1. Looks up the key ID with `GetKeyInfo` and imports it from Bitwarden only if
+   it is missing. If the ID already exists with a different secret, the run
+   fails and names the app; Garage cannot change an existing key's secret.
+2. Creates the bucket if it is missing and sets its size limit to
+   `max_size_gib` with no object-count limit.
+3. Grants the key read and write on its own bucket, never owner, and revokes
+   any grant on another bucket and any owner grant on its own bucket.
+4. Deletes each existing key listed in `retired_access_key_ids`.
+
+The playbook never deletes a bucket or an object. Removing an entry from
+`object_store_apps` leaves its bucket, key, and objects in place.
+
+Expected observation: each app's key reads, writes, lists, and deletes in its
+own bucket; it receives 403 on every other bucket and on deleting its own
+bucket; a write over the size limit receives 403 until the limit is raised; a
+drifted grant is corrected; a removed entry keeps its bucket and objects; and
+a second run reports `changed=0`.
+
+Hard stops: duplicate app names or buckets, a bucket ending in `-restore`, an
+invalid bucket name, a `max_size_gib` that is not a whole number of at least 1,
+an empty token variable or Bitwarden key name, a `retired_access_key_ids` that
+is not a list of non-empty strings, a missing Bitwarden value, or an existing
+key ID with a different secret. Stop and correct the configuration or
+Bitwarden entry; never delete a bucket or object to recover from a mismatch.
+
+Key rotation is in [operations.md](operations.md#key-rotation). Retained
+evidence: record the applied entries and the command result under
+`docs/evidence/`; never include tokens, key secrets, or Ansible Vault values.
