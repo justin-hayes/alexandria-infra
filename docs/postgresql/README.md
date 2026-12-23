@@ -1,7 +1,8 @@
 # PostgreSQL deployment and recovery contract
 
-Status: implementation-ready procedures for the Database VM, `db01`. **Nothing
-here has been applied yet.** Update this line when `db01` is commissioned.
+Status: `db01` was commissioned on 2026-12-23
+([evidence](../evidence/postgresql/2026-12-23-db01-commissioning.md)). No restore
+has been exercised yet.
 
 The decisions are in [ADR 0004](../adr/0004-shared-postgresql-on-db01.md). These
 procedures satisfy `DATA-01` through `DATA-12` and `READY-06` of the
