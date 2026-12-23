@@ -56,7 +56,7 @@ obj01 192.168.0.16
 
 | Requirement | Procedure |
 | --- | --- |
-| `OBJ-01` single non-HA Garage server on `obj01` | not yet written |
+| `OBJ-01` single non-HA Garage server on `obj01` | [G1](provisioning.md#g1-create-the-vm) |
 | `OBJ-02` verified restore within eight hours and 15 minutes of lost files | not yet written |
 | `OBJ-03` VM ownership, deletion protection, and guarded data disk | not yet written |
 | `OBJ-04` pinned Garage version, replication factor 1, and flushed writes | not yet written |

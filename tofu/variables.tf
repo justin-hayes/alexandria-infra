@@ -104,5 +104,14 @@ variable "standalone_vms" {
       data_disk_size = 50
       protection     = true
     }
+    obj01 = {
+      name           = "obj01"
+      ipv4           = "192.168.0.16"
+      cores          = 1
+      memory         = 2048
+      disk_size      = 32
+      data_disk_size = 50
+      protection     = true
+    }
   }
 }
