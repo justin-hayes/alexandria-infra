@@ -12,7 +12,7 @@ SPECIFICATION = ROOT / "docs/spec/k3s-platform.md"
 VALIDATOR = ROOT / "scripts/validate_repository.py"
 
 REQUIREMENTS = tuple(f"OBJ-{number:02d}" for number in range(1, 13))
-UNTRACED = set(REQUIREMENTS) - {"OBJ-01"}
+UNTRACED = set(REQUIREMENTS) - {"OBJ-01", "OBJ-03", "OBJ-04"}
 
 REQUIRED_FILES = ("README.md",)
 
