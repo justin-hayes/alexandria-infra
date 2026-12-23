@@ -888,7 +888,8 @@
           import sys
 
           MOUNT_TARGET = {{ postgresql_data_root | to_json }}
-          EXPECTED_DEVICE = {{ postgresql_data_device_resolved.stdout | trim | to_json }}
+          # The stable path: the kernel can swap /dev/sdX names between boots.
+          EXPECTED_DEVICE = {{ postgresql_data_device | to_json }}
           EXPECTED_UUID = {{ postgresql_data_device_uuid.stdout | trim | to_json }}
           EXPECTED_LABEL = "pgdata"
 
