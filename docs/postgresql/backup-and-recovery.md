@@ -106,15 +106,36 @@ Validate before using the result:
 1. `pg_is_in_recovery()` is false, and the newest expected row is present.
 2. `sudo -u postgres /usr/lib/postgresql/19/bin/pg_amcheck --port=5543 --all
    --install-missing` reports no error.
-3. Row counts per table match expectations for the target time.
+3. Row counts per table match expectations for the target time. Unlogged tables
+   are always empty after a restore; Mouseion's `river_leader` is one.
 4. Before any app uses the restored data, that app's own check passes. For
    Mouseion, that is a sign-in, opening a book, and a completed background job.
 
 Then choose the path that fits:
 
-- **One app lost data:** `pg_dump` its database from the scratch cluster, restore
-  it on the live server under a temporary name, stop the app, and rename. Other
-  apps are unaffected.
+- **One app lost data:** copy its database from the scratch cluster to the live
+  server under a temporary name. Other apps are unaffected. Exclude `amcheck`,
+  which validation step 2 installed:
+
+  ```bash
+  set -o pipefail
+  sudo -u postgres createdb -T template0 -O <login> <database>_restored
+  sudo -u postgres pg_dump -p 5543 -Fc --exclude-extension=amcheck <database> |
+    sudo -u postgres pg_restore -d <database>_restored --exit-on-error
+  ```
+
+  Stop the app, then swap the names:
+
+  ```sql
+  BEGIN;
+  ALTER DATABASE <database> RENAME TO <database>_damaged;
+  ALTER DATABASE <database>_restored RENAME TO <database>;
+  COMMIT;
+  ```
+
+  Run `ansible/playbooks/database.yml` before starting the app. `pg_dump` does
+  not copy the database's own privileges, and the playbook restores them. Drop
+  the damaged copy once the app is healthy.
 - **The whole server is lost:**
   1. Rebuild `db01` through [provisioning](provisioning.md). With the retained
      backup repository, provisioning stops in its restore-ready state: the

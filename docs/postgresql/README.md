@@ -1,8 +1,9 @@
 # PostgreSQL deployment and recovery contract
 
 Status: `db01` was commissioned on 2026-12-23
-([evidence](../evidence/postgresql/2026-12-23-db01-commissioning.md)). No restore
-has been exercised yet.
+([evidence](../evidence/postgresql/2026-12-23-db01-commissioning.md)). A scratch
+restore and a one-app recovery passed the same day
+([evidence](../evidence/postgresql/2026-12-23-db01-recovery-drill.md)).
 
 The decisions are in [ADR 0004](../adr/0004-shared-postgresql-on-db01.md). These
 procedures satisfy `DATA-01` through `DATA-12` and `READY-06` of the
