@@ -3355,6 +3355,86 @@ for key, payload in payloads.items():
             )
         self.assertEqual(harness.remaining_resources(), [])
 
+    def test_restore_refuses_when_capacity_would_reach_70_percent(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=1, name="garage-data-small")
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
+            extra_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                object_store_data_size_bytes=str(1024 ** 3),
+            )
+            setup = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(setup, server, context="small disk setup")
+            self._wait_for_garage(harness, server)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            fill = harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "dd if=/dev/zero of=/srv/garage/fill.bin bs=1M count=600 status=none",
+                ],
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(fill.returncode, 0, fill.stderr)
+            mirror_dir = f"/srv/garage/mirror/{MOUSEION_BUCKET}"
+            snapshot = harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    (
+                        f"rm -rf {mirror_dir} && mkdir -p {mirror_dir}/objects && "
+                        f"dd if=/dev/zero of={mirror_dir}/objects/big.bin "
+                        "bs=1M count=200 status=none && "
+                        f"cd {mirror_dir} && exec restic backup --host obj01 "
+                        f"--tag bucket={MOUSEION_BUCKET} "
+                        "--time '2027-01-05 10:00:00' ."
+                    ),
+                ],
+                check=False,
+                timeout=240,
+                env={
+                    "RESTIC_REPOSITORY": "/srv/garage-backup/restic",
+                    "RESTIC_PASSWORD_FILE": "/etc/alexandria/object-restic-password",
+                    "TZ": "UTC",
+                },
+            )
+            self.assertEqual(
+                snapshot.returncode, 0, snapshot.stdout + snapshot.stderr
+            )
+            harness.exec_in(server, ["rm", "-rf", mirror_dir])
+            result = self._run_restore(
+                harness, server, "scratch", "--app", "mouseion"
+            )
+            self.assertNotEqual(
+                result.returncode, 0, result.stdout + result.stderr
+            )
+            self.assertIn("70 percent", result.stdout + result.stderr)
+            self.assertFalse(
+                self._restore_path_state(harness, server, "/srv/garage/restore")
+            )
+            self.assertNotIn(
+                MOUSEION_BUCKET + "-restore",
+                self._bucket_aliases(harness, server),
+            )
+            self.assertFalse(
+                self._restore_path_state(
+                    harness, server, "/root/.alexandria-object-restore-mouseion.key"
+                )
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
     def test_live_restore_only_adds(self) -> None:
         harness = DockerHarness(image=self.image.name)
         with harness:

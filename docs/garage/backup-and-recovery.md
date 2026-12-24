@@ -90,11 +90,12 @@ Restore to a scratch bucket first, then move only missing objects to the live
 bucket (`OBJ-02`, `OBJ-10`; ADR 0007 §6 and §7). Run as root on `obj01`.
 
 `/usr/local/sbin/alexandria-object-restore` holds the backup lock
-`/run/lock/alexandria-object-backup.lock` for the whole run, so a backup that
-starts exits successfully without recording a half-restored bucket. It unpacks
-snapshots under `/srv/garage/restore` and removes that directory afterwards,
-including on failure. It refuses first if the unpacked union would take
-`/srv/garage` to 70 percent or more used.
+`/run/lock/alexandria-object-backup.lock` for the whole `scratch` or `live`
+restore, so a backup that starts exits successfully without recording a
+half-restored bucket. It unpacks snapshots under `/srv/garage/restore` and
+removes that directory afterwards, including on failure. It refuses first if
+unpacking the chosen snapshots would take `/srv/garage` to 70 percent or more
+used.
 
 Choose snapshots with `--at <YYYY-MM-DDTHH:MM:SSZ>` (UTC). It takes the union of
 the last snapshot started before that time and the first started at or after it.

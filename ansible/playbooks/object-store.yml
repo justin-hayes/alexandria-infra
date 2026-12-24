@@ -2160,7 +2160,6 @@
         mode: "0755"
         content: |
           #!/usr/bin/python3
-          import errno
           import fcntl
           import json
           import os
@@ -2598,7 +2597,10 @@
                       "chosen snapshots hold different content under: "
                       + ", ".join(sorted(size_conflicts))
                   )
-              check_capacity(sum(union_sizes.values()))
+              unpacked_size = sum(
+                  sum(mapping.values()) for mapping in metadata_maps
+              )
+              check_capacity(unpacked_size)
               if os.path.exists(RESTORE_DIR):
                   shutil.rmtree(RESTORE_DIR)
               os.makedirs(RESTORE_DIR)
@@ -2656,10 +2658,11 @@
 
           def write_key_file(path, data):
               temporary = path + ".tmp." + str(os.getpid())
-              fd = os.open(
-                  temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
-              )
+              fd = None
               try:
+                  fd = os.open(
+                      temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+                  )
                   os.fchmod(fd, 0o600)
                   handle = os.fdopen(fd, "w", encoding="utf-8")
                   fd = None
@@ -2668,12 +2671,17 @@
                       handle.write("\n")
                       handle.flush()
                       os.fsync(handle.fileno())
-              finally:
+                  os.chmod(temporary, 0o600)
+                  os.replace(temporary, path)
+                  os.chmod(path, 0o600)
+              except Exception:
                   if fd is not None:
                       os.close(fd)
-              os.chmod(temporary, 0o600)
-              os.replace(temporary, path)
-              os.chmod(path, 0o600)
+                  try:
+                      os.unlink(temporary)
+                  except FileNotFoundError:
+                      pass
+                  raise
 
 
           def delete_key(key_id, secret=None):
@@ -2829,6 +2837,7 @@
               union_objects = prepare_union(bucket, at)
               key_id = None
               secret = None
+              cleanup_error = None
               try:
                   key_id, secret = create_allow_key(
                       "alexandria-object-restore-live-" + app, bucket_info
@@ -2854,15 +2863,23 @@
                       key_id,
                       secret,
                   )
+              except Exception as error:
+                  cleanup_error = error
+                  raise
               finally:
                   if key_id:
                       try:
                           delete_key(key_id, secret or "")
                       except Exception as error:
-                          log(
+                          message = (
                               "could not delete temporary restore key: "
                               + redact(str(error), secret or "")
                           )
+                          log(message)
+                          if cleanup_error is None:
+                              cleanup_error = RuntimeError(message)
+              if cleanup_error is not None:
+                  raise cleanup_error
 
 
           def main():
