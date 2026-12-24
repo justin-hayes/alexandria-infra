@@ -3944,6 +3944,87 @@ print(json.dumps({"frozen": True, "backup": backup_result, "check_rc": check_rc,
             timeout=300,
         )
 
+    def _install_restore_verification_pause(
+        self, harness: DockerHarness, server: str
+    ) -> None:
+        self._install_rclone_wrapper(
+            harness,
+            server,
+            ": > /root/restore-pause-entered\n"
+            "while [ ! -e /root/restore-pause-release ]; do sleep 0.05; done\n"
+            "exec @REAL@ \"$@\"\n",
+        )
+
+    def _start_paused_live_restore(
+        self, harness: DockerHarness, server: str
+    ) -> None:
+        harness.exec_in(
+            server,
+            [
+                "rm",
+                "-f",
+                "/root/restore-rc",
+                "/root/restore.log",
+                "/root/restore-pause-entered",
+                "/root/restore-pause-release",
+            ],
+        )
+        harness.exec_detached(
+            server,
+            [
+                "sh",
+                "-c",
+                "rm -f /root/restore-rc; "
+                "/usr/local/sbin/alexandria-object-restore live --app mouseion "
+                "> /root/restore.log 2>&1; echo $? > /root/restore-rc",
+            ],
+        )
+        deadline = time.monotonic() + 90
+        while time.monotonic() < deadline:
+            entered = harness.exec_in(
+                server,
+                ["sh", "-c", "test -f /root/restore-pause-entered"],
+                check=False,
+            )
+            if entered.returncode == 0:
+                return
+            finished = harness.exec_in(
+                server,
+                ["sh", "-c", "test -f /root/restore-rc"],
+                check=False,
+            )
+            if finished.returncode == 0:
+                log = harness.exec_in(
+                    server, ["cat", "/root/restore.log"], check=False
+                )
+                self.fail(
+                    "live restore finished before verification paused:\n"
+                    + log.stdout
+                    + log.stderr
+                )
+            time.sleep(0.05)
+        self.fail("live restore never reached the verification pause")
+
+    def _resume_paused_live_restore(
+        self, harness: DockerHarness, server: str
+    ) -> tuple[int, str]:
+        harness.exec_in(server, ["touch", "/root/restore-pause-release"])
+        waited = harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                "for _ in $(seq 900); do "
+                "[ -f /root/restore-rc ] && exit 0; sleep 0.1; done; exit 1",
+            ],
+            check=False,
+            timeout=120,
+        )
+        self.assertEqual(waited.returncode, 0, waited.stdout + waited.stderr)
+        rc = harness.exec_in(server, ["cat", "/root/restore-rc"]).stdout.strip()
+        log = harness.exec_in(server, ["cat", "/root/restore.log"], check=False).stdout
+        return int(rc), log
+
     def _make_snapshot(
         self,
         harness: DockerHarness,
@@ -4415,6 +4496,185 @@ for key, payload in payloads.items():
                 )
                 self.assertTrue(fetched.get("ok"), fetched)
                 self.assertEqual(fetched.get("body"), payload, object_key)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_live_restore_locks_bucket_writers(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            self._wait_for_nginx(harness, server)
+            client = self._start_s3_client(harness)
+            self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                {"missing.txt": "restored while live paused"},
+                "2027-01-05T10:00:00Z",
+            )
+            self._install_restore_verification_pause(harness, server)
+
+            self._start_paused_live_restore(harness, server)
+            try:
+                restored = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "get",
+                    bucket=MOUSEION_BUCKET,
+                    key="missing.txt",
+                )
+                self.assertTrue(restored.get("ok"), restored)
+                self.assertEqual(restored.get("body"), "restored while live paused")
+                blocked = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "put",
+                    bucket=MOUSEION_BUCKET,
+                    key="blocked-during-live.txt",
+                    payload="must not be written",
+                )
+                self.assertFalse(blocked.get("ok"), blocked)
+                self.assertEqual(blocked.get("status"), 403, blocked)
+            finally:
+                rc, log = self._resume_paused_live_restore(harness, server)
+            self.assertEqual(rc, 0, log)
+            written = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="after-success.txt",
+                payload="written after successful live restore",
+            )
+            self.assertTrue(written.get("ok"), written)
+            listed = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "list",
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertTrue(listed.get("ok"), listed)
+            self.assertEqual(
+                sorted(listed.get("keys", [])),
+                ["after-success.txt", "missing.txt"],
+            )
+
+            put_conflict = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="conflict.txt",
+                payload="live content",
+            )
+            self.assertTrue(put_conflict.get("ok"), put_conflict)
+            self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                {
+                    "conflict.txt": "snapshot content",
+                    "failure-missing.txt": "restored before failure",
+                },
+                "2027-01-05T11:00:00Z",
+            )
+
+            self._start_paused_live_restore(harness, server)
+            try:
+                kept = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "get",
+                    bucket=MOUSEION_BUCKET,
+                    key="conflict.txt",
+                )
+                self.assertTrue(kept.get("ok"), kept)
+                self.assertEqual(kept.get("body"), "live content")
+                added = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "get",
+                    bucket=MOUSEION_BUCKET,
+                    key="failure-missing.txt",
+                )
+                self.assertTrue(added.get("ok"), added)
+                self.assertEqual(added.get("body"), "restored before failure")
+                blocked = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "put",
+                    bucket=MOUSEION_BUCKET,
+                    key="blocked-during-failure.txt",
+                    payload="must not be written",
+                )
+                self.assertFalse(blocked.get("ok"), blocked)
+                self.assertEqual(blocked.get("status"), 403, blocked)
+            finally:
+                rc, log = self._resume_paused_live_restore(harness, server)
+            self.assertNotEqual(rc, 0, log)
+            self.assertIn("conflict.txt", log)
+            written = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="after-failure.txt",
+                payload="written after failed live restore",
+            )
+            self.assertTrue(written.get("ok"), written)
+            conflict = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "get",
+                bucket=MOUSEION_BUCKET,
+                key="conflict.txt",
+            )
+            self.assertTrue(conflict.get("ok"), conflict)
+            self.assertEqual(conflict.get("body"), "live content")
+            listed = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "list",
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertTrue(listed.get("ok"), listed)
+            self.assertEqual(
+                sorted(listed.get("keys", [])),
+                [
+                    "after-failure.txt",
+                    "after-success.txt",
+                    "conflict.txt",
+                    "failure-missing.txt",
+                    "missing.txt",
+                ],
+            )
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_whole_server_restore(self) -> None:
