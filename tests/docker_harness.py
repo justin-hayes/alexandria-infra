@@ -15,15 +15,18 @@ Public API
     CI fails. A timed-out ``docker info`` is treated like any other unavailable
     daemon.
 
-``ServerImage(label=None, base_image="debian:trixie")``
+``ServerImage(label=None, base_image="debian:trixie",
+prebake_object_store=False)``
     Build and remove one derived image (``.name``) with ``systemd``,
     ``systemd-sysv``, ``udev``, ``python3``, ``sudo``, ``openssh-server`` and
     ``util-linux``, and with shortened systemd default start and device
-    timeouts. Use it as a context manager or call ``build()`` and
-    ``close()``. Share one image across test classes/methods with
-    ``unittest.TestCase.addClassCleanup(image.close)``. An existing tag with
-    this image's name is never overwritten or removed, and a base image that
-    already existed is never removed.
+    timeouts. With ``prebake_object_store=True`` it also installs the
+    object-store playbook base packages and the pinned Garage binary after
+    verifying its SHA-256 during the build. Use it as a context manager or
+    call ``build()`` and ``close()``. Share one image across test
+    classes/methods with ``unittest.TestCase.addClassCleanup(image.close)``.
+    An existing tag with this image's name is never overwritten or removed,
+    and a base image that already existed is never removed.
 
 ``DockerHarness(label=None, image=None, work_dir=None, subnet=None,
 hostname="standalone-vm", repo_root=None)``
@@ -143,6 +146,25 @@ SERVER_PACKAGES = (
     "nfs-common",
     "nfs-kernel-server",
 )
+# Mirrors the base packages installed by ansible/playbooks/object-store.yml and
+# the pinned Garage binary in ansible/group_vars/object_store.yml.
+OBJECT_STORE_PACKAGES = (
+    "acl",
+    "ca-certificates",
+    "e2fsprogs",
+    "iproute2",
+    "nfs-common",
+    "openssl",
+    "python3-boto3",
+    "rclone",
+    "restic",
+)
+OBJECT_STORE_GARAGE_VERSION = "2.6.0"
+OBJECT_STORE_GARAGE_DOWNLOAD_URL = (
+    "https://garagehq.deuxfleurs.fr/_releases/v2.6.0/x86_64-unknown-linux-musl/garage"
+)
+OBJECT_STORE_GARAGE_SHA256 = "c270bd65431ca32f0b0d5df23bab71e3b64a08517fdf9037968f146ed17c51c7"
+OBJECT_STORE_GARAGE_BINARY = "/usr/local/bin/garage"
 # The kernel NFS server exports NFS_EXPORT_ROOT as the NFSv4 root (fsid=0): the
 # container's own "/" is overlayfs, which nfsd cannot export as a pseudo-root.
 # Clients therefore mount NFS_EXPORT_PATH, stored at NFS_SHARE_DIRECTORY.
@@ -436,10 +458,17 @@ def _networks_in_use() -> list[ipaddress.IPv4Network]:
 class ServerImage:
     """Build and remove one derived Debian 13 image for the harness containers."""
 
-    def __init__(self, *, label: str | None = None, base_image: str = BASE_IMAGE) -> None:
+    def __init__(
+        self,
+        *,
+        label: str | None = None,
+        base_image: str = BASE_IMAGE,
+        prebake_object_store: bool = False,
+    ) -> None:
         self.label = label or f"ai-image-{os.getpid()}-{uuid.uuid4().hex[:8]}"
         _validate_label(self.label)
         self.base_image = base_image
+        self.prebake_object_store = prebake_object_store
         self.name = f"{self.label}:server"
         self._build_id = uuid.uuid4().hex
         self._build_container = f"{self.label}-build"
@@ -470,17 +499,37 @@ class ServerImage:
                     f"failed to pull {self.base_image}:\n{_output(pull)}"
                 )
             self._pulled_base = True
+        packages = list(SERVER_PACKAGES)
+        if self.prebake_object_store:
+            packages.extend(
+                package for package in OBJECT_STORE_PACKAGES if package not in packages
+            )
         install = (
             "set -eu; export DEBIAN_FRONTEND=noninteractive; "
             "apt-get update -qq; "
             "apt-get install -y -qq --no-install-recommends "
-            + " ".join(SERVER_PACKAGES)
+            + " ".join(packages)
             + "; rm -rf /var/lib/apt/lists/*; "
             "rm -f /etc/systemd/system/multi-user.target.wants/nfs-server.service "
             "/etc/systemd/system/multi-user.target.wants/rpcbind.service; "
             "mkdir -p /etc/systemd/system.conf.d; "
             f"printf '{_SYSTEMD_TIMEOUT_CONFIG}' > /etc/systemd/system.conf.d/harness-timeouts.conf"
         )
+        if self.prebake_object_store:
+            install += (
+                "; python3 -c '\n"
+                "import hashlib, sys, urllib.request\n"
+                "data = urllib.request.urlopen(sys.argv[1], timeout=120).read()\n"
+                "actual = hashlib.sha256(data).hexdigest()\n"
+                "if actual != sys.argv[2]:\n"
+                '    raise SystemExit("Garage checksum mismatch: " + actual)\n'
+                'with open("/tmp/garage", "wb") as binary:\n'
+                "    binary.write(data)\n"
+                f"' '{OBJECT_STORE_GARAGE_DOWNLOAD_URL}' '{OBJECT_STORE_GARAGE_SHA256}'; "
+                "install -m 0755 -o root -g root /tmp/garage "
+                f"{OBJECT_STORE_GARAGE_BINARY}; "
+                "rm -f /tmp/garage"
+            )
         committed = False
         try:
             result = _run(
