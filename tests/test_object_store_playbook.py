@@ -279,7 +279,7 @@ def _build_baseline_image(source: ServerImage) -> tuple[str, str, str]:
     except Exception:
         if committed:
             current = _docker_image_id(tag)
-            if current is not None and (built_id is None or current == built_id):
+            if built_id is None or (current is not None and current == built_id):
                 subprocess.run(
                     ["docker", "image", "rm", "-f", tag],
                     capture_output=True,
@@ -3341,8 +3341,7 @@ exec @REAL@ "$@"
             self.assertEqual(len(after_wrong), 1, after_wrong)
 
             # The blank-disk rebuild below runs with the correct password and
-            # reuses the retained repository, which also proves wrong-password
-            # failure left the repository recoverable.
+            # reuses the retained repository after the wrong-password failure.
             harness.exec_in(server, ["systemctl", "stop", "garage.service"])
             unmounted = harness.exec_in(
                 server,

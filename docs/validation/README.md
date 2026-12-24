@@ -90,15 +90,16 @@ fresh container instead of rerunning `site.yml` per test. The fixture also
 installs nginx, which the object-store playbook would otherwise install on
 every first run. The S3 client helper skips `apt-get` when boto3 is already
 present. `test_existing_repository_is_reused` no longer runs a separate
-restored-password playbook pass because the following blank-disk rebuild uses
-the correct password and reuses the retained repository. The two identical
+restored-password playbook pass; the following blank-disk rebuild uses the
+correct password and reuses the retained repository. The two identical
 "cannot retire a Garage service key" cases (management and backup keys) share
 one playbook run, which still asserts that both keys are refused and no key is
 deleted. Every existing observable assertion and harness cleanup assertion
 remains; no production playbook changed.
 
-Targeted serial durations (`-v --durations 0`, one test per case) before from
-the ticket #174 full-run log and after from ticket #176:
+Per-test durations from targeted serial runs (`-v --durations 0`, one test per
+case); the before column is from the #174 serial full-run log and after from
+ticket #176:
 
 | Test | Before (s) | After (s) | Change |
 | --- | ---: | ---: | ---: |
@@ -119,59 +120,62 @@ these after durations (shard weight totals 1026, 1025, 1029, and 1025 seconds).
 
 Per-test before/after durations from the full parallel run (the before column
 comes from the #174 full-run log; after durations are measured while all eight
-shards run concurrently, so CPU and network contention inflates some tests):
+shards run concurrently, so CPU and network contention inflates some tests).
+The rebalanced `TEST_SECONDS` uses these concurrent durations; on isolated CI
+runners the bare-image tests are faster than their weights, so those weights
+are conservative upper bounds:
 
 | Test | Before (s) | After (s) | Change |
 | --- | ---: | ---: | ---: |
-| `ObjectStorePlaybookTests.test_expiry_rule_follows_configuration` | 266.8 | 260.2 | +2% |
-| `ObjectStorePlaybookTests.test_key_rotation` | 169.8 | 168.7 | +1% |
-| `ObjectStorePlaybookTests.test_retention_is_per_app` | 160.4 | 113.2 | +29% |
-| `ObjectStorePlaybookTests.test_existing_repository_is_reused` | 159.2 | 106.1 | +33% |
-| `ObjectStorePlaybookTests.test_app_keys_reach_only_their_own_bucket` | 142.0 | 140.5 | +1% |
-| `ObjectStorePlaybookTests.test_listed_client_uses_verified_tls` | 142.0 | 121.6 | +14% |
-| `ObjectStorePlaybookTests.test_retired_keys_cannot_remove_active_or_service_keys` | 138.2 | 104.0 | +25% |
-| `ObjectStorePlaybookTests.test_garage_restarts_unattended_and_needs_its_disk` | 134.8 | 114.8 | +15% |
-| `ObjectStorePlaybookTests.test_certificate_change_reloads_nginx_only` | 129.3 | 131.2 | -1% |
-| `ObjectStorePlaybookTests.test_healthcheck_signals` | 127.8 | 112.9 | +12% |
-| `ObjectStorePlaybookTests.test_whole_server_restore` | 116.4 | 97.3 | +16% |
-| `ObjectStorePlaybookTests.test_removed_app_keeps_its_snapshots` | 113.0 | 93.9 | +17% |
-| `ObjectStorePlaybookTests.test_garage_runs_on_loopback_and_is_idempotent` | 111.4 | 100.4 | +10% |
-| `ObjectStorePlaybookTests.test_absent_share_fails_safely` | 109.1 | 101.6 | +7% |
-| `ObjectStorePlaybookTests.test_unlisted_client_is_refused` | 108.0 | 90.1 | +17% |
-| `ObjectStorePlaybookTests.test_snapshots_are_complete_and_encrypted` | 107.7 | 90.4 | +16% |
-| `ObjectStorePlaybookTests.test_bucket_limit_refuses_writes` | 105.1 | 101.4 | +4% |
-| `ObjectStorePlaybookTests.test_app_key_cannot_change_expiry` | 104.9 | 99.4 | +5% |
-| `ObjectStorePlaybookTests.test_removed_app_keeps_its_bucket` | 104.4 | 87.2 | +16% |
-| `ObjectStorePlaybookTests.test_restore_cleans_up` | 94.5 | 71.5 | +24% |
-| `ObjectStorePlaybookTests.test_restore_refuses_unsafe_choices` | 90.4 | 66.2 | +27% |
-| `ObjectStorePlaybookTests.test_app_secrets_are_required_and_hidden` | 84.9 | 102.1 | -20% |
-| `ObjectStorePlaybookTests.test_duplicate_resolved_bucket_ids_are_refused` | 84.3 | 95.9 | -14% |
-| `ObjectStorePlaybookTests.test_live_restore_locks_bucket_writers` | 83.5 | 66.2 | +21% |
-| `ObjectStorePlaybookTests.test_incomplete_copy_takes_no_snapshot` | 82.9 | 56.7 | +32% |
-| `ObjectStorePlaybookTests.test_restore_uses_both_snapshots` | 82.1 | 63.7 | +22% |
-| `ObjectStorePlaybookTests.test_failed_sync_takes_no_snapshot` | 82.0 | 67.8 | +17% |
-| `ObjectStorePlaybookTests.test_healthcheck_finishes_when_the_share_is_unreachable` | 79.2 | 83.3 | -5% |
-| `ObjectStorePlaybookTests.test_disk_guard_refuses_unrecognized_disks` | 78.6 | 71.9 | +9% |
-| `ObjectStorePlaybookTests.test_expired_objects_are_deleted` | 77.7 | 53.9 | +31% |
-| `ObjectStorePlaybookTests.test_live_restore_only_adds` | 77.4 | 60.4 | +22% |
-| `ObjectStoreBareImageTests.test_installs_packages_and_downloads_verified_garage_binary` | 77.1 | 188.8 | -145% |
-| `ObjectStorePlaybookTests.test_bucket_emptied_during_sync_fails_without_allow_empty` | 77.0 | 99.0 | -29% |
-| `ObjectStorePlaybookTests.test_emptied_bucket_fails_and_keeps_its_snapshot` | 76.6 | 78.6 | -3% |
-| `ObjectStorePlaybookTests.test_backup_waits_for_restore` | 74.4 | 69.7 | +6% |
-| `ObjectStorePlaybookTests.test_healthcheck_pings_carry_no_detail` | 73.8 | 55.2 | +25% |
-| `ObjectStorePlaybookTests.test_weekly_check_finds_corruption` | 73.4 | 58.7 | +20% |
-| `ObjectStorePlaybookTests.test_restore_refuses_when_capacity_would_reach_70_percent` | 73.1 | 56.8 | +22% |
-| `ObjectStorePlaybookTests.test_healthcheck_accepts_empty_bucket` | 72.5 | 70.5 | +3% |
-| `ObjectStorePlaybookTests.test_empty_bucket_is_backed_up` | 72.5 | 57.9 | +20% |
-| `ObjectStorePlaybookTests.test_backup_runs_during_check` | 71.7 | 76.6 | -7% |
-| `ObjectStorePlaybookTests.test_healthcheck_zero_app_buckets_still_probes_s3` | 67.8 | 49.6 | +27% |
-| `ObjectStoreBareImageTests.test_wrong_checksum_is_refused` | 17.1 | 70.4 | -312% |
-| `ObjectStorePlaybookTests.test_non_exact_client_addresses_are_refused` | 16.5 | 18.7 | -14% |
-| `ObjectStorePlaybookTests.test_invalid_app_configuration_is_refused` | 16.4 | 20.7 | -26% |
-| `ObjectStorePlaybookTests.test_invalid_retention_is_refused` | 12.8 | 18.5 | -44% |
-| `ObjectStorePlaybookTests.test_invalid_expiry_is_refused` | 7.5 | 10.1 | -35% |
-| `ObjectStorePlaybookTests.test_missing_certificate_variables_are_named` | 4.7 | 4.5 | +4% |
-| `ObjectStorePlaybookTests.test_duplicate_resolved_key_ids_are_refused` | 4.6 | 6.3 | -38% |
+| `ObjectStorePlaybookTests.test_expiry_rule_follows_configuration` | 266.8 | 260.2 | 2% faster |
+| `ObjectStorePlaybookTests.test_key_rotation` | 169.8 | 168.7 | 1% faster |
+| `ObjectStorePlaybookTests.test_retention_is_per_app` | 160.4 | 113.2 | 29% faster |
+| `ObjectStorePlaybookTests.test_existing_repository_is_reused` | 159.2 | 106.1 | 33% faster |
+| `ObjectStorePlaybookTests.test_app_keys_reach_only_their_own_bucket` | 142.0 | 140.5 | 1% faster |
+| `ObjectStorePlaybookTests.test_listed_client_uses_verified_tls` | 142.0 | 121.6 | 14% faster |
+| `ObjectStorePlaybookTests.test_retired_keys_cannot_remove_active_or_service_keys` | 138.2 | 104.0 | 25% faster |
+| `ObjectStorePlaybookTests.test_garage_restarts_unattended_and_needs_its_disk` | 134.8 | 114.8 | 15% faster |
+| `ObjectStorePlaybookTests.test_certificate_change_reloads_nginx_only` | 129.3 | 131.2 | 1% slower |
+| `ObjectStorePlaybookTests.test_healthcheck_signals` | 127.8 | 112.9 | 12% faster |
+| `ObjectStorePlaybookTests.test_whole_server_restore` | 116.4 | 97.3 | 16% faster |
+| `ObjectStorePlaybookTests.test_removed_app_keeps_its_snapshots` | 113.0 | 93.9 | 17% faster |
+| `ObjectStorePlaybookTests.test_garage_runs_on_loopback_and_is_idempotent` | 111.4 | 100.4 | 10% faster |
+| `ObjectStorePlaybookTests.test_absent_share_fails_safely` | 109.1 | 101.6 | 7% faster |
+| `ObjectStorePlaybookTests.test_unlisted_client_is_refused` | 108.0 | 90.1 | 17% faster |
+| `ObjectStorePlaybookTests.test_snapshots_are_complete_and_encrypted` | 107.7 | 90.4 | 16% faster |
+| `ObjectStorePlaybookTests.test_bucket_limit_refuses_writes` | 105.1 | 101.4 | 4% faster |
+| `ObjectStorePlaybookTests.test_app_key_cannot_change_expiry` | 104.9 | 99.4 | 5% faster |
+| `ObjectStorePlaybookTests.test_removed_app_keeps_its_bucket` | 104.4 | 87.2 | 16% faster |
+| `ObjectStorePlaybookTests.test_restore_cleans_up` | 94.5 | 71.5 | 24% faster |
+| `ObjectStorePlaybookTests.test_restore_refuses_unsafe_choices` | 90.4 | 66.2 | 27% faster |
+| `ObjectStorePlaybookTests.test_app_secrets_are_required_and_hidden` | 84.9 | 102.1 | 20% slower |
+| `ObjectStorePlaybookTests.test_duplicate_resolved_bucket_ids_are_refused` | 84.3 | 95.9 | 14% slower |
+| `ObjectStorePlaybookTests.test_live_restore_locks_bucket_writers` | 83.5 | 66.2 | 21% faster |
+| `ObjectStorePlaybookTests.test_incomplete_copy_takes_no_snapshot` | 82.9 | 56.7 | 32% faster |
+| `ObjectStorePlaybookTests.test_restore_uses_both_snapshots` | 82.1 | 63.7 | 22% faster |
+| `ObjectStorePlaybookTests.test_failed_sync_takes_no_snapshot` | 82.0 | 67.8 | 17% faster |
+| `ObjectStorePlaybookTests.test_healthcheck_finishes_when_the_share_is_unreachable` | 79.2 | 83.3 | 5% slower |
+| `ObjectStorePlaybookTests.test_disk_guard_refuses_unrecognized_disks` | 78.6 | 71.9 | 9% faster |
+| `ObjectStorePlaybookTests.test_expired_objects_are_deleted` | 77.7 | 53.9 | 31% faster |
+| `ObjectStorePlaybookTests.test_live_restore_only_adds` | 77.4 | 60.4 | 22% faster |
+| `ObjectStoreBareImageTests.test_installs_packages_and_downloads_verified_garage_binary` | 77.1 | 188.8 | 145% slower |
+| `ObjectStorePlaybookTests.test_bucket_emptied_during_sync_fails_without_allow_empty` | 77.0 | 99.0 | 29% slower |
+| `ObjectStorePlaybookTests.test_emptied_bucket_fails_and_keeps_its_snapshot` | 76.6 | 78.6 | 3% slower |
+| `ObjectStorePlaybookTests.test_backup_waits_for_restore` | 74.4 | 69.7 | 6% faster |
+| `ObjectStorePlaybookTests.test_healthcheck_pings_carry_no_detail` | 73.8 | 55.2 | 25% faster |
+| `ObjectStorePlaybookTests.test_weekly_check_finds_corruption` | 73.4 | 58.7 | 20% faster |
+| `ObjectStorePlaybookTests.test_restore_refuses_when_capacity_would_reach_70_percent` | 73.1 | 56.8 | 22% faster |
+| `ObjectStorePlaybookTests.test_healthcheck_accepts_empty_bucket` | 72.5 | 70.5 | 3% faster |
+| `ObjectStorePlaybookTests.test_empty_bucket_is_backed_up` | 72.5 | 57.9 | 20% faster |
+| `ObjectStorePlaybookTests.test_backup_runs_during_check` | 71.7 | 76.6 | 7% slower |
+| `ObjectStorePlaybookTests.test_healthcheck_zero_app_buckets_still_probes_s3` | 67.8 | 49.6 | 27% faster |
+| `ObjectStoreBareImageTests.test_wrong_checksum_is_refused` | 17.1 | 70.4 | 312% slower |
+| `ObjectStorePlaybookTests.test_non_exact_client_addresses_are_refused` | 16.5 | 18.7 | 14% slower |
+| `ObjectStorePlaybookTests.test_invalid_app_configuration_is_refused` | 16.4 | 20.7 | 26% slower |
+| `ObjectStorePlaybookTests.test_invalid_retention_is_refused` | 12.8 | 18.5 | 44% slower |
+| `ObjectStorePlaybookTests.test_invalid_expiry_is_refused` | 7.5 | 10.1 | 35% slower |
+| `ObjectStorePlaybookTests.test_missing_certificate_variables_are_named` | 4.7 | 4.5 | 4% faster |
+| `ObjectStorePlaybookTests.test_duplicate_resolved_key_ids_are_refused` | 4.6 | 6.3 | 38% slower |
 
 Remaining slowest tests after the change (full parallel run, concurrently with
 all other shards): object-store `test_expiry_rule_follows_configuration`
