@@ -63,7 +63,7 @@ obj01 192.168.0.16
 | `OBJ-06` one bucket, key, and size limit per app, with Bitwarden as key authority | [G6](provisioning.md#g6-app-buckets-and-keys), [key rotation](operations.md#key-rotation) |
 | `OBJ-07` optional per-app expiry that the app's key cannot change | [G7](provisioning.md#g7-expire-files-by-age) |
 | `OBJ-08` encrypted snapshots of every bucket every 15 minutes | [K1](backup-and-recovery.md#k1-backups) |
-| `OBJ-09` per-app retention and weekly read-back of all backup data | not yet written |
+| `OBJ-09` per-app retention and weekly read-back of all backup data | [K2](backup-and-recovery.md#k2-retention-and-weekly-check) |
 | `OBJ-10` restore to a scratch bucket first, using the two-snapshot rule | [K4](backup-and-recovery.md#k4-restore) |
 | `OBJ-11` one five-minute health check covering every signal | not yet written |
 | `OBJ-12` recovery proven before any app moves, then exercised regularly | [K4](backup-and-recovery.md#k4-restore), [K5](backup-and-recovery.md#k5-recovery-exercises) |

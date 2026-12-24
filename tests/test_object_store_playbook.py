@@ -9,6 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -2083,6 +2084,76 @@ except ClientError as error:
                 return True
         return False
 
+    @staticmethod
+    def _snapshot_time(snapshot: dict[str, object]) -> datetime:
+        raw = str(snapshot.get("time", ""))
+        return datetime.strptime(raw[:19], "%Y-%m-%dT%H:%M:%S")
+
+    def _create_snapshot(
+        self,
+        harness: DockerHarness,
+        server: str,
+        bucket: str,
+        when: datetime,
+        *,
+        source_path: str | None = None,
+        marker: str | None = None,
+    ) -> None:
+        if source_path is None:
+            source_path = f"/root/object-check-source-{bucket}"
+        if marker is not None:
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    'mkdir -p "$1" && printf "%s" "$SNAPSHOT_MARKER" > "$1/data.txt"',
+                    "sh",
+                    source_path,
+                ],
+                env={"SNAPSHOT_MARKER": marker},
+            )
+        result = self._restic(
+            harness,
+            server,
+            "backup",
+            "--host",
+            "obj01",
+            "--tag",
+            f"bucket={bucket}",
+            "--time",
+            when.strftime("%Y-%m-%d %H:%M:%S"),
+            "--retry-lock",
+            "5m",
+            source_path,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def _run_backup_check(
+        self, harness: DockerHarness, server: str, *, timeout: float = 300
+    ):
+        return harness.exec_in(
+            server,
+            ["/usr/local/sbin/alexandria-object-backup-check"],
+            check=False,
+            timeout=timeout,
+        )
+
+    def _stop_backup_timers(self, harness: DockerHarness, server: str) -> None:
+        for timer in (
+            "alexandria-object-backup.timer",
+            "alexandria-object-backup-check.timer",
+        ):
+            harness.exec_in(
+                server, ["systemctl", "stop", timer], check=False, timeout=60
+            )
+
+    def _check_success_time(self, harness: DockerHarness, server: str) -> str:
+        return harness.exec_in(
+            server,
+            ["cat", "/var/lib/alexandria/object-store-check-success"],
+        ).stdout.strip()
+
     def _backup_key_secret(self, harness: DockerHarness, server: str) -> str:
         result = self._garage_cli(
             harness, server, "key", "info", "--secret-key", "alexandria-backup"
@@ -2648,6 +2719,421 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
             self.assertEqual(str(still[0]["id"]), snapshot_id)
         self.assertEqual(harness.remaining_resources(), [])
 
+    def test_retention_is_per_app(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            apps = [
+                self._mouseion_app(harness),
+                self._other_app(harness, backup_retention_days=5),
+            ]
+            _, extra_vars, _ = self._start_backup_ready(
+                harness, server, apps=apps
+            )
+            self._stop_backup_timers(harness, server)
+
+            base = datetime.now(timezone.utc).replace(
+                minute=0, second=0, microsecond=0
+            ) - timedelta(hours=1)
+            times = {
+                "latest": base,
+                "within1h": base - timedelta(hours=1),
+                "within1h_pair": base - timedelta(minutes=30),
+                "within1d12h": base - timedelta(days=1, hours=12),
+                "pair3d_a": (base - timedelta(days=3)).replace(minute=15),
+                "pair3d_b": (base - timedelta(days=3)).replace(minute=45),
+                "older6d": base - timedelta(days=6),
+                "pair10d_a": (base - timedelta(days=10)).replace(minute=20),
+                "pair10d_b": (base - timedelta(days=10)).replace(minute=50),
+                "older62d": base - timedelta(days=62),
+                "older64d": base - timedelta(days=64),
+                "older90d": base - timedelta(days=90),
+            }
+            for bucket in (MOUSEION_BUCKET, OTHER_BUCKET):
+                for label, when in times.items():
+                    self._create_snapshot(
+                        harness,
+                        server,
+                        bucket,
+                        when,
+                        marker=f"{bucket}-{label}",
+                    )
+
+            checked = self._run_backup_check(harness, server)
+            self.assertEqual(
+                checked.returncode, 0, checked.stdout + checked.stderr
+            )
+            success = self._check_success_time(harness, server)
+            self.assertRegex(
+                success, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+            )
+
+            mouseion_times = {
+                self._snapshot_time(item)
+                for item in self._snapshots(harness, server, MOUSEION_BUCKET)
+            }
+            other_times = {
+                self._snapshot_time(item)
+                for item in self._snapshots(harness, server, OTHER_BUCKET)
+            }
+            recent = {
+                times["latest"].replace(tzinfo=None),
+                times["within1h"].replace(tzinfo=None),
+                times["within1h_pair"].replace(tzinfo=None),
+                times["within1d12h"].replace(tzinfo=None),
+            }
+            pair3 = {
+                times["pair3d_a"].replace(tzinfo=None),
+                times["pair3d_b"].replace(tzinfo=None),
+            }
+            pair10 = {
+                times["pair10d_a"].replace(tzinfo=None),
+                times["pair10d_b"].replace(tzinfo=None),
+            }
+            self.assertTrue(recent <= mouseion_times, mouseion_times)
+            self.assertEqual(len(mouseion_times & pair3), 1, mouseion_times)
+            self.assertEqual(len(mouseion_times & pair10), 1, mouseion_times)
+            self.assertIn(times["older6d"].replace(tzinfo=None), mouseion_times)
+            self.assertIn(times["older62d"].replace(tzinfo=None), mouseion_times)
+            self.assertNotIn(
+                times["older64d"].replace(tzinfo=None), mouseion_times
+            )
+            self.assertNotIn(
+                times["older90d"].replace(tzinfo=None), mouseion_times
+            )
+            self.assertEqual(len(mouseion_times), 8, mouseion_times)
+
+            self.assertTrue(recent <= other_times, other_times)
+            self.assertEqual(len(other_times & pair3), 1, other_times)
+            self.assertEqual(len(other_times & pair10), 0, other_times)
+            for older in ("older6d", "older62d", "older64d", "older90d"):
+                self.assertNotIn(
+                    times[older].replace(tzinfo=None), other_times
+                )
+            self.assertEqual(len(other_times), 5, other_times)
+
+            for timer in (
+                "alexandria-object-backup.timer",
+                "alexandria-object-backup-check.timer",
+            ):
+                harness.exec_in(server, ["systemctl", "start", timer])
+            second = self._run_object_store(harness, server, extra_vars)
+            self._assert_zero_changes(
+                second, server, context="retention second run"
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_removed_app_keeps_its_snapshots(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            _, extra_vars, _ = self._start_backup_ready(
+                harness,
+                server,
+                apps=[self._mouseion_app(harness), self._other_app(harness)],
+            )
+            self._stop_backup_timers(harness, server)
+            old = datetime.now(timezone.utc).replace(
+                microsecond=0
+            ) - timedelta(days=100)
+            recent = datetime.now(timezone.utc).replace(
+                microsecond=0
+            ) - timedelta(hours=1)
+            for bucket, label in (
+                (MOUSEION_BUCKET, "mouseion"),
+                (OTHER_BUCKET, "other"),
+            ):
+                self._create_snapshot(
+                    harness,
+                    server,
+                    bucket,
+                    old,
+                    marker=f"old-{label}",
+                )
+                self._create_snapshot(
+                    harness,
+                    server,
+                    bucket,
+                    recent,
+                    marker=f"recent-{label}",
+                )
+            removed_snaps = self._snapshots(
+                harness, server, MOUSEION_BUCKET
+            )
+            kept_snaps = self._snapshots(harness, server, OTHER_BUCKET)
+            self.assertEqual(len(removed_snaps), 2, removed_snaps)
+            self.assertEqual(len(kept_snaps), 2, kept_snaps)
+            recent_mouseion = next(
+                item
+                for item in removed_snaps
+                if self._snapshot_time(item) == recent.replace(tzinfo=None)
+            )
+            kept_ids = {str(item["id"]) for item in kept_snaps}
+
+            removed_vars = dict(extra_vars)
+            removed_vars["object_store_apps"] = [self._mouseion_app(harness)]
+            removed = self._run_object_store(harness, server, removed_vars)
+            self._assert_server_ok(
+                removed, server, context="removed app retention setup"
+            )
+            self._stop_backup_timers(harness, server)
+
+            checked = self._run_backup_check(harness, server)
+            self.assertEqual(
+                checked.returncode, 0, checked.stdout + checked.stderr
+            )
+            self.assertRegex(
+                self._check_success_time(harness, server),
+                r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$",
+            )
+            mouseion_after = self._snapshots(
+                harness, server, MOUSEION_BUCKET
+            )
+            self.assertEqual(len(mouseion_after), 1, mouseion_after)
+            self.assertEqual(
+                str(mouseion_after[0]["id"]),
+                str(recent_mouseion["id"]),
+                "the configured app's old snapshot should be thinned",
+            )
+            kept_after = self._snapshots(harness, server, OTHER_BUCKET)
+            self.assertEqual(
+                {str(item["id"]) for item in kept_after},
+                kept_ids,
+                "a removed app's snapshots must be left untouched",
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_weekly_check_finds_corruption(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            self._stop_backup_timers(harness, server)
+            self._create_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                datetime.now(timezone.utc).replace(microsecond=0)
+                - timedelta(minutes=5),
+                marker="corruption-check-data",
+            )
+            first = self._run_backup_check(harness, server)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            success_before = self._check_success_time(harness, server)
+            self.assertRegex(
+                success_before, r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$"
+            )
+
+            time.sleep(1.1)
+            corrupt = harness.exec_in(
+                server,
+                ["python3", "-c", """
+import os
+
+root = "/srv/garage-backup/restic/data"
+for current, dirs, files in os.walk(root):
+    for name in sorted(files):
+        path = os.path.join(current, name)
+        with open(path, "r+b") as handle:
+            first = handle.read(1)
+            handle.seek(0)
+            handle.write(bytes([first[0] ^ 0xFF]))
+        print(path)
+        raise SystemExit(0)
+raise SystemExit("no repository data file to corrupt")
+"""],
+            )
+            self.assertTrue(corrupt.stdout.strip(), corrupt.stderr)
+
+            failed = self._run_backup_check(harness, server)
+            self.assertNotEqual(
+                failed.returncode, 0, failed.stdout + failed.stderr
+            )
+            self.assertEqual(
+                self._check_success_time(harness, server),
+                success_before,
+                "a failed check must leave the success time unchanged",
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_backup_runs_during_check(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            self._stop_backup_timers(harness, server)
+            source = "/root/object-check-large-source"
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /root/object-check-large-source && "
+                    "head -c 33554432 /dev/urandom > "
+                    "/root/object-check-large-source/payload.bin",
+                ],
+                timeout=120,
+            )
+            self._create_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                datetime.now(timezone.utc).replace(microsecond=0)
+                - timedelta(minutes=5),
+                source_path=source,
+            )
+
+            orchestrator = """
+import json
+import os
+import subprocess
+import time
+
+check = subprocess.Popen(
+    ["/usr/local/sbin/alexandria-object-backup-check"],
+    stdout=subprocess.PIPE,
+    stderr=subprocess.PIPE,
+    text=True,
+)
+frozen_pid = None
+deadline = time.monotonic() + 30
+while time.monotonic() < deadline:
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open("/proc/" + name + "/cmdline", "rb") as handle:
+                raw = handle.read()
+        except OSError:
+            continue
+        argv = [part.decode("utf-8", "replace") for part in raw.split(b"\\0") if part]
+        if (
+            argv
+            and os.path.basename(argv[0]) == "restic"
+            and "check" in argv
+            and "--read-data" in argv
+        ):
+            try:
+                os.kill(int(name), 19)
+            except ProcessLookupError:
+                continue
+            frozen_pid = int(name)
+            break
+    if frozen_pid is not None or check.poll() is not None:
+        break
+    time.sleep(0.001)
+if frozen_pid is None:
+    out, err = check.communicate(timeout=30)
+    print(json.dumps({"frozen": False, "check_rc": check.returncode, "check_out": out, "check_err": err}))
+    raise SystemExit(0)
+backup_result = None
+try:
+    backup = subprocess.run(
+        ["/usr/local/sbin/alexandria-object-backup", "--allow-empty", "mouseion"],
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    backup_result = {"rc": backup.returncode, "stdout": backup.stdout, "stderr": backup.stderr}
+except subprocess.TimeoutExpired as error:
+    backup_result = {"rc": None, "timeout": True, "stdout": error.stdout or "", "stderr": error.stderr or ""}
+os.kill(frozen_pid, 18)
+try:
+    out, err = check.communicate(timeout=60)
+    check_rc = check.returncode
+except subprocess.TimeoutExpired:
+    check.kill()
+    out, err = check.communicate()
+    check_rc = None
+print(json.dumps({"frozen": True, "backup": backup_result, "check_rc": check_rc, "check_out": out, "check_err": err}))
+"""
+            result = harness.exec_in(
+                server,
+                ["python3", "-c", orchestrator],
+                check=False,
+                timeout=150,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            observed = json.loads(result.stdout)
+            self.assertTrue(
+                observed.get("frozen"),
+                f"restic check read-back was never observed: {observed}",
+            )
+            backup_result = observed["backup"]
+            self.assertEqual(
+                backup_result["rc"],
+                0,
+                f"backup during check failed: {backup_result}",
+            )
+            self.assertEqual(
+                observed.get("check_rc"),
+                0,
+                f"check failed alongside backup: {observed}",
+            )
+            self.assertRegex(
+                self._check_success_time(harness, server),
+                r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$",
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_invalid_retention_is_refused(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            cases = [
+                ("below three", 2),
+                ("zero", 0),
+                ("negative", -5),
+                ("fraction", 1.5),
+                ("fraction above three", 3.5),
+                ("integral float", 3.0),
+                ("string", "5"),
+                ("boolean", True),
+            ]
+            for label, value in cases:
+                result = self._run_object_store(
+                    harness,
+                    server,
+                    self._object_store_vars(
+                        harness,
+                        "/dev/does-not-exist",
+                        apps=[
+                            self._mouseion_app(
+                                harness, backup_retention_days=value
+                            )
+                        ],
+                    ),
+                )
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}\n{result.diagnostics()}"
+                )
+                output = result.stdout + result.stderr
+                self.assertIn(
+                    "backup_retention_days", output, f"{label}\n{output}"
+                )
+                self.assertNotIn("existing block device", output, label)
+
+            accepted = self._run_object_store(
+                harness,
+                server,
+                self._object_store_vars(
+                    harness,
+                    "/dev/does-not-exist",
+                    apps=[
+                        self._mouseion_app(
+                            harness, backup_retention_days=3
+                        )
+                    ],
+                ),
+            )
+            self.assertNotEqual(accepted.returncode, 0, accepted.diagnostics())
+            accepted_output = accepted.stdout + accepted.stderr
+            self.assertNotIn(
+                "optional backup_retention_days must be a whole number",
+                accepted_output,
+            )
+            self.assertIn("existing block device", accepted_output)
+        self.assertEqual(harness.remaining_resources(), [])
 
     def test_invalid_expiry_is_refused(self) -> None:
         harness = DockerHarness(image=self.image.name)
