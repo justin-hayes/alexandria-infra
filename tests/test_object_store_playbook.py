@@ -476,6 +476,43 @@ print(body)
             input=self.ca_cert,
         )
 
+    def _assert_object_store_name_answers(
+        self, harness: DockerHarness, server: str
+    ) -> None:
+        script = """
+import socket
+import sys
+
+name = sys.argv[1]
+expected = sys.argv[2]
+infos = socket.getaddrinfo(name, 443, socket.AF_INET, socket.SOCK_STREAM)
+addresses = sorted({info[4][0] for info in infos})
+if expected not in addresses:
+    raise SystemExit("resolved " + ",".join(addresses))
+with socket.create_connection((name, 443), timeout=5):
+    pass
+print(expected)
+"""
+        result = harness.exec_in(
+            server,
+            [
+                "python3",
+                "-c",
+                script,
+                S3_CERT_NAME,
+                harness.server_address,
+            ],
+            check=False,
+            timeout=30,
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            "the object store TLS name did not resolve and answer: "
+            + result.stdout
+            + result.stderr,
+        )
+
     def _wait_for_nginx(
         self, harness: DockerHarness, server: str, timeout: float = 60
     ) -> None:
@@ -614,6 +651,15 @@ print(len(body))
 
             self._wait_for_garage(harness, server)
             self._wait_for_nginx(harness, server)
+            hosts_unit = harness.exec_in(
+                server,
+                ["systemctl", "is-enabled", "alexandria-object-store-hosts.service"],
+                check=False,
+            )
+            self.assertEqual(
+                hosts_unit.stdout.strip(), "enabled", hosts_unit.stderr
+            )
+            self._assert_object_store_name_answers(harness, server)
             key_permissions = harness.exec_in(
                 server,
                 [
@@ -680,6 +726,15 @@ print(len(body))
             self._wait_for_systemd(harness, server)
             self._wait_for_garage(harness, server)
             self._wait_for_nginx(harness, server)
+            hosts_unit = harness.exec_in(
+                server,
+                ["systemctl", "is-active", "alexandria-object-store-hosts.service"],
+                check=False,
+            )
+            self.assertEqual(
+                hosts_unit.stdout.strip(), "active", hosts_unit.stderr
+            )
+            self._assert_object_store_name_answers(harness, server)
             harness.start_nfs_share(server)
             harness.exec_in(server, ["mount", "/srv/garage-backup"])
             after_restart = self._s3_over_tls(
@@ -1272,6 +1327,114 @@ print(len(body))
             self._assert_zero_changes(again, server, context="key rotation second run")
         self.assertEqual(harness.remaining_resources(), [])
 
+    def test_retired_keys_cannot_remove_active_or_service_keys(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            _, extra_vars, _ = self._start_backup_ready(
+                harness,
+                server,
+                apps=[self._mouseion_app(harness), self._other_app(harness)],
+            )
+            self._wait_for_garage(harness, server)
+            management_id = self._garage_key_id(
+                harness, server, MANAGEMENT_KEY_NAME
+            )
+            backup_id = self._garage_key_id(
+                harness, server, "alexandria-backup"
+            )
+            active_ids = {
+                MOUSEION_ACCESS_KEY_ID,
+                OTHER_ACCESS_KEY_ID,
+                management_id,
+                backup_id,
+            }
+            before = self._key_ids(harness, server)
+            self.assertTrue(active_ids <= before, before)
+            cases = (
+                (
+                    "other app active key",
+                    OTHER_ACCESS_KEY_ID,
+                    ("mouseion", OTHER_APP, "cannot retire active key"),
+                ),
+                (
+                    "own active key",
+                    MOUSEION_ACCESS_KEY_ID,
+                    ("mouseion", "cannot retire its own active key"),
+                ),
+                (
+                    "management service key",
+                    management_id,
+                    ("mouseion", "cannot retire a Garage service key"),
+                ),
+                (
+                    "backup service key",
+                    backup_id,
+                    ("mouseion", "cannot retire a Garage service key"),
+                ),
+            )
+            for label, retire_id, expected_tokens in cases:
+                apps = [
+                    self._mouseion_app(
+                        harness, retired_access_key_ids=[retire_id]
+                    ),
+                    self._other_app(harness),
+                ]
+                retire_vars = dict(extra_vars)
+                retire_vars["object_store_apps"] = apps
+                result = self._run_object_store(harness, server, retire_vars)
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}\n{result.diagnostics()}"
+                )
+                output = result.stdout + result.stderr
+                for token in expected_tokens:
+                    self.assertIn(token, output, f"{label}\n{output}")
+                self.assertEqual(
+                    self._key_ids(harness, server),
+                    before,
+                    f"{label}: no key may be deleted",
+                )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_duplicate_resolved_bucket_ids_are_refused(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            _, extra_vars, _ = self._start_backup_ready(
+                harness, server, apps=[self._mouseion_app(harness)]
+            )
+            self._wait_for_garage(harness, server)
+            alias = "mouseion-alias"
+            aliased = self._garage_cli(
+                harness, server, "bucket", "alias", MOUSEION_BUCKET, alias
+            )
+            self.assertEqual(aliased.returncode, 0, aliased.stdout + aliased.stderr)
+            duplicate_vars = dict(extra_vars)
+            duplicate_vars["object_store_apps"] = [
+                self._mouseion_app(harness),
+                self._other_app(harness, bucket=alias),
+            ]
+            result = self._run_object_store(harness, server, duplicate_vars)
+            self.assertNotEqual(result.returncode, 0, result.diagnostics())
+            output = result.stdout + result.stderr
+            self.assertIn("mouseion", output)
+            self.assertIn(OTHER_APP, output)
+            self.assertIn("resolve to the same Garage bucket", output)
+            listed = self._garage_json_api(harness, server, "ListKeysInfo", {})
+            self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+            other = [
+                item
+                for item in json.loads(listed.stdout)
+                if item.get("accessKeyId") == OTHER_ACCESS_KEY_ID
+            ]
+            self.assertEqual(len(other), 1, other)
+            self.assertEqual(
+                other[0].get("buckets") or [],
+                [],
+                "duplicate bucket resolution must be refused before granting access",
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
     def test_app_secrets_are_required_and_hidden(self) -> None:
         harness = DockerHarness(image=self.image.name)
         with harness:
@@ -1371,6 +1534,11 @@ print(len(body))
                     "not ending in -restore",
                 ),
                 (
+                    "bucket longer than 55 characters",
+                    [self._mouseion_app(harness, bucket="m" * 56)],
+                    "at most 55 characters",
+                ),
+                (
                     "invalid bucket characters",
                     [self._mouseion_app(harness, bucket="Mouseion")],
                     "object_store_apps entries",
@@ -1426,6 +1594,38 @@ print(len(body))
                 )
                 output = result.stdout + result.stderr
                 self.assertIn(expected, output, f"{label}\n{output}")
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_duplicate_resolved_key_ids_are_refused(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            apps = [self._mouseion_app(harness), self._other_app(harness)]
+            token_secrets = self._object_store_token_secrets(
+                other_access_key_id=MOUSEION_ACCESS_KEY_ID
+            )
+            result = self._run_object_store(
+                harness,
+                server,
+                self._object_store_vars(
+                    harness,
+                    "/dev/does-not-exist",
+                    apps=apps,
+                    token_secrets=token_secrets,
+                ),
+            )
+            self.assertNotEqual(result.returncode, 0, result.diagnostics())
+            output = result.stdout + result.stderr
+            self.assertIn("mouseion", output)
+            self.assertIn(OTHER_APP, output)
+            self.assertIn("same Garage access key ID", output)
+            for secret in (
+                MOUSEION_SECRET_KEY,
+                OTHER_SECRET_KEY,
+                BWS_TEST_TOKEN,
+                BWS_OTHER_TOKEN,
+            ):
+                self.assertNotIn(secret, output)
         self.assertEqual(harness.remaining_resources(), [])
 
     def _garage_json_api(
@@ -2021,6 +2221,28 @@ except ClientError as error:
             self._assert_zero_changes(second, server, context="drift second run")
         self.assertEqual(harness.remaining_resources(), [])
 
+    def _install_rclone_wrapper(
+        self, harness: DockerHarness, server: str, body: str
+    ) -> None:
+        found = harness.exec_in(server, ["sh", "-c", "command -v rclone"])
+        real = found.stdout.strip()
+        self.assertTrue(
+            real.startswith("/usr/"), f"unexpected rclone path: {real!r}"
+        )
+        harness.exec_in(server, ["sh", "-c", 'mv "$1" "$1.real"', "sh", real])
+        wrapper = "#!/bin/sh\n" + body.replace("@REAL@", real + ".real")
+        harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                'cat > "$1" && chmod 0755 "$1"',
+                "sh",
+                real,
+            ],
+            input=wrapper,
+        )
+
     def _run_backup(
         self, harness: DockerHarness, server: str, *args: object
     ):
@@ -2525,6 +2747,151 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
             self.assertFalse(
                 self._snapshot_has_files(harness, server, str(newest["id"]))
             )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_bucket_emptied_during_sync_fails_without_allow_empty(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            self._wait_for_nginx(harness, server)
+            client = self._start_s3_client(harness)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            put = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="book.txt",
+                payload="keep this book",
+            )
+            self.assertTrue(put.get("ok"), put)
+            first = self._run_backup(harness, server)
+            self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+            before = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertEqual(len(before), 1, before)
+            snapshot_id = str(before[0]["id"])
+
+            self._install_rclone_wrapper(
+                harness,
+                server,
+                f"""
+if [ "$1" = "sync" ]; then
+  for arg in "$@"; do
+    if [ "$arg" = "garage:mouseion" ]; then
+      RCLONE_CONFIG_GARAGE_ACCESS_KEY_ID="{MOUSEION_ACCESS_KEY_ID}" \\
+      RCLONE_CONFIG_GARAGE_SECRET_ACCESS_KEY="{MOUSEION_SECRET_KEY}" \\
+      @REAL@ deletefile "garage:mouseion/book.txt" >/dev/null 2>&1 || true
+    fi
+  done
+fi
+exec @REAL@ "$@"
+""",
+            )
+            failed = self._run_backup(harness, server)
+            self.assertNotEqual(
+                failed.returncode, 0, failed.stdout + failed.stderr
+            )
+            self.assertIn("empty", failed.stderr)
+            self.assertIn("--allow-empty", failed.stderr)
+            after_failure = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertEqual(len(after_failure), 1, after_failure)
+            self.assertEqual(str(after_failure[0]["id"]), snapshot_id)
+
+            re_put = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="book.txt",
+                payload="keep this book",
+            )
+            self.assertTrue(re_put.get("ok"), re_put)
+            allowed = self._run_backup(
+                harness, server, "--allow-empty", MOUSEION_BUCKET
+            )
+            self.assertEqual(allowed.returncode, 0, allowed.stdout + allowed.stderr)
+            after_allow = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertEqual(len(after_allow), 2, after_allow)
+            self.assertIn(snapshot_id, [str(item["id"]) for item in after_allow])
+            newest = max(after_allow, key=lambda item: str(item["time"]))
+            self.assertFalse(
+                self._snapshot_has_files(harness, server, str(newest["id"]))
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_failed_sync_takes_no_snapshot(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(
+                harness,
+                server,
+                apps=[self._mouseion_app(harness), self._other_app(harness)],
+            )
+            self._wait_for_nginx(harness, server)
+            client = self._start_s3_client(harness)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            put_other = self._s3_client_operation(
+                harness,
+                client,
+                OTHER_ACCESS_KEY_ID,
+                OTHER_SECRET_KEY,
+                "put",
+                bucket=OTHER_BUCKET,
+                key="ok.txt",
+                payload="other app file",
+            )
+            self.assertTrue(put_other.get("ok"), put_other)
+            put_mouseion = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="book.txt",
+                payload="mouseion app file",
+            )
+            self.assertTrue(put_mouseion.get("ok"), put_mouseion)
+            self._install_rclone_wrapper(
+                harness,
+                server,
+                """
+if [ "$1" = "sync" ]; then
+  for arg in "$@"; do
+    if [ "$arg" = "garage:mouseion" ]; then
+      echo "injected rclone sync failure" >&2
+      exit 1
+    fi
+  done
+fi
+exec @REAL@ "$@"
+""",
+            )
+            backup = self._run_backup(harness, server)
+            self.assertNotEqual(backup.returncode, 0, backup.stdout + backup.stderr)
+            self.assertIn("mouseion", backup.stderr)
+            self.assertIn("rclone sync failed", backup.stderr)
+            self.assertEqual(
+                self._snapshots(harness, server, MOUSEION_BUCKET),
+                [],
+                "a failed sync must not take a snapshot",
+            )
+            other_snaps = self._snapshots(harness, server, OTHER_BUCKET)
+            self.assertEqual(len(other_snaps), 1, other_snaps)
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_incomplete_copy_takes_no_snapshot(self) -> None:
@@ -3649,6 +4016,15 @@ for key, payload in payloads.items():
         self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
         return [str(item.get("name", "")) for item in json.loads(listed.stdout)]
 
+    def _key_ids(self, harness: DockerHarness, server: str) -> set[str]:
+        listed = self._garage_json_api(harness, server, "ListKeysInfo", {})
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        return {
+            str(item.get("accessKeyId"))
+            for item in json.loads(listed.stdout)
+            if item.get("accessKeyId")
+        }
+
     def _restore_path_state(
         self, harness: DockerHarness, server: str, path: str
     ) -> bool:
@@ -3868,12 +4244,14 @@ for key, payload in payloads.items():
                 ["systemctl", "stop", "alexandria-object-backup.timer"],
                 check=False,
             )
+            # 400 MiB used + 200 MiB unpacked stays below 70 percent, but
+            # adding the 200 MiB upload copy crosses it.
             fill = harness.exec_in(
                 server,
                 [
                     "sh",
                     "-c",
-                    "dd if=/dev/zero of=/srv/garage/fill.bin bs=1M count=600 status=none",
+                    "dd if=/dev/zero of=/srv/garage/fill.bin bs=1M count=400 status=none",
                 ],
                 check=False,
                 timeout=120,
@@ -3912,7 +4290,13 @@ for key, payload in payloads.items():
             self.assertNotEqual(
                 result.returncode, 0, result.stdout + result.stderr
             )
-            self.assertIn("70 percent", result.stdout + result.stderr)
+            output = result.stdout + result.stderr
+            self.assertIn("70 percent", output)
+            self.assertIn(
+                str(2 * 200 * 1024 * 1024),
+                output,
+                "capacity projection must include unpacking and the upload copy",
+            )
             self.assertFalse(
                 self._restore_path_state(harness, server, "/srv/garage/restore")
             )
@@ -3925,6 +4309,28 @@ for key, payload in payloads.items():
                     harness, server, "/root/.alexandria-object-restore-mouseion.key"
                 )
             )
+
+            refill = harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "rm -f /srv/garage/fill.bin && "
+                    "dd if=/dev/zero of=/srv/garage/fill.bin bs=1M count=600 status=none",
+                ],
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(refill.returncode, 0, refill.stderr)
+            unpack_only = self._run_restore(
+                harness, server, "scratch", "--app", "mouseion"
+            )
+            self.assertNotEqual(
+                unpack_only.returncode,
+                0,
+                unpack_only.stdout + unpack_only.stderr,
+            )
+            self.assertIn("70 percent", unpack_only.stdout + unpack_only.stderr)
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_live_restore_only_adds(self) -> None:
@@ -4531,6 +4937,100 @@ for key, payload in payloads.items():
         self.assertEqual(len(matches), 1, matches)
         return str(matches[0]["id"])
 
+    def _inject_block_error(self, harness: DockerHarness, server: str) -> None:
+        self._write_trusted_ca(harness, server)
+        put = self._s3_client_operation(
+            harness,
+            server,
+            MOUSEION_ACCESS_KEY_ID,
+            MOUSEION_SECRET_KEY,
+            "put",
+            bucket=MOUSEION_BUCKET,
+            key="block-error.bin",
+            payload="block-error-payload-" + "x" * 4096,
+        )
+        self.assertTrue(put.get("ok"), put)
+        time.sleep(3.0)
+        cleared = self._garage_cli(
+            harness, server, "repair", "--yes", "clear-resync-queue"
+        )
+        self.assertEqual(cleared.returncode, 0, cleared.stdout + cleared.stderr)
+        corrupt = harness.exec_in(
+            server,
+            [
+                "python3",
+                "-c",
+                (
+                    "import os\n"
+                    "root = '/srv/garage/data'\n"
+                    "candidates = []\n"
+                    "for current, dirs, files in os.walk(root):\n"
+                    "    for name in files:\n"
+                    "        stem = name[:-4] if name.endswith('.zst') else name\n"
+                    "        if len(stem) == 64 and all(\n"
+                    "            c in '0123456789abcdef' for c in stem\n"
+                    "        ):\n"
+                    "            candidates.append(os.path.join(current, name))\n"
+                    "candidates.sort()\n"
+                    "if not candidates:\n"
+                    "    listing = []\n"
+                    "    for current, dirs, files in os.walk(root):\n"
+                    "        for name in files:\n"
+                    "            listing.append(os.path.join(current, name))\n"
+                    "    raise SystemExit('no data block files found: ' + repr(listing[:80]))\n"
+                    "path = candidates[0]\n"
+                    "with open(path, 'r+b') as handle:\n"
+                    "    first = handle.read(1)\n"
+                    "    handle.seek(0)\n"
+                    "    handle.write(bytes([first[0] ^ 0xff]))\n"
+                    "print(path)\n"
+                ),
+            ],
+            check=False,
+            timeout=60,
+        )
+        self.assertEqual(corrupt.returncode, 0, corrupt.stdout + corrupt.stderr)
+        scrub = self._garage_cli(
+            harness, server, "repair", "--yes", "scrub", "start"
+        )
+        self.assertEqual(scrub.returncode, 0, scrub.stdout + scrub.stderr)
+        deadline = time.monotonic() + 20.0
+        while time.monotonic() < deadline:
+            listed = self._garage_json_api(
+                harness, server, "ListBlockErrors", {"node": "*", "body": None}
+            )
+            if listed.returncode == 0:
+                parsed = json.loads(listed.stdout or "{}")
+                success = parsed.get("success") or {}
+                if any(
+                    isinstance(errors, list) and errors
+                    for errors in success.values()
+                ):
+                    return
+            time.sleep(0.25)
+        self.fail("Garage did not record the corrupted block as a block error")
+
+    def _clear_block_errors(self, harness: DockerHarness, server: str) -> None:
+        cleared = self._garage_cli(
+            harness, server, "repair", "--yes", "clear-resync-queue"
+        )
+        self.assertEqual(cleared.returncode, 0, cleared.stdout + cleared.stderr)
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline:
+            listed = self._garage_json_api(
+                harness, server, "ListBlockErrors", {"node": "*", "body": None}
+            )
+            if listed.returncode == 0:
+                parsed = json.loads(listed.stdout or "{}")
+                success = parsed.get("success") or {}
+                if not any(
+                    isinstance(errors, list) and errors
+                    for errors in success.values()
+                ):
+                    return
+            time.sleep(0.25)
+        self.fail("Garage still reported block errors after clearing the resync queue")
+
     def test_healthcheck_signals(self) -> None:
         harness = DockerHarness(image=self.image.name)
         with harness:
@@ -4579,8 +5079,20 @@ for key, payload in payloads.items():
                     ],
                 ).stdout.strip()
                 self.assertEqual(url_meta, "root:root 600")
-                hosts = harness.exec_in(server, ["cat", "/etc/hosts"]).stdout
-                self.assertIn(f"{harness.server_address} {S3_CERT_NAME}", hosts)
+                hosts_unit = harness.exec_in(
+                    server,
+                    [
+                        "systemctl",
+                        "is-enabled",
+                        "alexandria-object-store-hosts.service",
+                    ],
+                    check=False,
+                )
+                self.assertEqual(
+                    hosts_unit.stdout.strip(), "enabled", hosts_unit.stderr
+                )
+                self._wait_for_nginx(harness, server)
+                self._assert_object_store_name_answers(harness, server)
 
                 timer_active = harness.exec_in(
                     server,
@@ -4638,32 +5150,6 @@ for key, payload in payloads.items():
                 second = self._run_object_store(harness, server, extra_vars)
                 self._assert_zero_changes(
                     second, server, context="second healthcheck playbook run"
-                )
-                block_error_parser = harness.exec_in(
-                    server,
-                    [
-                        "python3",
-                        "-c",
-                        (
-                            "import runpy\n"
-                            "check = runpy.run_path("
-                            "'/usr/local/sbin/alexandria-object-store-healthcheck', "
-                            "run_name='diagnostics')\n"
-                            "empty = check['block_errors_empty']\n"
-                            "assert empty({'success': {'node': []}, 'error': {}})\n"
-                            "assert not empty("
-                            "{'success': {'node': [{'blockHash': 'block'}]}, 'error': {}})\n"
-                            "assert not empty({'success': {}, 'error': {'node': 'failed'}})\n"
-                            "assert not empty([{'blockHash': 'block'}])\n"
-                            "print('ok')\n"
-                        ),
-                    ],
-                    check=False,
-                )
-                self.assertEqual(
-                    block_error_parser.returncode,
-                    0,
-                    block_error_parser.stdout + block_error_parser.stderr,
                 )
                 for timer in (
                     "alexandria-object-store-healthcheck.timer",
@@ -4842,6 +5328,14 @@ for key, payload in payloads.items():
                     self._wait_for_garage(harness, server)
                 expect_run("Garage healthy again", True)
 
+                self._inject_block_error(harness, server)
+                try:
+                    result = expect_run("Garage block error present", False)
+                    self.assertIn("listblockerrors", result.stderr.lower())
+                finally:
+                    self._clear_block_errors(harness, server)
+                expect_run("Garage block errors cleared", True)
+
                 backup_key_id = self._garage_key_id(
                     harness, server, "alexandria-backup"
                 )
@@ -5010,6 +5504,91 @@ for key, payload in payloads.items():
                 self.assertEqual(result.stderr, "")
                 self._expect_healthcheck_ping(
                     stub, fail=False, context="empty bucket with recent snapshot"
+                )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_healthcheck_zero_app_buckets_still_probes_s3(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            baseline = self._run_baseline(harness, server)
+            self._assert_server_ok(baseline, server, context="zero apps baseline")
+            harness.start_nfs_share(server)
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /mnt/hc-cap && "
+                    "mount -t tmpfs -o size=10m tmpfs /mnt/hc-cap && "
+                    "chmod 0777 /mnt/hc-cap",
+                ],
+            )
+            with HttpStub(harness) as stub:
+                healthcheck_url = stub.base_url + HEALTHCHECK_PATH
+                extra_vars = self._object_store_vars(
+                    harness,
+                    disk.device,
+                    apps=[],
+                    vault_object_store_healthchecks_url=healthcheck_url,
+                    object_store_healthcheck_capacity_paths=["/mnt/hc-cap"],
+                )
+                first = self._run_object_store(harness, server, extra_vars)
+                self._assert_server_ok(first, server, context="zero apps setup")
+                for timer in (
+                    "alexandria-object-store-healthcheck.timer",
+                    "alexandria-object-backup.timer",
+                    "alexandria-object-backup-check.timer",
+                ):
+                    harness.exec_in(
+                        server, ["systemctl", "stop", timer], check=False, timeout=60
+                    )
+                self._trust_test_ca_for_object_store(harness, server)
+                self._wait_for_garage(harness, server)
+                self._wait_for_nginx(harness, server)
+                self._write_check_success(
+                    harness, server, datetime.now(timezone.utc)
+                )
+                stub.clear()
+                passed, _ = self._run_healthcheck(harness, server)
+                self.assertEqual(
+                    passed.returncode, 0, passed.stdout + passed.stderr
+                )
+                self.assertEqual(passed.stdout, "")
+                self.assertEqual(passed.stderr, "")
+                self._expect_healthcheck_ping(
+                    stub, fail=False, context="zero app buckets baseline"
+                )
+                try:
+                    harness.exec_in(
+                        server, ["systemctl", "stop", "nginx.service"]
+                    )
+                    stub.clear()
+                    failed, _ = self._run_healthcheck(harness, server)
+                    self.assertEqual(
+                        failed.returncode, 1, failed.stdout + failed.stderr
+                    )
+                    self.assertEqual(failed.stdout, "")
+                    output = failed.stderr.lower()
+                    self.assertIn("s3", output)
+                    self.assertIn("signed request failed", output)
+                    self._expect_healthcheck_ping(
+                        stub, fail=True, context="zero app signed S3 probe fails"
+                    )
+                finally:
+                    harness.exec_in(
+                        server, ["systemctl", "start", "nginx.service"]
+                    )
+                    self._wait_for_nginx(harness, server)
+                stub.clear()
+                restored, _ = self._run_healthcheck(harness, server)
+                self.assertEqual(
+                    restored.returncode, 0, restored.stdout + restored.stderr
+                )
+                self.assertEqual(restored.stderr, "")
+                self._expect_healthcheck_ping(
+                    stub, fail=False, context="zero app buckets restored"
                 )
         self.assertEqual(harness.remaining_resources(), [])
 
