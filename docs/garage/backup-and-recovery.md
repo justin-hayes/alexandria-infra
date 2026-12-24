@@ -21,9 +21,12 @@ For each bucket in `object_store_apps`, the run:
    using the read-only Garage key `alexandria-backup`. The key's secret is read
    from Garage at run time and passed to rclone only in its environment.
 2. If the bucket is empty and its newest snapshot contains files, fails that
-   bucket and takes no snapshot. `--allow-empty <bucket>` allows one run.
+   bucket and takes no snapshot. `--allow-empty <bucket>` allows one run. If
+   the bucket becomes empty during sync and the mirror ends empty, the same
+   check fails the bucket the same way.
 3. Runs `rclone sync --use-server-modtime` into
-   `/srv/garage/mirror/<bucket>/objects/`.
+   `/srv/garage/mirror/<bucket>/objects/`. A non-zero sync fails the bucket and
+   takes no snapshot.
 4. Checks that every listed object is in the mirror at its listed size. A
    missing or different object is tolerated only when a fresh bucket listing
    shows that it was deleted or replaced; otherwise it takes no snapshot. This
@@ -31,7 +34,9 @@ For each bucket in `object_store_apps`, the run:
 5. Runs `restic backup .` from `/srv/garage/mirror/<bucket>` with host `obj01`,
    tag `bucket=<bucket>`, `--time` set to the recorded start time, and
    `--retry-lock 5m`. The snapshot includes the `objects` directory, so a bucket
-   that has always been empty is backed up normally.
+   that has always been empty is backed up normally. If restic exits non-zero,
+   including exit 3 after saving a partial snapshot, the run removes that
+   partial snapshot and fails the bucket with no snapshot left.
 
 A failure in one bucket takes no snapshot for that bucket, does not stop the
 other buckets, and makes the run exit non-zero. Apps removed from
@@ -66,7 +71,7 @@ backup key has only read permission on each app bucket; the first run creates
 snapshots and the second run reports `changed=0`; no backup secret appears in
 playbook output or process arguments; and a restic snapshot restores the files
 byte-identically. A missing share or an emptied bucket fails the run and takes
-no snapshot.
+no snapshot, and a failed sync or partial restic run leaves no snapshot.
 
 Hard stops: a missing or empty share server or path, an ambiguous repository
 directory, a repository that cannot be opened with the configured password, a
@@ -159,19 +164,24 @@ passes, and `/fail` otherwise, with an empty body. The ping URL is
 | --- | --- |
 | Mounts | `/srv/garage` is not ext4 mounted from the data device, or `/srv/garage-backup` is not NFS mounted from the configured server and path |
 | Garage | `GetClusterHealth` is not `healthy`, or `ListBlockErrors` is not empty |
-| S3 | Listing any app bucket through `https://s3.infra.justinhayes.me` with the `alexandria-backup` key fails |
+| S3 | A signed request through `https://s3.infra.justinhayes.me` with the `alexandria-backup` key fails: it lists every app bucket, or makes a signed `list_buckets` request when no app buckets are configured |
 | Backup | Any app bucket's newest snapshot started more than 30 minutes ago |
 | Backup check | `/var/lib/alexandria/object-store-check-success` is missing or older than 8 days |
 | Capacity | `/`, `/srv/garage`, or `/srv/garage-backup` is at least 70 percent full |
 | TLS | The served certificate does not verify against the committed CA or expires within 30 days |
 
-`obj01` maps `s3.infra.justinhayes.me` to its listen address in `/etc/hosts`,
-and the check verifies TLS with the committed public CA installed at
-`/usr/local/share/ca-certificates/alexandria-ca.crt`. An app bucket that was
-never used passes when its recent snapshot exists. Failure details go only to
-the journal, without secrets, and pings carry no detail. Every access to the
-backup share is bounded by a timeout, so the check reports failure within 60
-seconds while the Synology is unreachable.
+`obj01` maps `s3.infra.justinhayes.me` to its listen address in `/etc/hosts`
+through `alexandria-object-store-hosts.service`, which the playbook enables to
+restore the mapping at boot if `/etc/hosts` is regenerated or the line is
+missing. The check verifies TLS with the committed public CA installed at
+`/usr/local/share/ca-certificates/alexandria-ca.crt`. The mount signal requires
+`/srv/garage` on the ext4 data device and `/srv/garage-backup` on the configured
+NFS server and path. An app bucket that was never used passes when its recent
+snapshot exists. Failure details go only to the journal, without secrets, and
+pings carry no detail. Every signal, including S3 calls and their retries, is
+bounded by one shared 45-second deadline and the ping is sent before 60 seconds
+pass, so the check reports failure within 60 seconds while the Synology is
+unreachable.
 
 Prerequisites and authoritative inputs:
 
@@ -193,7 +203,9 @@ Expected observation: the timer is active and enabled with `OnCalendar=*:0/5`,
 `0600`; an empty app bucket with a recent snapshot passes; healthy signals ping
 the base URL with an empty body; any failing signal pings `/fail` with an empty
 body, exits 1, and writes safe detail only to the journal; an invalid URL or
-configuration exits 2 without pinging; and with the Synology unreachable the
+configuration exits 2 without pinging; a missing or unexpected `/srv/garage` or
+`/srv/garage-backup` mount fails the mounts signal; a signed S3 request runs
+even when no app buckets are configured; and with the Synology unreachable the
 check reports failure in under 60 seconds.
 
 Hard stops: never write or edit the recorded success file to silence a failing
@@ -218,12 +230,13 @@ Restore to a scratch bucket first, then move only missing objects to the live
 bucket (`OBJ-02`, `OBJ-10`; ADR 0007 §6 and §7). Run as root on `obj01`.
 
 `/usr/local/sbin/alexandria-object-restore` holds the backup lock
-`/run/lock/alexandria-object-backup.lock` for the whole `scratch` or `live`
-restore, so a backup that starts exits successfully without recording a
-half-restored bucket. It unpacks snapshots under `/srv/garage/restore` and
-removes that directory afterwards, including on failure. It refuses first if
-unpacking the chosen snapshots would take `/srv/garage` to 70 percent or more
-used.
+`/run/lock/alexandria-object-backup.lock` for the whole restore, including
+cleanup and `remove-scratch`, so a backup that starts exits successfully without
+recording a half-restored bucket. It unpacks snapshots under `/srv/garage/restore`
+and removes that directory afterwards, including on failure. It refuses first if
+unpacking the chosen snapshots and copying their objects would take
+`/srv/garage` to 70 percent or more used, or if `/srv/garage` is not mounted from
+the expected ext4 data device.
 
 Choose snapshots with `--at <YYYY-MM-DDTHH:MM:SSZ>` (UTC). It takes the union of
 the last snapshot started before that time and the first started at or after it.
@@ -253,9 +266,16 @@ reading the expected objects from a client with that key.
 
 `live` copies only objects missing from the live bucket with a temporary key,
 never overwrites or deletes, verifies with `rclone check --download --one-way`,
-and deletes the temporary key afterwards, including on failure. Pre-existing
-live objects that differ are reported and fail the command unchanged. Other
-apps' buckets are not touched.
+and deletes the temporary key afterwards, including on failure. Because Garage
+2.6.0 ignores conditional writes, `live` first revokes write and owner
+permission on that bucket from every other key for the duration of the copy and
+restores each key's original grants on success or failure; `If-None-Match: *`
+remains as a second guard. Stop the app before running `live`: its key cannot
+write to the bucket while the copy runs and receives refusals. If the command is
+killed before restoring grants, rerun `ansible/playbooks/object-store.yml` to
+re-reconcile every app key's permissions. Pre-existing live objects that differ
+are reported and fail the command unchanged. Other apps' buckets are not
+touched.
 
 Then choose the path that fits:
 
@@ -264,8 +284,9 @@ Then choose the path that fits:
   objects, bucket, key, and key file, and succeeds if they are already absent.
 - **Whole server:** run the object-store playbook on a blank data disk through
   [G2](provisioning.md#g2-prepare-the-data-disk) with the Synology backup share
-  retained, then `live --app <app>` for each app, verify its objects, and take
-  the next backup.
+  retained, then for each app run `scratch --app <app>`, check the scratch
+  bucket through S3, run `live --app <app>`, verify its objects, run
+  `remove-scratch --app <app>`, and take the next backup.
 - **Files and database together:** choose a time `T` no later than the start of
   the newest snapshot. Restore the objects before starting the app on the
   restored database. Never point a test copy of an app at the live bucket:
@@ -273,9 +294,10 @@ Then choose the path that fits:
 
 Expected observation: the chosen snapshots are printed; the scratch bucket
 matches the restored objects byte-for-byte; the live bucket gains missing
-objects and keeps any newer ones; no differing pre-existing object changes;
-`/srv/garage/restore` and live's temporary key are gone afterwards; backups were
-blocked from taking a snapshot during the restore.
+objects and keeps any newer ones; the live bucket's other key grants are
+suspended during the copy and restored afterwards; no differing pre-existing
+object changes; `/srv/garage/restore` and live's temporary key are gone
+afterwards; backups were blocked from taking a snapshot during the restore.
 
 Hard stops: either chosen snapshot is missing, the gap is 24 hours or more,
 one name has different content (list those names), the scratch bucket already
