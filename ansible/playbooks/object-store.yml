@@ -496,59 +496,59 @@
     - name: Validate object store app entries
       ansible.builtin.assert:
         that:
-          - item.name is defined and item.name is string
-          - item.name | trim | length > 0
-          - item.clients is defined
-          - item.clients is not string
-          - item.clients is sequence
-          - item.bucket is defined and item.bucket is string
+          - app.name is defined and app.name is string
+          - app.name | trim | length > 0
+          - app.clients is defined
+          - app.clients is not string
+          - app.clients is sequence
+          - app.bucket is defined and app.bucket is string
           - >-
-            item.bucket is string and
-            item.bucket is match(object_store_bucket_name_regex)
+            app.bucket is string and
+            app.bucket is match(object_store_bucket_name_regex)
           - >-
-            item.bucket is string and item.bucket | length <= 55
+            app.bucket is string and app.bucket | length <= 55
           - >-
-            item.bucket is string and not item.bucket.endswith('-restore')
+            app.bucket is string and not app.bucket.endswith('-restore')
           - >-
-            item.max_size_gib is defined and
-            (item.max_size_gib | string) is match('^[1-9][0-9]*$')
+            app.max_size_gib is defined and
+            (app.max_size_gib | string) is match('^[1-9][0-9]*$')
           - >-
-            item.token_var is defined and item.token_var is string and
-            item.token_var | trim | length > 0
+            app.token_var is defined and app.token_var is string and
+            app.token_var | trim | length > 0
           - >-
-            item.access_key_id_key is defined and
-            item.access_key_id_key is string and
-            item.access_key_id_key | trim | length > 0
+            app.access_key_id_key is defined and
+            app.access_key_id_key is string and
+            app.access_key_id_key | trim | length > 0
           - >-
-            item.secret_access_key_key is defined and
-            item.secret_access_key_key is string and
-            item.secret_access_key_key | trim | length > 0
+            app.secret_access_key_key is defined and
+            app.secret_access_key_key is string and
+            app.secret_access_key_key | trim | length > 0
           - >-
-            (item.retired_access_key_ids | default([])) is not string and
-            (item.retired_access_key_ids | default([])) is sequence
+            (app.retired_access_key_ids | default([])) is not string and
+            (app.retired_access_key_ids | default([])) is sequence
           - >-
-            ((item.retired_access_key_ids | default([]))
+            ((app.retired_access_key_ids | default([]))
              | reject('string') | list | length) == 0 and
-            ((item.retired_access_key_ids | default([]))
+            ((app.retired_access_key_ids | default([]))
              | select('string') | map('trim')
              | reject('equalto', '') | list | length)
-            == ((item.retired_access_key_ids | default([])) | length)
+            == ((app.retired_access_key_ids | default([])) | length)
           - >-
-            item.expire_after_days is not defined or
-            (item.expire_after_days is not string and
-             (item.expire_after_days | string) is match('^[1-9][0-9]*$'))
+            app.expire_after_days is not defined or
+            (app.expire_after_days is not string and
+             (app.expire_after_days | string) is match('^[1-9][0-9]*$'))
           - >-
-            item.expire_prefix is not defined or
-            item.expire_after_days is defined
+            app.expire_prefix is not defined or
+            app.expire_after_days is defined
           - >-
-            item.expire_prefix is not defined or
-            (item.expire_prefix is string and item.expire_prefix | length > 0)
+            app.expire_prefix is not defined or
+            (app.expire_prefix is string and app.expire_prefix | length > 0)
           - >-
-            item.backup_retention_days is not defined or
-            (item.backup_retention_days is not string and
-             (item.backup_retention_days | string) is match('^([3-9]|[1-9][0-9]+)$'))
+            app.backup_retention_days is not defined or
+            (app.backup_retention_days is not string and
+             (app.backup_retention_days | string) is match('^([3-9]|[1-9][0-9]+)$'))
         fail_msg: >-
-          object_store_apps entries (app {{ item.name | default('app') }})
+          object_store_apps entries (app {{ app.name | default('app') }})
           must name an app and list its clients, define a bucket name of
           lowercase letters, digits and hyphens, at most 55 characters so
           <bucket>-restore fits Garage's 63-character alias limit,
@@ -559,9 +559,11 @@
           expire_prefix is allowed only with expire_after_days and must be a
           non-empty string; optional backup_retention_days must be a whole
           number of at least 3
-      loop: "{{ object_store_apps }}"
+      vars:
+        app: "{{ object_store_apps[item] }}"
+      loop: "{{ range(object_store_apps | length) | list }}"
       loop_control:
-        label: "{{ item.name | default('app') }}"
+        label: "{{ app.name | default('app') }}"
 
     - name: Require unique object store app names and buckets
       ansible.builtin.assert:
@@ -644,6 +646,7 @@
     - name: Initialize resolved object store access key inputs
       ansible.builtin.set_fact:
         object_store_resolved_keys: []
+        object_store_duplicate_key_apps: []
       no_log: true
 
     - name: Collect resolved object store access key IDs
@@ -658,16 +661,26 @@
         label: "{{ item.name }}"
       no_log: true
 
-    - name: Refuse duplicate resolved object store access key IDs
-      ansible.builtin.fail:
-        msg: >-
-          object_store_apps entries
-          {{ item.1 | map(attribute='name') | join(', ') }}
-          resolve to the same Garage access key ID
+    - name: Identify duplicate resolved object store access key IDs
+      ansible.builtin.set_fact:
+        object_store_duplicate_key_apps: >-
+          {{ object_store_duplicate_key_apps + [
+            item.1 | map(attribute='name') | join(', ')
+          ] }}
       loop: "{{ object_store_resolved_keys | groupby('access_key_id') }}"
       loop_control:
         label: "{{ item.1 | map(attribute='name') | join(', ') }}"
       when: item.1 | length > 1
+      no_log: true
+
+    - name: Refuse duplicate resolved object store access key IDs
+      ansible.builtin.fail:
+        msg: >-
+          object_store_apps entries {{ item }}
+          resolve to the same Garage access key ID
+      loop: "{{ object_store_duplicate_key_apps }}"
+      loop_control:
+        label: "{{ item }}"
 
   tasks:
     - name: Inspect the guarded data disk
@@ -1103,6 +1116,7 @@
       loop: "{{ object_store_apps }}"
       loop_control:
         label: "{{ item.name }}"
+      no_log: true
 
     - name: Create missing Garage app buckets
       ansible.builtin.command:
@@ -1394,6 +1408,7 @@
       loop: "{{ object_store_apps }}"
       loop_control:
         label: "{{ item.name }}"
+      no_log: true
 
     - name: Read the Garage management key secret for lifecycle rules
       ansible.builtin.command:
