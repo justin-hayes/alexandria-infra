@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
@@ -450,6 +451,75 @@ class StandaloneVMBaselineTests(unittest.TestCase):
             with DockerHarness(image=self.image.name) as second:
                 self.assertNotEqual(first.subnet, second.subnet)
         self.assertEqual(first.remaining_resources() + second.remaining_resources(), [])
+
+    def test_two_processes_allocate_distinct_harness_resources_and_clean_up(self) -> None:
+        script = """\
+import json
+import pathlib
+import sys
+import time
+
+sys.path.insert(0, sys.argv[1])
+from docker_harness import DockerHarness
+
+image, coord_text, name, count = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.argv[5])
+coord = pathlib.Path(coord_text)
+harness = DockerHarness(image=image)
+with harness:
+    disk = harness.attach_loop_disk(size_bytes=1024 * 1024, name="shared-disk")
+    info = {
+        "subnet": harness.subnet,
+        "loop": disk.device,
+        "work_dir": str(harness.work_dir),
+    }
+    (coord / f"{name}.ready").write_text(json.dumps(info), encoding="utf-8")
+    deadline = time.monotonic() + 30
+    while len(list(coord.glob("*.ready"))) < count:
+        if time.monotonic() > deadline:
+            raise SystemExit("timed out waiting for the other harness process")
+        time.sleep(0.05)
+print(json.dumps({"info": info, "remaining": harness.remaining_resources()}))
+"""
+        tests_dir = str(Path(__file__).resolve().parent)
+        with tempfile.TemporaryDirectory() as coord_text:
+            names = ("first", "second")
+            processes = [
+                subprocess.Popen(
+                    [
+                        sys.executable,
+                        "-c",
+                        script,
+                        tests_dir,
+                        self.image.name,
+                        coord_text,
+                        name,
+                        str(len(names)),
+                    ],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for name in names
+            ]
+            outputs: list[dict[str, object]] = []
+            for process in processes:
+                stdout, stderr = process.communicate(timeout=120)
+                self.assertEqual(
+                    process.returncode,
+                    0,
+                    f"harness process failed:\n{stdout}\n{stderr}",
+                )
+                outputs.append(json.loads(stdout.strip().splitlines()[-1]))
+        infos = [output["info"] for output in outputs]
+        self.assertEqual(len({info["subnet"] for info in infos}), 2)
+        self.assertEqual(len({info["loop"] for info in infos}), 2)
+        self.assertEqual(len({info["work_dir"] for info in infos}), 2)
+        loops = docker_harness._parse_loops(docker_harness._list_loops())
+        for output in outputs:
+            self.assertEqual(output["remaining"], [])
+            info = output["info"]
+            self.assertNotIn(info["loop"], loops)
+            self.assertFalse(Path(info["work_dir"]).exists())
 
 
 if __name__ == "__main__":
