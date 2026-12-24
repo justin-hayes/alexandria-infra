@@ -99,6 +99,41 @@
           for alias in bucket.get("globalAliases", []):
               buckets_by_alias[alias] = bucket
       keys_by_id = {key["accessKeyId"]: key for key in data["keys"]}
+      management_key_id = data.get("management_key_id") or ""
+      errors = []
+
+      apps_by_key_id = {}
+      apps_by_bucket_id = {}
+      for app in apps:
+          key_id = app["access_key_id"]
+          if not key_id:
+              errors.append(f"access key ID is empty for app {app['name']}")
+          elif key_id in apps_by_key_id:
+              errors.append(
+                  f"apps {apps_by_key_id[key_id]} and {app['name']} "
+                  "resolve to the same Garage access key ID"
+              )
+          else:
+              apps_by_key_id[key_id] = app["name"]
+          bucket = buckets_by_alias.get(app["bucket"])
+          if bucket is None:
+              continue
+          bucket_id = bucket["id"]
+          if bucket_id in apps_by_bucket_id:
+              errors.append(
+                  f"apps {apps_by_bucket_id[bucket_id]} and {app['name']} "
+                  "resolve to the same Garage bucket"
+              )
+          else:
+              apps_by_bucket_id[bucket_id] = app["name"]
+
+      service_key_ids = set()
+      service_key_names = {"alexandria-management", "alexandria-backup"}
+      for key in data["keys"]:
+          if key.get("name") in service_key_names:
+              service_key_ids.add(key["accessKeyId"])
+      if management_key_id:
+          service_key_ids.add(management_key_id)
 
       quota_updates = []
       allow_own = []
@@ -107,7 +142,6 @@
       delete_keys = []
       management_allow_owner = []
       management_deny_access = []
-      errors = []
 
       for app in apps:
           bucket = buckets_by_alias.get(app["bucket"])
@@ -118,15 +152,13 @@
               continue
           bucket_id = bucket["id"]
           quotas = bucket.get("quotas") or {}
-          if (
-              quotas.get("maxSize") != app["max_size_bytes"]
-              or quotas.get("maxObjects") is not None
-          ):
+          if quotas.get("maxSize") != app["max_size_bytes"]:
               quota_updates.append(
                   {
                       "app": app["name"],
                       "bucket_id": bucket_id,
                       "max_size_bytes": app["max_size_bytes"],
+                      "max_objects": quotas.get("maxObjects"),
                   }
               )
 
@@ -175,10 +207,27 @@
               )
 
           for retired in app.get("retired_access_key_ids", []):
-              if retired in keys_by_id:
-                  delete_keys.append({"app": app["name"], "key_id": retired})
+              if retired not in keys_by_id:
+                  continue
+              if retired in service_key_ids:
+                  errors.append(
+                      f"app {app['name']} cannot retire a Garage service key"
+                  )
+                  continue
+              if retired in apps_by_key_id:
+                  owner = apps_by_key_id[retired]
+                  if owner == app["name"]:
+                      errors.append(
+                          f"app {app['name']} cannot retire its own active key"
+                      )
+                  else:
+                      errors.append(
+                          f"app {app['name']} cannot retire active key for "
+                          f"app {owner}"
+                      )
+                  continue
+              delete_keys.append({"app": app["name"], "key_id": retired})
 
-      management_key_id = data.get("management_key_id") or ""
       if management_key_id:
           management_key = keys_by_id.get(management_key_id)
           management_permissions = {}
@@ -575,6 +624,34 @@
         app_secrets_command: "{{ object_store_bws_command }}"
         app_secrets_server_url: "{{ object_store_bws_server_url }}"
 
+    - name: Initialize resolved object store access key inputs
+      ansible.builtin.set_fact:
+        object_store_resolved_keys: []
+      no_log: true
+
+    - name: Collect resolved object store access key IDs
+      ansible.builtin.set_fact:
+        object_store_resolved_keys: >-
+          {{ object_store_resolved_keys + [{
+            'name': item.name,
+            'access_key_id': app_secrets_values[item.name][item.access_key_id_key]
+          }] }}
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Refuse duplicate resolved object store access key IDs
+      ansible.builtin.fail:
+        msg: >-
+          object_store_apps entries
+          {{ item.1 | map(attribute='name') | join(', ') }}
+          resolve to the same Garage access key ID
+      loop: "{{ object_store_resolved_keys | groupby('access_key_id') }}"
+      loop_control:
+        label: "{{ item.1 | map(attribute='name') | join(', ') }}"
+      when: item.1 | length > 1
+
   tasks:
     - name: Inspect the guarded data disk
       ansible.builtin.import_tasks: tasks/guarded-data-disk/inspect.yml
@@ -593,6 +670,7 @@
           - ca-certificates
           - e2fsprogs
           - iproute2
+          - nfs-common
           - openssl
           - python3-boto3
           - rclone
@@ -610,6 +688,7 @@
         owner: root
         group: root
         mode: "0755"
+      notify: Restart Garage
 
     - name: Prepare the guarded data disk
       ansible.builtin.import_tasks: tasks/guarded-data-disk/prepare.yml
@@ -1144,10 +1223,14 @@
           {{ {
             'id': item.bucket_id,
             'body': {
-              'quotas': {
-                'maxSize': item.max_size_bytes,
-                'maxObjects': none
-              }
+              'quotas': (
+                {'maxSize': item.max_size_bytes}
+                if item.max_objects is none
+                else {
+                  'maxSize': item.max_size_bytes,
+                  'maxObjects': item.max_objects
+                }
+              )
             }
           } | to_json }}
       environment:
@@ -3144,13 +3227,89 @@
               raise SystemExit(main())
 
 
-    - name: Map the object store TLS name to its listen address
-      ansible.builtin.lineinfile:
-        path: /etc/hosts
-        regexp: '^[^#\s]+\s+(?:[^#\s]+\s+)*{{ object_store_hostname | regex_escape }}(?:\s|$)'
-        line: "{{ object_store_listen_address }} {{ object_store_hostname }}"
-        state: present
-        unsafe_writes: true
+    - name: Write the object store hosts mapping script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-object-store-hosts
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import sys
+
+          ADDRESS = {{ object_store_listen_address | to_json }}
+          HOSTNAME = {{ object_store_hostname | to_json }}
+          PATH = "/etc/hosts"
+          DESIRED = ADDRESS + " " + HOSTNAME
+
+          try:
+              with open(PATH, "r", encoding="utf-8", errors="replace") as handle:
+                  original = handle.read()
+          except FileNotFoundError:
+              original = ""
+
+          lines = original.splitlines()
+          mapping_indices = []
+          for index, line in enumerate(lines):
+              tokens = line.split("#", 1)[0].split()
+              if HOSTNAME in tokens:
+                  mapping_indices.append(index)
+
+          if (
+              len(mapping_indices) == 1
+              and lines[mapping_indices[0]].strip() == DESIRED
+          ):
+              raise SystemExit(0)
+
+          mapping_set = set(mapping_indices)
+          kept = [
+              line for index, line in enumerate(lines)
+              if index not in mapping_set
+          ]
+          kept.append(DESIRED)
+          content = "\n".join(kept) + "\n"
+          try:
+              with open(PATH, "w", encoding="utf-8") as handle:
+                  handle.write(content)
+          except OSError as error:
+              sys.stderr.write("cannot update /etc/hosts: " + str(error) + "\n")
+              raise SystemExit(1)
+      register: object_store_hosts_script
+
+    - name: Write the object store hosts mapping service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-store-hosts.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Map the object store TLS name in /etc/hosts
+          After=local-fs.target
+          Before=network-online.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/sbin/alexandria-object-store-hosts
+
+          [Install]
+          WantedBy=multi-user.target
+      register: object_store_hosts_unit
+
+    - name: Reload systemd for the object store hosts mapping service
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: object_store_hosts_unit.changed
+
+    - name: Enable and start the object store hosts mapping service
+      ansible.builtin.systemd_service:
+        name: alexandria-object-store-hosts.service
+        enabled: true
+        state: >-
+          {{ 'restarted' if (
+            object_store_hosts_script.changed or object_store_hosts_unit.changed
+          ) else 'started' }}
 
     - name: Ensure the object store healthcheck configuration directory exists
       ansible.builtin.file:
@@ -3214,6 +3373,9 @@
           CA_FILE = "/usr/local/share/ca-certificates/alexandria-ca.crt"
           GARAGE_KEY_NAME = "alexandria-backup"
           SIGNAL_DEADLINE = time.monotonic() + 45.0
+          PING_RESERVE_SECONDS = 5.0
+          S3_DEADLINE = SIGNAL_DEADLINE - PING_RESERVE_SECONDS
+          S3_REQUEST_TIMEOUT_CAP = 8.0
 
           NFS_PROBE_SCRIPT = (
               "import socket, sys\n"
@@ -3460,8 +3622,18 @@
               return True
 
 
+          def s3_remaining(cap):
+              remaining = S3_DEADLINE - time.monotonic()
+              if remaining <= 0.05:
+                  return 0.0
+              return min(float(cap), remaining)
+
+
           def read_backup_key():
-              keys = call_garage_api("ListKeysInfo", {})
+              timeout = s3_remaining(8.0)
+              if timeout <= 0:
+                  return None
+              keys = call_garage_api("ListKeysInfo", {}, timeout=timeout)
               if not isinstance(keys, list):
                   return None
               key_id = None
@@ -3471,7 +3643,14 @@
                       break
               if not key_id:
                   return None
-              info = call_garage_api("GetKeyInfo", {"id": key_id, "showSecretKey": True})
+              timeout = s3_remaining(8.0)
+              if timeout <= 0:
+                  return None
+              info = call_garage_api(
+                  "GetKeyInfo",
+                  {"id": key_id, "showSecretKey": True},
+                  timeout=timeout,
+              )
               if not isinstance(info, dict):
                   return None
               secret = info.get("secretAccessKey")
@@ -3481,8 +3660,6 @@
 
 
           def s3_ok():
-              if not APP_BUCKETS:
-                  return True
               credentials = read_backup_key()
               if credentials is None:
                   detail("s3: cannot read the Garage backup key")
@@ -3494,30 +3671,49 @@
               except Exception:
                   detail("s3: boto3 is unavailable")
                   return False
-              try:
-                  client = boto3.client(
-                      "s3",
-                      endpoint_url="https://" + HOSTNAME + ":443",
-                      region_name="garage",
-                      aws_access_key_id=access_key_id,
-                      aws_secret_access_key=secret_access_key,
-                      verify=CA_FILE,
-                      config=Config(
-                          signature_version="s3v4",
-                          s3={"addressing_style": "path"},
-                          connect_timeout=4,
-                          read_timeout=8,
-                          retries={"max_attempts": 1},
-                      ),
+
+              def signed_call(operation, failure_detail, **kwargs):
+                  remaining = S3_DEADLINE - time.monotonic()
+                  if remaining <= 0.1:
+                      detail("s3: request exceeded the check deadline")
+                      return False
+                  slice_timeout = min(
+                      S3_REQUEST_TIMEOUT_CAP, remaining / 2.0
                   )
-              except Exception:
-                  detail("s3: cannot initialize the S3 client")
-                  return False
-              for bucket in APP_BUCKETS:
                   try:
-                      client.list_objects_v2(Bucket=bucket)
+                      client = boto3.client(
+                          "s3",
+                          endpoint_url="https://" + HOSTNAME + ":443",
+                          region_name="garage",
+                          aws_access_key_id=access_key_id,
+                          aws_secret_access_key=secret_access_key,
+                          verify=CA_FILE,
+                          config=Config(
+                              signature_version="s3v4",
+                              s3={"addressing_style": "path"},
+                              connect_timeout=slice_timeout,
+                              read_timeout=slice_timeout,
+                              retries={"max_attempts": 1},
+                          ),
+                      )
                   except Exception:
-                      detail("s3: listing bucket " + str(bucket) + " failed")
+                      detail("s3: cannot initialize the S3 client")
+                      return False
+                  try:
+                      getattr(client, operation)(**kwargs)
+                  except Exception:
+                      detail(failure_detail)
+                      return False
+                  return True
+
+              if not APP_BUCKETS:
+                  return signed_call("list_buckets", "s3: signed request failed")
+              for bucket in APP_BUCKETS:
+                  if not signed_call(
+                      "list_objects_v2",
+                      "s3: listing bucket " + str(bucket) + " failed",
+                      Bucket=bucket,
+                  ):
                       return False
               return True
 
