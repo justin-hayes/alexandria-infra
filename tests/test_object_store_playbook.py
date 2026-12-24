@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import shutil
 import ssl
 import subprocess
@@ -57,6 +58,72 @@ HEALTHCHECK_PATH_ID = "object-store-check-id-163"
 OBJECT_STORE_CERT_PATH = "/etc/ssl/alexandria/object-store.crt"
 OBJECT_STORE_KEY_PATH = "/etc/ssl/alexandria/object-store.key"
 CHECK_SUCCESS_FILE = "/var/lib/alexandria/object-store-check-success"
+
+# Approximate seconds per test, used only to balance CI shards. Keys are
+# "ClassName.test_method"; a test missing here still runs and is assumed to be
+# of average length.
+TEST_SECONDS = {
+    "ObjectStorePlaybookTests.test_expiry_rule_follows_configuration": 283,
+    "ObjectStorePlaybookTests.test_key_rotation": 181,
+    "ObjectStorePlaybookTests.test_existing_repository_is_reused": 172,
+    "ObjectStorePlaybookTests.test_app_keys_reach_only_their_own_bucket": 163,
+}
+DEFAULT_TEST_SECONDS = 120
+
+
+def _test_classes() -> list[type[unittest.TestCase]]:
+    """Return every TestCase subclass defined in this module."""
+    classes = {
+        value
+        for value in globals().values()
+        if isinstance(value, type)
+        and issubclass(value, unittest.TestCase)
+        and value is not unittest.TestCase
+        and value.__module__ == __name__
+    }
+    return sorted(classes, key=lambda cls: cls.__name__)
+
+
+def _test_names(loader: unittest.TestLoader) -> dict[str, tuple[type[unittest.TestCase], str]]:
+    cases: dict[str, tuple[type[unittest.TestCase], str]] = {}
+    for cls in _test_classes():
+        for method in loader.getTestCaseNames(cls):
+            cases[f"{cls.__name__}.{method}"] = (cls, method)
+    return cases
+
+
+def _shard_names(names: set[str], shard: str) -> set[str]:
+    """Return the test names in ``shard`` ("INDEX/COUNT", counting from 1)."""
+    try:
+        index_text, count_text = shard.split("/")
+        index, count = int(index_text), int(count_text)
+    except ValueError:
+        raise ValueError(f"invalid OBJECT_STORE_TEST_SHARD {shard!r}") from None
+    if count < 1 or not 1 <= index <= count:
+        raise ValueError(f"invalid OBJECT_STORE_TEST_SHARD {shard!r}")
+    shards: list[set[str]] = [set() for _ in range(count)]
+    totals = [0] * count
+    for name in sorted(
+        names, key=lambda name: (-TEST_SECONDS.get(name, DEFAULT_TEST_SECONDS), name)
+    ):
+        shortest = totals.index(min(totals))
+        shards[shortest].add(name)
+        totals[shortest] += TEST_SECONDS.get(name, DEFAULT_TEST_SECONDS)
+    return shards[index - 1]
+
+
+def load_tests(
+    loader: unittest.TestLoader, tests: unittest.TestSuite, pattern: str | None
+) -> unittest.TestSuite:
+    """Run every test, or only one shard when ``OBJECT_STORE_TEST_SHARD`` is set."""
+    shard = os.environ.get("OBJECT_STORE_TEST_SHARD")
+    if not shard:
+        return tests
+    cases = _test_names(loader)
+    selected = _shard_names(set(cases), shard)
+    return unittest.TestSuite(
+        cases[name][0](cases[name][1]) for name in sorted(selected)
+    )
 
 
 class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
