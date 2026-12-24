@@ -823,6 +823,19 @@
     - name: Apply pending Garage configuration handlers
       ansible.builtin.meta: flush_handlers
 
+    - name: Wait for Garage to become healthy
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - health
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_garage_health
+      until: object_store_garage_health.rc == 0
+      retries: 60
+      delay: 1
+      changed_when: false
+
     - name: Read existing Garage key information for each app
       ansible.builtin.command:
         argv:
