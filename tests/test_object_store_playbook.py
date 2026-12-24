@@ -52,6 +52,11 @@ OTHER_SECRET_KEY = "otherapp-object-secret-fedcba9876543210fedcba9876543210"
 RESTIC_PASSWORD = "test-object-restic-password-160"
 NFS_EXPORT_PATH = "/nfs-share"
 MANAGEMENT_KEY_NAME = "alexandria-management"
+HEALTHCHECK_PATH = "/healthchecks/object-store-check"
+HEALTHCHECK_PATH_ID = "object-store-check-id-163"
+OBJECT_STORE_CERT_PATH = "/etc/ssl/alexandria/object-store.crt"
+OBJECT_STORE_KEY_PATH = "/etc/ssl/alexandria/object-store.key"
+CHECK_SUCCESS_FILE = "/var/lib/alexandria/object-store-check-success"
 
 
 class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
@@ -169,6 +174,7 @@ class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             "object_store_backup_share_server": harness.server_address,
             "object_store_backup_share_path": NFS_EXPORT_PATH,
             "vault_object_store_restic_password": RESTIC_PASSWORD,
+            "vault_object_store_healthchecks_url": "http://127.0.0.1:9/healthchecks",
             MOUSEION_TOKEN_VAR: BWS_TEST_TOKEN,
             OTHER_TOKEN_VAR: BWS_OTHER_TOKEN,
         }
@@ -4401,6 +4407,771 @@ for key, payload in payloads.items():
                 self._restore_path_state(harness, server, "/srv/garage/restore")
             )
         self.assertEqual(harness.remaining_resources(), [])
+
+
+    def _run_healthcheck(
+        self, harness: DockerHarness, server: str, *, timeout: float = 65
+    ) -> tuple[subprocess.CompletedProcess[str], float]:
+        started = time.monotonic()
+        result = harness.exec_in(
+            server,
+            ["/usr/local/sbin/alexandria-object-store-healthcheck"],
+            check=False,
+            timeout=timeout,
+        )
+        elapsed = time.monotonic() - started
+        return result, elapsed
+
+    def _expect_healthcheck_ping(
+        self,
+        stub: HttpStub,
+        *,
+        fail: bool,
+        context: str,
+        base_path: str = HEALTHCHECK_PATH,
+    ) -> None:
+        requests = stub.take()
+        self.assertEqual(
+            len(requests), 1, f"{context}: expected one ping, got {requests!r}"
+        )
+        request = requests[0]
+        expected_path = base_path.rstrip("/") + ("/fail" if fail else "")
+        self.assertEqual(request.method, "GET", context)
+        self.assertEqual(request.path, expected_path, context)
+        self.assertNotIn("?", request.path, context)
+        self.assertEqual(request.body, b"", f"{context}: ping body must be empty")
+        allowed_headers = {"host", "accept-encoding", "user-agent", "connection"}
+        self.assertTrue(
+            {name.lower() for name in request.headers} <= allowed_headers,
+            f"{context}: unexpected headers {request.headers!r}",
+        )
+        for name, value in request.headers.items():
+            lowered = value.lower()
+            for forbidden in (
+                S3_CERT_NAME,
+                "/srv/",
+                "garage",
+                "restic",
+                "error",
+                HEALTHCHECK_PATH_ID,
+            ):
+                self.assertNotIn(
+                    forbidden,
+                    lowered,
+                    f"{context}: ping header {name} contains {forbidden!r}",
+                )
+
+    def _write_check_success(
+        self, harness: DockerHarness, server: str, when: datetime
+    ) -> None:
+        stamp = when.strftime("%Y-%m-%dT%H:%M:%SZ")
+        harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                "mkdir -p /var/lib/alexandria && "
+                f"cat > {CHECK_SUCCESS_FILE} && "
+                f"chmod 0644 {CHECK_SUCCESS_FILE}",
+            ],
+            input=stamp + "\n",
+        )
+
+    def _trust_test_ca_for_object_store(self, harness: DockerHarness, server: str) -> None:
+        harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                "cat > /usr/local/share/ca-certificates/alexandria-ca.crt && "
+                "chmod 0644 /usr/local/share/ca-certificates/alexandria-ca.crt",
+            ],
+            input=self.ca_cert,
+        )
+
+    def _served_object_store_cert_fingerprint(
+        self, harness: DockerHarness, server: str
+    ) -> str:
+        script = (
+            "import hashlib, socket, ssl, sys\n"
+            "raw = socket.create_connection((sys.argv[1], 443), timeout=5)\n"
+            "ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)\n"
+            "ctx.check_hostname = False\n"
+            "ctx.verify_mode = ssl.CERT_NONE\n"
+            "with ctx.wrap_socket(raw, server_hostname=sys.argv[2]) as tls:\n"
+            "    cert = tls.getpeercert(binary_form=True)\n"
+            "print(hashlib.sha256(cert).hexdigest())\n"
+        )
+        result = harness.exec_in(
+            server,
+            ["python3", "-c", script, harness.server_address, S3_CERT_NAME],
+            timeout=30,
+        )
+        return result.stdout.strip()
+
+    def _garage_key_id(self, harness: DockerHarness, server: str, name: str) -> str:
+        listed = self._garage_json_api(harness, server, "ListKeysInfo", {})
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        matches = [
+            key
+            for key in json.loads(listed.stdout)
+            if key.get("name") == name
+        ]
+        self.assertEqual(len(matches), 1, matches)
+        return str(matches[0]["accessKeyId"])
+
+    def _garage_bucket_id(self, harness: DockerHarness, server: str, bucket: str) -> str:
+        listed = self._garage_json_api(harness, server, "ListBucketsInfo", {})
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        matches = [
+            item
+            for item in json.loads(listed.stdout)
+            if bucket in (item.get("globalAliases") or [])
+        ]
+        self.assertEqual(len(matches), 1, matches)
+        return str(matches[0]["id"])
+
+    def test_healthcheck_signals(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            baseline = self._run_baseline(harness, server)
+            self._assert_server_ok(baseline, server, context="healthcheck baseline")
+            harness.start_nfs_share(server)
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /mnt/hc-cap && "
+                    "mount -t tmpfs -o size=10m tmpfs /mnt/hc-cap && "
+                    "chmod 0777 /mnt/hc-cap",
+                ],
+            )
+            with HttpStub(harness) as stub:
+                base_path = HEALTHCHECK_PATH
+                healthcheck_url = f"{stub.base_url}{base_path}"
+                extra_vars = self._object_store_vars(
+                    harness,
+                    disk.device,
+                    vault_object_store_healthchecks_url=healthcheck_url,
+                    object_store_healthcheck_capacity_paths=["/mnt/hc-cap"],
+                )
+                first = self._run_object_store(harness, server, extra_vars, verbosity=3)
+                self._assert_server_ok(first, server, context="healthcheck setup")
+                self.assertGreater(first.changed, 0, first.diagnostics())
+                first_output = first.stdout + first.stderr
+                for secret in (healthcheck_url,):
+                    self.assertNotIn(
+                        secret,
+                        first_output,
+                        "Healthchecks.io ping URL must not appear in playbook output",
+                    )
+
+                url_meta = harness.exec_in(
+                    server,
+                    [
+                        "stat",
+                        "-c",
+                        "%U:%G %a",
+                        "/etc/alexandria/object-healthchecks-url",
+                    ],
+                ).stdout.strip()
+                self.assertEqual(url_meta, "root:root 600")
+                hosts = harness.exec_in(server, ["cat", "/etc/hosts"]).stdout
+                self.assertIn(f"{harness.server_address} {S3_CERT_NAME}", hosts)
+
+                timer_active = harness.exec_in(
+                    server,
+                    ["systemctl", "is-active", "alexandria-object-store-healthcheck.timer"],
+                    check=False,
+                )
+                self.assertEqual(
+                    timer_active.stdout.strip(), "active", timer_active.stderr
+                )
+                timer_enabled = harness.exec_in(
+                    server,
+                    ["systemctl", "is-enabled", "alexandria-object-store-healthcheck.timer"],
+                    check=False,
+                )
+                self.assertEqual(
+                    timer_enabled.stdout.strip(), "enabled", timer_enabled.stderr
+                )
+                timer_show = harness.exec_in(
+                    server,
+                    [
+                        "systemctl",
+                        "show",
+                        "alexandria-object-store-healthcheck.timer",
+                        "-p",
+                        "TimersCalendar",
+                        "-p",
+                        "AccuracyUSec",
+                        "-p",
+                        "Persistent",
+                    ],
+                    check=False,
+                ).stdout
+                self.assertIn("OnCalendar=*-*-* *:00/5:00", timer_show)
+                self.assertIn("AccuracyUSec=1s", timer_show)
+                self.assertIn("Persistent=no", timer_show)
+                service_show = harness.exec_in(
+                    server,
+                    [
+                        "systemctl",
+                        "show",
+                        "alexandria-object-store-healthcheck.service",
+                        "-p",
+                        "User",
+                        "-p",
+                        "Type",
+                        "-p",
+                        "TimeoutStartUSec",
+                    ],
+                    check=False,
+                ).stdout
+                self.assertIn("User=root", service_show)
+                self.assertIn("Type=oneshot", service_show)
+                self.assertNotIn("infinity", service_show.lower())
+
+                second = self._run_object_store(harness, server, extra_vars)
+                self._assert_zero_changes(
+                    second, server, context="second healthcheck playbook run"
+                )
+                block_error_parser = harness.exec_in(
+                    server,
+                    [
+                        "python3",
+                        "-c",
+                        (
+                            "import runpy\n"
+                            "check = runpy.run_path("
+                            "'/usr/local/sbin/alexandria-object-store-healthcheck', "
+                            "run_name='diagnostics')\n"
+                            "empty = check['block_errors_empty']\n"
+                            "assert empty({'success': {'node': []}, 'error': {}})\n"
+                            "assert not empty("
+                            "{'success': {'node': [{'blockHash': 'block'}]}, 'error': {}})\n"
+                            "assert not empty({'success': {}, 'error': {'node': 'failed'}})\n"
+                            "assert not empty([{'blockHash': 'block'}])\n"
+                            "print('ok')\n"
+                        ),
+                    ],
+                    check=False,
+                )
+                self.assertEqual(
+                    block_error_parser.returncode,
+                    0,
+                    block_error_parser.stdout + block_error_parser.stderr,
+                )
+                for timer in (
+                    "alexandria-object-store-healthcheck.timer",
+                    "alexandria-object-backup.timer",
+                    "alexandria-object-backup-check.timer",
+                ):
+                    harness.exec_in(
+                        server, ["systemctl", "stop", timer], check=False, timeout=60
+                    )
+
+                self._trust_test_ca_for_object_store(harness, server)
+                self._wait_for_garage(harness, server)
+                self._wait_for_nginx(harness, server)
+                url_path = "/etc/alexandria/object-healthchecks-url"
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        f"printf 'not-a-url\\n' > {url_path}",
+                    ],
+                )
+                try:
+                    stub.clear()
+                    bad_url_result, _ = self._run_healthcheck(harness, server)
+                    self.assertEqual(bad_url_result.returncode, 2)
+                    self.assertEqual(stub.take(), [])
+                    self.assertIn("invalid", bad_url_result.stderr.lower())
+                finally:
+                    harness.exec_in(
+                        server,
+                        ["sh", "-c", f"cat > {url_path}"],
+                        input=healthcheck_url + "\n",
+                    )
+
+                backup_key_secret = self._backup_key_secret(harness, server)
+                now = datetime.now(timezone.utc)
+
+                def expect_run(
+                    context: str,
+                    should_pass: bool,
+                    *,
+                    timeout: float = 65,
+                ):
+                    stub.clear()
+                    result, _ = self._run_healthcheck(
+                        harness, server, timeout=timeout
+                    )
+                    self.assertEqual(result.stdout, "", f"{context}: must print no stdout")
+                    for secret in (
+                        healthcheck_url,
+                        RESTIC_PASSWORD,
+                        MOUSEION_SECRET_KEY,
+                        backup_key_secret,
+                    ):
+                        self.assertNotIn(secret, result.stdout + result.stderr, context)
+                    if should_pass:
+                        self.assertEqual(
+                            result.returncode,
+                            0,
+                            f"{context}: check must pass\n{result.stderr}",
+                        )
+                        self.assertEqual(
+                            result.stderr, "", f"{context}: passing check must write no detail"
+                        )
+                    else:
+                        self.assertEqual(
+                            result.returncode,
+                            1,
+                            f"{context}: check must fail with exit 1\n{result.stderr}",
+                        )
+                        self.assertTrue(
+                            result.stderr.strip(),
+                            f"{context}: failure detail must reach stderr/journal",
+                        )
+                    self._expect_healthcheck_ping(
+                        stub, fail=not should_pass, context=context, base_path=base_path
+                    )
+                    return result
+
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "mkdir -p /root/hc-source && echo healthcheck > /root/hc-source/marker",
+                    ],
+                )
+                self._create_snapshot(
+                    harness,
+                    server,
+                    MOUSEION_BUCKET,
+                    now - timedelta(minutes=45),
+                    source_path="/root/hc-source",
+                )
+                self._write_check_success(harness, server, now)
+                result = expect_run("backup snapshot older than 30 minutes", False)
+                self.assertIn("backup", result.stderr.lower())
+
+                self._create_snapshot(
+                    harness, server, MOUSEION_BUCKET, now, source_path="/root/hc-source"
+                )
+                expect_run("baseline all signals", True)
+
+                harness.exec_in(server, ["rm", "-f", CHECK_SUCCESS_FILE])
+                result = expect_run("backup check success file missing", False)
+                self.assertIn("backup check", result.stderr.lower())
+
+                self._write_check_success(
+                    harness, server, now - timedelta(days=9)
+                )
+                result = expect_run("backup check success older than 8 days", False)
+                self.assertIn("backup check", result.stderr.lower())
+
+                self._write_check_success(harness, server, now)
+                expect_run("backup check restored", True)
+
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "dd if=/dev/zero of=/mnt/hc-cap/fill bs=1M count=8 status=none",
+                    ],
+                )
+                try:
+                    result = expect_run("capacity at least 70 percent full", False)
+                    self.assertIn("capacity", result.stderr.lower())
+                finally:
+                    harness.exec_in(server, ["rm", "-f", "/mnt/hc-cap/fill"])
+                expect_run("capacity below 70 percent", True)
+
+                harness.exec_in(server, ["umount", "/srv/garage-backup"])
+                harness.exec_in(
+                    server,
+                    [
+                        "mount",
+                        "-t",
+                        "nfs4",
+                        "-o",
+                        "vers=4.1,hard,noatime",
+                        f"127.0.0.1:{NFS_EXPORT_PATH}",
+                        "/srv/garage-backup",
+                    ],
+                )
+                try:
+                    result = expect_run("backup share mounted from unexpected source", False)
+                    self.assertIn("mounts", result.stderr.lower())
+                finally:
+                    harness.exec_in(server, ["umount", "/srv/garage-backup"])
+                    harness.exec_in(server, ["mount", "/srv/garage-backup"])
+                expect_run("backup share mounted from expected source", True)
+
+                harness.exec_in(server, ["umount", "/srv/garage-backup"])
+                try:
+                    result = expect_run("backup share not mounted", False)
+                    self.assertIn("mounts", result.stderr.lower())
+                finally:
+                    harness.exec_in(server, ["mount", "/srv/garage-backup"])
+                expect_run("backup share remounted", True)
+
+                harness.exec_in(server, ["umount", "-l", "/srv/garage"])
+                try:
+                    result = expect_run("object store data disk not mounted", False)
+                    self.assertIn("mounts", result.stderr.lower())
+                finally:
+                    harness.exec_in(server, ["mount", "/srv/garage"])
+                expect_run("object store data disk remounted", True)
+
+                harness.exec_in(server, ["systemctl", "stop", "garage.service"])
+                try:
+                    result = expect_run("Garage unhealthy", False)
+                    self.assertIn("garage", result.stderr.lower())
+                finally:
+                    harness.exec_in(server, ["systemctl", "start", "garage.service"])
+                    self._wait_for_garage(harness, server)
+                expect_run("Garage healthy again", True)
+
+                backup_key_id = self._garage_key_id(
+                    harness, server, "alexandria-backup"
+                )
+                bucket_id = self._garage_bucket_id(
+                    harness, server, MOUSEION_BUCKET
+                )
+                denied = self._garage_json_api(
+                    harness,
+                    server,
+                    "DenyBucketKey",
+                    {
+                        "bucketId": bucket_id,
+                        "accessKeyId": backup_key_id,
+                        "permissions": {"read": True},
+                    },
+                )
+                self.assertEqual(denied.returncode, 0, denied.stdout + denied.stderr)
+                try:
+                    result = expect_run("S3 bucket listing fails", False)
+                    self.assertIn("s3", result.stderr.lower())
+                finally:
+                    allowed = self._garage_json_api(
+                        harness,
+                        server,
+                        "AllowBucketKey",
+                        {
+                            "bucketId": bucket_id,
+                            "accessKeyId": backup_key_id,
+                            "permissions": {
+                                "owner": False,
+                                "read": True,
+                                "write": False,
+                            },
+                        },
+                    )
+                    self.assertEqual(
+                        allowed.returncode, 0, allowed.stdout + allowed.stderr
+                    )
+                expect_run("S3 bucket listing restored", True)
+
+                short_cert, short_key = self._issue_short_lived_cert(
+                    "192.168.0.16", days=5, name=S3_CERT_NAME
+                )
+                expected_short_fp = hashlib.sha256(
+                    ssl.PEM_cert_to_DER_cert(short_cert)
+                ).hexdigest()
+                original_fp = self._served_object_store_cert_fingerprint(
+                    harness, server
+                )
+                self.assertNotEqual(expected_short_fp, original_fp)
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        f"cat > {OBJECT_STORE_CERT_PATH} && chmod 0644 {OBJECT_STORE_CERT_PATH}",
+                    ],
+                    input=short_cert,
+                )
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        f"cat > {OBJECT_STORE_KEY_PATH} && chmod 0600 {OBJECT_STORE_KEY_PATH}",
+                    ],
+                    input=short_key,
+                )
+                harness.exec_in(server, ["systemctl", "reload", "nginx.service"])
+                deadline = time.monotonic() + 15.0
+                while time.monotonic() < deadline:
+                    if (
+                        self._served_object_store_cert_fingerprint(harness, server)
+                        == expected_short_fp
+                    ):
+                        break
+                    time.sleep(0.25)
+                else:
+                    self.fail("nginx did not reload the short-lived certificate")
+                try:
+                    result = expect_run("TLS certificate expires within 30 days", False)
+                    self.assertIn("tls", result.stderr.lower())
+                finally:
+                    harness.exec_in(
+                        server,
+                        [
+                            "sh",
+                            "-c",
+                            f"cat > {OBJECT_STORE_CERT_PATH} && chmod 0644 {OBJECT_STORE_CERT_PATH}",
+                        ],
+                        input=self.server_cert,
+                    )
+                    harness.exec_in(
+                        server,
+                        [
+                            "sh",
+                            "-c",
+                            f"cat > {OBJECT_STORE_KEY_PATH} && chmod 0600 {OBJECT_STORE_KEY_PATH}",
+                        ],
+                        input=self.server_key,
+                    )
+                    harness.exec_in(server, ["systemctl", "reload", "nginx.service"])
+                    deadline = time.monotonic() + 15.0
+                    while time.monotonic() < deadline:
+                        if (
+                            self._served_object_store_cert_fingerprint(harness, server)
+                            == original_fp
+                        ):
+                            break
+                        time.sleep(0.25)
+                    else:
+                        self.fail("nginx did not restore the original certificate")
+                expect_run("TLS certificate restored", True)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_healthcheck_accepts_empty_bucket(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            baseline = self._run_baseline(harness, server)
+            self._assert_server_ok(baseline, server, context="empty bucket baseline")
+            harness.start_nfs_share(server)
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /mnt/hc-cap && "
+                    "mount -t tmpfs -o size=10m tmpfs /mnt/hc-cap && "
+                    "chmod 0777 /mnt/hc-cap",
+                ],
+            )
+            with HttpStub(harness) as stub:
+                healthcheck_url = stub.base_url + HEALTHCHECK_PATH
+                extra_vars = self._object_store_vars(
+                    harness,
+                    disk.device,
+                    vault_object_store_healthchecks_url=healthcheck_url,
+                    object_store_healthcheck_capacity_paths=["/mnt/hc-cap"],
+                )
+                first = self._run_object_store(harness, server, extra_vars)
+                self._assert_server_ok(first, server, context="empty bucket setup")
+                for timer in (
+                    "alexandria-object-store-healthcheck.timer",
+                    "alexandria-object-backup.timer",
+                    "alexandria-object-backup-check.timer",
+                ):
+                    harness.exec_in(
+                        server, ["systemctl", "stop", timer], check=False, timeout=60
+                    )
+                self._trust_test_ca_for_object_store(harness, server)
+                self._wait_for_garage(harness, server)
+                self._wait_for_nginx(harness, server)
+
+                backup = self._run_backup(harness, server)
+                self.assertEqual(backup.returncode, 0, backup.stdout + backup.stderr)
+                snapshots = self._snapshots(harness, server, MOUSEION_BUCKET)
+                self.assertTrue(snapshots, "empty bucket must have a snapshot")
+                self._write_check_success(
+                    harness, server, datetime.now(timezone.utc)
+                )
+                stub.clear()
+                result, _ = self._run_healthcheck(harness, server)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(result.stderr, "")
+                self._expect_healthcheck_ping(
+                    stub, fail=False, context="empty bucket with recent snapshot"
+                )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_healthcheck_finishes_when_the_share_is_unreachable(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            baseline = self._run_baseline(harness, server)
+            self._assert_server_ok(baseline, server, context="NFS healthcheck baseline")
+            harness.start_nfs_share(server)
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /mnt/hc-cap && "
+                    "mount -t tmpfs -o size=10m tmpfs /mnt/hc-cap && "
+                    "chmod 0777 /mnt/hc-cap",
+                ],
+            )
+            with HttpStub(harness) as stub:
+                healthcheck_url = stub.base_url + HEALTHCHECK_PATH
+                extra_vars = self._object_store_vars(
+                    harness,
+                    disk.device,
+                    vault_object_store_healthchecks_url=healthcheck_url,
+                    object_store_healthcheck_capacity_paths=[
+                        "/mnt/hc-cap",
+                        "/srv/garage-backup",
+                    ],
+                )
+                first = self._run_object_store(harness, server, extra_vars)
+                self._assert_server_ok(first, server, context="NFS healthcheck setup")
+                harness.exec_in(
+                    server,
+                    ["systemctl", "stop", "alexandria-object-store-healthcheck.timer"],
+                    check=False,
+                )
+                self._trust_test_ca_for_object_store(harness, server)
+                self._wait_for_garage(harness, server)
+                self._wait_for_nginx(harness, server)
+                now = datetime.now(timezone.utc)
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "mkdir -p /root/hc-source && echo healthcheck > /root/hc-source/marker",
+                    ],
+                )
+                self._create_snapshot(
+                    harness, server, MOUSEION_BUCKET, now, source_path="/root/hc-source"
+                )
+                self._write_check_success(harness, server, now)
+
+                mounted = harness.exec_in(
+                    server,
+                    ["findmnt", "-n", "-o", "TARGET,FSTYPE", "--mountpoint", "/srv/garage-backup"],
+                    check=False,
+                )
+                self.assertEqual(mounted.returncode, 0, mounted.stdout + mounted.stderr)
+                self.assertIn("nfs4", mounted.stdout)
+                harness.exec_in(server, ["systemctl", "stop", "nfs-server.service"])
+                self.assertFalse(
+                    harness.tcp_connect(server, "127.0.0.1", 2049, timeout=1.0),
+                    "NFS server port 2049 must be closed for the unreachable test",
+                )
+                stub.clear()
+                result, elapsed = self._run_healthcheck(
+                    harness, server, timeout=65
+                )
+                self.assertLess(
+                    elapsed,
+                    60.0,
+                    f"health check took {elapsed:.1f}s with NFS unreachable",
+                )
+                self.assertEqual(
+                    result.returncode,
+                    1,
+                    "health check must fail with NFS unreachable\n" + result.stderr,
+                )
+                self.assertTrue(result.stderr.strip())
+                self.assertIn("mounts", result.stderr.lower())
+                for secret in (healthcheck_url, RESTIC_PASSWORD):
+                    self.assertNotIn(secret, result.stdout + result.stderr)
+                self._expect_healthcheck_ping(
+                    stub, fail=True, context="NFS share unreachable"
+                )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_healthcheck_pings_carry_no_detail(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            baseline = self._run_baseline(harness, server)
+            self._assert_server_ok(baseline, server, context="ping detail baseline")
+            harness.start_nfs_share(server)
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /mnt/hc-cap && "
+                    "mount -t tmpfs -o size=10m tmpfs /mnt/hc-cap && "
+                    "chmod 0777 /mnt/hc-cap",
+                ],
+            )
+            with HttpStub(harness) as stub:
+                base_path = HEALTHCHECK_PATH + "/" + HEALTHCHECK_PATH_ID
+                healthcheck_url = stub.base_url + base_path
+                extra_vars = self._object_store_vars(
+                    harness,
+                    disk.device,
+                    vault_object_store_healthchecks_url=healthcheck_url,
+                    object_store_healthcheck_capacity_paths=["/mnt/hc-cap"],
+                )
+                first = self._run_object_store(harness, server, extra_vars)
+                self._assert_server_ok(first, server, context="ping detail setup")
+                harness.exec_in(
+                    server,
+                    ["systemctl", "stop", "alexandria-object-store-healthcheck.timer"],
+                    check=False,
+                )
+                self._trust_test_ca_for_object_store(harness, server)
+                self._wait_for_garage(harness, server)
+                self._wait_for_nginx(harness, server)
+                now = datetime.now(timezone.utc)
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "mkdir -p /root/hc-source && echo healthcheck > /root/hc-source/marker",
+                    ],
+                )
+                self._create_snapshot(
+                    harness, server, MOUSEION_BUCKET, now, source_path="/root/hc-source"
+                )
+                self._write_check_success(harness, server, now)
+
+                stub.clear()
+                healthy, _ = self._run_healthcheck(harness, server)
+                self.assertEqual(healthy.returncode, 0, healthy.stderr)
+                self.assertEqual(healthy.stdout, "")
+                self.assertEqual(healthy.stderr, "")
+                self._expect_healthcheck_ping(
+                    stub, fail=False, context="healthy ping", base_path=base_path
+                )
+
+                harness.exec_in(server, ["rm", "-f", CHECK_SUCCESS_FILE])
+                stub.clear()
+                failed, _ = self._run_healthcheck(harness, server)
+                self.assertEqual(failed.returncode, 1, failed.stderr)
+                self.assertEqual(failed.stdout, "")
+                self.assertTrue(failed.stderr.strip())
+                self._expect_healthcheck_ping(
+                    stub, fail=True, context="failure ping", base_path=base_path
+                )
+        self.assertEqual(harness.remaining_resources(), [])
+
 
 
 if __name__ == "__main__":

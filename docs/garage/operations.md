@@ -202,3 +202,58 @@ place.
 Retained evidence: record the app, key ID, commands run, new key
 verification, old key rejection, and rollback decision under `docs/evidence/`;
 never include secret values or Ansible Vault values.
+
+## Health check failures
+
+The five-minute health check reports one pass or fail to Healthchecks.io
+(`OBJ-11`). A failed check pings `/fail` and writes the failing signals to
+`journalctl -u alexandria-object-store-healthcheck`. Act on each failing
+signal:
+
+- **Mounts:** if `/srv/garage` is missing or not the ext4 data device, do not
+  format or recreate it; stop Garage and restore or rebuild as in
+  [K3](backup-and-recovery.md#k3-five-minute-health-check). If
+  `/srv/garage-backup` is absent, mounted from an unexpected source, or the
+  Synology is unreachable, apply the playbook to restore the guarded mount and
+  restore reachability to the share. Never mount another filesystem at either
+  path or write backups to the system disk.
+- **Garage:** inspect `journalctl -u garage.service`, `garage health`, and
+  `garage block list-errors` on `obj01`. Stop apps writing new files until the
+  status is `healthy` and no block errors remain. Never delete metadata, data
+  blocks, or blocks' erasure entries by hand; if Garage cannot recover, rebuild
+  `obj01` and restore each bucket from the newest good snapshots.
+- **S3:** if listing an app bucket through the verified TLS name fails while
+  Garage is healthy, inspect `systemctl status nginx`, `journalctl -u nginx`,
+  the certificate expiry, the firewall rules, and the app bucket's key
+  permissions. Reapply the playbook to reconcile keys and TLS. Never bypass TLS
+  verification or expose Garage's S3 port directly.
+- **Backup:** if an app bucket's newest snapshot is older than 30 minutes,
+  inspect `systemctl status alexandria-object-backup.timer` and
+  `journalctl -u alexandria-object-backup`. Fix the share or mirror failure and
+  run the backup again. An empty bucket with a newer snapshot containing files
+  fails until confirmed intentional; allow it once with `--allow-empty <bucket>`
+  only as described in [K1](backup-and-recovery.md#k1-backups). Never delete
+  snapshots or the repository to clear the alert; if the repository is damaged,
+  preserve the share and rebuild instead.
+- **Backup check:** if `/var/lib/alexandria/object-store-check-success` is
+  missing or older than 8 days, run `alexandria-object-backup-check.service`
+  and inspect `journalctl -u alexandria-object-backup-check`. Restore any
+  damaged repository or share before rerunning; never write the success file by
+  hand.
+- **Capacity:** when `/`, `/srv/garage`, or `/srv/garage-backup` is at least 70
+  percent full, stop new writes, find the growth (including the mirror under
+  `/srv/garage/mirror`), and expand the disk or share or remove objects through
+  the app's own deletion path. Never delete backup snapshots or repository
+  contents to free the share.
+- **TLS:** when the served certificate does not verify or expires within 30
+  days, follow [Certificate renewal](#certificate-renewal). Never disable
+  verification or lower TLS below 1.2.
+
+Hard stops: if a failing signal cannot be cleared without deleting snapshots,
+metadata, or a bucket, or without bypassing TLS or the guarded disk checks,
+stop and restore from backups instead.
+
+Rollback: after fixing the cause, rerun the playbook and wait for the next
+five-minute run to ping the base URL with an empty body. Keep the evidence of
+the failing and passing runs under `docs/evidence/`; never include the ping URL,
+key secrets, restic password, or snapshot data.

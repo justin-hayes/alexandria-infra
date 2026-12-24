@@ -146,6 +146,72 @@ snapshot counts and times removed and kept, and any failure under
 `docs/evidence/`; never include the restic password, backup key secret, or
 snapshot data.
 
+## K3: five-minute health check
+
+Every five minutes, `alexandria-object-store-healthcheck.timer` runs
+`/usr/local/sbin/alexandria-object-store-healthcheck` as root and reports to
+one Healthchecks.io check (`OBJ-11`). It pings success only when every signal
+passes, and `/fail` otherwise, with an empty body. The ping URL is
+`vault_object_store_healthchecks_url` in Ansible Vault, stored at
+`/etc/alexandria/object-healthchecks-url` as `root:root` mode `0600`.
+
+| Signal | Fails when |
+| --- | --- |
+| Mounts | `/srv/garage` is not ext4 mounted from the data device, or `/srv/garage-backup` is not NFS mounted from the configured server and path |
+| Garage | `GetClusterHealth` is not `healthy`, or `ListBlockErrors` is not empty |
+| S3 | Listing any app bucket through `https://s3.infra.justinhayes.me` with the `alexandria-backup` key fails |
+| Backup | Any app bucket's newest snapshot started more than 30 minutes ago |
+| Backup check | `/var/lib/alexandria/object-store-check-success` is missing or older than 8 days |
+| Capacity | `/`, `/srv/garage`, or `/srv/garage-backup` is at least 70 percent full |
+| TLS | The served certificate does not verify against the committed CA or expires within 30 days |
+
+`obj01` maps `s3.infra.justinhayes.me` to its listen address in `/etc/hosts`,
+and the check verifies TLS with the committed public CA installed at
+`/usr/local/share/ca-certificates/alexandria-ca.crt`. An app bucket that was
+never used passes when its recent snapshot exists. Failure details go only to
+the journal, without secrets, and pings carry no detail. Every access to the
+backup share is bounded by a timeout, so the check reports failure within 60
+seconds while the Synology is unreachable.
+
+Prerequisites and authoritative inputs:
+
+- `obj01`, its buckets, and keys from
+  [G6](provisioning.md#g6-app-buckets-and-keys).
+- Backups from [K1](#k1-backups) and the weekly check from
+  [K2](#k2-retention-and-weekly-check).
+- `vault_object_store_healthchecks_url` in Ansible Vault.
+- The control machine with this repository and access to apply
+  `ansible/playbooks/object-store.yml`.
+
+Apply the playbook as in [G4](provisioning.md#g4-tls). Set the Healthchecks.io
+check to a five-minute period and a ten-minute grace time. Test the alert by
+stopping `alexandria-object-store-healthcheck.timer`.
+
+Expected observation: the timer is active and enabled with `OnCalendar=*:0/5`,
+`AccuracySec=1s`, and `Persistent=false`; a second playbook run reports
+`changed=0`; `/etc/alexandria/object-healthchecks-url` is `root:root` mode
+`0600`; an empty app bucket with a recent snapshot passes; healthy signals ping
+the base URL with an empty body; any failing signal pings `/fail` with an empty
+body, exits 1, and writes safe detail only to the journal; an invalid URL or
+configuration exits 2 without pinging; and with the Synology unreachable the
+check reports failure in under 60 seconds.
+
+Hard stops: never write or edit the recorded success file to silence a failing
+backup check, and never disable a signal or bypass TLS verification. Stop and
+repair the failing signal through
+[operations](operations.md#health-check-failures). Never place the ping URL or
+any key secret in a ping body, log line, or command argument.
+
+Rollback: revert an invalid or unwanted URL or configuration change in Ansible
+Vault or `ansible/group_vars/object_store.yml` and rerun the playbook. If a
+signal fails because of a broader change, follow its action in
+[operations](operations.md#health-check-failures); the check itself keeps
+reporting to Healthchecks.io.
+
+Retained evidence: record timer state, check results, and any failing
+signal's sanitized detail under `docs/evidence/`; never include the ping URL,
+key secret, restic password, or snapshot data.
+
 ## K4: restore
 
 Restore to a scratch bucket first, then move only missing objects to the live

@@ -12,20 +12,6 @@ SPECIFICATION = ROOT / "docs/spec/k3s-platform.md"
 VALIDATOR = ROOT / "scripts/validate_repository.py"
 
 REQUIREMENTS = tuple(f"OBJ-{number:02d}" for number in range(1, 13))
-UNTRACED = set(REQUIREMENTS) - {
-    "OBJ-01",
-    "OBJ-02",
-    "OBJ-03",
-    "OBJ-04",
-    "OBJ-05",
-    "OBJ-06",
-    "OBJ-07",
-    "OBJ-08",
-    "OBJ-09",
-    "OBJ-10",
-    "OBJ-12",
-}
-
 REQUIRED_FILES = ("README.md",)
 
 
@@ -47,25 +33,10 @@ class GarageProcedureTests(unittest.TestCase):
 
     def test_every_requirement_is_traced(self) -> None:
         for requirement in REQUIREMENTS:
-            if requirement in UNTRACED:
-                self.assertNotIn(
-                    requirement,
-                    self.procedure_text,
-                    f"{requirement} is in UNTRACED but already has a procedure",
-                )
-            else:
-                self.assertIn(
-                    requirement,
-                    self.procedure_text,
-                    f"{requirement} must appear in a Garage procedure document",
-                )
-
-    def test_untraced_list_is_current(self) -> None:
-        for requirement in UNTRACED:
-            self.assertNotIn(
+            self.assertIn(
                 requirement,
                 self.procedure_text,
-                f"{requirement} is in UNTRACED but already has a procedure",
+                f"{requirement} must appear in a Garage procedure document",
             )
 
     def test_every_requirement_is_in_the_specification(self) -> None:
