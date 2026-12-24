@@ -118,6 +118,7 @@
           - "{{ guarded_share_mountinfo_at_target_script }}"
           - "{{ guarded_share_mount_path }}"
       register: guarded_share_mount_inspection
+      check_mode: false
       changed_when: false
 
     - name: Record current {{ guarded_share_mount_path }} mounts
@@ -162,6 +163,7 @@
           - "{{ guarded_share_server }}"
           - "2049"
       register: guarded_share_nfs_probe
+      check_mode: false
       changed_when: false
       failed_when: false
       when: guarded_share_mounts | length == 0
@@ -193,4 +195,5 @@
       ansible.builtin.command:
         argv:
           - "{{ guarded_share_readiness_helper_path }}"
+      check_mode: false
       changed_when: false

@@ -5,6 +5,7 @@
       - -f
       - "{{ guarded_disk_device }}"
   register: guarded_disk_preformat_device_resolved
+  check_mode: false
   changed_when: false
   when: guarded_disk_format_device | bool
 
@@ -24,6 +25,7 @@
       - --getsize64
       - "{{ guarded_disk_device_resolved.stdout }}"
   register: guarded_disk_preformat_size
+  check_mode: false
   changed_when: false
   when: guarded_disk_format_device | bool
 
@@ -48,6 +50,7 @@
       - TYPE,LABEL
       - "{{ guarded_disk_device_resolved.stdout }}"
   register: guarded_disk_preformat_wipefs
+  check_mode: false
   changed_when: false
   when: guarded_disk_format_device | bool
 
@@ -97,6 +100,7 @@
                   targets.append(unescape(fields[4]))
       print("\n".join(targets))
   register: guarded_disk_preformat_mounts
+  check_mode: false
   changed_when: false
   when: guarded_disk_format_device | bool
 
@@ -134,6 +138,7 @@
       - value
       - "{{ guarded_disk_device_resolved.stdout }}"
   register: guarded_disk_data_device_uuid
+  check_mode: false
   changed_when: false
 
 - name: Require a data device UUID
@@ -275,6 +280,7 @@
                   )
       print(json.dumps(found))
   register: guarded_disk_target_mount_inspection
+  check_mode: false
   changed_when: false
 
 - name: Record current {{ guarded_disk_mount_path }} mounts
@@ -294,6 +300,7 @@
   ansible.builtin.command:
     argv:
       - "{{ guarded_disk_boot_guard_path }}"
+  check_mode: false
   changed_when: false
   when: guarded_disk_target_mounts | length == 1
 
@@ -333,4 +340,5 @@
   ansible.builtin.command:
     argv:
       - "{{ guarded_disk_boot_guard_path }}"
+  check_mode: false
   changed_when: false
