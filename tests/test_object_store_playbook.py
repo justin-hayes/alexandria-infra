@@ -4639,6 +4639,32 @@ for key, payload in payloads.items():
                 self._assert_zero_changes(
                     second, server, context="second healthcheck playbook run"
                 )
+                block_error_parser = harness.exec_in(
+                    server,
+                    [
+                        "python3",
+                        "-c",
+                        (
+                            "import runpy\n"
+                            "check = runpy.run_path("
+                            "'/usr/local/sbin/alexandria-object-store-healthcheck', "
+                            "run_name='diagnostics')\n"
+                            "empty = check['block_errors_empty']\n"
+                            "assert empty({'success': {'node': []}, 'error': {}})\n"
+                            "assert not empty("
+                            "{'success': {'node': [{'blockHash': 'block'}]}, 'error': {}})\n"
+                            "assert not empty({'success': {}, 'error': {'node': 'failed'}})\n"
+                            "assert not empty([{'blockHash': 'block'}])\n"
+                            "print('ok')\n"
+                        ),
+                    ],
+                    check=False,
+                )
+                self.assertEqual(
+                    block_error_parser.returncode,
+                    0,
+                    block_error_parser.stdout + block_error_parser.stderr,
+                )
                 for timer in (
                     "alexandria-object-store-healthcheck.timer",
                     "alexandria-object-backup.timer",

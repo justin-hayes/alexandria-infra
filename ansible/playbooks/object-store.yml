@@ -3147,7 +3147,7 @@
     - name: Map the object store TLS name to its listen address
       ansible.builtin.lineinfile:
         path: /etc/hosts
-        regexp: '^\S+\s+{{ object_store_hostname | regex_escape }}(?:\s|$)'
+        regexp: '^[^#\s]+\s+(?:[^#\s]+\s+)*{{ object_store_hostname | regex_escape }}(?:\s|$)'
         line: "{{ object_store_listen_address }} {{ object_store_hostname }}"
         state: present
         unsafe_writes: true
@@ -3177,15 +3177,12 @@
         mode: "0755"
         content: |
           #!/usr/bin/python3
-          import calendar
           import http.client
           import json
           import os
-          import re
           import signal
           import socket
           import ssl
-          import stat
           import subprocess
           import sys
           import time
@@ -3555,7 +3552,7 @@
                       "bucket=" + bucket,
                       "--json",
                   ],
-                  timeout=10,
+                  timeout=15,
                   env={
                       "RESTIC_REPOSITORY": REPO_DIR,
                       "RESTIC_PASSWORD_FILE": PASSWORD_FILE,
