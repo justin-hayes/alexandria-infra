@@ -145,3 +145,91 @@ Retained evidence: record the timer result, each app's retention setting,
 snapshot counts and times removed and kept, and any failure under
 `docs/evidence/`; never include the restic password, backup key secret, or
 snapshot data.
+
+## K4: restore
+
+Restore to a scratch bucket first, then move only missing objects to the live
+bucket (`OBJ-02`, `OBJ-10`; ADR 0007 §6 and §7). Run as root on `obj01`.
+
+`/usr/local/sbin/alexandria-object-restore` holds the backup lock
+`/run/lock/alexandria-object-backup.lock` for the whole `scratch` or `live`
+restore, so a backup that starts exits successfully without recording a
+half-restored bucket. It unpacks snapshots under `/srv/garage/restore` and
+removes that directory afterwards, including on failure. It refuses first if
+unpacking the chosen snapshots would take `/srv/garage` to 70 percent or more
+used.
+
+Choose snapshots with `--at <YYYY-MM-DDTHH:MM:SSZ>` (UTC). It takes the union of
+the last snapshot started before that time and the first started at or after it.
+It refuses if either is missing, if they are 24 hours or more apart, or if they
+hold different content under one name, naming the reason and conflicting names.
+Without `--at`, it uses the newest snapshot alone. It prints the chosen snapshots
+before copying. The rule matches an app that writes an object before committing
+a reference to it, never replaces an object's content, and deletes an object only
+after it was last written more than 24 hours ago; extra restored objects are
+harmless because the app's cleanup removes them.
+
+Always restore to a scratch bucket first, then copy only missing objects to live:
+
+```bash
+sudo /usr/local/sbin/alexandria-object-restore scratch --app <app> [--at <time>]
+sudo /usr/local/sbin/alexandria-object-restore live --app <app> [--at <time>]
+sudo /usr/local/sbin/alexandria-object-restore remove-scratch --app <app>
+```
+
+`scratch` creates `<bucket>-restore` with its own read and write key, fills it
+from the chosen snapshots, verifies every object byte-identically with
+`rclone check --download --one-way`, and prints the path of a root-only file
+(`/root/.alexandria-object-restore-<app>.key`, mode `0600`) containing the key,
+bucket, endpoint, and hostname for checking. It refuses if the bucket exists.
+Check the scratch copy through S3 before continuing, for example listing and
+reading the expected objects from a client with that key.
+
+`live` copies only objects missing from the live bucket with a temporary key,
+never overwrites or deletes, verifies with `rclone check --download --one-way`,
+and deletes the temporary key afterwards, including on failure. Pre-existing
+live objects that differ are reported and fail the command unchanged. Other
+apps' buckets are not touched.
+
+Then choose the path that fits:
+
+- **One bucket:** `scratch`, check the scratch bucket through S3, `live`, verify
+  the live bucket, then `remove-scratch`. `remove-scratch` deletes the scratch
+  objects, bucket, key, and key file, and succeeds if they are already absent.
+- **Whole server:** run the object-store playbook on a blank data disk through
+  [G2](provisioning.md#g2-prepare-the-data-disk) with the Synology backup share
+  retained, then `live --app <app>` for each app, verify its objects, and take
+  the next backup.
+- **Files and database together:** choose a time `T` no later than the start of
+  the newest snapshot. Restore the objects before starting the app on the
+  restored database. Never point a test copy of an app at the live bucket:
+  its cleanup would delete live files.
+
+Expected observation: the chosen snapshots are printed; the scratch bucket
+matches the restored objects byte-for-byte; the live bucket gains missing
+objects and keeps any newer ones; no differing pre-existing object changes;
+`/srv/garage/restore` and live's temporary key are gone afterwards; backups were
+blocked from taking a snapshot during the restore.
+
+Hard stops: either chosen snapshot is missing, the gap is 24 hours or more,
+one name has different content (list those names), the scratch bucket already
+exists, `/srv/garage` would reach 70 percent used, verification fails, or a
+differing live object is reported. Never delete or overwrite live objects to
+continue.
+
+Rollback: remove a failed scratch attempt with `remove-scratch --app <app>`;
+live objects that were already present are unchanged, and newly added missing
+objects are harmless extras for an app following the matching rules. Retain the
+chosen snapshot IDs and times, verification result, and any differing names
+under `docs/evidence/`; never include key secrets.
+
+## K5: recovery exercises
+
+| Exercise | When | Passes when |
+| --- | --- | --- |
+| Scratch restore | Before the first cutover, then quarterly | K4's scratch restore and verification pass for every app bucket |
+| Replacement VM | Annually | Rebuilding `obj01` through G1–G6 and restoring each bucket with K4 returns every object within 8 hours |
+
+Both must also show no more than 15 minutes between the last write and the
+restored state (`OBJ-12`, ADR 0007 §7). Record the date, snapshots used, target
+times, measured loss and duration, and verdict under `docs/evidence/`.

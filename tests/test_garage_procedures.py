@@ -14,6 +14,7 @@ VALIDATOR = ROOT / "scripts/validate_repository.py"
 REQUIREMENTS = tuple(f"OBJ-{number:02d}" for number in range(1, 13))
 UNTRACED = set(REQUIREMENTS) - {
     "OBJ-01",
+    "OBJ-02",
     "OBJ-03",
     "OBJ-04",
     "OBJ-05",
@@ -21,6 +22,8 @@ UNTRACED = set(REQUIREMENTS) - {
     "OBJ-07",
     "OBJ-08",
     "OBJ-09",
+    "OBJ-10",
+    "OBJ-12",
 }
 
 REQUIRED_FILES = ("README.md",)

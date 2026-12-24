@@ -823,6 +823,19 @@
     - name: Apply pending Garage configuration handlers
       ansible.builtin.meta: flush_handlers
 
+    - name: Wait for Garage to become healthy
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - health
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_garage_health
+      until: object_store_garage_health.rc == 0
+      retries: 60
+      delay: 1
+      changed_when: false
+
     - name: Read existing Garage key information for each app
       ansible.builtin.command:
         argv:
@@ -2322,6 +2335,770 @@
         name: alexandria-object-backup-check.timer
         enabled: true
         state: started
+
+    - name: Write the object store restore script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-object-restore
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import fcntl
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          from datetime import datetime, timedelta, timezone
+
+          GARAGE_BINARY = {{ object_store_garage_binary | to_json }}
+          GARAGE_CONFIG = {{ object_store_garage_config | to_json }}
+          REPO_DIR = {{ object_store_backup_repo_dir | to_json }}
+          PASSWORD_FILE = {{ object_store_restic_password_path | to_json }}
+          LOCK_PATH = {{ object_store_backup_lock | to_json }}
+          RESTORE_DIR = {{ object_store_garage_restore_dir | to_json }}
+          HOSTNAME = {{ object_store_hostname | to_json }}
+          APPS = {{ object_store_apps | map(attribute='name') | zip(object_store_apps | map(attribute='bucket')) | list | to_json }}
+          ENDPOINT = "https://" + HOSTNAME + ":443"
+          KEY_DIR = "/root"
+          AT_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+
+
+          def log(message):
+              print("alexandria-object-restore: " + message, file=sys.stderr)
+
+
+          def redact(text, *secrets):
+              for secret in secrets:
+                  if secret:
+                      text = text.replace(secret, "[redacted]")
+              return text
+
+
+          def parse_time(raw):
+              if not AT_PATTERN.match(raw):
+                  raise ValueError(
+                      "--at must be a UTC time like 2027-01-05T14:30:00Z"
+                  )
+              try:
+                  return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(
+                      tzinfo=timezone.utc
+                  )
+              except ValueError as error:
+                  raise ValueError("invalid --at time " + raw + ": " + str(error))
+
+
+          def format_time(value):
+              return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+          def parse_arguments(argv):
+              if len(argv) < 2:
+                  raise ValueError(
+                      "usage: alexandria-object-restore "
+                      "{scratch,live,remove-scratch} --app NAME [--at TIME]"
+                  )
+              command = argv[1]
+              if command not in ("scratch", "live", "remove-scratch"):
+                  raise ValueError("unknown command: " + command)
+              app = None
+              at_raw = None
+              index = 2
+              while index < len(argv):
+                  if argv[index] == "--app" and index + 1 < len(argv) and app is None:
+                      app = argv[index + 1]
+                      index += 2
+                      continue
+                  if (
+                      argv[index] == "--at"
+                      and index + 1 < len(argv)
+                      and at_raw is None
+                      and command in ("scratch", "live")
+                  ):
+                      at_raw = argv[index + 1]
+                      index += 2
+                      continue
+                  raise ValueError("invalid argument: " + argv[index])
+              if not app:
+                  raise ValueError("--app NAME is required")
+              at = parse_time(at_raw) if at_raw is not None else None
+              return command, app, at
+
+
+          def acquire_lock():
+              fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+              try:
+                  fcntl.flock(fd, fcntl.LOCK_EX)
+              except Exception:
+                  os.close(fd)
+                  raise
+              return fd
+
+
+          def garage_api(endpoint, payload=None, *secrets):
+              environment = os.environ.copy()
+              environment["GARAGE_CONFIG_FILE"] = GARAGE_CONFIG
+              args = [GARAGE_BINARY, "json-api", endpoint]
+              input_text = None
+              if payload is not None:
+                  args.append("-")
+                  input_text = json.dumps(payload)
+              result = subprocess.run(
+                  args,
+                  input=input_text,
+                  capture_output=True,
+                  text=True,
+                  env=environment,
+                  check=False,
+              )
+              if result.returncode != 0:
+                  detail = redact(
+                      (result.stderr or result.stdout or "").strip(), *secrets
+                  )
+                  raise RuntimeError(
+                      "Garage admin request " + endpoint + " failed: " + detail
+                  )
+              body = result.stdout.strip()
+              return json.loads(body) if body else {}
+
+
+          def list_buckets():
+              data = garage_api("ListBucketsInfo", {})
+              if isinstance(data, dict) and "buckets" in data:
+                  data = data["buckets"]
+              return data
+
+
+          def find_bucket(alias):
+              for bucket in list_buckets():
+                  if alias in (bucket.get("globalAliases") or []):
+                      return bucket
+              return None
+
+
+          def list_keys():
+              data = garage_api("ListKeysInfo", {})
+              if isinstance(data, dict) and "keys" in data:
+                  data = data["keys"]
+              return data
+
+
+          def create_allow_key(name, bucket):
+              created = garage_api("CreateKey", {"name": name})
+              key_id = created.get("accessKeyId")
+              if not key_id:
+                  raise RuntimeError("Garage did not return a key ID for " + name)
+              secret = created.get("secretAccessKey")
+              try:
+                  if not secret:
+                      info = garage_api(
+                          "GetKeyInfo", {"id": key_id, "showSecretKey": True}
+                      )
+                      secret = info.get("secretAccessKey")
+                  if not secret:
+                      raise RuntimeError(
+                          "Garage did not return a secret for temporary key " + name
+                      )
+                  garage_api(
+                      "AllowBucketKey",
+                      {
+                          "bucketId": bucket["id"],
+                          "accessKeyId": key_id,
+                          "permissions": {
+                              "owner": False,
+                              "read": True,
+                              "write": True,
+                          },
+                      },
+                      secret,
+                  )
+              except Exception:
+                  try:
+                      garage_api("DeleteKey", {"id": key_id}, secret or "")
+                  except Exception:
+                      pass
+                  raise
+              return key_id, secret
+
+
+          def restic_environment():
+              environment = os.environ.copy()
+              environment.update(
+                  {
+                      "RESTIC_REPOSITORY": REPO_DIR,
+                      "RESTIC_PASSWORD_FILE": PASSWORD_FILE,
+                      "TZ": "UTC",
+                  }
+              )
+              return environment
+
+
+          def run_restic(args):
+              return subprocess.run(
+                  ["restic", *args],
+                  capture_output=True,
+                  text=True,
+                  env=restic_environment(),
+                  check=False,
+              )
+
+
+          def rclone_environment(access_key_id, secret_access_key):
+              environment = os.environ.copy()
+              environment.update(
+                  {
+                      "RCLONE_CONFIG_ALEXANDRIA_TYPE": "s3",
+                      "RCLONE_CONFIG_ALEXANDRIA_PROVIDER": "Other",
+                      "RCLONE_CONFIG_ALEXANDRIA_ENV_AUTH": "false",
+                      "RCLONE_CONFIG_ALEXANDRIA_ACCESS_KEY_ID": access_key_id,
+                      "RCLONE_CONFIG_ALEXANDRIA_SECRET_ACCESS_KEY": secret_access_key,
+                      "RCLONE_CONFIG_ALEXANDRIA_ENDPOINT": "http://127.0.0.1:3900",
+                      "RCLONE_CONFIG_ALEXANDRIA_REGION": "garage",
+                      "RCLONE_CONFIG_ALEXANDRIA_FORCE_PATH_STYLE": "true",
+                  }
+              )
+              return environment
+
+
+          def run_rclone(args, access_key_id, secret_access_key):
+              result = subprocess.run(
+                  ["rclone", *args],
+                  capture_output=True,
+                  text=True,
+                  env=rclone_environment(access_key_id, secret_access_key),
+                  check=False,
+              )
+              if result.returncode != 0:
+                  detail = redact(
+                      (result.stderr or result.stdout or "").strip(),
+                      secret_access_key,
+                  )
+                  raise RuntimeError("rclone " + args[0] + " failed: " + detail)
+              return result
+
+
+          def snapshot_time(snapshot):
+              raw = str(snapshot.get("time", ""))
+              try:
+                  value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+              except ValueError:
+                  raise RuntimeError("cannot parse snapshot time " + raw)
+              if value.tzinfo is None:
+                  value = value.replace(tzinfo=timezone.utc)
+              return value.astimezone(timezone.utc)
+
+
+          def choose_snapshots(bucket, at):
+              result = run_restic(
+                  [
+                      "snapshots",
+                      "--host",
+                      "obj01",
+                      "--tag",
+                      "bucket=" + bucket,
+                      "--json",
+                  ]
+              )
+              if result.returncode != 0:
+                  raise RuntimeError(
+                      "cannot list restic snapshots: "
+                      + redact((result.stderr or result.stdout or "").strip())
+                  )
+              snapshots = json.loads(result.stdout or "[]")
+              if not snapshots:
+                  raise RuntimeError("no snapshots exist for app bucket " + bucket)
+              timed = [(snapshot_time(snapshot), snapshot) for snapshot in snapshots]
+              if at is None:
+                  chosen = [max(timed, key=lambda item: item[0])[1]]
+              else:
+                  before = [item for item in timed if item[0] < at]
+                  after = [item for item in timed if item[0] >= at]
+                  if not before:
+                      raise RuntimeError(
+                          "no snapshot was started before "
+                          + format_time(at)
+                          + " for app bucket "
+                          + bucket
+                      )
+                  if not after:
+                      raise RuntimeError(
+                          "no snapshot was started at or after "
+                          + format_time(at)
+                          + " for app bucket "
+                          + bucket
+                      )
+                  before_item = max(before, key=lambda item: item[0])
+                  after_item = min(after, key=lambda item: item[0])
+                  gap = after_item[0] - before_item[0]
+                  if gap >= timedelta(hours=24):
+                      raise RuntimeError(
+                          "chosen snapshots are 24 hours or more apart ("
+                          + format_time(before_item[0])
+                          + " to "
+                          + format_time(after_item[0])
+                          + ")"
+                      )
+                  chosen = [before_item[1], after_item[1]]
+              print_snapshots(chosen)
+              return chosen
+
+
+          def print_snapshots(snapshots):
+              for snapshot in snapshots:
+                  print(
+                      "chosen snapshot "
+                      + str(snapshot.get("id", ""))
+                      + " started "
+                      + str(snapshot.get("time", ""))
+                  )
+              sys.stdout.flush()
+
+
+          def object_key_from_path(path):
+              parts = [part for part in str(path).split("/") if part]
+              for index, part in enumerate(parts):
+                  if part == "objects":
+                      key = "/".join(parts[index + 1 :])
+                      if key:
+                          return key
+              return None
+
+
+          def snapshot_object_sizes(snapshot_id):
+              result = run_restic(["ls", "--json", str(snapshot_id)])
+              if result.returncode != 0:
+                  raise RuntimeError(
+                      "cannot list snapshot contents: "
+                      + redact((result.stderr or result.stdout or "").strip())
+                  )
+              sizes = {}
+              for line in result.stdout.splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  try:
+                      item = json.loads(line)
+                  except ValueError:
+                      continue
+                  items = item if isinstance(item, list) else [item]
+                  for entry in items:
+                      if not isinstance(entry, dict):
+                          continue
+                      if entry.get("struct_type") != "node":
+                          continue
+                      if entry.get("type") != "file":
+                          continue
+                      key = object_key_from_path(entry.get("path", ""))
+                      if key is None:
+                          continue
+                      sizes[key] = int(entry.get("size") or 0)
+              return sizes
+
+
+          def check_capacity(projected_bytes):
+              mount = os.path.dirname(RESTORE_DIR.rstrip("/"))
+              try:
+                  stats = os.statvfs(mount)
+              except OSError as error:
+                  raise RuntimeError(
+                      "cannot inspect capacity of " + mount + ": " + str(error)
+                  )
+              total = stats.f_blocks * stats.f_frsize
+              if total <= 0:
+                  raise RuntimeError("cannot determine capacity of " + mount)
+              used = total - stats.f_bfree * stats.f_frsize
+              if (used + projected_bytes) / float(total) >= 0.70:
+                  raise RuntimeError(
+                      "refusing restore: unpacking and copying "
+                      + str(projected_bytes)
+                      + " bytes would take "
+                      + mount
+                      + " to 70 percent or more used"
+                  )
+
+
+          def find_objects_dir(root):
+              candidates = []
+              for current, dirs, files in os.walk(root):
+                  if os.path.basename(current) == "objects":
+                      candidates.append(current)
+                      dirs[:] = []
+              if not candidates:
+                  return None
+              candidates.sort(key=lambda path: (path.count(os.sep), path))
+              return candidates[0]
+
+
+          def collect_objects(objects_dir):
+              found = {}
+              if not objects_dir or not os.path.isdir(objects_dir):
+                  return found
+              for current, dirs, files in os.walk(objects_dir):
+                  for name in files:
+                      path = os.path.join(current, name)
+                      if os.path.isfile(path):
+                          relative = os.path.relpath(path, objects_dir)
+                          found[relative.replace(os.sep, "/")] = path
+              return found
+
+
+          def same_content(paths):
+              base = paths[0]
+              base_size = os.path.getsize(base)
+              for other in paths[1:]:
+                  if os.path.getsize(other) != base_size:
+                      return False
+                  with open(base, "rb") as first, open(other, "rb") as second:
+                      while True:
+                          left = first.read(1024 * 1024)
+                          right = second.read(1024 * 1024)
+                          if left != right:
+                              return False
+                          if not left:
+                              break
+              return True
+
+
+          def prepare_union(bucket, at):
+              chosen = choose_snapshots(bucket, at)
+              metadata_maps = [
+                  snapshot_object_sizes(str(snapshot.get("id", "")))
+                  for snapshot in chosen
+              ]
+              union_sizes = {}
+              size_conflicts = []
+              all_keys = sorted(set().union(*[set(m) for m in metadata_maps]))
+              for key in all_keys:
+                  sizes = [m[key] for m in metadata_maps if key in m]
+                  if len(set(sizes)) > 1:
+                      size_conflicts.append(key)
+                  else:
+                      union_sizes[key] = sizes[0]
+              if size_conflicts:
+                  raise RuntimeError(
+                      "chosen snapshots hold different content under: "
+                      + ", ".join(sorted(size_conflicts))
+                  )
+              unpacked_size = sum(
+                  sum(mapping.values()) for mapping in metadata_maps
+              )
+              check_capacity(unpacked_size)
+              if os.path.exists(RESTORE_DIR):
+                  shutil.rmtree(RESTORE_DIR)
+              os.makedirs(RESTORE_DIR)
+              snapshot_objects = []
+              for index, snapshot in enumerate(chosen):
+                  snapshot_id = str(snapshot.get("id", ""))
+                  target = os.path.join(RESTORE_DIR, "snapshot-" + str(index))
+                  result = run_restic(["restore", snapshot_id, "--target", target])
+                  if result.returncode != 0:
+                      raise RuntimeError(
+                          "restic restore of snapshot "
+                          + snapshot_id
+                          + " failed: "
+                          + redact((result.stderr or result.stdout or "").strip())
+                      )
+                  snapshot_objects.append(
+                      collect_objects(find_objects_dir(target))
+                  )
+              union_paths = {}
+              all_keys = sorted(
+                  set().union(*[set(mapping) for mapping in snapshot_objects])
+              )
+              content_conflicts = []
+              for key in all_keys:
+                  paths = [
+                      mapping[key]
+                      for mapping in snapshot_objects
+                      if key in mapping
+                  ]
+                  if len(paths) > 1 and not same_content(paths):
+                      content_conflicts.append(key)
+                      continue
+                  union_paths[key] = paths[0]
+              if content_conflicts:
+                  raise RuntimeError(
+                      "chosen snapshots hold different content under: "
+                      + ", ".join(sorted(content_conflicts))
+                  )
+              union_dir = os.path.join(RESTORE_DIR, "union")
+              union_objects = os.path.join(union_dir, "objects")
+              os.makedirs(union_objects, exist_ok=True)
+              for key, source in union_paths.items():
+                  destination = os.path.join(union_objects, key)
+                  os.makedirs(os.path.dirname(destination), exist_ok=True)
+                  try:
+                      os.link(source, destination)
+                  except OSError:
+                      shutil.copy2(source, destination)
+              return union_objects
+
+
+          def key_file_path(app):
+              return os.path.join(KEY_DIR, ".alexandria-object-restore-" + app + ".key")
+
+
+          def write_key_file(path, data):
+              temporary = path + ".tmp." + str(os.getpid())
+              fd = None
+              try:
+                  fd = os.open(
+                      temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+                  )
+                  os.fchmod(fd, 0o600)
+                  handle = os.fdopen(fd, "w", encoding="utf-8")
+                  fd = None
+                  with handle:
+                      json.dump(data, handle, sort_keys=True)
+                      handle.write("\n")
+                      handle.flush()
+                      os.fsync(handle.fileno())
+                  os.chmod(temporary, 0o600)
+                  os.replace(temporary, path)
+                  os.chmod(path, 0o600)
+              except Exception:
+                  if fd is not None:
+                      os.close(fd)
+                  try:
+                      os.unlink(temporary)
+                  except FileNotFoundError:
+                      pass
+                  raise
+
+
+          def delete_key(key_id, secret=None):
+              garage_api("DeleteKey", {"id": key_id}, secret or "")
+
+
+          def delete_bucket(bucket_id, secret=None):
+              garage_api("DeleteBucket", {"id": bucket_id}, secret or "")
+
+
+          def remove_scratch(app, bucket):
+              scratch_bucket = bucket + "-restore"
+              key_name = "alexandria-object-restore-" + app
+              path = key_file_path(app)
+              key_ids = set()
+              file_key_id = None
+              file_secret = None
+              if os.path.isfile(path):
+                  try:
+                      with open(path, "r", encoding="utf-8") as handle:
+                          data = json.load(handle)
+                      file_key_id = data.get("access_key_id")
+                      file_secret = data.get("secret_access_key")
+                  except Exception:
+                      pass
+                  if file_key_id:
+                      key_ids.add(file_key_id)
+              for key in list_keys():
+                  if key.get("name") == key_name:
+                      key_id = key.get("accessKeyId")
+                      if key_id:
+                          key_ids.add(key_id)
+              bucket_info = find_bucket(scratch_bucket)
+              if bucket_info is not None:
+                  access_id = None
+                  secret = None
+                  if file_key_id and file_secret:
+                      access_id = file_key_id
+                      secret = file_secret
+                  else:
+                      for key_id in sorted(key_ids):
+                          try:
+                              info = garage_api(
+                                  "GetKeyInfo",
+                                  {"id": key_id, "showSecretKey": True},
+                              )
+                              found = info.get("secretAccessKey")
+                              if found:
+                                  access_id = key_id
+                                  secret = found
+                                  break
+                          except Exception:
+                              continue
+                  if secret:
+                      run_rclone(
+                          ["delete", "--rmdirs", "alexandria:" + scratch_bucket],
+                          access_id,
+                          secret,
+                      )
+                  try:
+                      delete_bucket(bucket_info["id"], secret or "")
+                  except Exception as error:
+                      current = find_bucket(scratch_bucket)
+                      if current is not None:
+                          raise RuntimeError(
+                              "cannot delete scratch bucket "
+                              + scratch_bucket
+                              + ": "
+                              + redact(str(error), secret or "")
+                          )
+              for key_id in sorted(key_ids):
+                  try:
+                      delete_key(key_id, file_secret or "")
+                  except Exception:
+                      remaining = [
+                          key.get("accessKeyId") for key in list_keys()
+                      ]
+                      if key_id in remaining:
+                          raise
+              try:
+                  os.unlink(path)
+              except FileNotFoundError:
+                  pass
+
+
+          def scratch(app, bucket, at):
+              scratch_bucket = bucket + "-restore"
+              if find_bucket(scratch_bucket) is not None:
+                  raise RuntimeError(
+                      "scratch bucket "
+                      + scratch_bucket
+                      + " already exists; run remove-scratch before restoring again"
+                  )
+              union_objects = prepare_union(bucket, at)
+              created = False
+              success = False
+              try:
+                  garage_api("CreateBucket", {"globalAlias": scratch_bucket})
+                  created = True
+                  bucket_info = find_bucket(scratch_bucket)
+                  if bucket_info is None:
+                      raise RuntimeError(
+                          "Garage did not create scratch bucket " + scratch_bucket
+                      )
+                  key_id, secret = create_allow_key(
+                      "alexandria-object-restore-" + app, bucket_info
+                  )
+                  path = key_file_path(app)
+                  write_key_file(
+                      path,
+                      {
+                          "access_key_id": key_id,
+                          "secret_access_key": secret,
+                          "bucket": scratch_bucket,
+                          "endpoint": ENDPOINT,
+                          "hostname": HOSTNAME,
+                      },
+                  )
+                  run_rclone(
+                      ["copy", union_objects, "alexandria:" + scratch_bucket],
+                      key_id,
+                      secret,
+                  )
+                  run_rclone(
+                      [
+                          "check",
+                          "--download",
+                          "--one-way",
+                          union_objects,
+                          "alexandria:" + scratch_bucket,
+                      ],
+                      key_id,
+                      secret,
+                  )
+                  print(path)
+                  sys.stdout.flush()
+                  success = True
+              finally:
+                  if created and not success:
+                      try:
+                          remove_scratch(app, bucket)
+                      except Exception as cleanup_error:
+                          log(
+                              "could not clean up failed scratch bucket: "
+                              + redact(str(cleanup_error))
+                          )
+
+
+          def live(app, bucket, at):
+              bucket_info = find_bucket(bucket)
+              if bucket_info is None:
+                  raise RuntimeError("app bucket " + bucket + " does not exist")
+              union_objects = prepare_union(bucket, at)
+              key_id = None
+              secret = None
+              cleanup_error = None
+              try:
+                  key_id, secret = create_allow_key(
+                      "alexandria-object-restore-live-" + app, bucket_info
+                  )
+                  run_rclone(
+                      [
+                          "copy",
+                          "--ignore-existing",
+                          union_objects,
+                          "alexandria:" + bucket,
+                      ],
+                      key_id,
+                      secret,
+                  )
+                  run_rclone(
+                      [
+                          "check",
+                          "--download",
+                          "--one-way",
+                          union_objects,
+                          "alexandria:" + bucket,
+                      ],
+                      key_id,
+                      secret,
+                  )
+              except Exception as error:
+                  cleanup_error = error
+                  raise
+              finally:
+                  if key_id:
+                      try:
+                          delete_key(key_id, secret or "")
+                      except Exception as error:
+                          message = (
+                              "could not delete temporary restore key: "
+                              + redact(str(error), secret or "")
+                          )
+                          log(message)
+                          if cleanup_error is None:
+                              cleanup_error = RuntimeError(message)
+              if cleanup_error is not None:
+                  raise cleanup_error
+
+
+          def main():
+              try:
+                  command, app, at = parse_arguments(sys.argv)
+              except ValueError as error:
+                  log(str(error))
+                  return 2
+              app_buckets = dict(APPS)
+              if app not in app_buckets:
+                  log("unknown app: " + app)
+                  return 1
+              bucket = app_buckets[app]
+              try:
+                  if command == "remove-scratch":
+                      remove_scratch(app, bucket)
+                      return 0
+                  lock_fd = acquire_lock()
+                  try:
+                      if command == "scratch":
+                          scratch(app, bucket, at)
+                      else:
+                          live(app, bucket, at)
+                  finally:
+                      os.close(lock_fd)
+                  return 0
+              except Exception as error:
+                  log(redact(str(error)))
+                  return 1
+              finally:
+                  shutil.rmtree(RESTORE_DIR, ignore_errors=True)
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
 
   handlers:
     - name: Restart Garage
