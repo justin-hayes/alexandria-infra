@@ -46,6 +46,7 @@ from playbook_test_support import (  # noqa: E402
     OTHER_TOKEN_VAR,
     PlaybookTestSupport,
 )
+from shard_selection import select_shard  # noqa: E402
 
 
 TEST_DB = "pgtestdb"
@@ -91,16 +92,13 @@ DEFAULT_TEST_SECONDS = 120
 
 def _shard_names(names: list[str], shard: str) -> set[str]:
     """Return the test names in ``shard`` ("INDEX/COUNT", counting from 1)."""
-    index, count = (int(part) for part in shard.split("/"))
-    if not 1 <= index <= count:
-        raise ValueError(f"invalid DATABASE_TEST_SHARD {shard!r}")
-    shards: list[set[str]] = [set() for _ in range(count)]
-    totals = [0] * count
-    for name in sorted(names, key=lambda name: (-TEST_SECONDS.get(name, DEFAULT_TEST_SECONDS), name)):
-        shortest = totals.index(min(totals))
-        shards[shortest].add(name)
-        totals[shortest] += TEST_SECONDS.get(name, DEFAULT_TEST_SECONDS)
-    return shards[index - 1]
+    return select_shard(
+        names,
+        weights=TEST_SECONDS,
+        default_weight=DEFAULT_TEST_SECONDS,
+        selector=shard,
+        variable="DATABASE_TEST_SHARD",
+    )
 
 
 def load_tests(
@@ -789,7 +787,11 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             for line in self.server_key.splitlines():
                 stripped = line.strip()
                 if stripped and not stripped.startswith("-----"):
-                    self.assertNotIn(stripped, output, "server private key must not appear in playbook output")
+                    self._assert_secret_not_in_output(
+                        stripped,
+                        output,
+                        "server private key must not appear in playbook output",
+                    )
 
             self._install_client_tools(harness, allowed)
             self._write_ca_to_client(harness, allowed)
@@ -1661,8 +1663,8 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             self.assertNotEqual(missing_token.returncode, 0, missing_token.diagnostics())
             missing_token_output = missing_token.stdout + missing_token.stderr
             self.assertIn(OTHER_TOKEN_VAR, missing_token_output)
-            self.assertNotIn(BWS_OTHER_TOKEN, missing_token_output)
-            self.assertNotIn(BWS_TEST_TOKEN, missing_token_output)
+            self._assert_secret_not_in_output(BWS_OTHER_TOKEN, missing_token_output)
+            self._assert_secret_not_in_output(BWS_TEST_TOKEN, missing_token_output)
             self.assertEqual(
                 call_log.read_text(encoding="utf-8").strip(),
                 "",
@@ -1944,7 +1946,7 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 BWS_TEST_TOKEN,
                 BWS_OTHER_TOKEN,
             ):
-                self.assertNotIn(secret, superuser_output)
+                self._assert_secret_not_in_output(secret, superuser_output)
         self.assertEqual(harness.remaining_resources(), [])
 
 
@@ -2073,8 +2075,8 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 "vault_pgbackrest_cipher_pass",
             ):
                 self.assertIn(name, output)
-            self.assertNotIn(BACKUP_CIPHER_PASS, output)
-            self.assertNotIn(LOGICAL_DUMP_KEY, output)
+            self._assert_secret_not_in_output(BACKUP_CIPHER_PASS, output)
+            self._assert_secret_not_in_output(LOGICAL_DUMP_KEY, output)
 
             missing_logical_key = dict(base)
             missing_logical_key.pop("vault_postgresql_logical_dump_key")
@@ -2082,7 +2084,7 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             self.assertNotEqual(logical_key_result.returncode, 0, logical_key_result.diagnostics())
             logical_key_output = logical_key_result.stdout + logical_key_result.stderr
             self.assertIn("vault_postgresql_logical_dump_key", logical_key_output)
-            self.assertNotIn(LOGICAL_DUMP_KEY, logical_key_output)
+            self._assert_secret_not_in_output(LOGICAL_DUMP_KEY, logical_key_output)
 
             missing_healthchecks_url = self._database_vars(harness, "/dev/does-not-exist")
             missing_healthchecks_url.pop("postgresql_healthchecks_url")
@@ -2092,7 +2094,9 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             self.assertNotEqual(missing_url_result.returncode, 0, missing_url_result.diagnostics())
             missing_url_output = missing_url_result.stdout + missing_url_result.stderr
             self.assertIn("vault_postgresql_healthchecks_url", missing_url_output)
-            self.assertNotIn(HEALTHCHECK_DEFAULT_URL, missing_url_output)
+            self._assert_secret_not_in_output(
+                HEALTHCHECK_DEFAULT_URL, missing_url_output
+            )
 
             empty_healthchecks_url = self._database_vars(harness, "/dev/does-not-exist")
             empty_healthchecks_url["postgresql_healthchecks_url"] = ""
@@ -2103,7 +2107,9 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             empty_url_output = empty_url_result.stdout + empty_url_result.stderr
             self.assertIn("postgresql_healthchecks_url", empty_url_output)
             self.assertIn("vault_postgresql_healthchecks_url", empty_url_output)
-            self.assertNotIn(HEALTHCHECK_DEFAULT_URL, empty_url_output)
+            self._assert_secret_not_in_output(
+                HEALTHCHECK_DEFAULT_URL, empty_url_output
+            )
 
             for bad_url in (
                 f"{HEALTHCHECK_DEFAULT_URL}?token=1",
@@ -2127,8 +2133,12 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 )
                 bad_url_output = bad_url_result.stdout + bad_url_result.stderr
                 self.assertIn("Healthchecks.io", bad_url_output)
-                self.assertNotIn(HEALTHCHECK_DEFAULT_URL, bad_url_output)
-                self.assertNotIn(HEALTHCHECK_PATH_ID, bad_url_output)
+                self._assert_secret_not_in_output(
+                    HEALTHCHECK_DEFAULT_URL, bad_url_output
+                )
+                self._assert_secret_not_in_output(
+                    HEALTHCHECK_PATH_ID, bad_url_output
+                )
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_pgbackrest_backup_encryption_point_in_time_restore_and_share_boot(self) -> None:
@@ -3269,9 +3279,9 @@ finally:
                 "a failed pg_dump must make the unit fail",
             )
             failure_output = failed.stdout + failed.stderr
-            self.assertNotIn(LOGICAL_DUMP_KEY, failure_output)
+            self._assert_secret_not_in_output(LOGICAL_DUMP_KEY, failure_output)
             for marker in LOGICAL_DUMP_MARKERS.values():
-                self.assertNotIn(marker, failure_output)
+                self._assert_secret_not_in_output(marker, failure_output)
             failed_state = harness.exec_in(
                 server,
                 ["systemctl", "is-failed", "alexandria-logical-dump.service"],
@@ -3423,10 +3433,10 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 "error",
                 HEALTHCHECK_PATH_ID,
             ):
-                self.assertNotIn(
+                self._assert_secret_not_in_output(
                     forbidden,
                     lowered,
-                    f"{context}: ping header {name} contains {forbidden!r}",
+                    f"{context}: ping header {name} must carry no detail",
                 )
 
     def _served_cert_fingerprint(self, harness: DockerHarness, server: str) -> str:
@@ -3640,7 +3650,7 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 self.assertGreater(first.changed, 0, first.diagnostics())
                 first_output = first.stdout + first.stderr
                 for secret in (healthcheck_url, HEALTHCHECK_PATH_ID):
-                    self.assertNotIn(
+                    self._assert_secret_not_in_output(
                         secret,
                         first_output,
                         "Healthchecks.io ping URL must not appear in playbook output",

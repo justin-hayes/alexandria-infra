@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import stat
 import subprocess
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -9,6 +10,11 @@ from pathlib import Path
 
 
 ROOT = Path(__file__).parents[1]
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from playbook_test_support import assert_secret_not_in_output  # noqa: E402
+
+
 SCRIPT = ROOT / "scripts/issue-postgresql-certificate.sh"
 DOCS = ROOT / "docs/postgresql"
 DEFAULT_NAME = "postgres.infra.justinhayes.me"
@@ -203,12 +209,12 @@ class PostgresqlCertificateTests(unittest.TestCase):
                 + issue_result.stdout
                 + issue_result.stderr
             )
-            self.assertNotIn("PRIVATE KEY", output)
+            assert_secret_not_in_output(self, "PRIVATE KEY", output)
             for key in (ca_dir / "ca.key", server_dir / "server.key"):
                 for line in key.read_text().splitlines():
                     stripped = line.strip()
                     if stripped and not stripped.startswith("-----"):
-                        self.assertNotIn(stripped, output)
+                        assert_secret_not_in_output(self, stripped, output)
 
     def test_existing_files_are_refused(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

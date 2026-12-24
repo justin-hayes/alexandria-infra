@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import io
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,6 +58,44 @@ if exit_code:
 else:
     print(f"success output from {name}")
 raise SystemExit(exit_code)
+"""
+
+SECRET_ENV_FAILURE_SCRIPT = """\
+import os
+import pathlib
+import sys
+
+coord = pathlib.Path(sys.argv[1])
+name = sys.argv[2]
+work_dir = pathlib.Path(os.environ["TMPDIR"])
+assert work_dir.is_dir(), "TMPDIR must be an existing per-shard directory"
+assert os.environ.get("ALEXANDRIA_RUNNER_SENTINEL")
+assert os.environ.get("ALEXANDRIA_SHARD_SENTINEL")
+(coord / f"{name}.started").write_text(str(work_dir), encoding="utf-8")
+print(f"deliberate failure output from {name}", file=sys.stderr)
+print(f"failure context from {name}")
+raise SystemExit(4)
+"""
+
+STARTED_WORKER_SCRIPT = """\
+import os
+import pathlib
+import sys
+import time
+
+coord = pathlib.Path(sys.argv[1])
+name = sys.argv[2]
+work_dir = pathlib.Path(os.environ["TMPDIR"])
+assert work_dir.is_dir(), "TMPDIR must be an existing per-shard directory"
+(coord / f"{name}.started").write_text(str(work_dir), encoding="utf-8")
+resource = coord / f"{name}.resource"
+resource.write_text("acquired", encoding="utf-8")
+time.sleep(0.3)
+try:
+    print(f"worker output from {name}")
+finally:
+    resource.unlink(missing_ok=True)
+    (coord / f"{name}.cleaned").write_text("cleaned", encoding="utf-8")
 """
 
 
@@ -203,6 +244,8 @@ class ValidationRunnerTests(unittest.TestCase):
             log_text = failing_log.read_text(encoding="utf-8")
             self.assertIn("deliberate failure output from object-store-2-of-4", log_text)
             self.assertIn("failure context from object-store-2-of-4", log_text)
+            self.assertNotIn("deliberate failure output", summary)
+            self.assertNotIn("failure context from", summary)
             passing_log = log_dir / "database-1-of-4.log"
             self.assertTrue(passing_log.is_file())
             self.assertIn(
@@ -245,6 +288,202 @@ class ValidationRunnerTests(unittest.TestCase):
                     sentinel,
                     (log_dir / "database-1-of-4.log").read_text(encoding="utf-8"),
                 )
+
+    def test_failing_shard_does_not_echo_secret_environment(self) -> None:
+        sentinel = "test-runner-failure-sentinel-2c9e"
+        with mock.patch.dict(
+            os.environ,
+            {"ALEXANDRIA_RUNNER_SENTINEL": sentinel},
+        ):
+            with tempfile.TemporaryDirectory() as temp_text:
+                base = Path(temp_text)
+                coord = base / "coord"
+                coord.mkdir()
+                log_dir = base / "logs"
+                work_parent = base / "work"
+                shard = validation_runner.Shard(
+                    name="database-1-of-4",
+                    env={"ALEXANDRIA_SHARD_SENTINEL": sentinel},
+                    command=(
+                        sys.executable,
+                        "-c",
+                        SECRET_ENV_FAILURE_SCRIPT,
+                        str(coord),
+                        "database-1-of-4",
+                    ),
+                )
+                code, summary = self.run_stub_shards([shard], log_dir, work_parent)
+
+                self.assertNotEqual(code, 0)
+                log_path = log_dir / "database-1-of-4.log"
+                self.assertIn(str(log_path), summary)
+                self.assertIn("database-1-of-4", summary)
+                log_text = log_path.read_text(encoding="utf-8")
+                self.assertIn("deliberate failure output", log_text)
+                self.assertIn("failure context", log_text)
+                self.assertNotIn(sentinel, summary)
+                self.assertNotIn(sentinel, log_text)
+                work_dir = Path(
+                    (coord / "database-1-of-4.started").read_text(encoding="utf-8")
+                )
+                self.assertFalse(work_dir.exists())
+
+    def test_launch_failure_after_started_worker_reports_and_cleans_up(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_text:
+            base = Path(temp_text)
+            coord = base / "coord"
+            coord.mkdir()
+            log_dir = base / "logs"
+            work_parent = base / "work"
+            first_name = "database-1-of-4"
+            second_name = "object-store-1-of-4"
+            shards = [
+                validation_runner.Shard(
+                    name=first_name,
+                    env={},
+                    command=(
+                        sys.executable,
+                        "-c",
+                        STARTED_WORKER_SCRIPT,
+                        str(coord),
+                        first_name,
+                    ),
+                ),
+                validation_runner.Shard(
+                    name=second_name,
+                    env={},
+                    command=(sys.executable, "-c", "raise SystemExit(0)"),
+                ),
+            ]
+            real_popen = subprocess.Popen
+            launched: list[subprocess.Popen[bytes]] = []
+
+            def fake_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+                if not launched:
+                    process = real_popen(*args, **kwargs)
+                    launched.append(process)
+                    deadline = time.monotonic() + 10
+                    while not (coord / f"{first_name}.resource").exists():
+                        if time.monotonic() > deadline:
+                            process.kill()
+                            process.wait()
+                            raise AssertionError("worker did not acquire its resource")
+                        time.sleep(0.01)
+                    return process
+                raise OSError("simulated launch failure")
+
+            with mock.patch.object(
+                validation_runner.subprocess, "Popen", side_effect=fake_popen
+            ):
+                code, summary = self.run_stub_shards(shards, log_dir, work_parent)
+
+            self.assertNotEqual(code, 0)
+            self.assertIn(second_name, summary)
+            self.assertIn(str(log_dir / f"{second_name}.log"), summary)
+            self.assertIn("launch error", summary)
+            self.assertIn("simulated launch failure", summary)
+            self.assertTrue((coord / f"{first_name}.cleaned").is_file())
+            self.assertFalse((coord / f"{first_name}.resource").exists())
+            first_work_dir = Path(
+                (coord / f"{first_name}.started").read_text(encoding="utf-8")
+            )
+            self.assertFalse(first_work_dir.exists())
+            self.assertEqual(list(work_parent.iterdir()), [])
+            self.assertIn(
+                f"worker output from {first_name}",
+                (log_dir / f"{first_name}.log").read_text(encoding="utf-8"),
+            )
+
+    def test_cleanup_failure_is_reported_and_other_work_dirs_removed(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_text:
+            base = Path(temp_text)
+            coord = base / "coord"
+            coord.mkdir()
+            log_dir = base / "logs"
+            work_parent = base / "work"
+            names = ("database-1-of-4", "object-store-1-of-4")
+            shards = [
+                validation_runner.Shard(
+                    name=name,
+                    env={},
+                    command=(
+                        sys.executable,
+                        "-c",
+                        OUTCOME_SHARD_SCRIPT,
+                        str(coord),
+                        name,
+                        "0",
+                    ),
+                )
+                for name in names
+            ]
+            real_rmtree = shutil.rmtree
+            failing_prefix = "ai-validation-database-1-of-4-"
+
+            def flaky_rmtree(path: object, *args: object, **kwargs: object) -> None:
+                if Path(path).name.startswith(failing_prefix):
+                    raise OSError("simulated cleanup failure")
+                real_rmtree(path, *args, **kwargs)
+
+            with mock.patch.object(
+                validation_runner.shutil, "rmtree", side_effect=flaky_rmtree
+            ):
+                code, summary = self.run_stub_shards(shards, log_dir, work_parent)
+
+            self.assertNotEqual(code, 0)
+            failing_work_dir = Path(
+                (coord / f"{names[0]}.started").read_text(encoding="utf-8")
+            )
+            passing_work_dir = Path(
+                (coord / f"{names[1]}.started").read_text(encoding="utf-8")
+            )
+            self.assertTrue(failing_work_dir.exists())
+            self.assertFalse(passing_work_dir.exists())
+            self.assertIn("cleanup error", summary)
+            self.assertIn("simulated cleanup failure", summary)
+            self.assertIn(names[0], summary)
+
+    def test_log_open_failure_cleans_work_dir_and_continues(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_text:
+            base = Path(temp_text)
+            coord = base / "coord"
+            coord.mkdir()
+            log_dir = base / "logs"
+            log_dir.mkdir()
+            work_parent = base / "work"
+            blocked_name = "database-1-of-4"
+            passing_name = "object-store-1-of-4"
+            blocked_log = log_dir / f"{blocked_name}.log"
+            blocked_log.mkdir()
+            shards = [
+                validation_runner.Shard(
+                    name=blocked_name,
+                    env={},
+                    command=(sys.executable, "-c", "raise SystemExit(0)"),
+                ),
+                validation_runner.Shard(
+                    name=passing_name,
+                    env={},
+                    command=(
+                        sys.executable,
+                        "-c",
+                        OUTCOME_SHARD_SCRIPT,
+                        str(coord),
+                        passing_name,
+                        "0",
+                    ),
+                ),
+            ]
+            code, summary = self.run_stub_shards(shards, log_dir, work_parent)
+
+            self.assertNotEqual(code, 0)
+            self.assertIn(blocked_name, summary)
+            self.assertIn(str(blocked_log), summary)
+            self.assertIn("could not open log", summary)
+            self.assertTrue((log_dir / f"{passing_name}.log").is_file())
+            self.assertTrue((coord / f"{passing_name}.started").is_file())
+            self.assertFalse((coord / f"{blocked_name}.started").exists())
+            self.assertEqual(list(work_parent.iterdir()), [])
 
 
 if __name__ == "__main__":

@@ -65,7 +65,7 @@ jobs:
         working-directory: tests
         run: |
           # The database and object-store jobs run their playbook suites.
-          python -m unittest -v $(ls test_*.py | grep -v '^test_database_playbook\.py$' | grep -v '^test_object_store_playbook\.py$')
+          python -m unittest -v --durations 0 $(ls test_*.py | grep -v '^test_database_playbook\.py$' | grep -v '^test_object_store_playbook\.py$')
 
       - name: Set up OpenTofu
         uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
@@ -104,7 +104,7 @@ jobs:
       - name: Run database playbook tests
         env:
           DATABASE_TEST_SHARD: ${{ matrix.shard }}
-        run: python -m unittest discover -s tests -p test_database_playbook.py -v
+        run: python -m unittest discover -s tests -p test_database_playbook.py -v --durations 0
 
   object-store:
     needs: changes

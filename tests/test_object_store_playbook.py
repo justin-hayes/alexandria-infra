@@ -25,6 +25,7 @@ from docker_harness import (  # noqa: E402
     DockerHarness,
     HttpStub,
     PlaybookResult,
+    ProvisionedImage,
     ServerImage,
     require_docker,
 )
@@ -38,6 +39,7 @@ from playbook_test_support import (  # noqa: E402
     OTHER_TOKEN_VAR,
     PlaybookTestSupport,
 )
+from shard_selection import select_shard  # noqa: E402
 
 
 S3_CERT_NAME = "s3.infra.justinhayes.me"
@@ -146,22 +148,13 @@ def _test_names(loader: unittest.TestLoader) -> dict[str, tuple[type[unittest.Te
 
 def _shard_names(names: set[str], shard: str) -> set[str]:
     """Return the test names in ``shard`` ("INDEX/COUNT", counting from 1)."""
-    try:
-        index_text, count_text = shard.split("/")
-        index, count = int(index_text), int(count_text)
-    except ValueError:
-        raise ValueError(f"invalid OBJECT_STORE_TEST_SHARD {shard!r}") from None
-    if count < 1 or not 1 <= index <= count:
-        raise ValueError(f"invalid OBJECT_STORE_TEST_SHARD {shard!r}")
-    shards: list[set[str]] = [set() for _ in range(count)]
-    totals = [0] * count
-    for name in sorted(
-        names, key=lambda name: (-TEST_SECONDS.get(name, DEFAULT_TEST_SECONDS), name)
-    ):
-        shortest = totals.index(min(totals))
-        shards[shortest].add(name)
-        totals[shortest] += TEST_SECONDS.get(name, DEFAULT_TEST_SECONDS)
-    return shards[index - 1]
+    return select_shard(
+        names,
+        weights=TEST_SECONDS,
+        default_weight=DEFAULT_TEST_SECONDS,
+        selector=shard,
+        variable="OBJECT_STORE_TEST_SHARD",
+    )
 
 
 def load_tests(
@@ -208,107 +201,29 @@ ufw show added | grep -Fqx "$current_rule"
 """
 
 
-def _docker_image_id(name: str) -> str | None:
-    result = subprocess.run(
-        ["docker", "image", "inspect", "--format", "{{.Id}}", name],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=60,
-    )
-    if result.returncode != 0:
-        return None
-    return result.stdout.strip() or None
-
-
-def _build_baseline_image(source: ServerImage) -> tuple[str, str, str]:
+def _prepare_baseline(harness: DockerHarness, server: str) -> str:
     """Run the Standalone VM baseline once into a reusable class fixture image."""
-    tag = f"{source.label}:baseline"
-    if _docker_image_id(tag) is not None:
-        raise RuntimeError(
-            f"Docker image tag {tag!r} already exists; refusing to overwrite or remove it"
-        )
-    committed = False
-    built_id: str | None = None
-    try:
-        with DockerHarness(
-            label=f"{source.label}-baseline-build", image=source.name
-        ) as harness:
-            server = harness.start_server()
-            result = harness.run_playbook("ansible/playbooks/site.yml", limit=server)
-            if (
-                result.returncode != 0
-                or result.failed != 0
-                or result.unreachable != 0
-                or server not in result.recap
-                or result.ok <= 0
-            ):
-                raise RuntimeError(
-                    f"baseline playbook for {tag!r} failed:\n{result.diagnostics()}"
-                )
-            harness.exec_in(
-                server,
-                [
-                    "sh",
-                    "-c",
-                    "export DEBIAN_FRONTEND=noninteractive; "
-                    "apt-get install -y -qq --no-install-recommends nginx; "
-                    "systemctl disable --now nginx.service >/dev/null 2>&1 || true; "
-                    "rm -f /etc/machine-id && touch /etc/machine-id",
-                ],
-                timeout=600,
-            )
-            commit = subprocess.run(
-                ["docker", "commit", server, tag],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=120,
-            )
-            committed = commit.returncode == 0
-            if not committed:
-                raise RuntimeError(
-                    f"failed to commit baseline image {tag!r}: "
-                    f"{commit.stdout}{commit.stderr}"
-                )
-            built_id = _docker_image_id(tag)
-            if built_id is None:
-                raise RuntimeError(f"failed to inspect baseline image {tag!r}")
-            lan_cidr = harness.lan_cidr
-        return tag, built_id, lan_cidr
-    except Exception:
-        if committed:
-            current = _docker_image_id(tag)
-            if built_id is None or (current is not None and current == built_id):
-                subprocess.run(
-                    ["docker", "image", "rm", "-f", tag],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                    timeout=120,
-                )
-        raise
-
-
-def _remove_baseline_image(tag: str, built_id: str) -> None:
-    current = _docker_image_id(tag)
-    if current is None:
-        return
-    if current != built_id:
-        raise RuntimeError(
-            f"image tag {tag!r} no longer points at this build; refusing to remove it"
-        )
-    result = subprocess.run(
-        ["docker", "image", "rm", "-f", tag],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=120,
+    result = harness.run_playbook("ansible/playbooks/site.yml", limit=server)
+    if (
+        result.returncode != 0
+        or result.failed != 0
+        or result.unreachable != 0
+        or server not in result.recap
+        or result.ok <= 0
+    ):
+        raise RuntimeError(f"baseline playbook failed:\n{result.diagnostics()}")
+    harness.exec_in(
+        server,
+        [
+            "sh",
+            "-c",
+            "export DEBIAN_FRONTEND=noninteractive; "
+            "apt-get install -y -qq --no-install-recommends nginx; "
+            "systemctl disable --now nginx.service >/dev/null 2>&1 || true",
+        ],
+        timeout=600,
     )
-    if result.returncode != 0:
-        raise RuntimeError(
-            f"failed to remove baseline image {tag!r}: {result.stdout}{result.stderr}"
-        )
+    return harness.lan_cidr
 
 
 class _ObjectStorePlaybookTestSupport(PlaybookTestSupport):
@@ -362,14 +277,16 @@ class _ObjectStorePlaybookTestSupport(PlaybookTestSupport):
         cls.baseline_image = cls.image.name
         cls.baseline_lan_cidr = ""
         if cls.PREPARE_BASELINE:
-            (
-                cls.baseline_image,
-                cls.baseline_image_id,
-                cls.baseline_lan_cidr,
-            ) = _build_baseline_image(cls.image)
-            cls.addClassCleanup(
-                _remove_baseline_image, cls.baseline_image, cls.baseline_image_id
+            fixture = ProvisionedImage(
+                source=cls.image.name,
+                tag=f"{cls.image.label}:baseline",
+                label=f"{cls.image.label}-baseline",
+                setup=_prepare_baseline,
             )
+            cls.baseline_fixture = fixture
+            cls.addClassCleanup(fixture.close)
+            cls.baseline_image = fixture.build()
+            cls.baseline_lan_cidr = fixture.build_result
 
     def _harness(self) -> DockerHarness:
         image = self.baseline_image if self.PREPARE_BASELINE else self.image.name
@@ -961,7 +878,7 @@ print(len(body))
             for line in self.server_key.splitlines():
                 stripped = line.strip()
                 if stripped and not stripped.startswith("-----"):
-                    self.assertNotIn(
+                    self._assert_secret_not_in_output(
                         stripped,
                         output,
                         "object store server private key must not appear in playbook output",
@@ -1237,7 +1154,7 @@ print(len(body))
 
             rpc_secret = harness.exec_in(server, ["cat", "/etc/garage/rpc-secret"]).stdout
             self.assertRegex(rpc_secret.strip(), r"^[0-9a-f]{64}$")
-            self.assertNotIn(
+            self._assert_secret_not_in_output(
                 rpc_secret.strip(),
                 first.stdout + first.stderr,
                 "the RPC secret must not appear in playbook output",
@@ -1649,8 +1566,13 @@ print(len(body))
                     ("mouseion", "cannot retire its own active key"),
                 ),
                 (
-                    "management and backup service keys",
-                    [management_id, backup_id],
+                    "management service key",
+                    [management_id],
+                    ("mouseion", "cannot retire a Garage service key"),
+                ),
+                (
+                    "backup service key",
+                    [backup_id],
                     ("mouseion", "cannot retire a Garage service key"),
                 ),
             )
@@ -1670,12 +1592,6 @@ print(len(body))
                 output = result.stdout + result.stderr
                 for token in expected_tokens:
                     self.assertIn(token, output, f"{label}\n{output}")
-                if len(retire_ids) > 1:
-                    self.assertGreaterEqual(
-                        output.count("cannot retire a Garage service key"),
-                        len(retire_ids),
-                        f"{label}: every service key must be refused\n{output}",
-                    )
                 self.assertEqual(
                     self._key_ids(harness, server),
                     before,
@@ -1750,7 +1666,7 @@ print(len(body))
                 BWS_CANARY,
             )
             for value in hidden_values:
-                self.assertNotIn(
+                self._assert_secret_not_in_output(
                     value,
                     output,
                     "object store secrets must not appear at verbosity 3",
@@ -1760,7 +1676,7 @@ print(len(body))
                 harness, server
             )
             for value in (management_id, management_secret):
-                self.assertNotIn(
+                self._assert_secret_not_in_output(
                     value,
                     output,
                     "management key credentials must not appear at verbosity 3",
@@ -1775,7 +1691,7 @@ print(len(body))
             self.assertIn("mouseion", missing_output)
             self.assertIn(MOUSEION_SECRET_ACCESS_KEY_KEY, missing_output)
             for value in hidden_values:
-                self.assertNotIn(value, missing_output)
+                self._assert_secret_not_in_output(value, missing_output)
 
             changed_secret = "test-changed-mouseion-object-secret-9876543210abcdef"
             self._write_bws_stub(
@@ -1796,7 +1712,7 @@ print(len(body))
                 BWS_TEST_TOKEN,
                 BWS_CANARY,
             ):
-                self.assertNotIn(value, mismatch_output)
+                self._assert_secret_not_in_output(value, mismatch_output)
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_invalid_app_configuration_is_refused(self) -> None:
@@ -1912,7 +1828,7 @@ print(len(body))
                 BWS_TEST_TOKEN,
                 BWS_OTHER_TOKEN,
             ):
-                self.assertNotIn(secret, output)
+                self._assert_secret_not_in_output(secret, output)
         self.assertEqual(harness.remaining_resources(), [])
 
     def _garage_json_api(
@@ -2654,14 +2570,94 @@ except ClientError as error:
             timeout=timeout,
         )
 
-    def _stop_backup_timers(self, harness: DockerHarness, server: str) -> None:
+    def _stop_backup_timers(
+        self,
+        harness: DockerHarness,
+        server: str,
+        *,
+        extra_timers: tuple[str, ...] = (),
+        extra_services: tuple[str, ...] = (),
+    ) -> None:
+        """Stop backup timers and services and wait until no timer job is running."""
         for timer in (
             "alexandria-object-backup.timer",
             "alexandria-object-backup-check.timer",
+            *extra_timers,
         ):
             harness.exec_in(
                 server, ["systemctl", "stop", timer], check=False, timeout=60
             )
+        services = (
+            "alexandria-object-backup.service",
+            "alexandria-object-backup-check.service",
+            *extra_services,
+        )
+        for service in services:
+            harness.exec_in(
+                server, ["systemctl", "stop", service], check=False, timeout=120
+            )
+        deadline = time.monotonic() + 30.0
+        while True:
+            states = {
+                service: harness.exec_in(
+                    server,
+                    ["systemctl", "is-active", service],
+                    check=False,
+                ).stdout.strip()
+                for service in services
+            }
+            if all(
+                state not in {"active", "activating", "reloading"}
+                for state in states.values()
+            ):
+                return
+            if time.monotonic() >= deadline:
+                self.fail(
+                    f"backup services did not stop after timers stopped: {states}"
+                )
+            time.sleep(0.25)
+
+    def _clear_snapshots(
+        self,
+        harness: DockerHarness,
+        server: str,
+        buckets: tuple[str, ...],
+        *,
+        keep_ids: dict[str, set[str]] | None = None,
+        context: str = "test setup",
+    ) -> None:
+        """Forget snapshots created by timer activity so scenario sets are exact."""
+        for bucket in buckets:
+            snapshots = self._snapshots(harness, server, bucket)
+            keep = set((keep_ids or {}).get(bucket, set()))
+            remove = [item for item in snapshots if str(item.get("id")) not in keep]
+            if not remove:
+                continue
+            forgotten = self._restic(
+                harness,
+                server,
+                "forget",
+                *[str(item["id"]) for item in remove],
+            )
+            self.assertEqual(
+                forgotten.returncode,
+                0,
+                f"{context}: could not clear setup snapshots for {bucket}\n"
+                f"{forgotten.stdout}{forgotten.stderr}",
+            )
+            remaining = self._snapshots(harness, server, bucket)
+            if keep:
+                self.assertEqual(
+                    {str(item["id"]) for item in remaining},
+                    keep,
+                    f"{context}: unexpected snapshots remain for {bucket}",
+                )
+            else:
+                self.assertEqual(
+                    remaining,
+                    [],
+                    f"{context}: setup snapshots remain for {bucket}",
+                )
 
     def _check_success_time(self, harness: DockerHarness, server: str) -> str:
         return harness.exec_in(
@@ -2837,15 +2833,14 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
             secret = self._backup_key_secret(harness, server)
             for result in (first, second):
                 output = result.stdout + result.stderr
-                self.assertNotIn(secret, output)
-                self.assertNotIn(RESTIC_PASSWORD, output)
+                self._assert_secret_not_in_output(secret, output)
+                self._assert_secret_not_in_output(RESTIC_PASSWORD, output)
 
             self._wait_for_nginx(harness, server)
             client = self._start_s3_client(harness)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="snapshot backup setup"
             )
 
             for key, payload in (
@@ -2897,11 +2892,11 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
                     check=False,
                 )
             self.assertEqual(backup.returncode, 0, backup.stdout + backup.stderr)
-            self.assertNotIn(secret, backup.stdout + backup.stderr)
+            self._assert_secret_not_in_output(secret, backup.stdout + backup.stderr)
             process_arguments = harness.exec_in(
                 server, ["cat", "/root/cmdline-scan.log"], check=False
             ).stdout
-            self.assertNotIn(secret, process_arguments)
+            self._assert_secret_not_in_output(secret, process_arguments)
 
             snaps = self._snapshots(harness, server, MOUSEION_BUCKET)
             self.assertTrue(snaps, "backup must create a snapshot")
@@ -2961,10 +2956,9 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="empty bucket setup"
             )
             backup = self._run_backup(harness, server)
             self.assertEqual(backup.returncode, 0, backup.stdout + backup.stderr)
@@ -2982,10 +2976,9 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
             self._start_backup_ready(harness, server)
             self._wait_for_nginx(harness, server)
             client = self._start_s3_client(harness)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="emptied bucket setup"
             )
             put = self._s3_client_operation(
                 harness,
@@ -3043,10 +3036,12 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
             self._start_backup_ready(harness, server)
             self._wait_for_nginx(harness, server)
             client = self._start_s3_client(harness)
-            harness.exec_in(
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness,
                 server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+                (MOUSEION_BUCKET,),
+                context="bucket emptied during sync setup",
             )
             put = self._s3_client_operation(
                 harness,
@@ -3126,10 +3121,12 @@ exec @REAL@ "$@"
             )
             self._wait_for_nginx(harness, server)
             client = self._start_s3_client(harness)
-            harness.exec_in(
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness,
                 server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+                (MOUSEION_BUCKET, OTHER_BUCKET),
+                context="failed sync setup",
             )
             put_other = self._s3_client_operation(
                 harness,
@@ -3192,10 +3189,12 @@ exec @REAL@ "$@"
             )
             self._wait_for_nginx(harness, server)
             client = self._start_s3_client(harness)
-            harness.exec_in(
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness,
                 server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+                (MOUSEION_BUCKET, OTHER_BUCKET),
+                context="incomplete copy setup",
             )
             put_other = self._s3_client_operation(
                 harness,
@@ -3239,11 +3238,7 @@ exec @REAL@ "$@"
             self._start_backup_ready(harness, server)
             self._wait_for_nginx(harness, server)
             client = self._start_s3_client(harness)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
-            )
+            self._stop_backup_timers(harness, server)
             put = self._s3_client_operation(
                 harness,
                 client,
@@ -3309,10 +3304,12 @@ exec @REAL@ "$@"
             disk, extra_vars, _ = self._start_backup_ready(harness, server)
             self._wait_for_nginx(harness, server)
             client = self._start_s3_client(harness)
-            harness.exec_in(
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness,
                 server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+                (MOUSEION_BUCKET,),
+                context="existing repository setup",
             )
             put = self._s3_client_operation(
                 harness,
@@ -3340,6 +3337,9 @@ exec @REAL@ "$@"
             )
             self.assertEqual(len(after_wrong), 1, after_wrong)
 
+            repaired = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(repaired, server, context="restored password")
+
             # The blank-disk rebuild below runs with the correct password and
             # reuses the retained repository after the wrong-password failure.
             harness.exec_in(server, ["systemctl", "stop", "garage.service"])
@@ -3360,10 +3360,13 @@ exec @REAL@ "$@"
             rebuilt = self._run_object_store(harness, server, blank_vars)
             self._assert_server_ok(rebuilt, server, context="blank data disk")
             self._wait_for_garage(harness, server)
-            harness.exec_in(
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness,
                 server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+                (MOUSEION_BUCKET,),
+                keep_ids={MOUSEION_BUCKET: {snapshot_id}},
+                context="blank data disk setup",
             )
 
             kept = self._snapshots(harness, server, MOUSEION_BUCKET)
@@ -3390,6 +3393,12 @@ exec @REAL@ "$@"
                 harness, server, apps=apps
             )
             self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness,
+                server,
+                (MOUSEION_BUCKET, OTHER_BUCKET),
+                context="retention setup",
+            )
 
             base = datetime.now(timezone.utc).replace(
                 minute=0, second=0, microsecond=0
@@ -3492,6 +3501,12 @@ exec @REAL@ "$@"
                 apps=[self._mouseion_app(harness), self._other_app(harness)],
             )
             self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness,
+                server,
+                (MOUSEION_BUCKET, OTHER_BUCKET),
+                context="removed app setup",
+            )
             old = datetime.now(timezone.utc).replace(
                 microsecond=0
             ) - timedelta(days=100)
@@ -3536,6 +3551,18 @@ exec @REAL@ "$@"
                 removed, server, context="removed app retention setup"
             )
             self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness,
+                server,
+                (MOUSEION_BUCKET, OTHER_BUCKET),
+                keep_ids={
+                    MOUSEION_BUCKET: {
+                        str(item["id"]) for item in removed_snaps
+                    },
+                    OTHER_BUCKET: kept_ids,
+                },
+                context="removed app retention setup",
+            )
 
             checked = self._run_backup_check(harness, server)
             self.assertEqual(
@@ -3568,6 +3595,9 @@ exec @REAL@ "$@"
             server = harness.start_server()
             self._start_backup_ready(harness, server)
             self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="corruption check setup"
+            )
             self._create_snapshot(
                 harness,
                 server,
@@ -3621,6 +3651,9 @@ raise SystemExit("no repository data file to corrupt")
             server = harness.start_server()
             self._start_backup_ready(harness, server)
             self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="backup during check setup"
+            )
             source = "/root/object-check-large-source"
             harness.exec_in(
                 server,
@@ -4413,10 +4446,9 @@ for key, payload in payloads.items():
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="restore both setup"
             )
             self._wait_for_nginx(harness, server)
             first_id = self._make_snapshot(
@@ -4458,7 +4490,7 @@ for key, payload in payloads.items():
             self.assertTrue(key["access_key_id"])
             secret = key["secret_access_key"]
             self.assertTrue(secret)
-            self.assertNotIn(secret, result.stdout + result.stderr)
+            self._assert_secret_not_in_output(secret, result.stdout + result.stderr)
             self.assertFalse(
                 self._restore_path_state(harness, server, "/srv/garage/restore")
             )
@@ -4500,10 +4532,9 @@ for key, payload in payloads.items():
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="restore refusal setup"
             )
             self._make_snapshot(
                 harness,
@@ -4606,10 +4637,9 @@ for key, payload in payloads.items():
             setup = self._run_object_store(harness, server, extra_vars)
             self._assert_server_ok(setup, server, context="small disk setup")
             self._wait_for_garage(harness, server)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="capacity restore setup"
             )
             # 400 MiB used + 200 MiB unpacked stays below 70 percent, but
             # adding the 200 MiB upload copy crosses it.
@@ -4705,10 +4735,9 @@ for key, payload in payloads.items():
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="live restore setup"
             )
             self._wait_for_nginx(harness, server)
             client = self._start_s3_client(harness)
@@ -4789,10 +4818,9 @@ for key, payload in payloads.items():
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="live restore lock setup"
             )
             self._wait_for_nginx(harness, server)
             client = self._start_s3_client(harness)
@@ -4970,10 +4998,9 @@ for key, payload in payloads.items():
             disk, extra_vars, _ = self._start_backup_ready(harness, server)
             self._wait_for_nginx(harness, server)
             client = self._start_s3_client(harness)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="whole restore setup"
             )
             payloads = {
                 "book.txt": "whole server book payload",
@@ -5022,11 +5049,7 @@ for key, payload in payloads.items():
             self._assert_server_ok(rebuilt, server, context="blank data disk")
             self._wait_for_garage(harness, server)
             self._wait_for_nginx(harness, server)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
-            )
+            self._stop_backup_timers(harness, server)
             empty = self._s3_client_operation(
                 harness,
                 client,
@@ -5075,10 +5098,9 @@ for key, payload in payloads.items():
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="restore cleanup setup"
             )
             self._wait_for_nginx(harness, server)
             client = self._start_s3_client(harness)
@@ -5235,10 +5257,9 @@ for key, payload in payloads.items():
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
-            harness.exec_in(
-                server,
-                ["systemctl", "stop", "alexandria-object-backup.timer"],
-                check=False,
+            self._stop_backup_timers(harness, server)
+            self._clear_snapshots(
+                harness, server, (MOUSEION_BUCKET,), context="backup wait setup"
             )
             files = {
                 f"items/item-{index:03d}.txt": f"payload {index}"
@@ -5407,10 +5428,10 @@ for key, payload in payloads.items():
                 "error",
                 HEALTHCHECK_PATH_ID,
             ):
-                self.assertNotIn(
+                self._assert_secret_not_in_output(
                     forbidden,
                     lowered,
-                    f"{context}: ping header {name} contains {forbidden!r}",
+                    f"{context}: ping header {name} must carry no detail",
                 )
 
     def _write_check_success(
@@ -5609,7 +5630,7 @@ for key, payload in payloads.items():
                 self.assertGreater(first.changed, 0, first.diagnostics())
                 first_output = first.stdout + first.stderr
                 for secret in (healthcheck_url,):
-                    self.assertNotIn(
+                    self._assert_secret_not_in_output(
                         secret,
                         first_output,
                         "Healthchecks.io ping URL must not appear in playbook output",
@@ -5697,14 +5718,14 @@ for key, payload in payloads.items():
                 self._assert_zero_changes(
                     second, server, context="second healthcheck playbook run"
                 )
-                for timer in (
-                    "alexandria-object-store-healthcheck.timer",
-                    "alexandria-object-backup.timer",
-                    "alexandria-object-backup-check.timer",
-                ):
-                    harness.exec_in(
-                        server, ["systemctl", "stop", timer], check=False, timeout=60
-                    )
+                self._stop_backup_timers(
+                    harness,
+                    server,
+                    extra_timers=("alexandria-object-store-healthcheck.timer",),
+                    extra_services=(
+                        "alexandria-object-store-healthcheck.service",
+                    ),
+                )
 
                 self._trust_test_ca_for_object_store(harness, server)
                 self._wait_for_garage(harness, server)
@@ -5751,7 +5772,9 @@ for key, payload in payloads.items():
                         MOUSEION_SECRET_KEY,
                         backup_key_secret,
                     ):
-                        self.assertNotIn(secret, result.stdout + result.stderr, context)
+                        self._assert_secret_not_in_output(
+                            secret, result.stdout + result.stderr, context
+                        )
                     if should_pass:
                         self.assertEqual(
                             result.returncode,
@@ -5784,19 +5807,40 @@ for key, payload in payloads.items():
                         "mkdir -p /root/hc-source && echo healthcheck > /root/hc-source/marker",
                     ],
                 )
+
+                for attempt in range(1, 3):
+                    context = (
+                        f"backup snapshot older than 30 minutes (attempt {attempt})"
+                    )
+                    stale_now = datetime.now(timezone.utc)
+                    self._clear_snapshots(
+                        harness,
+                        server,
+                        (MOUSEION_BUCKET,),
+                        context=context,
+                    )
+                    self._create_snapshot(
+                        harness,
+                        server,
+                        MOUSEION_BUCKET,
+                        stale_now - timedelta(minutes=45),
+                        source_path="/root/hc-source",
+                    )
+                    self.assertEqual(
+                        len(self._snapshots(harness, server, MOUSEION_BUCKET)),
+                        1,
+                        f"{context}: expected only the stale snapshot",
+                    )
+                    self._write_check_success(harness, server, stale_now)
+                    result = expect_run(context, False)
+                    self.assertIn("backup", result.stderr.lower())
+
                 self._create_snapshot(
                     harness,
                     server,
                     MOUSEION_BUCKET,
-                    now - timedelta(minutes=45),
+                    datetime.now(timezone.utc),
                     source_path="/root/hc-source",
-                )
-                self._write_check_success(harness, server, now)
-                result = expect_run("backup snapshot older than 30 minutes", False)
-                self.assertIn("backup", result.stderr.lower())
-
-                self._create_snapshot(
-                    harness, server, MOUSEION_BUCKET, now, source_path="/root/hc-source"
                 )
                 expect_run("baseline all signals", True)
 
@@ -6025,14 +6069,14 @@ for key, payload in payloads.items():
                 )
                 first = self._run_object_store(harness, server, extra_vars)
                 self._assert_server_ok(first, server, context="empty bucket setup")
-                for timer in (
-                    "alexandria-object-store-healthcheck.timer",
-                    "alexandria-object-backup.timer",
-                    "alexandria-object-backup-check.timer",
-                ):
-                    harness.exec_in(
-                        server, ["systemctl", "stop", timer], check=False, timeout=60
-                    )
+                self._stop_backup_timers(
+                    harness,
+                    server,
+                    extra_timers=("alexandria-object-store-healthcheck.timer",),
+                    extra_services=(
+                        "alexandria-object-store-healthcheck.service",
+                    ),
+                )
                 self._trust_test_ca_for_object_store(harness, server)
                 self._wait_for_garage(harness, server)
                 self._wait_for_nginx(harness, server)
@@ -6082,14 +6126,14 @@ for key, payload in payloads.items():
                 )
                 first = self._run_object_store(harness, server, extra_vars)
                 self._assert_server_ok(first, server, context="zero apps setup")
-                for timer in (
-                    "alexandria-object-store-healthcheck.timer",
-                    "alexandria-object-backup.timer",
-                    "alexandria-object-backup-check.timer",
-                ):
-                    harness.exec_in(
-                        server, ["systemctl", "stop", timer], check=False, timeout=60
-                    )
+                self._stop_backup_timers(
+                    harness,
+                    server,
+                    extra_timers=("alexandria-object-store-healthcheck.timer",),
+                    extra_services=(
+                        "alexandria-object-store-healthcheck.service",
+                    ),
+                )
                 self._trust_test_ca_for_object_store(harness, server)
                 self._wait_for_garage(harness, server)
                 self._wait_for_nginx(harness, server)
@@ -6220,7 +6264,7 @@ for key, payload in payloads.items():
                 self.assertTrue(result.stderr.strip())
                 self.assertIn("mounts", result.stderr.lower())
                 for secret in (healthcheck_url, RESTIC_PASSWORD):
-                    self.assertNotIn(secret, result.stdout + result.stderr)
+                    self._assert_secret_not_in_output(secret, result.stdout + result.stderr)
                 self._expect_healthcheck_ping(
                     stub, fail=True, context="NFS share unreachable"
                 )
@@ -6324,9 +6368,25 @@ class ObjectStoreBareImageTests(_ObjectStorePlaybookTestSupport, unittest.TestCa
                         object_store_garage_download_url=f"{stub.base_url}/garage",
                     ),
                 )
+                requests = stub.take()
+            self.assertTrue(
+                requests,
+                "the Garage download request must reach the HTTP stub",
+            )
+            self.assertTrue(
+                any(
+                    request.method == "GET" and request.path == "/garage"
+                    for request in requests
+                ),
+                f"unexpected download requests: "
+                f"{[(request.method, request.path) for request in requests]}",
+            )
             self.assertNotEqual(result.returncode, 0, result.diagnostics())
             output = result.stdout + result.stderr
-            self.assertIn("checksum", output.lower())
+            lowered = output.lower()
+            self.assertIn("checksum", lowered)
+            self.assertIn("did not match", lowered)
+            self.assertIn(OBJECT_STORE_GARAGE_SHA256, output)
             active = harness.exec_in(
                 server, ["systemctl", "is-active", "garage.service"], check=False
             )
@@ -6359,6 +6419,16 @@ class ObjectStoreBareImageTests(_ObjectStorePlaybookTestSupport, unittest.TestCa
                     "install ok installed",
                     f"{package} must not already be installed in the bare image",
                 )
+            missing_binary = harness.exec_in(
+                server,
+                ["sh", "-c", f"test ! -e {OBJECT_STORE_GARAGE_BINARY}"],
+                check=False,
+            )
+            self.assertEqual(
+                missing_binary.returncode,
+                0,
+                "the Garage binary must be absent immediately before the object-store playbook",
+            )
             harness.start_nfs_share(server)
             result = self._run_object_store(
                 harness,
