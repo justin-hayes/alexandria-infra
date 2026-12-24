@@ -2698,6 +2698,72 @@
               return data
 
 
+          def bucket_key_permissions(bucket_id):
+              grants = []
+              for key in list_keys():
+                  key_id = key.get("accessKeyId")
+                  if not key_id:
+                      continue
+                  for entry in key.get("buckets") or []:
+                      if entry.get("id") != bucket_id:
+                          continue
+                      raw = entry.get("permissions") or {}
+                      grants.append(
+                          (
+                              key_id,
+                              {
+                                  "owner": bool(raw.get("owner")),
+                                  "read": bool(raw.get("read")),
+                                  "write": bool(raw.get("write")),
+                              },
+                          )
+                      )
+                      break
+              return grants
+
+
+          def set_bucket_key_permissions(bucket_id, key_id, permissions):
+              allowed = {
+                  "owner": bool(permissions.get("owner")),
+                  "read": bool(permissions.get("read")),
+                  "write": bool(permissions.get("write")),
+              }
+              denied = {name: not value for name, value in allowed.items()}
+              if any(allowed.values()):
+                  garage_api(
+                      "AllowBucketKey",
+                      {
+                          "bucketId": bucket_id,
+                          "accessKeyId": key_id,
+                          "permissions": allowed,
+                      },
+                  )
+              if any(denied.values()):
+                  garage_api(
+                      "DenyBucketKey",
+                      {
+                          "bucketId": bucket_id,
+                          "accessKeyId": key_id,
+                          "permissions": denied,
+                      },
+                  )
+
+
+          def suspend_bucket_writer(bucket_id, key_id):
+              garage_api(
+                  "DenyBucketKey",
+                  {
+                      "bucketId": bucket_id,
+                      "accessKeyId": key_id,
+                      "permissions": {
+                          "owner": True,
+                          "read": False,
+                          "write": True,
+                      },
+                  },
+              )
+
+
           def create_allow_key(name, bucket):
               created = garage_api("CreateKey", {"name": name})
               key_id = created.get("accessKeyId")
@@ -3499,11 +3565,21 @@
               plan = plan_union(bucket, at)
               key_id = None
               secret = None
-              cleanup_error = None
+              suspended = []
+              original_error = None
               try:
                   key_id, secret = create_allow_key(
                       "alexandria-object-restore-live-" + app, bucket_info
                   )
+                  for other_key_id, permissions in bucket_key_permissions(
+                      bucket_info["id"]
+                  ):
+                      if other_key_id == key_id:
+                          continue
+                      if not (permissions["write"] or permissions["owner"]):
+                          continue
+                      suspended.append((other_key_id, permissions))
+                      suspend_bucket_writer(bucket_info["id"], other_key_id)
                   existing = list_bucket_keys(key_id, secret, bucket)
                   copy_bytes = sum(
                       size
@@ -3524,9 +3600,24 @@
                       )
                   verify_restored(verify_dirs, bucket, key_id, secret)
               except Exception as error:
-                  cleanup_error = error
+                  original_error = error
                   raise
               finally:
+                  cleanup_errors = []
+                  for other_key_id, permissions in reversed(suspended):
+                      try:
+                          set_bucket_key_permissions(
+                              bucket_info["id"], other_key_id, permissions
+                          )
+                      except Exception as error:
+                          message = (
+                              "could not restore permissions for a key on bucket "
+                              + bucket
+                              + ": "
+                              + redact(str(error))
+                          )
+                          log(message)
+                          cleanup_errors.append(message)
                   if key_id:
                       try:
                           delete_key(key_id, secret or "")
@@ -3536,10 +3627,12 @@
                               + redact(str(error), secret or "")
                           )
                           log(message)
-                          if cleanup_error is None:
-                              cleanup_error = RuntimeError(message)
-              if cleanup_error is not None:
-                  raise cleanup_error
+                          cleanup_errors.append(message)
+                  if cleanup_errors:
+                      message = "; ".join(cleanup_errors)
+                      if original_error is not None:
+                          message = str(original_error) + "; " + message
+                      raise RuntimeError(message)
 
 
           def main():
