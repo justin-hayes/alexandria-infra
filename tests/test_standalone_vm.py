@@ -5,6 +5,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 import uuid
 from pathlib import Path
@@ -22,9 +23,29 @@ from docker_harness import (  # noqa: E402
     OBJECT_STORE_PACKAGES,
     SERVER_PACKAGES,
     DockerHarness,
+    ProvisionedImage,
     ServerImage,
     require_docker,
 )
+from playbook_test_support import assert_secret_not_in_output  # noqa: E402
+
+
+class _DockerCommandTestCase(unittest.TestCase):
+    """Shared docker CLI wrapper for the standalone harness tests."""
+
+    def _docker(
+        self, *args: object, check: bool = True
+    ) -> subprocess.CompletedProcess[str]:
+        result = subprocess.run(
+            ["docker", *(str(arg) for arg in args)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        if check and result.returncode != 0:
+            self.fail(f"docker {' '.join(str(a) for a in args)} failed: {result.stderr}")
+        return result
 
 
 class DockerAvailabilityTests(unittest.TestCase):
@@ -83,30 +104,156 @@ class DockerAvailabilityTests(unittest.TestCase):
             self.assertIn("timed out", str(caught.exception))
 
 
-class PrebakedObjectStoreImageTests(unittest.TestCase):
+class DiagnosticsSafetyTests(unittest.TestCase):
+    def test_exec_in_failure_keeps_environment_secret_out_of_args_and_error(self) -> None:
+        sentinel = "sentinel-exec-secret-8f3a2b"
+        harness = object.__new__(DockerHarness)
+        seen: dict[str, object] = {}
+
+        def fake_run(command: object, **kwargs: object) -> object:
+            seen["command"] = [str(part) for part in command]  # type: ignore[union-attr]
+            seen["env"] = dict(kwargs["env"])  # type: ignore[arg-type]
+            return subprocess.CompletedProcess(
+                command, 1, "", f"failure echoed {sentinel}"
+            )
+
+        with mock.patch.object(docker_harness.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(RuntimeError) as caught:
+                harness.exec_in(
+                    "server",
+                    ["python3", "-c", "print('fail')"],
+                    env={"SECRET_ENV": sentinel},
+                )
+        arguments = seen["command"]
+        assert isinstance(arguments, list)
+        self.assertFalse(
+            any(f"SECRET_ENV={sentinel}" in part for part in arguments),
+            "docker arguments must not contain KEY=value secrets",
+        )
+        self.assertFalse(
+            any(sentinel in part for part in arguments),
+            "docker arguments must not contain environment secret values",
+        )
+        self.assertIn("SECRET_ENV", arguments)
+        environment = seen["env"]
+        assert isinstance(environment, dict)
+        self.assertEqual(environment["SECRET_ENV"], sentinel)
+        self.assertNotIn(sentinel, str(caught.exception))
+
+    def test_exec_in_timeout_redacts_command_and_output_secret(self) -> None:
+        sentinel = "sentinel-timeout-secret-5c1d"
+        harness = object.__new__(DockerHarness)
+        seen: dict[str, object] = {}
+
+        def fake_run(command: object, **kwargs: object) -> object:
+            seen["command"] = [str(part) for part in command]  # type: ignore[union-attr]
+            raise subprocess.TimeoutExpired(
+                seen["command"], 60, output=f"partial {sentinel}", stderr=f"err {sentinel}"
+            )
+
+        with mock.patch.object(docker_harness.subprocess, "run", side_effect=fake_run):
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                harness.exec_in(
+                    "server",
+                    ["sleep", "999"],
+                    timeout=60,
+                    env={"SECRET_ENV": sentinel},
+                )
+        arguments = seen["command"]
+        assert isinstance(arguments, list)
+        self.assertFalse(any(sentinel in part for part in arguments))
+        error = caught.exception
+        self.assertEqual(error.timeout, 60)
+        self.assertFalse(sentinel in " ".join(str(part) for part in error.cmd))
+        self.assertFalse(sentinel in str(error.output))
+        self.assertFalse(sentinel in str(error.stderr))
+        self.assertFalse(sentinel in str(error))
+
+    def test_run_check_failure_and_timeout_redact_secret_material(self) -> None:
+        sentinel = "sentinel-run-secret-2d7e"
+        with mock.patch.object(
+            docker_harness.subprocess,
+            "run",
+            return_value=subprocess.CompletedProcess(
+                ["docker", "exec"], 2, f"out {sentinel}", f"err {sentinel}"
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                docker_harness._run(
+                    ["docker", "exec", "container"],
+                    check=True,
+                    secrets=[sentinel],
+                )
+        self.assertNotIn(sentinel, str(caught.exception))
+
+        with mock.patch.object(
+            docker_harness.subprocess,
+            "run",
+            side_effect=subprocess.TimeoutExpired(
+                ["docker", "exec"], 30, output=f"out {sentinel}", stderr=f"err {sentinel}"
+            ),
+        ):
+            with self.assertRaises(subprocess.TimeoutExpired) as timed_out:
+                docker_harness._run(
+                    ["docker", "exec", sentinel],
+                    timeout=30,
+                    secrets=[sentinel],
+                )
+        error = timed_out.exception
+        self.assertEqual(error.timeout, 30)
+        self.assertNotIn(sentinel, " ".join(str(part) for part in error.cmd))
+        self.assertNotIn(sentinel, str(error.output))
+        self.assertNotIn(sentinel, str(error.stderr))
+        self.assertNotIn(sentinel, str(error))
+
+    def test_secret_assertion_failure_does_not_echo_value_or_output(self) -> None:
+        sentinel = "sentinel-assertion-secret-9b4c"
+        assert_secret_not_in_output(self, sentinel, "clean output")
+        with self.assertRaises(AssertionError) as caught:
+            assert_secret_not_in_output(
+                self, sentinel, f"before {sentinel} after", "secrecy check"
+            )
+        message = str(caught.exception)
+        self.assertNotIn(sentinel, message)
+        self.assertNotIn("before", message)
+        self.assertIn("secret material leaked", message)
+
+    def test_failed_image_inspect_is_not_treated_as_absent(self) -> None:
+        with mock.patch.object(
+            docker_harness,
+            "_run",
+            return_value=subprocess.CompletedProcess(
+                ["docker", "image", "inspect"], 1, "", "daemon unavailable"
+            ),
+        ):
+            with self.assertRaises(RuntimeError) as caught:
+                docker_harness._remove_owned_image("tag:test", "sha256:abc")
+        self.assertIn("could not inspect", str(caught.exception))
+        with mock.patch.object(
+            docker_harness,
+            "_run",
+            return_value=subprocess.CompletedProcess(
+                ["docker", "image", "inspect"], 1, "", "Error: No such image: tag:test"
+            ),
+        ):
+            self.assertIsNone(docker_harness._image_id("tag:test"))
+
+
+class PrebakedObjectStoreImageTests(_DockerCommandTestCase):
     def test_prebaked_object_store_image_reuses_cleans_up_and_has_expected_contents(self) -> None:
         require_docker()
-
-        def docker(*args: object, check: bool = True) -> subprocess.CompletedProcess[str]:
-            result = subprocess.run(
-                ["docker", *(str(arg) for arg in args)],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=120,
-            )
-            if check and result.returncode != 0:
-                self.fail(f"docker {' '.join(str(a) for a in args)} failed: {result.stderr}")
-            return result
-
         image = ServerImage(prebake_object_store=True)
         try:
             name = image.build()
             self.assertEqual(image.build(), name, "a built image must be reused")
-            image_id = docker("image", "inspect", "--format", "{{.Id}}", name).stdout.strip()
+            image_id = self._docker(
+                "image", "inspect", "--format", "{{.Id}}", name
+            ).stdout.strip()
             self.assertEqual(image.build(), name)
             self.assertEqual(
-                docker("image", "inspect", "--format", "{{.Id}}", name).stdout.strip(),
+                self._docker(
+                    "image", "inspect", "--format", "{{.Id}}", name
+                ).stdout.strip(),
                 image_id,
             )
             expected_packages = list(SERVER_PACKAGES) + [
@@ -124,12 +271,93 @@ class PrebakedObjectStoreImageTests(unittest.TestCase):
                 f"'{OBJECT_STORE_GARAGE_SHA256}'; "
                 f"{OBJECT_STORE_GARAGE_BINARY} --version"
             )
-            contents = docker("run", "--rm", name, "sh", "-c", script)
+            contents = self._docker("run", "--rm", name, "sh", "-c", script)
             self.assertIn(OBJECT_STORE_GARAGE_VERSION, contents.stdout)
+
+            host_key_glob = (
+                "set -eu; "
+                "for path in /etc/ssh/ssh_host_*; do "
+                "[ -e \"$path\" ] || continue; echo \"$path\"; exit 1; done"
+            )
+            image_keys = self._docker(
+                "run", "--rm", name, "sh", "-c", host_key_glob, check=False
+            )
+            self.assertEqual(
+                image_keys.returncode,
+                0,
+                "image layers must not contain SSH host keys: " + image_keys.stdout,
+            )
+            self.assertEqual(image_keys.stdout.strip(), "")
+
+            fixture = ProvisionedImage(
+                source=name,
+                tag=f"{image.label}:fixture",
+                label=f"{image.label}-fixture",
+                setup=lambda _harness, _server: "provisioned",
+            )
+            try:
+                fixture_name = fixture.build()
+                self.assertEqual(
+                    fixture.build(), fixture_name, "a built fixture image must be reused"
+                )
+                self.assertEqual(fixture.build_result, "provisioned")
+                fixture_id = self._docker(
+                    "image", "inspect", "--format", "{{.Id}}", fixture_name
+                ).stdout.strip()
+                self.assertEqual(fixture.build(), fixture_name)
+                self.assertEqual(
+                    self._docker(
+                        "image", "inspect", "--format", "{{.Id}}", fixture_name
+                    ).stdout.strip(),
+                    fixture_id,
+                )
+                fixture_keys = self._docker(
+                    "run",
+                    "--rm",
+                    "--entrypoint",
+                    "sh",
+                    fixture_name,
+                    "-c",
+                    host_key_glob,
+                    check=False,
+                )
+                self.assertEqual(
+                    fixture_keys.returncode,
+                    0,
+                    "fixture image layers must not contain SSH host keys: "
+                    + fixture_keys.stdout,
+                )
+                self.assertEqual(fixture_keys.stdout.strip(), "")
+            finally:
+                fixture.close()
+            self.assertNotEqual(
+                self._docker("image", "inspect", fixture.name, check=False).returncode,
+                0,
+                "closing the fixture image must remove it",
+            )
+
+            host_keys: list[str] = []
+            for _ in range(2):
+                harness = DockerHarness(image=name)
+                with harness:
+                    server = harness.start_server()
+                    key = harness.exec_in(
+                        server, ["cat", "/etc/ssh/ssh_host_ed25519_key"]
+                    ).stdout
+                    self.assertTrue(
+                        key.startswith("-----BEGIN " + "OPENSSH PRIVATE KEY-----"),
+                        "a started container must generate a fresh SSH host key",
+                    )
+                    host_keys.append(key)
+                self.assertEqual(harness.remaining_resources(), [])
+            self.assertFalse(
+                host_keys[0] == host_keys[1],
+                "separate containers must generate distinct SSH host keys",
+            )
         finally:
             image.close()
         self.assertNotEqual(
-            docker("image", "inspect", name, check=False).returncode,
+            self._docker("image", "inspect", name, check=False).returncode,
             0,
             "closing the image must remove it",
         )
@@ -154,13 +382,7 @@ class PrebakedObjectStoreImageTests(unittest.TestCase):
             ("image", image.name),
             ("container", f"{image.label}-build"),
         ):
-            result = subprocess.run(
-                ["docker", kind, "inspect", name],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=120,
-            )
+            result = self._docker(kind, "inspect", name, check=False)
             self.assertNotEqual(
                 result.returncode,
                 0,
@@ -168,7 +390,7 @@ class PrebakedObjectStoreImageTests(unittest.TestCase):
             )
 
 
-class StandaloneVMBaselineTests(unittest.TestCase):
+class StandaloneVMBaselineTests(_DockerCommandTestCase):
     @classmethod
     def setUpClass(cls) -> None:
         require_docker()
@@ -310,18 +532,6 @@ class StandaloneVMBaselineTests(unittest.TestCase):
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_cleanup_leaves_preexisting_same_name_resources_untouched(self) -> None:
-        def docker(*args: object, check: bool = True) -> subprocess.CompletedProcess[str]:
-            result = subprocess.run(
-                ["docker", *(str(arg) for arg in args)],
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=120,
-            )
-            if check and result.returncode != 0:
-                self.fail(f"docker {' '.join(str(a) for a in args)} failed: {result.stderr}")
-            return result
-
         suffix = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
         net_label = f"pre-net-{suffix}"
         vol_label = f"pre-vol-{suffix}"
@@ -331,38 +541,38 @@ class StandaloneVMBaselineTests(unittest.TestCase):
 
         # Network name collision: enter refuses and cleanup leaves it.
         network = f"{net_label}-net"
-        docker("network", "create", "--label", "preowned=yes", network)
+        self._docker("network", "create", "--label", "preowned=yes", network)
         try:
             harness = DockerHarness(label=net_label, image=self.image.name)
             with self.assertRaises(RuntimeError):
                 harness.__enter__()
-            labels = docker(
+            labels = self._docker(
                 "network", "inspect", "--format", "{{json .Labels}}", network
             ).stdout
             self.assertIn("preowned", labels)
             self.assertEqual(harness.remaining_resources(), [])
         finally:
-            docker("network", "rm", network, check=False)
+            self._docker("network", "rm", network, check=False)
 
         # Volume name collision: start_server refuses and cleanup leaves it.
         volume = f"{vol_label}-srv"
-        docker("volume", "create", "--label", "preowned=yes", volume)
+        self._docker("volume", "create", "--label", "preowned=yes", volume)
         try:
             harness = DockerHarness(label=vol_label, image=self.image.name)
             with harness:
                 with self.assertRaises(RuntimeError):
                     harness.start_server()
-            labels = docker(
+            labels = self._docker(
                 "volume", "inspect", "--format", "{{json .Labels}}", volume
             ).stdout
             self.assertIn("preowned", labels)
             self.assertEqual(harness.remaining_resources(), [])
         finally:
-            docker("volume", "rm", volume, check=False)
+            self._docker("volume", "rm", volume, check=False)
 
         # Container name collision: start_server refuses and cleanup leaves it.
         container = f"{container_label}-server"
-        docker(
+        self._docker(
             "run",
             "-d",
             "--name",
@@ -379,31 +589,54 @@ class StandaloneVMBaselineTests(unittest.TestCase):
             with harness:
                 with self.assertRaises(RuntimeError):
                     harness.start_server()
-            labels = docker(
+            labels = self._docker(
                 "container", "inspect", "--format", "{{json .Config.Labels}}", container
             ).stdout
             self.assertIn("preowned", labels)
             self.assertEqual(harness.remaining_resources(), [])
         finally:
-            docker("rm", "-f", container, check=False)
+            self._docker("rm", "-f", container, check=False)
 
         # Existing image tag: ServerImage never overwrites or removes it.
         tag = f"{image_label}:server"
-        original_id = docker(
+        original_id = self._docker(
             "image", "inspect", "--format", "{{.Id}}", self.image.name
         ).stdout.strip()
-        docker("tag", self.image.name, tag)
+        self._docker("tag", self.image.name, tag)
         try:
             image = ServerImage(label=image_label)
             with self.assertRaises(RuntimeError):
                 image.build()
             image.close()
             self.assertEqual(
-                docker("image", "inspect", "--format", "{{.Id}}", tag).stdout.strip(),
+                self._docker(
+                    "image", "inspect", "--format", "{{.Id}}", tag
+                ).stdout.strip(),
                 original_id,
             )
         finally:
-            docker("image", "rm", tag, check=False)
+            self._docker("image", "rm", tag, check=False)
+
+        # Existing fixture tag: ProvisionedImage also refuses to overwrite it.
+        fixture_tag = f"{image_label}:fixture"
+        self._docker("tag", self.image.name, fixture_tag)
+        try:
+            fixture = ProvisionedImage(
+                source=self.image.name,
+                tag=fixture_tag,
+                label=f"{image_label}-fixture",
+            )
+            with self.assertRaises(RuntimeError):
+                fixture.build()
+            fixture.close()
+            self.assertEqual(
+                self._docker(
+                    "image", "inspect", "--format", "{{.Id}}", fixture_tag
+                ).stdout.strip(),
+                original_id,
+            )
+        finally:
+            self._docker("image", "rm", fixture_tag, check=False)
 
         # A pre-existing base image is not removed when the derived image closes.
         base = ServerImage(
@@ -412,13 +645,17 @@ class StandaloneVMBaselineTests(unittest.TestCase):
         try:
             base.build()
             self.assertEqual(
-                docker("image", "inspect", "--format", "{{.Id}}", self.image.name)
-                .stdout.strip(),
+                self._docker(
+                    "image", "inspect", "--format", "{{.Id}}", self.image.name
+                ).stdout.strip(),
                 original_id,
             )
         finally:
             base.close()
-        self.assertTrue(docker("image", "inspect", self.image.name, check=False).returncode == 0)
+        self.assertTrue(
+            self._docker("image", "inspect", self.image.name, check=False).returncode
+            == 0
+        )
 
     def test_loop_attachment_timeout_still_detaches_and_removes_own_device(self) -> None:
         harness = DockerHarness(image=self.image.name)
@@ -452,7 +689,9 @@ class StandaloneVMBaselineTests(unittest.TestCase):
                 self.assertNotEqual(first.subnet, second.subnet)
         self.assertEqual(first.remaining_resources() + second.remaining_resources(), [])
 
-    def test_two_processes_allocate_distinct_harness_resources_and_clean_up(self) -> None:
+    def test_concurrent_processes_allocate_distinct_harness_resources_and_clean_up(
+        self,
+    ) -> None:
         script = """\
 import json
 import pathlib
@@ -466,23 +705,33 @@ image, coord_text, name, count = sys.argv[2], sys.argv[3], sys.argv[4], int(sys.
 coord = pathlib.Path(coord_text)
 harness = DockerHarness(image=image)
 with harness:
+    (coord / f"{name}.ready").write_text(
+        json.dumps({"subnet": harness.subnet, "work_dir": str(harness.work_dir)}),
+        encoding="utf-8",
+    )
+    deadline = time.monotonic() + 60
+    while not (coord / "go").exists():
+        if time.monotonic() > deadline:
+            raise SystemExit("timed out waiting for the allocation barrier")
+        time.sleep(0.02)
     disk = harness.attach_loop_disk(size_bytes=1024 * 1024, name="shared-disk")
     info = {
         "subnet": harness.subnet,
         "loop": disk.device,
         "work_dir": str(harness.work_dir),
     }
-    (coord / f"{name}.ready").write_text(json.dumps(info), encoding="utf-8")
-    deadline = time.monotonic() + 30
-    while len(list(coord.glob("*.ready"))) < count:
+    (coord / f"{name}.allocated").write_text(json.dumps(info), encoding="utf-8")
+    deadline = time.monotonic() + 60
+    while len(list(coord.glob("*.allocated"))) < count:
         if time.monotonic() > deadline:
-            raise SystemExit("timed out waiting for the other harness process")
-        time.sleep(0.05)
+            raise SystemExit("timed out waiting for the other harness allocations")
+        time.sleep(0.02)
 print(json.dumps({"info": info, "remaining": harness.remaining_resources()}))
 """
         tests_dir = str(Path(__file__).resolve().parent)
+        names = ("first", "second", "third", "fourth")
         with tempfile.TemporaryDirectory() as coord_text:
-            names = ("first", "second")
+            coord = Path(coord_text)
             processes = [
                 subprocess.Popen(
                     [
@@ -501,19 +750,44 @@ print(json.dumps({"info": info, "remaining": harness.remaining_resources()}))
                 )
                 for name in names
             ]
-            outputs: list[dict[str, object]] = []
-            for process in processes:
-                stdout, stderr = process.communicate(timeout=120)
-                self.assertEqual(
-                    process.returncode,
-                    0,
-                    f"harness process failed:\n{stdout}\n{stderr}",
-                )
-                outputs.append(json.loads(stdout.strip().splitlines()[-1]))
+            try:
+                deadline = time.monotonic() + 90
+                while len(list(coord.glob("*.ready"))) < len(names):
+                    for process, name in zip(processes, names):
+                        if process.poll() is not None:
+                            stdout, stderr = process.communicate()
+                            self.fail(
+                                f"{name} harness process exited before the "
+                                f"allocation barrier:\n{stdout}\n{stderr}"
+                            )
+                    if time.monotonic() > deadline:
+                        self.fail(
+                            "timed out waiting for harness processes to reach "
+                            "the allocation barrier"
+                        )
+                    time.sleep(0.05)
+                (coord / "go").write_text("go", encoding="utf-8")
+                outputs: list[dict[str, object]] = []
+                for process in processes:
+                    stdout, stderr = process.communicate(timeout=180)
+                    self.assertEqual(
+                        process.returncode,
+                        0,
+                        f"harness process failed:\n{stdout}\n{stderr}",
+                    )
+                    outputs.append(json.loads(stdout.strip().splitlines()[-1]))
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.kill()
+                    process.wait()
+                    for stream in (process.stdout, process.stderr):
+                        if stream is not None:
+                            stream.close()
         infos = [output["info"] for output in outputs]
-        self.assertEqual(len({info["subnet"] for info in infos}), 2)
-        self.assertEqual(len({info["loop"] for info in infos}), 2)
-        self.assertEqual(len({info["work_dir"] for info in infos}), 2)
+        self.assertEqual(len({info["subnet"] for info in infos}), len(names))
+        self.assertEqual(len({info["loop"] for info in infos}), len(names))
+        self.assertEqual(len({info["work_dir"] for info in infos}), len(names))
         loops = docker_harness._parse_loops(docker_harness._list_loops())
         for output in outputs:
             self.assertEqual(output["remaining"], [])

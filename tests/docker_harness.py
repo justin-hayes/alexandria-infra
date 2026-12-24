@@ -15,6 +15,13 @@ Public API
     CI fails. A timed-out ``docker info`` is treated like any other unavailable
     daemon.
 
+``ProvisionedImage(source=..., tag=..., label=..., setup=...)``
+    Build and remove one reusable fixture image by booting a container from
+    ``source`` and running ``setup(harness, server)`` before commit. Package
+    generated SSH host keys and the machine id are cleared before commit so
+    clones boot with fresh values. Tag ownership and failed-inspect handling
+    follow ``ServerImage``.
+
 ``ServerImage(label=None, base_image="debian:trixie",
 prebake_object_store=False)``
     Build and remove one derived image (``.name``) with ``systemd``,
@@ -26,7 +33,8 @@ prebake_object_store=False)``
     call ``build()`` and ``close()``. Share one image across test
     classes/methods with ``unittest.TestCase.addClassCleanup(image.close)``.
     An existing tag with this image's name is never overwritten or removed,
-    and a base image that already existed is never removed.
+    and a base image that already existed is never removed. SSH host keys are
+    removed before commit and generated fresh when a container first boots.
 
 ``DockerHarness(label=None, image=None, work_dir=None, subnet=None,
 hostname="standalone-vm", repo_root=None)``
@@ -110,6 +118,7 @@ summed ``ok``/``changed``/``failed``/``unreachable`` counts, plus
 
 from __future__ import annotations
 
+import fcntl
 import http.server
 import ipaddress
 import json
@@ -123,9 +132,10 @@ import threading
 import time
 import unittest
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Callable, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -310,6 +320,22 @@ def _tail(text: str, limit: int = 4000) -> str:
     return "..." + text[-limit:]
 
 
+def _redact(text: str, secrets: Sequence[str] = ()) -> str:
+    for secret in sorted({str(value) for value in secrets if value}, key=len, reverse=True):
+        text = text.replace(secret, "[redacted]")
+    return text
+
+
+def _redact_stream(value: bytes | str | None, secrets: Sequence[str]) -> bytes | str | None:
+    if value is None:
+        return None
+    if isinstance(value, bytes):
+        for secret in sorted({str(item) for item in secrets if item}, key=len, reverse=True):
+            value = value.replace(secret.encode(), b"[redacted]")
+        return value
+    return _redact(value, secrets)
+
+
 def _run(
     command: Sequence[object],
     *,
@@ -318,6 +344,7 @@ def _run(
     check: bool = False,
     cwd: Path | None = None,
     env: Mapping[str, str] | None = None,
+    secrets: Sequence[str] = (),
 ) -> subprocess.CompletedProcess[str]:
     rendered = [str(part) for part in command]
     kwargs: dict[str, Any] = {
@@ -332,11 +359,21 @@ def _run(
         kwargs["stdin"] = subprocess.DEVNULL
     else:
         kwargs["input"] = input
-    result = subprocess.run(rendered, **kwargs)
+    try:
+        result = subprocess.run(rendered, **kwargs)
+    except subprocess.TimeoutExpired as error:
+        sanitized = [_redact(part, secrets) for part in rendered] if secrets else rendered
+        raise subprocess.TimeoutExpired(
+            sanitized,
+            error.timeout,
+            output=_redact_stream(error.output, secrets),
+            stderr=_redact_stream(error.stderr, secrets),
+        ) from None
     if check and result.returncode != 0:
         raise RuntimeError(
-            f"command failed ({result.returncode}): {' '.join(rendered)}\n"
-            f"{_tail(result.stdout)}\n{_tail(result.stderr)}"
+            f"command failed ({result.returncode}): {_redact(' '.join(rendered), secrets)}\n"
+            f"{_tail(_redact(result.stdout or '', secrets))}\n"
+            f"{_tail(_redact(result.stderr or '', secrets))}"
         )
     return result
 
@@ -356,11 +393,20 @@ def _image_exists(name: str) -> bool:
 
 
 def _image_id(name: str) -> str | None:
-    result = _run(["docker", "image", "inspect", "--format", "{{.Id}}", name], timeout=60)
+    """Return the image id, None only when Docker proves the tag is absent."""
+    result = _run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", name],
+        timeout=60,
+    )
     if result.returncode != 0:
-        return None
+        detail = _output(result)
+        if re.search(r"no such image|no such|not found", detail, re.IGNORECASE):
+            return None
+        raise RuntimeError(f"could not inspect Docker image {name!r}: {detail}")
     value = result.stdout.strip()
-    return value or None
+    if not value:
+        raise RuntimeError(f"could not inspect Docker image {name!r}: empty image id")
+    return value
 
 
 def _resource_labels(kind: str, name: str) -> dict[str, str] | None:
@@ -437,6 +483,24 @@ def _docker_remove(kind: str, name: str, *command: str) -> None:
         time.sleep(1.0)
 
 
+def _remove_owned_image(tag: str, owned_id: str | None) -> bool:
+    """Remove ``tag`` only when it still points at ``owned_id``.
+
+    Returns True when the tag is proven absent after the call and False when it
+    points at another image and was left alone. An inspect failure raises instead
+    of treating the tag as absent.
+    """
+    if owned_id is None:
+        raise RuntimeError(f"no built image id recorded for {tag!r}; refusing to remove it")
+    current = _image_id(tag)
+    if current is None:
+        return True
+    if current != owned_id:
+        return False
+    _docker_remove("image", tag, "image", "rm")
+    return True
+
+
 def _networks_in_use() -> list[ipaddress.IPv4Network]:
     """List the IPv4 networks of Docker and of the host's routes."""
     listed = _run(["docker", "network", "ls", "-q"], timeout=30, check=True).stdout.split()
@@ -484,7 +548,7 @@ class ServerImage:
         if self._built:
             return self.name
         require_docker()
-        if _image_exists(self.name):
+        if _image_id(self.name) is not None:
             raise RuntimeError(
                 f"Docker image tag {self.name!r} already exists; refusing to overwrite or remove it"
             )
@@ -492,7 +556,7 @@ class ServerImage:
             raise RuntimeError(
                 f"build container {self._build_container!r} already exists; refusing to reuse or remove it"
             )
-        if not _image_exists(self.base_image):
+        if _image_id(self.base_image) is None:
             pull = _run(["docker", "pull", self.base_image], timeout=900)
             if pull.returncode != 0:
                 raise RuntimeError(
@@ -513,7 +577,20 @@ class ServerImage:
             "rm -f /etc/systemd/system/multi-user.target.wants/nfs-server.service "
             "/etc/systemd/system/multi-user.target.wants/rpcbind.service; "
             "mkdir -p /etc/systemd/system.conf.d; "
-            f"printf '{_SYSTEMD_TIMEOUT_CONFIG}' > /etc/systemd/system.conf.d/harness-timeouts.conf"
+            f"printf '{_SYSTEMD_TIMEOUT_CONFIG}' > /etc/systemd/system.conf.d/harness-timeouts.conf; "
+            "rm -f /etc/ssh/ssh_host_*; "
+            "mkdir -p /etc/systemd/system/ssh.service.wants; "
+            "printf '%s\\n' "
+            "'[Unit]' "
+            "'Description=Generate SSH host keys on first boot' "
+            "'Before=ssh.service' "
+            "'[Service]' "
+            "'Type=oneshot' "
+            "'ExecStart=/usr/bin/ssh-keygen -A' "
+            "'RemainAfterExit=yes' "
+            "> /etc/systemd/system/sshd-host-keys.service; "
+            "ln -sf ../sshd-host-keys.service "
+            "/etc/systemd/system/ssh.service.wants/sshd-host-keys.service"
         )
         if self.prebake_object_store:
             install += (
@@ -531,6 +608,7 @@ class ServerImage:
                 "rm -f /tmp/garage"
             )
         committed = False
+        committed_id: str | None = None
         try:
             result = _run(
                 [
@@ -553,7 +631,7 @@ class ServerImage:
                 raise RuntimeError(
                     f"failed to build the server image from {self.base_image}:\n{_output(result)}"
                 )
-            if _image_exists(self.name):
+            if _image_id(self.name) is not None:
                 raise RuntimeError(
                     f"Docker image tag {self.name!r} appeared during the build; refusing to overwrite it"
                 )
@@ -568,16 +646,17 @@ class ServerImage:
             committed = True
             image_id = _image_id(self.name)
             if image_id is None:
-                _run(["docker", "image", "rm", "-f", self.name], timeout=120)
                 raise RuntimeError(f"failed to inspect the new server image {self.name}")
+            committed_id = image_id
             self._built = True
             self._built_image_id = image_id
             return self.name
         except Exception:
-            if committed and self._built_image_id is None:
-                current = _image_id(self.name)
-                if current is not None:
-                    _run(["docker", "image", "rm", "-f", self.name], timeout=120)
+            if committed and committed_id is not None:
+                try:
+                    _remove_owned_image(self.name, committed_id)
+                except RuntimeError:
+                    pass
             raise
         finally:
             if self._build_container_owned():
@@ -593,21 +672,17 @@ class ServerImage:
     def close(self) -> None:
         errors: list[str] = []
         if self._built:
-            current = _image_id(self.name)
-            if current is not None and current != self._built_image_id:
-                errors.append(
-                    f"image tag {self.name!r} no longer points at this build; refusing to remove it"
-                )
-                self._built = False
+            try:
+                removed = _remove_owned_image(self.name, self._built_image_id)
+            except RuntimeError as error:
+                errors.append(str(error))
             else:
-                if current is not None:
-                    try:
-                        _docker_remove("image", self.name, "image", "rm")
-                    except RuntimeError as error:
-                        errors.append(str(error))
-                    else:
-                        self._built = False
+                if removed:
+                    self._built = False
                 else:
+                    errors.append(
+                        f"image tag {self.name!r} no longer points at this build; refusing to remove it"
+                    )
                     self._built = False
         if self._pulled_base:
             try:
@@ -629,6 +704,108 @@ class ServerImage:
                     errors.append(str(error))
         if errors:
             raise RuntimeError("failed to clean up the server image: " + "; ".join(errors))
+
+
+class ProvisionedImage:
+    """Build and remove one reusable fixture image from a provisioned container.
+
+    Tag ownership follows ``ServerImage``: an existing tag is never overwritten
+    or removed, the built image id is recorded, and cleanup removes the tag only
+    while it still points at that id. Package-generated SSH host keys and the
+    machine id are cleared before commit so every clone boots with fresh values.
+    """
+
+    def __init__(
+        self,
+        *,
+        source: str,
+        tag: str | None = None,
+        label: str | None = None,
+        setup: Callable[[Any, str], Any] | None = None,
+    ) -> None:
+        self.source = source
+        self.label = label or f"{source.split(':', 1)[0]}-fixture"
+        _validate_label(self.label)
+        self.name = tag or f"{source.split(':', 1)[0]}:fixture"
+        self._setup = setup
+        self.build_result: Any = None
+        self._built = False
+        self._built_image_id: str | None = None
+
+    def build(self) -> str:
+        if self._built:
+            return self.name
+        require_docker()
+        if _image_id(self.name) is not None:
+            raise RuntimeError(
+                f"Docker image tag {self.name!r} already exists; refusing to overwrite or remove it"
+            )
+        if _image_id(self.source) is None:
+            raise RuntimeError(f"source Docker image {self.source!r} does not exist")
+        committed = False
+        committed_id: str | None = None
+        try:
+            with DockerHarness(
+                label=f"{self.label}-build", image=self.source
+            ) as harness:
+                server = harness.start_server()
+                if self._setup is not None:
+                    self.build_result = self._setup(harness, server)
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "rm -f /etc/ssh/ssh_host_*; "
+                        "rm -f /etc/machine-id && touch /etc/machine-id",
+                    ],
+                    timeout=60,
+                )
+                if _image_id(self.name) is not None:
+                    raise RuntimeError(
+                        f"Docker image tag {self.name!r} appeared during the build; "
+                        "refusing to overwrite it"
+                    )
+                commit = _run(
+                    ["docker", "commit", server, self.name],
+                    timeout=120,
+                )
+                if commit.returncode != 0:
+                    raise RuntimeError(
+                        f"failed to commit fixture image {self.name!r}: {_output(commit)}"
+                    )
+                committed = True
+                image_id = _image_id(self.name)
+                if image_id is None:
+                    raise RuntimeError(f"failed to inspect fixture image {self.name!r}")
+                committed_id = image_id
+            self._built = True
+            self._built_image_id = committed_id
+            return self.name
+        except Exception:
+            if committed and committed_id is not None:
+                try:
+                    _remove_owned_image(self.name, committed_id)
+                except RuntimeError:
+                    pass
+            raise
+
+    def __enter__(self) -> "ProvisionedImage":
+        self.build()
+        return self
+
+    def __exit__(self, exc_type: object, exc: object, traceback: object) -> None:
+        self.close()
+
+    def close(self) -> None:
+        if not self._built:
+            return
+        removed = _remove_owned_image(self.name, self._built_image_id)
+        self._built = False
+        if not removed:
+            raise RuntimeError(
+                f"image tag {self.name!r} no longer points at this build; refusing to remove it"
+            )
 
 
 def _parse_loops(text: str) -> dict[str, str]:
@@ -719,6 +896,28 @@ def _list_loops() -> str:
     if result.returncode != 0:
         raise RuntimeError(f"could not list loop devices:\n{_output(result)}")
     return result.stdout
+
+
+_LOOP_LOCK_PATH = Path("/tmp/alexandria-harness-losetup.lock")
+
+
+@contextmanager
+def _loop_allocation_lock() -> Iterator[None]:
+    """Serialize ``losetup --find`` across every harness process on this host.
+
+    The lock path is fixed under /tmp rather than inside a per-shard work
+    directory or TMPDIR, so concurrent shards share one lock.
+    """
+    try:
+        handle = _LOOP_LOCK_PATH.open("a+")
+    except OSError:
+        handle = _LOOP_LOCK_PATH.open("r")
+    with handle:
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 @dataclass
@@ -1190,18 +1389,35 @@ class DockerHarness:
         env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         args: list[object] = ["docker", "exec"]
+        env_values: tuple[str, ...] = ()
+        run_env: dict[str, str] | None = None
         if env:
-            for key, value in env.items():
-                args.extend(["-e", f"{key}={value}"])
+            env_map = {str(key): str(value) for key, value in env.items()}
+            env_values = tuple(value for value in env_map.values() if value)
+            for key in env_map:
+                # Passing only the name makes Docker read the value from the CLI's
+                # environment, keeping it out of the process argument list.
+                args.extend(["-e", key])
+            run_env = os.environ.copy()
+            run_env.update(env_map)
         if input is not None:
             args.append("-i")
         args.append(container)
         args.extend(command)
-        result = _run(args, input=input, timeout=timeout)
+        result = _run(
+            args,
+            input=input,
+            timeout=timeout,
+            env=run_env,
+            secrets=env_values,
+        )
         if check and result.returncode != 0:
+            command_text = _redact(
+                " ".join(str(part) for part in command), env_values
+            )
             raise RuntimeError(
-                f"command failed in {container}: {' '.join(str(part) for part in command)}\n"
-                f"{_output(result)}"
+                f"command failed in {container}: {command_text}\n"
+                f"{_redact(_output(result), env_values)}"
             )
         return result
 
@@ -1387,10 +1603,11 @@ class DockerHarness:
             handle.truncate(total)
         prefix = _losetup_prefix()
         try:
-            result = _run(
-                [*prefix, "losetup", "--find", "--show", str(path)],
-                timeout=60,
-            )
+            with _loop_allocation_lock():
+                result = _run(
+                    [*prefix, "losetup", "--find", "--show", str(path)],
+                    timeout=60,
+                )
         except subprocess.TimeoutExpired as error:
             self._recover_loop_after_failure(path, total)
             raise RuntimeError(
@@ -1565,6 +1782,7 @@ class DockerHarness:
             timeout=timeout,
             cwd=self.repo_root,
             env=env,
+            secrets=tuple(str(value) for value in (extra_env or {}).values()),
         )
         return PlaybookResult(
             returncode=result.returncode,
