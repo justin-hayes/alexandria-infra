@@ -27,18 +27,23 @@ Prerequisites and authoritative inputs:
    ```
 
    The playbook downloads the new binary, verifies the SHA-256 before replacing
-   `/usr/local/bin/garage`, and restarts Garage only after the checksum matches.
-4. Check health on `obj01`:
+   `/usr/local/bin/garage`, and restarts Garage when the binary changes. A
+   checksum mismatch stops the run before the binary is replaced or Garage
+   restarts.
+4. Check the running service on `obj01` after the restart, not only the binary
+   on disk:
 
    ```bash
-   garage --version
    systemctl is-active garage.service
+   systemctl show -p MainPID --value garage.service
    garage health
    ```
 
-   Expected observation: the version is the target version, the service is
-   active, `garage health` exits 0, and the next playbook run reports
-   `changed=0`.
+   Expected observation: the service is active, its `MainPID` was assigned by
+   the restart (not the process from before the upgrade), `garage health` exits
+   0, and the next playbook run reports `changed=0`. `garage --version` reports
+   only the binary on disk; confirm the running server is healthy after the
+   restart.
 
 Hard stops: a checksum mismatch or a failed download stops the playbook before
 the binary is replaced or Garage restarts. If health does not pass after the
@@ -82,9 +87,10 @@ Prerequisites and authoritative inputs:
      --name s3.infra.justinhayes.me --address 192.168.0.16
    ```
 
-   Use `--name` or `--address` only if the Subject Alternative Names change.
-   Never reuse an earlier output directory: the script refuses existing
-   `server.key` or `server.crt` and never overwrites files.
+   Always pass `--name s3.infra.justinhayes.me --address 192.168.0.16`;
+   omitting them selects the script's PostgreSQL defaults. Never reuse an
+   earlier output directory: the script refuses existing `server.key` or
+   `server.crt` and never overwrites files.
 2. Store `$NEW_CERT_DIR/server.crt` and `$NEW_CERT_DIR/server.key` in Ansible
    Vault as `vault_object_store_server_cert` and
    `vault_object_store_server_key` (for example with `ansible-vault edit`).

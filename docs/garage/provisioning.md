@@ -52,12 +52,52 @@ missing disk keeps Garage stopped instead of letting it create an empty store.
 `ansible/playbooks/object-store.yml` installs pinned Garage v2.6.0 from the
 upstream static binary, verifies its SHA-256, runs it as the `garage` system
 user under `garage.service` with `garage server --single-node`, and creates the
-single-node layout (`OBJ-04`). Run it from the control machine:
+single-node layout (`OBJ-04`). The same playbook reconciles the TLS proxy,
+client firewall rules, app buckets and keys, expiry, backups, and health check
+described in [G4](#g4-tls) through [G7](#g7-expire-files-by-age) and
+[K1](backup-and-recovery.md#k1-backups) through
+[K3](backup-and-recovery.md#k3-five-minute-health-check).
+
+Prerequisites and authoritative inputs:
+
+- `obj01` from [G1](#g1-create-the-vm) and its data disk from
+  [G2](#g2-prepare-the-data-disk); the first playbook run prepares the disk.
+- The object store server certificate and key from [G4](#g4-tls) steps 1–2,
+  stored in Ansible Vault as `vault_object_store_server_cert` and
+  `vault_object_store_server_key`, and the committed public CA at
+  `ansible/files/postgresql-ca.crt`.
+- The Synology backup share and its server and export path in
+  `object_store_backup_share_server` and `object_store_backup_share_path`
+  (currently empty placeholders in `ansible/group_vars/object_store.yml`), and
+  `vault_object_store_restic_password` in Ansible Vault and the recovery
+  bundle, as in [K1](backup-and-recovery.md#k1-backups).
+- The Healthchecks.io ping URL in `vault_object_store_healthchecks_url`, as in
+  [K3](backup-and-recovery.md#k3-five-minute-health-check).
+- The desired `object_store_apps` entries in
+  `ansible/group_vars/object_store.yml`, each app's token in Ansible Vault
+  under its `token_var`, and each app's key ID and secret in Bitwarden Secrets
+  Manager. The shipped `mouseion` entry requires
+  `vault_bitwarden_mouseion_machine_account_token`,
+  `mouseion.object-store.access-key-id`, and
+  `mouseion.object-store.secret-access-key`, as in
+  [G6](#g6-app-buckets-and-keys).
+- The control machine with this repository, `openssl`, the `bws` CLI, Ansible
+  Vault access, Bitwarden access, and access to apply
+  `ansible/playbooks/object-store.yml`.
+
+Prepare those inputs in the order above before the first run; the playbook's
+pre-tasks refuse to start without them. Then run it from the control machine:
 
 ```bash
 cd ansible
 ansible-playbook playbooks/object-store.yml --limit 192.168.0.16
 ```
+
+The later sections [G4](#g4-tls) through [G7](#g7-expire-files-by-age) and
+[K1](backup-and-recovery.md#k1-backups) through
+[K3](backup-and-recovery.md#k3-five-minute-health-check) state what each part
+configures, its expected observation, and its checks; changes to any input are
+applied by rerunning this same command.
 
 `/etc/garage.toml` sets metadata in `/srv/garage/meta`, data in
 `/srv/garage/data`, SQLite metadata, replication factor 1, metadata and data
@@ -92,6 +132,10 @@ Prerequisites and authoritative inputs:
 - The control machine with this repository, `openssl`, Ansible Vault access,
   and access to apply `ansible/playbooks/object-store.yml`.
 
+Complete steps 1 and 2 before the first playbook run in
+[G3](#g3-install-garage); step 3 applies the same playbook for the first and
+any later certificate change.
+
 1. Issue the server certificate from that CA into a fresh, empty directory
    outside the repository:
 
@@ -121,9 +165,12 @@ Prerequisites and authoritative inputs:
    sets read and send timeouts to 300 seconds, and turns the access log off. It
    installs the certificate and a `root:root` mode-`0600` key, installs the
    public CA at `/usr/local/share/ca-certificates/alexandria-ca.crt`, and
-   refreshes the system trust store. A systemd drop-in makes nginx wait for
-   `network-online.target`. A changed certificate reloads nginx and does not
-   restart Garage.
+   refreshes the system trust store. It enables
+   `alexandria-object-store-hosts.service`, which maps
+   `s3.infra.justinhayes.me` to `192.168.0.16` in `obj01`'s `/etc/hosts` and
+   restores that line at boot if it is missing or wrong. A systemd drop-in
+   makes nginx wait for `network-online.target`. A changed certificate reloads
+   nginx and does not restart Garage.
 4. Verify from dev01 with the name mapped to `192.168.0.16`, using the public
    CA committed at `ansible/files/postgresql-ca.crt` or the client's copy of it:
 
@@ -197,7 +244,9 @@ key on `obj01` (`OBJ-06`, ADR 0007 §2). An entry has:
 
 - `name`: a unique non-empty app name.
 - `bucket`: a unique bucket name of lowercase letters, digits, and hyphens
-  (`^[a-z0-9][a-z0-9-]{1,62}$`), never ending in `-restore`, which restores use.
+  (`^[a-z0-9][a-z0-9-]{1,62}$`, at most 55 characters so the
+  `<bucket>-restore` recovery alias fits Garage's 63-character alias limit),
+  never ending in `-restore`, which restores use.
 - `max_size_gib`: a whole number of GiB, at least 1.
 - `token_var`: the Ansible Vault variable holding the app's Bitwarden
   machine-account token.
@@ -232,8 +281,9 @@ app it:
 1. Looks up the key ID with `GetKeyInfo` and imports it from Bitwarden only if
    it is missing. If the ID already exists with a different secret, the run
    fails and names the app; Garage cannot change an existing key's secret.
-2. Creates the bucket if it is missing and sets its size limit to
-   `max_size_gib` with no object-count limit.
+2. Creates the bucket if it is missing and sets its size limit (`maxSize`) to
+   `max_size_gib`; the playbook owns this limit and preserves any existing
+   object-count (`maxObjects`) quota.
 3. Grants the key read and write on its own bucket, never owner, and revokes
    any grant on another bucket and any owner grant on its own bucket.
 4. Deletes each existing key listed in `retired_access_key_ids`.
@@ -248,11 +298,12 @@ drifted grant is corrected; a removed entry keeps its bucket and objects; and
 a second run reports `changed=0`.
 
 Hard stops: duplicate app names or buckets, a bucket ending in `-restore`, an
-invalid bucket name, a `max_size_gib` that is not a whole number of at least 1,
-an empty token variable or Bitwarden key name, a `retired_access_key_ids` that
-is not a list of non-empty strings, a missing Bitwarden value, or an existing
-key ID with a different secret. Stop and correct the configuration or
-Bitwarden entry; never delete a bucket or object to recover from a mismatch.
+invalid or over-55-character bucket name, a `max_size_gib` that is not a whole
+number of at least 1, an empty token variable or Bitwarden key name, a
+`retired_access_key_ids` that is not a list of non-empty strings, a missing
+Bitwarden value, or an existing key ID with a different secret. Stop and
+correct the configuration or Bitwarden entry; never delete a bucket or object to
+recover from a mismatch.
 
 Key rotation is in [operations.md](operations.md#key-rotation). Retained
 evidence: record the applied entries and the command result under
@@ -282,7 +333,7 @@ path-style addressing.
 The playbook creates or finds a Garage key named `alexandria-management`,
 gives it only the owner permission on each app bucket, and reads its secret
 from Garage with `GetKeyInfo` (`showSecretKey`) only when needed. The secret
-is passed to the inline Python process through its environment and is never
+is passed to the inline Python process on standard input as JSON and is never
 stored. Each app's own key cannot set or delete its lifecycle rule and
 receives 403 when it tries, and the management key receives 403 when it tries
 to list objects.
