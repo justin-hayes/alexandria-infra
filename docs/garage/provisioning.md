@@ -7,7 +7,7 @@ Run everything from the trusted control machine.
 Prerequisites:
 
 - Proxmox has at least 2 GiB of RAM and 82 GiB of `local-lvm` space to spare,
-  bringing assigned VM memory from 56 to 58 of 62 GiB.
+  bringing assigned VM memory from 52 to 54 of 62 GiB.
 - `192.168.0.16` is unused and outside the router's DHCP range.
 
 Hard stop: any item is false. Do not create the VM first and resolve it later.
