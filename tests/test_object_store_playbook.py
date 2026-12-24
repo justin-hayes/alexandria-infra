@@ -97,7 +97,7 @@ def _shard_names(names: set[str], shard: str) -> set[str]:
     try:
         index_text, count_text = shard.split("/")
         index, count = int(index_text), int(count_text)
-    except (AttributeError, ValueError):
+    except ValueError:
         raise ValueError(f"invalid OBJECT_STORE_TEST_SHARD {shard!r}") from None
     if count < 1 or not 1 <= index <= count:
         raise ValueError(f"invalid OBJECT_STORE_TEST_SHARD {shard!r}")
