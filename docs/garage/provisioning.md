@@ -257,3 +257,70 @@ Bitwarden entry; never delete a bucket or object to recover from a mismatch.
 Key rotation is in [operations.md](operations.md#key-rotation). Retained
 evidence: record the applied entries and the command result under
 `docs/evidence/`; never include tokens, key secrets, or Ansible Vault values.
+
+## G7: expire files by age
+
+An app's entry in `object_store_apps` may expire its objects by age
+(`OBJ-07`, ADR 0007 §2):
+
+- `expire_after_days`: an optional whole number of at least 1.
+- `expire_prefix`: optional, allowed only with `expire_after_days`, and a
+  non-empty string used verbatim.
+
+Absent both fields, the app's bucket has no lifecycle rule. The shipped
+`mouseion` entry sets neither, so its files never expire by age.
+
+The playbook owns the whole lifecycle configuration of each configured app
+bucket. With `expire_after_days` set, it writes exactly one enabled rule with
+ID `alexandria-expiry`, expiring objects after that many days, and with the
+given prefix filter when `expire_prefix` is set. Without it, it removes any
+lifecycle configuration on the bucket, including a rule set by hand.
+Garage's command line cannot set these rules, so the playbook uses Debian's
+`python3-boto3` against S3 on `127.0.0.1:3900` with region `garage` and
+path-style addressing.
+
+The playbook creates or finds a Garage key named `alexandria-management`,
+gives it only the owner permission on each app bucket, and reads its secret
+from Garage with `GetKeyInfo` (`showSecretKey`) only when needed. The secret
+is passed to the inline Python process through its environment and is never
+stored. Each app's own key cannot set or delete its lifecycle rule and
+receives 403 when it tries, and the management key receives 403 when it tries
+to list objects.
+
+Garage processes expiry once a day, after midnight UTC. An expired object is
+removed from the live bucket, but already-taken backup snapshots keep it for
+the backup retention period, so deleted data survives in backups for that
+period.
+
+Prerequisites and authoritative inputs:
+
+- Garage, the app buckets, and the app keys from
+  [G6](#g6-app-buckets-and-keys).
+- The desired `object_store_apps` entries in
+  `ansible/group_vars/object_store.yml`.
+- The control machine with this repository and access to apply
+  `ansible/playbooks/object-store.yml`.
+
+Apply the playbook as in [G4](#g4-tls).
+
+Expected observation: reading the bucket lifecycle configuration through S3
+returns the single `alexandria-expiry` rule when configured, and no lifecycle
+configuration after the fields are removed; a second run reports `changed=0`;
+the app's key gets 403 when setting or deleting the rule; the management key
+gets 403 when listing objects; and a hand-set rule is removed when
+`expire_after_days` is absent. Objects cannot be aged in a test, so
+commissioning checks a rule expressed in days on `obj01`.
+
+Hard stops: `expire_after_days` of zero or a fraction, a non-integer value,
+or `expire_prefix` without `expire_after_days` (including an empty prefix)
+stops the playbook. Stop and correct the entry; never set a rule by hand to
+work around a refused value.
+
+Rollback: remove both fields from the entry and apply the playbook to delete
+the bucket's lifecycle configuration. Objects already expired are not
+restored by removing the rule; restore the bucket through the recovery
+procedure if needed.
+
+Retained evidence: record the applied entries, the rule read back through
+S3, and the command results under `docs/evidence/`; never include key secrets,
+tokens, or Ansible Vault values.

@@ -61,7 +61,7 @@ obj01 192.168.0.16
 | `OBJ-04` pinned Garage version, replication factor 1, and flushed writes | [G3](provisioning.md#g3-install-garage) |
 | `OBJ-05` verified TLS name and exact client addresses | [G4](provisioning.md#g4-tls), [G5](provisioning.md#g5-client-admission) |
 | `OBJ-06` one bucket, key, and size limit per app, with Bitwarden as key authority | [G6](provisioning.md#g6-app-buckets-and-keys), [key rotation](operations.md#key-rotation) |
-| `OBJ-07` optional per-app expiry that the app's key cannot change | not yet written |
+| `OBJ-07` optional per-app expiry that the app's key cannot change | [G7](provisioning.md#g7-expire-files-by-age) |
 | `OBJ-08` encrypted snapshots of every bucket every 15 minutes | [K1](backup-and-recovery.md#k1-backups) |
 | `OBJ-09` per-app retention and weekly read-back of all backup data | not yet written |
 | `OBJ-10` restore to a scratch bucket first, using the two-snapshot rule | not yet written |
