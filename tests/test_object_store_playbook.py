@@ -3072,5 +3072,770 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
             self.assertIn("kept/keep.txt", keys)
         self.assertEqual(harness.remaining_resources(), [])
 
+    def _run_restore(
+        self, harness: DockerHarness, server: str, *args: object
+    ):
+        return harness.exec_in(
+            server,
+            [
+                "/usr/local/sbin/alexandria-object-restore",
+                *[str(arg) for arg in args],
+            ],
+            check=False,
+            timeout=300,
+        )
+
+    def _make_snapshot(
+        self,
+        harness: DockerHarness,
+        server: str,
+        bucket: str,
+        files: dict[str, str],
+        time_value: str,
+    ) -> str:
+        mirror_dir = f"/srv/garage/mirror/{bucket}"
+        script = """
+import json
+import os
+import shutil
+import sys
+
+base = sys.argv[1]
+objects = os.path.join(base, "objects")
+shutil.rmtree(base, ignore_errors=True)
+os.makedirs(objects)
+payloads = json.load(sys.stdin)
+for key, payload in payloads.items():
+    path = os.path.join(objects, key)
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    with open(path, "w", encoding="utf-8") as handle:
+        handle.write(payload)
+"""
+        harness.exec_in(
+            server,
+            ["python3", "-c", script, mirror_dir],
+            input=json.dumps(files),
+        )
+        before = {str(item["id"]) for item in self._snapshots(harness, server, bucket)}
+        restic_time = time_value.replace("T", " ").rstrip("Z")
+        backup = harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                (
+                    f"cd {mirror_dir} && exec restic backup --host obj01 "
+                    f"--tag bucket={bucket} --time '{restic_time}' ."
+                ),
+            ],
+            check=False,
+            timeout=180,
+            env={
+                "RESTIC_REPOSITORY": "/srv/garage-backup/restic",
+                "RESTIC_PASSWORD_FILE": "/etc/alexandria/object-restic-password",
+                "TZ": "UTC",
+            },
+        )
+        self.assertEqual(backup.returncode, 0, backup.stdout + backup.stderr)
+        after = self._snapshots(harness, server, bucket)
+        created = [item for item in after if str(item["id"]) not in before]
+        self.assertEqual(len(created), 1, created)
+        return str(created[0]["id"])
+
+    def _bucket_aliases(self, harness: DockerHarness, server: str) -> set[str]:
+        listed = self._garage_json_api(harness, server, "ListBucketsInfo", {})
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        aliases: set[str] = set()
+        for bucket in json.loads(listed.stdout):
+            aliases.update(bucket.get("globalAliases") or [])
+        return aliases
+
+    def _key_names(self, harness: DockerHarness, server: str) -> list[str]:
+        listed = self._garage_json_api(harness, server, "ListKeysInfo", {})
+        self.assertEqual(listed.returncode, 0, listed.stdout + listed.stderr)
+        return [str(item.get("name", "")) for item in json.loads(listed.stdout)]
+
+    def _restore_path_state(
+        self, harness: DockerHarness, server: str, path: str
+    ) -> bool:
+        result = harness.exec_in(
+            server,
+            [
+                "python3",
+                "-c",
+                "import os, sys; print(os.path.exists(sys.argv[1]))",
+                path,
+            ],
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result.stdout.strip() == "True"
+
+    def test_restore_uses_both_snapshots(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            self._wait_for_nginx(harness, server)
+            first_id = self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                {"deleted-after-t.txt": "deleted payload", "base.txt": "base"},
+                "2027-01-05T10:00:00Z",
+            )
+            second_id = self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                {"written-between.txt": "written payload", "base.txt": "base"},
+                "2027-01-05T14:00:00Z",
+            )
+            result = self._run_restore(
+                harness,
+                server,
+                "scratch",
+                "--app",
+                "mouseion",
+                "--at",
+                "2027-01-05T12:00:00Z",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(first_id, result.stdout)
+            self.assertIn(second_id, result.stdout)
+            key_path = "/root/.alexandria-object-restore-mouseion.key"
+            self.assertIn(key_path, result.stdout)
+            stat = harness.exec_in(server, ["stat", "-c", "%a %U %G", key_path])
+            self.assertEqual(stat.stdout.strip(), "600 root root")
+            key = json.loads(
+                harness.exec_in(server, ["cat", key_path]).stdout
+            )
+            self.assertEqual(key["bucket"], MOUSEION_BUCKET + "-restore")
+            self.assertEqual(key["hostname"], S3_CERT_NAME)
+            self.assertEqual(key["endpoint"], f"https://{S3_CERT_NAME}:443")
+            self.assertTrue(key["access_key_id"])
+            secret = key["secret_access_key"]
+            self.assertTrue(secret)
+            self.assertNotIn(secret, result.stdout + result.stderr)
+            self.assertFalse(
+                self._restore_path_state(harness, server, "/srv/garage/restore")
+            )
+
+            client = self._start_s3_client(harness)
+            listed = self._s3_client_operation(
+                harness,
+                client,
+                key["access_key_id"],
+                secret,
+                "list",
+                bucket=key["bucket"],
+            )
+            self.assertTrue(listed.get("ok"), listed)
+            self.assertEqual(
+                sorted(listed.get("keys", [])),
+                ["base.txt", "deleted-after-t.txt", "written-between.txt"],
+            )
+            for object_key, payload in (
+                ("deleted-after-t.txt", "deleted payload"),
+                ("written-between.txt", "written payload"),
+                ("base.txt", "base"),
+            ):
+                fetched = self._s3_client_operation(
+                    harness,
+                    client,
+                    key["access_key_id"],
+                    secret,
+                    "get",
+                    bucket=key["bucket"],
+                    key=object_key,
+                )
+                self.assertTrue(fetched.get("ok"), fetched)
+                self.assertEqual(fetched.get("body"), payload, object_key)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_restore_refuses_unsafe_choices(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                {"same.txt": "one"},
+                "2027-01-05T00:00:00Z",
+            )
+            self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                {"same.txt": "one", "gap.txt": "two"},
+                "2027-01-06T01:00:00Z",
+            )
+            self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                {"same.txt": "one"},
+                "2027-01-07T00:00:00Z",
+            )
+            self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                {"same.txt": "two"},
+                "2027-01-07T06:00:00Z",
+            )
+            cases = (
+                (
+                    "before first",
+                    "2026-12-31T23:59:59Z",
+                    ("no snapshot was started before",),
+                ),
+                (
+                    "after last",
+                    "2027-01-08T00:00:00Z",
+                    ("no snapshot was started at or after",),
+                ),
+                (
+                    "gap",
+                    "2027-01-05T12:00:00Z",
+                    ("24 hours",),
+                ),
+                (
+                    "different content",
+                    "2027-01-07T03:00:00Z",
+                    ("different content", "same.txt"),
+                ),
+                (
+                    "invalid time",
+                    "not-a-time",
+                    ("--at",),
+                ),
+            )
+            for label, time_value, expected in cases:
+                result = self._run_restore(
+                    harness,
+                    server,
+                    "scratch",
+                    "--app",
+                    "mouseion",
+                    "--at",
+                    time_value,
+                )
+                self.assertNotEqual(
+                    result.returncode, 0, f"{label}\n{result.stdout}{result.stderr}"
+                )
+                output = result.stdout + result.stderr
+                for token in expected:
+                    self.assertIn(token, output, f"{label}: {output}")
+            self.assertNotIn(
+                MOUSEION_BUCKET + "-restore",
+                self._bucket_aliases(harness, server),
+            )
+            self.assertFalse(
+                self._restore_path_state(
+                    harness, server, "/root/.alexandria-object-restore-mouseion.key"
+                )
+            )
+            self.assertFalse(
+                self._restore_path_state(harness, server, "/srv/garage/restore")
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_live_restore_only_adds(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            self._wait_for_nginx(harness, server)
+            client = self._start_s3_client(harness)
+            for object_key, payload in (
+                ("newer.txt", "newer live content"),
+                ("changed.txt", "live changed content"),
+                ("same.txt", "same"),
+            ):
+                put = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "put",
+                    bucket=MOUSEION_BUCKET,
+                    key=object_key,
+                    payload=payload,
+                )
+                self.assertTrue(put.get("ok"), put)
+            self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                {
+                    "missing.txt": "restore me",
+                    "changed.txt": "backup old content",
+                    "same.txt": "same",
+                },
+                "2027-01-05T10:00:00Z",
+            )
+            keys_before = self._key_names(harness, server)
+            result = self._run_restore(
+                harness, server, "live", "--app", "mouseion"
+            )
+            self.assertNotEqual(
+                result.returncode, 0, result.stdout + result.stderr
+            )
+            self.assertIn("changed.txt", result.stdout + result.stderr)
+            self.assertEqual(self._key_names(harness, server), keys_before)
+            self.assertFalse(
+                self._restore_path_state(harness, server, "/srv/garage/restore")
+            )
+            listed = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "list",
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertTrue(listed.get("ok"), listed)
+            self.assertEqual(
+                sorted(listed.get("keys", [])),
+                ["changed.txt", "missing.txt", "newer.txt", "same.txt"],
+            )
+            expected = {
+                "missing.txt": "restore me",
+                "newer.txt": "newer live content",
+                "changed.txt": "live changed content",
+                "same.txt": "same",
+            }
+            for object_key, payload in expected.items():
+                fetched = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "get",
+                    bucket=MOUSEION_BUCKET,
+                    key=object_key,
+                )
+                self.assertTrue(fetched.get("ok"), fetched)
+                self.assertEqual(fetched.get("body"), payload, object_key)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_whole_server_restore(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk, extra_vars, _ = self._start_backup_ready(harness, server)
+            self._wait_for_nginx(harness, server)
+            client = self._start_s3_client(harness)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            payloads = {
+                "book.txt": "whole server book payload",
+                "covers/cover.txt": "whole server cover payload",
+            }
+            for object_key, payload in payloads.items():
+                put = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "put",
+                    bucket=MOUSEION_BUCKET,
+                    key=object_key,
+                    payload=payload,
+                )
+                self.assertTrue(put.get("ok"), put)
+            first_backup = self._run_backup(harness, server)
+            self.assertEqual(
+                first_backup.returncode, 0, first_backup.stdout + first_backup.stderr
+            )
+            before = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertEqual(len(before), 1, before)
+            snapshot_id = str(before[0]["id"])
+
+            harness.exec_in(server, ["systemctl", "stop", "garage.service"])
+            unmounted = harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "for _ in $(seq 30); do umount /srv/garage && exit 0; sleep 0.5; done; exit 1",
+                ],
+                check=False,
+            )
+            self.assertEqual(
+                unmounted.returncode, 0, unmounted.stdout + unmounted.stderr
+            )
+            harness.detach_loop_disk(disk)
+            blank_disk = harness.attach_loop_disk(
+                size_gib=50, name="garage-data-blank"
+            )
+            blank_vars = dict(extra_vars)
+            blank_vars["object_store_data_device"] = blank_disk.device
+            rebuilt = self._run_object_store(harness, server, blank_vars)
+            self._assert_server_ok(rebuilt, server, context="blank data disk")
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            empty = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "list",
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertTrue(empty.get("ok"), empty)
+            self.assertEqual(empty.get("keys"), [], "replacement bucket starts empty")
+
+            restored = self._run_restore(
+                harness, server, "live", "--app", "mouseion"
+            )
+            self.assertEqual(
+                restored.returncode, 0, restored.stdout + restored.stderr
+            )
+            self.assertIn(snapshot_id, restored.stdout)
+            self.assertFalse(
+                self._restore_path_state(harness, server, "/srv/garage/restore")
+            )
+            for object_key, payload in payloads.items():
+                fetched = self._s3_client_operation(
+                    harness,
+                    client,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    "get",
+                    bucket=MOUSEION_BUCKET,
+                    key=object_key,
+                )
+                self.assertTrue(fetched.get("ok"), fetched)
+                self.assertEqual(fetched.get("body"), payload, object_key)
+
+            next_backup = self._run_backup(harness, server)
+            self.assertEqual(
+                next_backup.returncode, 0, next_backup.stdout + next_backup.stderr
+            )
+            after = self._snapshots(harness, server, MOUSEION_BUCKET)
+            self.assertGreaterEqual(len(after), 2, after)
+            self.assertIn(snapshot_id, [str(item["id"]) for item in after])
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_restore_cleans_up(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            self._wait_for_nginx(harness, server)
+            client = self._start_s3_client(harness)
+            put_live = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="live-only.txt",
+                payload="live only content",
+            )
+            self.assertTrue(put_live.get("ok"), put_live)
+            self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                {
+                    "missing.txt": "added from snapshot",
+                    "base.txt": "base content",
+                },
+                "2027-01-05T10:00:00Z",
+            )
+            success = self._run_restore(
+                harness, server, "live", "--app", "mouseion"
+            )
+            self.assertEqual(success.returncode, 0, success.stdout + success.stderr)
+            self.assertNotIn(
+                "alexandria-object-restore-live-mouseion",
+                self._key_names(harness, server),
+            )
+            self.assertFalse(
+                self._restore_path_state(harness, server, "/srv/garage/restore")
+            )
+
+            self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                {
+                    "missing.txt": "added from snapshot",
+                    "base.txt": "base content",
+                    "conflict.txt": "snapshot content",
+                },
+                "2027-01-05T11:00:00Z",
+            )
+            put_conflict = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "put",
+                bucket=MOUSEION_BUCKET,
+                key="conflict.txt",
+                payload="live content",
+            )
+            self.assertTrue(put_conflict.get("ok"), put_conflict)
+            failed = self._run_restore(
+                harness, server, "live", "--app", "mouseion"
+            )
+            self.assertNotEqual(failed.returncode, 0, failed.stdout + failed.stderr)
+            self.assertIn("conflict.txt", failed.stdout + failed.stderr)
+            self.assertNotIn(
+                "alexandria-object-restore-live-mouseion",
+                self._key_names(harness, server),
+            )
+            self.assertFalse(
+                self._restore_path_state(harness, server, "/srv/garage/restore")
+            )
+            conflict = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "get",
+                bucket=MOUSEION_BUCKET,
+                key="conflict.txt",
+            )
+            self.assertTrue(conflict.get("ok"), conflict)
+            self.assertEqual(conflict.get("body"), "live content")
+
+            scratch = self._run_restore(
+                harness,
+                server,
+                "scratch",
+                "--app",
+                "mouseion",
+                "--at",
+                "2027-01-05T10:30:00Z",
+            )
+            self.assertEqual(scratch.returncode, 0, scratch.stdout + scratch.stderr)
+            key_path = "/root/.alexandria-object-restore-mouseion.key"
+            self.assertTrue(self._restore_path_state(harness, server, key_path))
+            self.assertIn(MOUSEION_BUCKET + "-restore", self._bucket_aliases(harness, server))
+
+            live_before = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "list",
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertTrue(live_before.get("ok"), live_before)
+            live_keys_before = sorted(live_before.get("keys", []))
+            removed = self._run_restore(
+                harness, server, "remove-scratch", "--app", "mouseion"
+            )
+            self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+            self.assertFalse(self._restore_path_state(harness, server, key_path))
+            self.assertNotIn(
+                MOUSEION_BUCKET + "-restore", self._bucket_aliases(harness, server)
+            )
+            self.assertFalse(
+                any(
+                    name.startswith("alexandria-object-restore")
+                    for name in self._key_names(harness, server)
+                )
+            )
+            live_after = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "list",
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertTrue(live_after.get("ok"), live_after)
+            self.assertEqual(
+                sorted(live_after.get("keys", [])), live_keys_before
+            )
+            conflict_after = self._s3_client_operation(
+                harness,
+                client,
+                MOUSEION_ACCESS_KEY_ID,
+                MOUSEION_SECRET_KEY,
+                "get",
+                bucket=MOUSEION_BUCKET,
+                key="conflict.txt",
+            )
+            self.assertTrue(conflict_after.get("ok"), conflict_after)
+            self.assertEqual(conflict_after.get("body"), "live content")
+            removed_again = self._run_restore(
+                harness, server, "remove-scratch", "--app", "mouseion"
+            )
+            self.assertEqual(
+                removed_again.returncode, 0, removed_again.stdout + removed_again.stderr
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_backup_waits_for_restore(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            self._start_backup_ready(harness, server)
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "alexandria-object-backup.timer"],
+                check=False,
+            )
+            files = {
+                f"items/item-{index:03d}.txt": f"payload {index}"
+                for index in range(300)
+            }
+            self._make_snapshot(
+                harness,
+                server,
+                MOUSEION_BUCKET,
+                files,
+                "2027-01-05T10:00:00Z",
+            )
+            harness.exec_detached(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "rm -f /root/restore-rc /root/restore.log; "
+                    "/usr/local/sbin/alexandria-object-restore scratch "
+                    "--app mouseion > /root/restore.log 2>&1; "
+                    "echo $? > /root/restore-rc",
+                ],
+            )
+            lock_probe = (
+                "import fcntl, os\n"
+                "fd = os.open('/run/lock/alexandria-object-backup.lock', "
+                "os.O_RDWR | os.O_CREAT, 0o600)\n"
+                "try:\n"
+                "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "    print('free')\n"
+                "except OSError:\n"
+                "    print('held')\n"
+                "finally:\n"
+                "    os.close(fd)\n"
+            )
+            deadline = time.monotonic() + 60
+            held = False
+            while time.monotonic() < deadline:
+                probe = harness.exec_in(
+                    server,
+                    ["python3", "-c", lock_probe],
+                    check=False,
+                )
+                if probe.stdout.strip() == "held":
+                    held = True
+                    break
+                finished = harness.exec_in(
+                    server,
+                    ["sh", "-c", "test -f /root/restore-rc"],
+                    check=False,
+                )
+                if finished.returncode == 0:
+                    log = harness.exec_in(
+                        server, ["cat", "/root/restore.log"], check=False
+                    )
+                    self.fail("restore finished before backup could run: " + log.stdout)
+                time.sleep(0.02)
+            self.assertTrue(held, "restore never held the backup lock")
+            stopped = harness.exec_in(
+                server,
+                [
+                    "pkill",
+                    "-STOP",
+                    "-f",
+                    "^/usr/bin/python3 /usr/local/sbin/alexandria-object-restore",
+                ],
+                check=False,
+            )
+            self.assertEqual(stopped.returncode, 0, stopped.stderr)
+            try:
+                snapshots_before = self._snapshots(
+                    harness, server, MOUSEION_BUCKET
+                )
+                backup = self._run_backup(harness, server)
+                self.assertEqual(
+                    backup.returncode, 0, backup.stdout + backup.stderr
+                )
+                self.assertIn("lock is held", backup.stderr)
+                self.assertEqual(
+                    self._snapshots(harness, server, MOUSEION_BUCKET),
+                    snapshots_before,
+                )
+            finally:
+                harness.exec_in(
+                    server,
+                    [
+                        "pkill",
+                        "-CONT",
+                        "-f",
+                        "^/usr/bin/python3 /usr/local/sbin/alexandria-object-restore",
+                    ],
+                    check=False,
+                )
+            waited = harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "for _ in $(seq 300); do "
+                    "[ -f /root/restore-rc ] && exit 0; sleep 0.1; done; exit 1",
+                ],
+                check=False,
+                timeout=60,
+            )
+            self.assertEqual(waited.returncode, 0, waited.stderr)
+            restore_rc = harness.exec_in(
+                server, ["cat", "/root/restore-rc"], check=False
+            )
+            restore_log = harness.exec_in(
+                server, ["cat", "/root/restore.log"], check=False
+            )
+            self.assertEqual(
+                restore_rc.stdout.strip(),
+                "0",
+                restore_log.stdout + restore_log.stderr,
+            )
+            self.assertFalse(
+                self._restore_path_state(harness, server, "/srv/garage/restore")
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+
 if __name__ == "__main__":
     unittest.main()
