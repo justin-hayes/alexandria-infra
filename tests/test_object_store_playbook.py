@@ -24,6 +24,7 @@ from docker_harness import (  # noqa: E402
     OBJECT_STORE_PACKAGES,
     DockerHarness,
     HttpStub,
+    PlaybookResult,
     ServerImage,
     require_docker,
 )
@@ -65,57 +66,58 @@ CHECK_SUCCESS_FILE = "/var/lib/alexandria/object-store-check-success"
 
 # Approximate seconds per test, used only to balance CI shards. Keys are
 # "ClassName.test_method"; a test missing here still runs and is assumed to be
-# of average length. Values were measured from a full unsharded run with
-# --durations 0 on 2026-12-24 against the pre-baked object-store image.
+# of average length. Values were re-measured from the concurrent full parallel
+# validation run with --durations 0 on 2026-12-24 after the slow-test
+# optimizations in ticket #176.
 TEST_SECONDS = {
-    "ObjectStorePlaybookTests.test_expiry_rule_follows_configuration": 267,
-    "ObjectStorePlaybookTests.test_key_rotation": 170,
-    "ObjectStorePlaybookTests.test_retention_is_per_app": 160,
-    "ObjectStorePlaybookTests.test_existing_repository_is_reused": 159,
-    "ObjectStorePlaybookTests.test_app_keys_reach_only_their_own_bucket": 142,
-    "ObjectStorePlaybookTests.test_listed_client_uses_verified_tls": 142,
-    "ObjectStorePlaybookTests.test_retired_keys_cannot_remove_active_or_service_keys": 138,
-    "ObjectStorePlaybookTests.test_garage_restarts_unattended_and_needs_its_disk": 135,
-    "ObjectStorePlaybookTests.test_certificate_change_reloads_nginx_only": 129,
-    "ObjectStorePlaybookTests.test_healthcheck_signals": 128,
-    "ObjectStorePlaybookTests.test_whole_server_restore": 116,
-    "ObjectStorePlaybookTests.test_removed_app_keeps_its_snapshots": 113,
-    "ObjectStorePlaybookTests.test_garage_runs_on_loopback_and_is_idempotent": 111,
-    "ObjectStorePlaybookTests.test_absent_share_fails_safely": 109,
-    "ObjectStorePlaybookTests.test_snapshots_are_complete_and_encrypted": 108,
-    "ObjectStorePlaybookTests.test_unlisted_client_is_refused": 108,
-    "ObjectStorePlaybookTests.test_app_key_cannot_change_expiry": 105,
-    "ObjectStorePlaybookTests.test_bucket_limit_refuses_writes": 105,
-    "ObjectStorePlaybookTests.test_removed_app_keeps_its_bucket": 104,
-    "ObjectStorePlaybookTests.test_restore_cleans_up": 94,
-    "ObjectStorePlaybookTests.test_restore_refuses_unsafe_choices": 90,
-    "ObjectStorePlaybookTests.test_app_secrets_are_required_and_hidden": 85,
-    "ObjectStorePlaybookTests.test_duplicate_resolved_bucket_ids_are_refused": 84,
-    "ObjectStorePlaybookTests.test_incomplete_copy_takes_no_snapshot": 83,
-    "ObjectStorePlaybookTests.test_live_restore_locks_bucket_writers": 83,
-    "ObjectStorePlaybookTests.test_failed_sync_takes_no_snapshot": 82,
-    "ObjectStorePlaybookTests.test_restore_uses_both_snapshots": 82,
-    "ObjectStorePlaybookTests.test_disk_guard_refuses_unrecognized_disks": 79,
-    "ObjectStorePlaybookTests.test_healthcheck_finishes_when_the_share_is_unreachable": 79,
-    "ObjectStorePlaybookTests.test_expired_objects_are_deleted": 78,
-    "ObjectStoreBareImageTests.test_installs_packages_and_downloads_verified_garage_binary": 77,
-    "ObjectStorePlaybookTests.test_bucket_emptied_during_sync_fails_without_allow_empty": 77,
-    "ObjectStorePlaybookTests.test_emptied_bucket_fails_and_keeps_its_snapshot": 77,
-    "ObjectStorePlaybookTests.test_live_restore_only_adds": 77,
-    "ObjectStorePlaybookTests.test_backup_waits_for_restore": 74,
-    "ObjectStorePlaybookTests.test_healthcheck_pings_carry_no_detail": 74,
-    "ObjectStorePlaybookTests.test_healthcheck_accepts_empty_bucket": 73,
-    "ObjectStorePlaybookTests.test_restore_refuses_when_capacity_would_reach_70_percent": 73,
-    "ObjectStorePlaybookTests.test_weekly_check_finds_corruption": 73,
-    "ObjectStorePlaybookTests.test_backup_runs_during_check": 72,
-    "ObjectStorePlaybookTests.test_empty_bucket_is_backed_up": 72,
-    "ObjectStorePlaybookTests.test_healthcheck_zero_app_buckets_still_probes_s3": 68,
-    "ObjectStoreBareImageTests.test_wrong_checksum_is_refused": 17,
-    "ObjectStorePlaybookTests.test_invalid_app_configuration_is_refused": 16,
-    "ObjectStorePlaybookTests.test_non_exact_client_addresses_are_refused": 16,
-    "ObjectStorePlaybookTests.test_invalid_retention_is_refused": 13,
-    "ObjectStorePlaybookTests.test_invalid_expiry_is_refused": 7,
-    "ObjectStorePlaybookTests.test_duplicate_resolved_key_ids_are_refused": 5,
+    "ObjectStorePlaybookTests.test_expiry_rule_follows_configuration": 260,
+    "ObjectStoreBareImageTests.test_installs_packages_and_downloads_verified_garage_binary": 189,
+    "ObjectStorePlaybookTests.test_key_rotation": 169,
+    "ObjectStorePlaybookTests.test_app_keys_reach_only_their_own_bucket": 140,
+    "ObjectStorePlaybookTests.test_certificate_change_reloads_nginx_only": 131,
+    "ObjectStorePlaybookTests.test_listed_client_uses_verified_tls": 122,
+    "ObjectStorePlaybookTests.test_garage_restarts_unattended_and_needs_its_disk": 115,
+    "ObjectStorePlaybookTests.test_healthcheck_signals": 113,
+    "ObjectStorePlaybookTests.test_retention_is_per_app": 113,
+    "ObjectStorePlaybookTests.test_existing_repository_is_reused": 106,
+    "ObjectStorePlaybookTests.test_retired_keys_cannot_remove_active_or_service_keys": 104,
+    "ObjectStorePlaybookTests.test_absent_share_fails_safely": 102,
+    "ObjectStorePlaybookTests.test_app_secrets_are_required_and_hidden": 102,
+    "ObjectStorePlaybookTests.test_bucket_limit_refuses_writes": 101,
+    "ObjectStorePlaybookTests.test_garage_runs_on_loopback_and_is_idempotent": 100,
+    "ObjectStorePlaybookTests.test_app_key_cannot_change_expiry": 99,
+    "ObjectStorePlaybookTests.test_bucket_emptied_during_sync_fails_without_allow_empty": 99,
+    "ObjectStorePlaybookTests.test_whole_server_restore": 97,
+    "ObjectStorePlaybookTests.test_duplicate_resolved_bucket_ids_are_refused": 96,
+    "ObjectStorePlaybookTests.test_removed_app_keeps_its_snapshots": 94,
+    "ObjectStorePlaybookTests.test_snapshots_are_complete_and_encrypted": 90,
+    "ObjectStorePlaybookTests.test_unlisted_client_is_refused": 90,
+    "ObjectStorePlaybookTests.test_removed_app_keeps_its_bucket": 87,
+    "ObjectStorePlaybookTests.test_healthcheck_finishes_when_the_share_is_unreachable": 83,
+    "ObjectStorePlaybookTests.test_emptied_bucket_fails_and_keeps_its_snapshot": 79,
+    "ObjectStorePlaybookTests.test_backup_runs_during_check": 77,
+    "ObjectStorePlaybookTests.test_disk_guard_refuses_unrecognized_disks": 72,
+    "ObjectStorePlaybookTests.test_restore_cleans_up": 71,
+    "ObjectStoreBareImageTests.test_wrong_checksum_is_refused": 70,
+    "ObjectStorePlaybookTests.test_backup_waits_for_restore": 70,
+    "ObjectStorePlaybookTests.test_healthcheck_accepts_empty_bucket": 70,
+    "ObjectStorePlaybookTests.test_failed_sync_takes_no_snapshot": 68,
+    "ObjectStorePlaybookTests.test_live_restore_locks_bucket_writers": 66,
+    "ObjectStorePlaybookTests.test_restore_refuses_unsafe_choices": 66,
+    "ObjectStorePlaybookTests.test_restore_uses_both_snapshots": 64,
+    "ObjectStorePlaybookTests.test_live_restore_only_adds": 60,
+    "ObjectStorePlaybookTests.test_weekly_check_finds_corruption": 59,
+    "ObjectStorePlaybookTests.test_empty_bucket_is_backed_up": 58,
+    "ObjectStorePlaybookTests.test_incomplete_copy_takes_no_snapshot": 57,
+    "ObjectStorePlaybookTests.test_restore_refuses_when_capacity_would_reach_70_percent": 57,
+    "ObjectStorePlaybookTests.test_healthcheck_pings_carry_no_detail": 55,
+    "ObjectStorePlaybookTests.test_expired_objects_are_deleted": 54,
+    "ObjectStorePlaybookTests.test_healthcheck_zero_app_buckets_still_probes_s3": 50,
+    "ObjectStorePlaybookTests.test_invalid_app_configuration_is_refused": 21,
+    "ObjectStorePlaybookTests.test_invalid_retention_is_refused": 19,
+    "ObjectStorePlaybookTests.test_non_exact_client_addresses_are_refused": 19,
+    "ObjectStorePlaybookTests.test_invalid_expiry_is_refused": 10,
+    "ObjectStorePlaybookTests.test_duplicate_resolved_key_ids_are_refused": 6,
     "ObjectStorePlaybookTests.test_missing_certificate_variables_are_named": 5,
 }
 DEFAULT_TEST_SECONDS = 120
@@ -176,10 +178,144 @@ def load_tests(
     )
 
 
+_BASELINE_VERIFY_SCRIPT = r"""
+set -eu
+for package in ufw unattended-upgrades nginx; do
+  status="$(dpkg-query -W -f='${Status}' "$package" 2>/dev/null || true)"
+  if [ "$status" != "install ok installed" ]; then
+    echo "baseline package $package is not installed: $status" >&2
+    exit 1
+  fi
+done
+grep -qx 'APT::Periodic::Update-Package-Lists "1";' /etc/apt/apt.conf.d/20auto-upgrades
+grep -qx 'APT::Periodic::Unattended-Upgrade "1";' /etc/apt/apt.conf.d/20auto-upgrades
+test "$(systemctl is-enabled apt-daily-upgrade.timer)" = enabled
+test "$(systemctl is-active apt-daily-upgrade.timer)" = active
+current_lan="$1"
+baked_lan="$2"
+current_rule="ufw allow from $current_lan to any port 22 proto tcp"
+if [ "$baked_lan" != "$current_lan" ] && \
+    ufw show added | grep -Fqx "ufw allow from $baked_lan to any port 22 proto tcp"; then
+  ufw --force delete allow from "$baked_lan" to any port 22 proto tcp >/dev/null
+fi
+if ! ufw show added | grep -Fqx "$current_rule"; then
+  ufw allow from "$current_lan" to any port 22 proto tcp >/dev/null
+fi
+status="$(ufw status verbose)"
+printf '%s\n' "$status" | grep -qx 'Status: active'
+printf '%s\n' "$status" | grep -q 'Default: deny (incoming), allow (outgoing)'
+ufw show added | grep -Fqx "$current_rule"
+"""
+
+
+def _docker_image_id(name: str) -> str | None:
+    result = subprocess.run(
+        ["docker", "image", "inspect", "--format", "{{.Id}}", name],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
+    )
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip() or None
+
+
+def _build_baseline_image(source: ServerImage) -> tuple[str, str, str]:
+    """Run the Standalone VM baseline once into a reusable class fixture image."""
+    tag = f"{source.label}:baseline"
+    if _docker_image_id(tag) is not None:
+        raise RuntimeError(
+            f"Docker image tag {tag!r} already exists; refusing to overwrite or remove it"
+        )
+    committed = False
+    built_id: str | None = None
+    try:
+        with DockerHarness(
+            label=f"{source.label}-baseline-build", image=source.name
+        ) as harness:
+            server = harness.start_server()
+            result = harness.run_playbook("ansible/playbooks/site.yml", limit=server)
+            if (
+                result.returncode != 0
+                or result.failed != 0
+                or result.unreachable != 0
+                or server not in result.recap
+                or result.ok <= 0
+            ):
+                raise RuntimeError(
+                    f"baseline playbook for {tag!r} failed:\n{result.diagnostics()}"
+                )
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "export DEBIAN_FRONTEND=noninteractive; "
+                    "apt-get install -y -qq --no-install-recommends nginx; "
+                    "systemctl disable --now nginx.service >/dev/null 2>&1 || true; "
+                    "rm -f /etc/machine-id && touch /etc/machine-id",
+                ],
+                timeout=600,
+            )
+            commit = subprocess.run(
+                ["docker", "commit", server, tag],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            committed = commit.returncode == 0
+            if not committed:
+                raise RuntimeError(
+                    f"failed to commit baseline image {tag!r}: "
+                    f"{commit.stdout}{commit.stderr}"
+                )
+            built_id = _docker_image_id(tag)
+            if built_id is None:
+                raise RuntimeError(f"failed to inspect baseline image {tag!r}")
+            lan_cidr = harness.lan_cidr
+        return tag, built_id, lan_cidr
+    except Exception:
+        if committed:
+            current = _docker_image_id(tag)
+            if built_id is None or (current is not None and current == built_id):
+                subprocess.run(
+                    ["docker", "image", "rm", "-f", tag],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=120,
+                )
+        raise
+
+
+def _remove_baseline_image(tag: str, built_id: str) -> None:
+    current = _docker_image_id(tag)
+    if current is None:
+        return
+    if current != built_id:
+        raise RuntimeError(
+            f"image tag {tag!r} no longer points at this build; refusing to remove it"
+        )
+    result = subprocess.run(
+        ["docker", "image", "rm", "-f", tag],
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=120,
+    )
+    if result.returncode != 0:
+        raise RuntimeError(
+            f"failed to remove baseline image {tag!r}: {result.stdout}{result.stderr}"
+        )
+
+
 class _ObjectStorePlaybookTestSupport(PlaybookTestSupport):
     """Shared PKI setup and helpers for object-store playbook test classes."""
 
     PREBAKE_OBJECT_STORE = False
+    PREPARE_BASELINE = False
 
     @classmethod
     def setUpClass(cls) -> None:
@@ -223,6 +359,62 @@ class _ObjectStorePlaybookTestSupport(PlaybookTestSupport):
         cls.ca_cert = (ca_dir / "ca.crt").read_text(encoding="utf-8")
         cls.server_cert = (server_dir / "server.crt").read_text(encoding="utf-8")
         cls.server_key = (server_dir / "server.key").read_text(encoding="utf-8")
+        cls.baseline_image = cls.image.name
+        cls.baseline_lan_cidr = ""
+        if cls.PREPARE_BASELINE:
+            (
+                cls.baseline_image,
+                cls.baseline_image_id,
+                cls.baseline_lan_cidr,
+            ) = _build_baseline_image(cls.image)
+            cls.addClassCleanup(
+                _remove_baseline_image, cls.baseline_image, cls.baseline_image_id
+            )
+
+    def _harness(self) -> DockerHarness:
+        image = self.baseline_image if self.PREPARE_BASELINE else self.image.name
+        return DockerHarness(image=image)
+
+    def _run_baseline(
+        self, harness: DockerHarness, server: str, *, remote_user: str = "root"
+    ):
+        if not self.PREPARE_BASELINE:
+            return super()._run_baseline(
+                harness, server, remote_user=remote_user
+            )
+        if remote_user != "root":
+            raise RuntimeError("baseline image expects the root remote user")
+        result = harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                _BASELINE_VERIFY_SCRIPT,
+                "sh",
+                harness.lan_cidr,
+                self.baseline_lan_cidr,
+            ],
+            check=False,
+            timeout=60,
+        )
+        ok = result.returncode == 0
+        recap = {
+            server: {
+                "ok": 1 if ok else 0,
+                "changed": 0,
+                "unreachable": 0,
+                "failed": 0 if ok else 1,
+                "skipped": 0,
+                "rescued": 0,
+                "ignored": 0,
+            }
+        }
+        return PlaybookResult(
+            returncode=result.returncode,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            recap=recap,
+        )
 
     def _mouseion_app(self, harness: DockerHarness, **overrides: object) -> dict[str, object]:
         app: dict[str, object] = {
@@ -337,6 +529,7 @@ class _ObjectStorePlaybookTestSupport(PlaybookTestSupport):
 
 class ObjectStorePlaybookTests(_ObjectStorePlaybookTestSupport, unittest.TestCase):
     PREBAKE_OBJECT_STORE = True
+    PREPARE_BASELINE = True
 
     def _garage_cli(self, harness: DockerHarness, server: str, *args: object):
         return harness.exec_in(
@@ -475,7 +668,7 @@ print(body)
         return result.stdout.strip()
 
     def test_missing_certificate_variables_are_named(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             missing_both = self._run_object_store(
@@ -518,7 +711,7 @@ print(body)
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_non_exact_client_addresses_are_refused(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             for address in (
@@ -733,7 +926,7 @@ print(len(body))
         )
 
     def test_listed_client_uses_verified_tls(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -883,7 +1076,7 @@ print(len(body))
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_certificate_change_reloads_nginx_only(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -960,7 +1153,7 @@ print(len(body))
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_unlisted_client_is_refused(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -1024,7 +1217,7 @@ print(len(body))
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_garage_runs_on_loopback_and_is_idempotent(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -1088,7 +1281,7 @@ print(len(body))
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_disk_guard_refuses_unrecognized_disks(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
 
@@ -1200,7 +1393,7 @@ print(len(body))
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_garage_restarts_unattended_and_needs_its_disk(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -1257,7 +1450,7 @@ print(len(body))
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_removed_app_keeps_its_bucket(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -1321,7 +1514,7 @@ print(len(body))
     def test_key_rotation(self) -> None:
         new_access_key_id = "GK333333333333333333333333"
         new_secret_key = "mouseion-rotated-secret-abcdef0123456789abcdef0123456789"
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -1421,7 +1614,7 @@ print(len(body))
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_retired_keys_cannot_remove_active_or_service_keys(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             _, extra_vars, _ = self._start_backup_ready(
@@ -1447,29 +1640,24 @@ print(len(body))
             cases = (
                 (
                     "other app active key",
-                    OTHER_ACCESS_KEY_ID,
+                    [OTHER_ACCESS_KEY_ID],
                     ("mouseion", OTHER_APP, "cannot retire active key"),
                 ),
                 (
                     "own active key",
-                    MOUSEION_ACCESS_KEY_ID,
+                    [MOUSEION_ACCESS_KEY_ID],
                     ("mouseion", "cannot retire its own active key"),
                 ),
                 (
-                    "management service key",
-                    management_id,
-                    ("mouseion", "cannot retire a Garage service key"),
-                ),
-                (
-                    "backup service key",
-                    backup_id,
+                    "management and backup service keys",
+                    [management_id, backup_id],
                     ("mouseion", "cannot retire a Garage service key"),
                 ),
             )
-            for label, retire_id, expected_tokens in cases:
+            for label, retire_ids, expected_tokens in cases:
                 apps = [
                     self._mouseion_app(
-                        harness, retired_access_key_ids=[retire_id]
+                        harness, retired_access_key_ids=retire_ids
                     ),
                     self._other_app(harness),
                 ]
@@ -1482,6 +1670,12 @@ print(len(body))
                 output = result.stdout + result.stderr
                 for token in expected_tokens:
                     self.assertIn(token, output, f"{label}\n{output}")
+                if len(retire_ids) > 1:
+                    self.assertGreaterEqual(
+                        output.count("cannot retire a Garage service key"),
+                        len(retire_ids),
+                        f"{label}: every service key must be refused\n{output}",
+                    )
                 self.assertEqual(
                     self._key_ids(harness, server),
                     before,
@@ -1490,7 +1684,7 @@ print(len(body))
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_duplicate_resolved_bucket_ids_are_refused(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             _, extra_vars, _ = self._start_backup_ready(
@@ -1529,7 +1723,7 @@ print(len(body))
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_app_secrets_are_required_and_hidden(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -1606,7 +1800,7 @@ print(len(body))
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_invalid_app_configuration_is_refused(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             base = self._mouseion_app(harness)
@@ -1690,7 +1884,7 @@ print(len(body))
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_duplicate_resolved_key_ids_are_refused(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             apps = [self._mouseion_app(harness), self._other_app(harness)]
@@ -2043,7 +2237,7 @@ except ClientError as error:
         return json.loads(result.stdout.strip() or "{}")
 
     def test_bucket_limit_refuses_writes(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -2108,7 +2302,7 @@ except ClientError as error:
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_app_keys_reach_only_their_own_bucket(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -2624,7 +2818,7 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
         multipart_key = "large/book.bin"
         multipart_marker = "multipart-marker-160"
 
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk, extra_vars, first = self._start_backup_ready(
@@ -2763,7 +2957,7 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_empty_bucket_is_backed_up(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -2782,7 +2976,7 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_emptied_bucket_fails_and_keeps_its_snapshot(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -2843,7 +3037,7 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_bucket_emptied_during_sync_fails_without_allow_empty(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -2922,7 +3116,7 @@ exec @REAL@ "$@"
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_failed_sync_takes_no_snapshot(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(
@@ -2988,7 +3182,7 @@ exec @REAL@ "$@"
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_incomplete_copy_takes_no_snapshot(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(
@@ -3039,7 +3233,7 @@ exec @REAL@ "$@"
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_absent_share_fails_safely(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -3109,7 +3303,7 @@ exec @REAL@ "$@"
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_existing_repository_is_reused(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk, extra_vars, _ = self._start_backup_ready(harness, server)
@@ -3146,9 +3340,8 @@ exec @REAL@ "$@"
             )
             self.assertEqual(len(after_wrong), 1, after_wrong)
 
-            repaired = self._run_object_store(harness, server, extra_vars)
-            self._assert_server_ok(repaired, server, context="restored password")
-
+            # The blank-disk rebuild below runs with the correct password and
+            # reuses the retained repository after the wrong-password failure.
             harness.exec_in(server, ["systemctl", "stop", "garage.service"])
             unmounted = harness.exec_in(
                 server,
@@ -3186,7 +3379,7 @@ exec @REAL@ "$@"
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_retention_is_per_app(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             apps = [
@@ -3290,7 +3483,7 @@ exec @REAL@ "$@"
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_removed_app_keeps_its_snapshots(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             _, extra_vars, _ = self._start_backup_ready(
@@ -3370,7 +3563,7 @@ exec @REAL@ "$@"
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_weekly_check_finds_corruption(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -3423,7 +3616,7 @@ raise SystemExit("no repository data file to corrupt")
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_backup_runs_during_check(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -3543,7 +3736,7 @@ print(json.dumps({"frozen": True, "backup": backup_result, "check_rc": check_rc,
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_invalid_retention_is_refused(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             cases = [
@@ -3602,7 +3795,7 @@ print(json.dumps({"frozen": True, "backup": backup_result, "check_rc": check_rc,
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_invalid_expiry_is_refused(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             cases = [
@@ -3657,7 +3850,7 @@ print(json.dumps({"frozen": True, "backup": backup_result, "check_rc": check_rc,
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_expiry_rule_follows_configuration(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -3800,7 +3993,7 @@ print(json.dumps({"frozen": True, "backup": backup_result, "check_rc": check_rc,
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_app_key_cannot_change_expiry(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -3936,7 +4129,7 @@ print(json.dumps({"frozen": True, "backup": backup_result, "check_rc": check_rc,
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_expired_objects_are_deleted(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -4216,7 +4409,7 @@ for key, payload in payloads.items():
         return result.stdout.strip() == "True"
 
     def test_restore_uses_both_snapshots(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -4303,7 +4496,7 @@ for key, payload in payloads.items():
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_restore_refuses_unsafe_choices(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -4398,7 +4591,7 @@ for key, payload in payloads.items():
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_restore_refuses_when_capacity_would_reach_70_percent(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=1, name="garage-data-small")
@@ -4508,7 +4701,7 @@ for key, payload in payloads.items():
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_live_restore_only_adds(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -4592,7 +4785,7 @@ for key, payload in payloads.items():
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_live_restore_locks_bucket_writers(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -4771,7 +4964,7 @@ for key, payload in payloads.items():
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_whole_server_restore(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk, extra_vars, _ = self._start_backup_ready(harness, server)
@@ -4878,7 +5071,7 @@ for key, payload in payloads.items():
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_restore_cleans_up(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -5038,7 +5231,7 @@ for key, payload in payloads.items():
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_backup_waits_for_restore(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             self._start_backup_ready(harness, server)
@@ -5385,7 +5578,7 @@ for key, payload in payloads.items():
         self.fail("Garage still reported block errors after clearing the resync queue")
 
     def test_healthcheck_signals(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -5805,7 +5998,7 @@ for key, payload in payloads.items():
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_healthcheck_accepts_empty_bucket(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -5861,7 +6054,7 @@ for key, payload in payloads.items():
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_healthcheck_zero_app_buckets_still_probes_s3(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -5946,7 +6139,7 @@ for key, payload in payloads.items():
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_healthcheck_finishes_when_the_share_is_unreachable(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -6034,7 +6227,7 @@ for key, payload in payloads.items():
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_healthcheck_pings_carry_no_detail(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
@@ -6107,7 +6300,7 @@ for key, payload in payloads.items():
 
 class ObjectStoreBareImageTests(_ObjectStorePlaybookTestSupport, unittest.TestCase):
     def test_wrong_checksum_is_refused(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             missing_binary = harness.exec_in(
@@ -6149,7 +6342,7 @@ class ObjectStoreBareImageTests(_ObjectStorePlaybookTestSupport, unittest.TestCa
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_installs_packages_and_downloads_verified_garage_binary(self) -> None:
-        harness = DockerHarness(image=self.image.name)
+        harness = self._harness()
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")

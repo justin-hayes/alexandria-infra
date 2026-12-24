@@ -242,6 +242,14 @@ class PlaybookTestSupport:
         )
 
     def _install_s3_client_tools(self, harness: DockerHarness, container: str) -> None:
+        probe = harness.exec_in(
+            container,
+            ["python3", "-c", "import boto3, botocore"],
+            check=False,
+            timeout=60,
+        )
+        if probe.returncode == 0:
+            return
         harness.exec_in(
             container,
             [
