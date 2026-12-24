@@ -2738,6 +2738,7 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
             times = {
                 "latest": base,
                 "within1h": base - timedelta(hours=1),
+                "within1h_pair": base - timedelta(minutes=30),
                 "within1d12h": base - timedelta(days=1, hours=12),
                 "pair3d_a": (base - timedelta(days=3)).replace(minute=15),
                 "pair3d_b": (base - timedelta(days=3)).replace(minute=45),
@@ -2778,6 +2779,7 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
             recent = {
                 times["latest"].replace(tzinfo=None),
                 times["within1h"].replace(tzinfo=None),
+                times["within1h_pair"].replace(tzinfo=None),
                 times["within1d12h"].replace(tzinfo=None),
             }
             pair3 = {
@@ -2799,7 +2801,7 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
             self.assertNotIn(
                 times["older90d"].replace(tzinfo=None), mouseion_times
             )
-            self.assertEqual(len(mouseion_times), 7, mouseion_times)
+            self.assertEqual(len(mouseion_times), 8, mouseion_times)
 
             self.assertTrue(recent <= other_times, other_times)
             self.assertEqual(len(other_times & pair3), 1, other_times)
@@ -2808,7 +2810,7 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
                 self.assertNotIn(
                     times[older].replace(tzinfo=None), other_times
                 )
-            self.assertEqual(len(other_times), 4, other_times)
+            self.assertEqual(len(other_times), 5, other_times)
 
             for timer in (
                 "alexandria-object-backup.timer",
