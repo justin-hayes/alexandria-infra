@@ -5,6 +5,7 @@ import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -104,6 +105,18 @@ class ValidationRunnerTests(unittest.TestCase):
             self.assertIn("-v", shard.command)
             self.assertIn("--durations", shard.command)
             self.assertIn("0", shard.command)
+
+    def test_default_log_dir_does_not_reuse_an_existing_directory(self) -> None:
+        timestamp = datetime(2026, 12, 24, 20, 0, 0, tzinfo=timezone.utc)
+        with tempfile.TemporaryDirectory() as temp_text:
+            with mock.patch.object(validation_runner, "LOG_ROOT", Path(temp_text)):
+                first = validation_runner.create_log_dir(timestamp)
+                second = validation_runner.create_log_dir(timestamp)
+
+                self.assertEqual(first.name, "20261224T200000Z")
+                self.assertNotEqual(first, second)
+                self.assertTrue(first.is_dir())
+                self.assertTrue(second.is_dir())
 
     def test_shards_run_concurrently_with_distinct_work_dirs_and_logs(self) -> None:
         with tempfile.TemporaryDirectory() as temp_text:

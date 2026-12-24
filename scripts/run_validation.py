@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -74,9 +75,16 @@ def default_shards() -> list[Shard]:
     return shards
 
 
-def default_log_dir() -> Path:
-    timestamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
-    return LOG_ROOT / timestamp
+def create_log_dir(now: datetime | None = None) -> Path:
+    """Create and return a fresh run log directory for the current UTC time."""
+    timestamp = (now or datetime.now(timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+    candidate = LOG_ROOT / timestamp
+    try:
+        candidate.mkdir(parents=True, exist_ok=False)
+    except FileExistsError:
+        candidate = LOG_ROOT / f"{timestamp}-{os.getpid()}-{uuid.uuid4().hex[:8]}"
+        candidate.mkdir(parents=True, exist_ok=False)
+    return candidate
 
 
 def _display_path(path: Path) -> str:
@@ -179,7 +187,7 @@ def run_validation(
 
 
 def main() -> int:
-    return run_validation(default_shards(), log_dir=default_log_dir())
+    return run_validation(default_shards(), log_dir=create_log_dir())
 
 
 if __name__ == "__main__":
