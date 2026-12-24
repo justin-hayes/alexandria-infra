@@ -6,6 +6,8 @@ object_store_data_mount_path: /srv/garage
 object_store_data_guard_path: /usr/local/sbin/alexandria-garage-disk-check
 object_store_listen_address: 192.168.0.16
 object_store_hostname: s3.infra.justinhayes.me
+# Each app entry may set backup_retention_days (a whole number of at least 3;
+# default 63) to override its own snapshot retention period.
 object_store_apps:
   - name: mouseion
     bucket: mouseion
