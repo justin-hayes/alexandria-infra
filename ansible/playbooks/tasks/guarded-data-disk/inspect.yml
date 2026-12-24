@@ -1,0 +1,195 @@
+- name: Inspect the data device path
+  ansible.builtin.stat:
+    path: "{{ guarded_disk_device }}"
+    follow: true
+  register: guarded_disk_device_stat
+
+- name: Refuse a missing or non-block data device
+  ansible.builtin.fail:
+    msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} must resolve to an
+      existing block device
+  when: >-
+    not guarded_disk_device_stat.stat.exists or
+    not (guarded_disk_device_stat.stat.isblk | default(false))
+
+- name: Require the P2 scsi1 data device identity or a loop test device
+  ansible.builtin.assert:
+    that:
+      - guarded_disk_device is string
+      - >-
+        guarded_disk_device == '/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1' or
+        guarded_disk_device is match('^/dev/loop[0-9]+$')
+    fail_msg: >-
+      {{ guarded_disk_service_name | lower }}_data_device must be the P2 scsi1 by-id device
+      (/dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1) or a /dev/loop test device;
+      refusing to treat {{ guarded_disk_device }} as the data disk
+
+- name: Resolve the data device path
+  ansible.builtin.command:
+    argv:
+      - readlink
+      - -f
+      - "{{ guarded_disk_device }}"
+  register: guarded_disk_device_resolved
+  changed_when: false
+
+- name: Check whether the data device is a partition
+  ansible.builtin.stat:
+    path: "/sys/class/block/{{ guarded_disk_device_resolved.stdout | trim | basename }}/partition"
+  register: guarded_disk_device_partition
+
+- name: Refuse a partition as the data device
+  ansible.builtin.fail:
+    msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} resolves to a
+      partition; the dedicated whole data disk is required
+  when: guarded_disk_device_partition.stat.exists
+
+- name: Read the data device size
+  ansible.builtin.command:
+    argv:
+      - blockdev
+      - --getsize64
+      - "{{ guarded_disk_device_resolved.stdout }}"
+  register: guarded_disk_device_size
+  changed_when: false
+
+- name: Refuse an unreadable data device size
+  ansible.builtin.assert:
+    that:
+      - (guarded_disk_device_size.stdout | trim) is match('^[0-9]+$')
+    fail_msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} returned an
+      ambiguous size ({{ guarded_disk_device_size.stdout | default('') }})
+
+- name: Record the data device size
+  ansible.builtin.set_fact:
+    guarded_disk_device_size_bytes_read: "{{ guarded_disk_device_size.stdout | trim }}"
+
+- name: Inspect filesystem signatures on the data device
+  ansible.builtin.command:
+    argv:
+      - wipefs
+      - --noheadings
+      - --output
+      - TYPE,LABEL
+      - "{{ guarded_disk_device_resolved.stdout }}"
+  register: guarded_disk_wipefs
+  changed_when: false
+
+- name: Classify the data device signatures
+  ansible.builtin.set_fact:
+    guarded_disk_signatures: >-
+      {{ guarded_disk_wipefs.stdout_lines | map('trim') | reject('equalto', '') | list }}
+
+- name: Note whether the data device carries the {{ guarded_disk_label }} label
+  ansible.builtin.set_fact:
+    guarded_disk_is_labelled: >-
+      {{
+        guarded_disk_signatures | length == 1 and
+        (guarded_disk_signatures[0].split() | length == 2) and
+        guarded_disk_signatures[0].split()[0] == 'ext4' and
+        guarded_disk_signatures[0].split()[1] == guarded_disk_label
+      }}
+
+- name: Refuse an unrecognized data device signature
+  ansible.builtin.fail:
+    msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} has an
+      unrecognized signature ({{ guarded_disk_signatures | join(', ') }});
+      only a blank device or ext4 labelled {{ guarded_disk_label }} is allowed
+  when:
+    - guarded_disk_signatures | length > 0
+    - not (guarded_disk_is_labelled | bool)
+
+- name: Inspect where the data device is mounted
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "{{ guarded_disk_mountinfo_by_device_script }}"
+      - "{{ guarded_disk_device_resolved.stdout }}"
+  vars:
+    guarded_disk_mountinfo_by_device_script: |
+      import os
+      import sys
+
+      def unescape(value):
+          return (
+              value.replace("\\040", " ")
+              .replace("\\011", "\t")
+              .replace("\\012", "\n")
+              .replace("\\134", "\\")
+          )
+
+      device = os.stat(sys.argv[1]).st_rdev
+      key = f"{os.major(device)}:{os.minor(device)}"
+      targets = []
+      with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+          for line in handle:
+              left, separator, _right = line.partition(" - ")
+              if not separator:
+                  continue
+              fields = left.split()
+              if len(fields) < 5:
+                  continue
+              if fields[2] == key:
+                  targets.append(unescape(fields[4]))
+      print("\n".join(targets))
+  register: guarded_disk_mounts
+  changed_when: false
+
+- name: Record the data device mount targets
+  ansible.builtin.set_fact:
+    guarded_disk_mount_targets: >-
+      {{ guarded_disk_mounts.stdout_lines | map('trim') | reject('equalto', '') | list }}
+
+- name: Refuse a blank data device that is mounted
+  ansible.builtin.fail:
+    msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} is mounted but has
+      no {{ guarded_disk_label }} label; refusing to format it
+  when:
+    - guarded_disk_signatures | length == 0
+    - guarded_disk_mount_targets | length > 0
+
+- name: Refuse a data device mounted outside {{ guarded_disk_mount_path }}
+  ansible.builtin.fail:
+    msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} is mounted at
+      {{ guarded_disk_mount_targets | join(', ') }}; expected unmounted
+      or mounted at {{ guarded_disk_mount_path }}
+  when:
+    - guarded_disk_mount_targets | length > 0
+    - guarded_disk_mount_targets != [guarded_disk_mount_path]
+
+- name: Refuse a blank data device of the wrong size
+  ansible.builtin.fail:
+    msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} is
+      {{ guarded_disk_device_size_bytes_read }} bytes; expected
+      {{ (guarded_disk_expected_size_bytes | int) // 1073741824 }} GiB
+      ({{ guarded_disk_expected_size_bytes }} bytes)
+  when:
+    - not (guarded_disk_is_labelled | bool)
+    - (guarded_disk_device_size_bytes_read | int) != (guarded_disk_expected_size_bytes | int)
+
+- name: >-
+    Refuse a {{ guarded_disk_label }}-labelled data device smaller than
+    {{ (guarded_disk_expected_size_bytes | int) // 1073741824 }} GiB
+  ansible.builtin.fail:
+    msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} is
+      {{ guarded_disk_device_size_bytes_read }} bytes, smaller than the
+      {{ (guarded_disk_expected_size_bytes | int) // 1073741824 }} GiB
+      ({{ guarded_disk_expected_size_bytes }} bytes) P2 data device
+  when:
+    - guarded_disk_is_labelled | bool
+    - (guarded_disk_device_size_bytes_read | int) < (guarded_disk_expected_size_bytes | int)
+
+- name: Decide the data device action
+  ansible.builtin.set_fact:
+    guarded_disk_format_device: "{{ guarded_disk_signatures | length == 0 }}"
+    guarded_disk_device_already_mounted: >-
+      {{ guarded_disk_mount_targets == [guarded_disk_mount_path] }}

@@ -1,0 +1,4588 @@
+---
+- name: Configure the Garage object store server
+  hosts: object_store
+  become: true
+  gather_facts: true
+
+  vars:
+    object_store_ipv4_exact_regex: >-
+      ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$
+    object_store_client_ipv4_regex: >-
+      ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/32)?$
+    object_store_healthchecks_url_regex: >-
+      ^https?://[^/?#@\x00-\x20\x7f]+(/[^?#@\x00-\x20\x7f]*)?$
+    # Garage caps bucket aliases at 63 characters, so configured bucket names
+    # are capped at 55 characters to leave room for the <bucket>-restore alias.
+    object_store_bucket_name_regex: >-
+      ^[a-z0-9][a-z0-9-]{1,62}$
+    object_store_required_vars:
+      - vault_object_store_server_cert
+      - vault_object_store_server_key
+      - vault_object_store_restic_password
+    object_store_repo_state_script: |
+      import os
+      import sys
+
+      repo = sys.argv[1]
+      if not os.path.exists(repo):
+          print("fresh")
+          raise SystemExit(0)
+      if not os.path.isdir(repo):
+          print("ambiguous")
+          raise SystemExit(0)
+      entries = sorted(os.listdir(repo))
+      if os.path.isfile(os.path.join(repo, "config")):
+          print("retained")
+      elif not entries:
+          print("fresh")
+      else:
+          print("ambiguous")
+    object_store_backup_access_plan_script: |
+      import json
+      import sys
+
+      data = json.load(sys.stdin)
+      desired_names = data["apps"]
+      bucket_info = data["buckets"]
+      key_info = data["key"]
+
+      buckets_by_alias = {}
+      for bucket in bucket_info:
+          for alias in bucket.get("globalAliases", []):
+              buckets_by_alias[alias] = bucket
+
+      desired = {}
+      errors = []
+      for name in desired_names:
+          bucket = buckets_by_alias.get(name)
+          if bucket is None:
+              errors.append(f"bucket missing for backup: {name}")
+              continue
+          desired[bucket["id"]] = name
+
+      current = {}
+      for key_bucket in key_info.get("buckets", []) or []:
+          current[key_bucket["id"]] = key_bucket.get("permissions") or {}
+
+      deny = []
+      allow = []
+      for bucket_id in sorted(set(current) | set(desired)):
+          permissions = current.get(bucket_id) or {}
+          read = bool(permissions.get("read"))
+          write = bool(permissions.get("write"))
+          owner = bool(permissions.get("owner"))
+          if bucket_id not in desired:
+              if read or write or owner:
+                  deny.append({"bucket_id": bucket_id, "bucket": ""})
+              continue
+          if write or owner:
+              deny.append({"bucket_id": bucket_id, "bucket": desired[bucket_id]})
+              read = False
+          if not read:
+              allow.append({"bucket_id": bucket_id, "bucket": desired[bucket_id]})
+
+      print(json.dumps({"deny": deny, "allow": allow, "errors": errors}))
+    object_store_restic_environment_function: |
+      def restic_environment():
+          environment = os.environ.copy()
+          environment.update(
+              {
+                  "RESTIC_REPOSITORY": REPO_DIR,
+                  "RESTIC_PASSWORD_FILE": PASSWORD_FILE,
+                  "TZ": "UTC",
+              }
+          )
+          return environment
+    object_store_secret_compare_script: |
+      import json
+      import sys
+
+      data = json.load(sys.stdin)
+      expected = data.get("expected") or ""
+      actual = data.get("actual") or ""
+      raise SystemExit(0 if expected and expected == actual else 1)
+    object_store_access_plan_script: |
+      import json
+      import sys
+
+      data = json.load(sys.stdin)
+      apps = data["apps"]
+      buckets_by_alias = {}
+      for bucket in data["buckets"]:
+          for alias in bucket.get("globalAliases", []):
+              buckets_by_alias[alias] = bucket
+      keys_by_id = {key["accessKeyId"]: key for key in data["keys"]}
+      management_key_id = data.get("management_key_id") or ""
+      errors = []
+
+      apps_by_key_id = {}
+      apps_by_bucket_id = {}
+      for app in apps:
+          key_id = app["access_key_id"]
+          if not key_id:
+              errors.append(f"access key ID is empty for app {app['name']}")
+          elif key_id in apps_by_key_id:
+              errors.append(
+                  f"apps {apps_by_key_id[key_id]} and {app['name']} "
+                  "resolve to the same Garage access key ID"
+              )
+          else:
+              apps_by_key_id[key_id] = app["name"]
+          bucket = buckets_by_alias.get(app["bucket"])
+          if bucket is None:
+              continue
+          bucket_id = bucket["id"]
+          if bucket_id in apps_by_bucket_id:
+              errors.append(
+                  f"apps {apps_by_bucket_id[bucket_id]} and {app['name']} "
+                  "resolve to the same Garage bucket"
+              )
+          else:
+              apps_by_bucket_id[bucket_id] = app["name"]
+
+      service_key_ids = set()
+      service_key_names = {"alexandria-management", "alexandria-backup"}
+      for key in data["keys"]:
+          if key.get("name") in service_key_names:
+              service_key_ids.add(key["accessKeyId"])
+      if management_key_id:
+          service_key_ids.add(management_key_id)
+
+      quota_updates = []
+      allow_own = []
+      deny_own_owner = []
+      revoke_other = []
+      delete_keys = []
+      management_allow_owner = []
+      management_deny_access = []
+
+      for app in apps:
+          bucket = buckets_by_alias.get(app["bucket"])
+          if bucket is None:
+              errors.append(
+                  f"bucket missing for app {app['name']}: {app['bucket']}"
+              )
+              continue
+          bucket_id = bucket["id"]
+          quotas = bucket.get("quotas") or {}
+          if quotas.get("maxSize") != app["max_size_bytes"]:
+              quota_updates.append(
+                  {
+                      "app": app["name"],
+                      "bucket_id": bucket_id,
+                      "max_size_bytes": app["max_size_bytes"],
+                      "max_objects": quotas.get("maxObjects"),
+                  }
+              )
+
+          key = keys_by_id.get(app["access_key_id"])
+          if key is None:
+              errors.append(f"key missing after import for app {app['name']}")
+              continue
+          own_permissions = None
+          for key_bucket in key.get("buckets", []):
+              permissions = key_bucket.get("permissions") or {}
+              if key_bucket["id"] == bucket_id:
+                  own_permissions = permissions
+              elif any(
+                  permissions.get(flag) for flag in ("read", "write", "owner")
+              ):
+                  revoke_other.append(
+                      {
+                          "app": app["name"],
+                          "bucket_id": key_bucket["id"],
+                          "access_key_id": app["access_key_id"],
+                      }
+                  )
+          own_permissions = own_permissions or {
+              "read": False,
+              "write": False,
+              "owner": False,
+          }
+          if own_permissions.get("owner"):
+              deny_own_owner.append(
+                  {
+                      "app": app["name"],
+                      "bucket_id": bucket_id,
+                      "access_key_id": app["access_key_id"],
+                  }
+              )
+          if not (
+              own_permissions.get("read")
+              and own_permissions.get("write")
+          ):
+              allow_own.append(
+                  {
+                      "app": app["name"],
+                      "bucket_id": bucket_id,
+                      "access_key_id": app["access_key_id"],
+                  }
+              )
+
+          for retired in app.get("retired_access_key_ids", []):
+              if retired not in keys_by_id:
+                  continue
+              if retired in service_key_ids:
+                  errors.append(
+                      f"app {app['name']} cannot retire a Garage service key"
+                  )
+                  continue
+              if retired in apps_by_key_id:
+                  owner = apps_by_key_id[retired]
+                  if owner == app["name"]:
+                      errors.append(
+                          f"app {app['name']} cannot retire its own active key"
+                      )
+                  else:
+                      errors.append(
+                          f"app {app['name']} cannot retire active key for "
+                          f"app {owner}"
+                      )
+                  continue
+              delete_keys.append({"app": app["name"], "key_id": retired})
+
+      if management_key_id:
+          management_key = keys_by_id.get(management_key_id)
+          management_permissions = {}
+          if management_key is not None:
+              for key_bucket in management_key.get("buckets", []):
+                  management_permissions[key_bucket["id"]] = (
+                      key_bucket.get("permissions") or {}
+                  )
+          for app in apps:
+              bucket = buckets_by_alias.get(app["bucket"])
+              if bucket is None:
+                  continue
+              bucket_id = bucket["id"]
+              permissions = management_permissions.get(bucket_id) or {
+                  "read": False,
+                  "write": False,
+                  "owner": False,
+              }
+              if not permissions.get("owner"):
+                  management_allow_owner.append(
+                      {
+                          "access_key_id": management_key_id,
+                          "bucket_id": bucket_id,
+                      }
+                  )
+              if permissions.get("read") or permissions.get("write"):
+                  management_deny_access.append(
+                      {
+                          "access_key_id": management_key_id,
+                          "bucket_id": bucket_id,
+                      }
+                  )
+
+      print(
+          json.dumps(
+              {
+                  "quota_updates": quota_updates,
+                  "allow_own": allow_own,
+                  "deny_own_owner": deny_own_owner,
+                  "revoke_other": revoke_other,
+                  "delete_keys": delete_keys,
+                  "management_allow_owner": management_allow_owner,
+                  "management_deny_access": management_deny_access,
+                  "errors": errors,
+              }
+          )
+      )
+
+    object_store_lifecycle_script: |
+      import json
+      import sys
+
+      import boto3
+      from botocore.config import Config
+      from botocore.exceptions import ClientError
+
+      data = json.load(sys.stdin)
+      client = boto3.client(
+          "s3",
+          endpoint_url=data["endpoint"],
+          region_name=data["region"],
+          aws_access_key_id=data["access_key_id"],
+          aws_secret_access_key=data["secret_access_key"],
+          config=Config(
+              signature_version="s3v4",
+              s3={"addressing_style": "path"},
+              connect_timeout=10,
+              read_timeout=60,
+              retries={"max_attempts": 1},
+          ),
+      )
+
+      def canonical_rule(rule):
+          filter_value = rule.get("Filter") or {}
+          prefix = None
+          if isinstance(filter_value, dict):
+              prefix = filter_value.get("Prefix")
+          if prefix is None:
+              prefix = rule.get("Prefix")
+          filter_canon = {}
+          if isinstance(filter_value, dict):
+              for name, value in filter_value.items():
+                  if name == "Prefix":
+                      if value not in (None, ""):
+                          filter_canon[name] = value
+                  elif value not in (None, "", {}, []):
+                      filter_canon[name] = value
+          if prefix not in (None, ""):
+              filter_canon["Prefix"] = prefix
+          expiration = rule.get("Expiration") or {}
+          expiration_canon = {
+              key: value
+              for key, value in expiration.items()
+              if value is not None
+          }
+          canon = {
+              "ID": rule.get("ID"),
+              "Status": rule.get("Status"),
+              "Expiration": expiration_canon,
+              "Filter": filter_canon,
+          }
+          for key, value in rule.items():
+              if key in ("ID", "Status", "Expiration", "Filter", "Prefix"):
+                  continue
+              if value not in (None, "", {}, []):
+                  canon[key] = value
+          return canon
+
+      def desired_config(days, prefix):
+          rule = {
+              "ID": "alexandria-expiry",
+              "Status": "Enabled",
+              "Expiration": {"Days": int(days)},
+          }
+          if prefix is not None:
+              rule["Filter"] = {"Prefix": prefix}
+          return {"Rules": [rule]}
+
+      def current_rules(bucket):
+          try:
+              response = client.get_bucket_lifecycle_configuration(Bucket=bucket)
+          except ClientError as error:
+              status = error.response.get("ResponseMetadata", {}).get(
+                  "HTTPStatusCode"
+              )
+              code = error.response.get("Error", {}).get("Code", "")
+              if status == 404 or code == "NoSuchLifecycleConfiguration":
+                  return []
+              raise
+          return response.get("Rules", [])
+
+      changed = False
+      errors = []
+      for app in data["apps"]:
+          bucket = app["bucket"]
+          days = app.get("days")
+          prefix = app.get("prefix")
+          try:
+              rules = current_rules(bucket)
+              current = [canonical_rule(rule) for rule in rules]
+              if days is None:
+                  if rules:
+                      client.delete_bucket_lifecycle(Bucket=bucket)
+                      changed = True
+              else:
+                  config = desired_config(days, prefix)
+                  desired = [
+                      canonical_rule(rule) for rule in config["Rules"]
+                  ]
+                  if current != desired:
+                      client.put_bucket_lifecycle_configuration(
+                          Bucket=bucket,
+                          LifecycleConfiguration=config,
+                      )
+                      changed = True
+          except Exception as error:
+              errors.append(f"{app.get('name', bucket)}: {error}")
+      if errors:
+          sys.stderr.write("; ".join(errors) + "\n")
+          raise SystemExit(1)
+      print(json.dumps({"changed": changed}))
+
+  pre_tasks:
+    - name: Find missing required object store variables
+      ansible.builtin.set_fact:
+        object_store_missing_required_vars: >-
+          {{ object_store_missing_required_vars | default([]) + [item] }}
+      loop: "{{ object_store_required_vars }}"
+      when: item not in vars or (vars[item] | string | trim | length) == 0
+      no_log: true
+
+    - name: Require object store certificate settings
+      ansible.builtin.fail:
+        msg: >-
+          Missing required variable(s):
+          {{ object_store_missing_required_vars | default([]) | unique | join(', ') }}
+      when: object_store_missing_required_vars | default([]) | length > 0
+
+    - name: Require object store backup share settings
+      ansible.builtin.assert:
+        that:
+          - object_store_backup_share_server is defined
+          - object_store_backup_share_server is string
+          - object_store_backup_share_server | trim | length > 0
+          - object_store_backup_share_path is defined
+          - object_store_backup_share_path is string
+          - object_store_backup_share_path | trim | length > 0
+        fail_msg: >-
+          object_store_backup_share_server and object_store_backup_share_path
+          must be set to the non-empty Synology backup share server and export
+          path for the object store backup repository
+
+    - name: Require a valid Healthchecks.io ping URL
+      ansible.builtin.assert:
+        that:
+          - object_store_healthchecks_url is defined
+          - object_store_healthchecks_url is string
+          - object_store_healthchecks_url | trim | length > 0
+          - object_store_healthchecks_url == object_store_healthchecks_url | trim
+          - object_store_healthchecks_url is match(object_store_healthchecks_url_regex)
+        fail_msg: >-
+          Missing or invalid Healthchecks.io ping URL: set
+          vault_object_store_healthchecks_url in Ansible Vault or override
+          object_store_healthchecks_url with one http(s) URL containing no
+          query, fragment, user info, or whitespace
+
+    - name: Require valid object store healthcheck capacity settings
+      ansible.builtin.assert:
+        that:
+          - object_store_healthcheck_capacity_paths is defined
+          - object_store_healthcheck_capacity_paths is not string
+          - object_store_healthcheck_capacity_paths is sequence
+          - object_store_healthcheck_capacity_paths | length > 0
+          - object_store_healthcheck_capacity_threshold is defined
+          - >-
+            (object_store_healthcheck_capacity_threshold | string) is
+            match('^[0-9]+$')
+          - object_store_healthcheck_capacity_threshold | int > 0
+          - object_store_healthcheck_capacity_threshold | int <= 100
+        fail_msg: >-
+          object_store_healthcheck_capacity_paths must be a non-empty list of
+          absolute paths and object_store_healthcheck_capacity_threshold must
+          be an integer from 1 to 100
+
+    - name: Validate object store healthcheck capacity path entries
+      ansible.builtin.assert:
+        that:
+          - item is string
+          - item is match('^/')
+        fail_msg: >-
+          object_store_healthcheck_capacity_paths entries must be absolute paths
+      loop: "{{ object_store_healthcheck_capacity_paths }}"
+
+    - name: Require a single exact object store listen address
+      ansible.builtin.assert:
+        that:
+          - object_store_listen_address is defined
+          - object_store_listen_address is string
+          - object_store_listen_address is match(object_store_ipv4_exact_regex)
+          - object_store_listen_address not in ['0.0.0.0', '255.255.255.255']
+        fail_msg: >-
+          object_store_listen_address must be one exact IPv4 address, not a
+          hostname, list, wildcard, broadcast, or range
+
+    - name: Require a valid object store app list
+      ansible.builtin.assert:
+        that:
+          - object_store_apps is defined
+          - object_store_apps is not string
+          - object_store_apps is sequence
+        fail_msg: "object_store_apps must be a list of app entries (it may be empty)"
+
+    - name: Validate object store app entries
+      ansible.builtin.assert:
+        that:
+          - app.name is defined and app.name is string
+          - app.name | trim | length > 0
+          - app.clients is defined
+          - app.clients is not string
+          - app.clients is sequence
+          - app.bucket is defined and app.bucket is string
+          - >-
+            app.bucket is string and
+            app.bucket is match(object_store_bucket_name_regex)
+          - >-
+            app.bucket is string and app.bucket | length <= 55
+          - >-
+            app.bucket is string and not app.bucket.endswith('-restore')
+          - >-
+            app.max_size_gib is defined and
+            (app.max_size_gib | string) is match('^[1-9][0-9]*$')
+          - >-
+            app.token_var is defined and app.token_var is string and
+            app.token_var | trim | length > 0
+          - >-
+            app.access_key_id_key is defined and
+            app.access_key_id_key is string and
+            app.access_key_id_key | trim | length > 0
+          - >-
+            app.secret_access_key_key is defined and
+            app.secret_access_key_key is string and
+            app.secret_access_key_key | trim | length > 0
+          - >-
+            (app.retired_access_key_ids | default([])) is not string and
+            (app.retired_access_key_ids | default([])) is sequence
+          - >-
+            ((app.retired_access_key_ids | default([]))
+             | reject('string') | list | length) == 0 and
+            ((app.retired_access_key_ids | default([]))
+             | select('string') | map('trim')
+             | reject('equalto', '') | list | length)
+            == ((app.retired_access_key_ids | default([])) | length)
+          - >-
+            app.expire_after_days is not defined or
+            (app.expire_after_days is not string and
+             (app.expire_after_days | string) is match('^[1-9][0-9]*$'))
+          - >-
+            app.expire_prefix is not defined or
+            app.expire_after_days is defined
+          - >-
+            app.expire_prefix is not defined or
+            (app.expire_prefix is string and app.expire_prefix | length > 0)
+          - >-
+            app.backup_retention_days is not defined or
+            (app.backup_retention_days is not string and
+             (app.backup_retention_days | string) is match('^([3-9]|[1-9][0-9]+)$'))
+        fail_msg: >-
+          object_store_apps entries (app {{ app.name | default('app') }})
+          must name an app and list its clients, define a bucket name of
+          lowercase letters, digits and hyphens, at most 55 characters so
+          <bucket>-restore fits Garage's 63-character alias limit,
+          not ending in -restore, a whole max_size_gib of at least 1, and
+          non-empty token_var, access_key_id_key, and secret_access_key_key;
+          retired_access_key_ids must be an optional list of non-empty strings;
+          optional expire_after_days must be a whole number of at least 1, and
+          expire_prefix is allowed only with expire_after_days and must be a
+          non-empty string; optional backup_retention_days must be a whole
+          number of at least 3
+      vars:
+        app: "{{ object_store_apps[item] }}"
+      loop: "{{ range(object_store_apps | length) | list }}"
+      loop_control:
+        label: "{{ app.name | default('app') }}"
+
+    - name: Require unique object store app names and buckets
+      ansible.builtin.assert:
+        that:
+          - >-
+            object_store_apps | map(attribute='name') | list | unique | length
+            == object_store_apps | length
+          - >-
+            object_store_apps | map(attribute='bucket') | list | unique | length
+            == object_store_apps | length
+        fail_msg: >-
+          object_store_apps entries must have unique app names and bucket names
+
+    - name: Validate object store client entries
+      ansible.builtin.assert:
+        that:
+          - item.name is defined and item.name is string
+          - item.name is match('^[A-Za-z0-9_.-]+$')
+          - item.address is defined and item.address is string
+          - item.address is match(object_store_client_ipv4_regex)
+          - item.address.split('/')[0] not in ['0.0.0.0', '255.255.255.255']
+        fail_msg: >-
+          object_store_apps client entries must name a client and use an exact
+          IPv4 address (or /32); address ranges are refused, as are unspecified
+          and broadcast addresses
+      loop: "{{ object_store_apps | map(attribute='clients') | flatten(levels=1) }}"
+      loop_control:
+        label: "{{ item.name | default('client') }}"
+
+    - name: Normalize object store client addresses
+      ansible.builtin.set_fact:
+        object_store_clients_normalized: []
+        object_store_firewall_rules: []
+
+    - name: Record exact object store client addresses
+      ansible.builtin.set_fact:
+        object_store_clients_normalized: >-
+          {{ object_store_clients_normalized + [item | combine({
+            'ip': item.address.split('/')[0]
+          })] }}
+      loop: "{{ object_store_apps | map(attribute='clients') | flatten(levels=1) }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Group object store client firewall rules by exact address
+      ansible.builtin.set_fact:
+        object_store_firewall_rules: >-
+          {{ object_store_firewall_rules + [{
+            'ip': item.1[0].ip,
+            'comment': item.1[0].name
+          }] }}
+      loop: "{{ object_store_clients_normalized | groupby('ip') }}"
+      loop_control:
+        label: "{{ item.0 }}"
+
+    - name: Initialize object store app Bitwarden lookup inputs
+      ansible.builtin.set_fact:
+        app_secrets_apps: []
+      no_log: true
+
+    - name: Build the app list for the shared Bitwarden lookup
+      ansible.builtin.set_fact:
+        app_secrets_apps: >-
+          {{ app_secrets_apps + [{
+            'name': item.name,
+            'token_var': item.token_var,
+            'keys': [item.access_key_id_key, item.secret_access_key_key]
+          }] }}
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Look up app secrets in Bitwarden
+      ansible.builtin.include_tasks: tasks/bitwarden-app-secrets.yml
+      vars:
+        app_secrets_command: "{{ object_store_bws_command }}"
+        app_secrets_server_url: "{{ object_store_bws_server_url }}"
+
+    - name: Initialize resolved object store access key inputs
+      ansible.builtin.set_fact:
+        object_store_resolved_keys: []
+        object_store_duplicate_key_apps: []
+      no_log: true
+
+    - name: Collect resolved object store access key IDs
+      ansible.builtin.set_fact:
+        object_store_resolved_keys: >-
+          {{ object_store_resolved_keys + [{
+            'name': item.name,
+            'access_key_id': app_secrets_values[item.name][item.access_key_id_key]
+          }] }}
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Identify duplicate resolved object store access key IDs
+      ansible.builtin.set_fact:
+        object_store_duplicate_key_apps: >-
+          {{ object_store_duplicate_key_apps + [
+            item.1 | map(attribute='name') | join(', ')
+          ] }}
+      loop: "{{ object_store_resolved_keys | groupby('access_key_id') }}"
+      loop_control:
+        label: "{{ item.1 | map(attribute='name') | join(', ') }}"
+      when: item.1 | length > 1
+      no_log: true
+
+    - name: Refuse duplicate resolved object store access key IDs
+      ansible.builtin.fail:
+        msg: >-
+          object_store_apps entries {{ item }}
+          resolve to the same Garage access key ID
+      loop: "{{ object_store_duplicate_key_apps }}"
+      loop_control:
+        label: "{{ item }}"
+
+  tasks:
+    - name: Inspect the guarded data disk
+      ansible.builtin.import_tasks: tasks/guarded-data-disk/inspect.yml
+      vars:
+        guarded_disk_device: "{{ object_store_data_device }}"
+        guarded_disk_expected_size_bytes: "{{ object_store_data_size_bytes }}"
+        guarded_disk_label: "{{ object_store_data_label }}"
+        guarded_disk_mount_path: "{{ object_store_data_mount_path }}"
+        guarded_disk_boot_guard_path: "{{ object_store_data_guard_path }}"
+        guarded_disk_service_name: Garage
+
+    - name: Install base packages for Garage setup
+      ansible.builtin.apt:
+        name:
+          - acl
+          - ca-certificates
+          - e2fsprogs
+          - iproute2
+          - nfs-common
+          - openssl
+          - python3-boto3
+          - rclone
+          - restic
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        install_recommends: false
+
+    - name: Download the pinned Garage binary
+      ansible.builtin.get_url:
+        url: "{{ object_store_garage_download_url }}"
+        dest: "{{ object_store_garage_binary }}"
+        checksum: "sha256:{{ object_store_garage_sha256 }}"
+        owner: root
+        group: root
+        mode: "0755"
+      notify: Restart Garage
+
+    - name: Prepare the guarded data disk
+      ansible.builtin.import_tasks: tasks/guarded-data-disk/prepare.yml
+      vars:
+        guarded_disk_device: "{{ object_store_data_device }}"
+        guarded_disk_expected_size_bytes: "{{ object_store_data_size_bytes }}"
+        guarded_disk_label: "{{ object_store_data_label }}"
+        guarded_disk_mount_path: "{{ object_store_data_mount_path }}"
+        guarded_disk_boot_guard_path: "{{ object_store_data_guard_path }}"
+        guarded_disk_service_name: Garage
+
+    - name: Guard the backup share mount
+      ansible.builtin.include_tasks: tasks/guarded-backup-share.yml
+      vars:
+        guarded_share_server: "{{ object_store_backup_share_server }}"
+        guarded_share_export_path: "{{ object_store_backup_share_path }}"
+        guarded_share_mount_path: "{{ object_store_backup_mount_path }}"
+        guarded_share_readiness_helper_path: "{{ object_store_backup_share_helper }}"
+        guarded_share_service_name: Garage
+
+    - name: Ensure the object store configuration directory exists
+      ansible.builtin.file:
+        path: "{{ object_store_restic_password_path | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Install the object store restic password
+      ansible.builtin.copy:
+        dest: "{{ object_store_restic_password_path }}"
+        content: "{{ vault_object_store_restic_password }}"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Classify the object store restic repository state
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ object_store_repo_state_script }}"
+          - "{{ object_store_backup_repo_dir }}"
+      register: object_store_repo_state_result
+      changed_when: false
+
+    - name: Record the object store restic repository state
+      ansible.builtin.set_fact:
+        object_store_repo_state: "{{ object_store_repo_state_result.stdout | trim }}"
+
+    - name: Refuse an ambiguous object store restic repository state
+      ansible.builtin.fail:
+        msg: >-
+          {{ object_store_backup_repo_dir }} exists but does not look like an
+          empty repository or an existing restic repository; refusing to
+          modify it
+      when: object_store_repo_state not in ['fresh', 'retained']
+
+    - name: Create the empty object store restic repository directory
+      ansible.builtin.file:
+        path: "{{ object_store_backup_repo_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      when: object_store_repo_state == 'fresh'
+
+    - name: Initialize the object store restic repository
+      ansible.builtin.command:
+        argv:
+          - restic
+          - -r
+          - "{{ object_store_backup_repo_dir }}"
+          - init
+        creates: "{{ object_store_backup_repo_dir }}/config"
+      environment:
+        RESTIC_PASSWORD_FILE: "{{ object_store_restic_password_path }}"
+      when: object_store_repo_state == 'fresh'
+
+    - name: Open the existing object store restic repository
+      ansible.builtin.command:
+        argv:
+          - restic
+          - -r
+          - "{{ object_store_backup_repo_dir }}"
+          - cat
+          - config
+      environment:
+        RESTIC_PASSWORD_FILE: "{{ object_store_restic_password_path }}"
+      register: object_store_restic_open
+      changed_when: false
+      failed_when: false
+      when: object_store_repo_state == 'retained'
+
+    - name: Refuse an unreadable object store restic repository
+      ansible.builtin.fail:
+        msg: >-
+          {{ object_store_backup_repo_dir }} cannot be opened with
+          vault_object_store_restic_password; the password is wrong or the
+          repository is damaged, and the playbook will not modify it
+      when:
+        - object_store_repo_state == 'retained'
+        - (object_store_restic_open.rc | default(1)) != 0
+
+    - name: Ensure the Garage system user exists
+      ansible.builtin.user:
+        name: "{{ object_store_garage_user }}"
+        system: true
+        shell: /usr/sbin/nologin
+        create_home: false
+        state: present
+
+    - name: Ensure the Garage configuration directory exists
+      ansible.builtin.file:
+        path: "{{ object_store_garage_rpc_secret_file | dirname }}"
+        state: directory
+        owner: root
+        group: "{{ object_store_garage_user }}"
+        mode: "0750"
+
+    - name: Check whether the Garage RPC secret exists
+      ansible.builtin.stat:
+        path: "{{ object_store_garage_rpc_secret_file }}"
+      register: object_store_garage_rpc_secret_stat
+
+    - name: Generate the Garage RPC secret once
+      ansible.builtin.shell:
+        cmd: |
+          set -eu
+          umask 027
+          tmp="$(mktemp "{{ object_store_garage_rpc_secret_file }}.XXXXXX")"
+          trap 'rm -f "$tmp"' EXIT
+          openssl rand -hex 32 > "$tmp"
+          chown root:{{ object_store_garage_user }} "$tmp"
+          chmod 0640 "$tmp"
+          mv "$tmp" "{{ object_store_garage_rpc_secret_file }}"
+          trap - EXIT
+        creates: "{{ object_store_garage_rpc_secret_file }}"
+      args:
+        executable: /bin/sh
+      when: not object_store_garage_rpc_secret_stat.stat.exists
+      no_log: true
+
+    - name: Ensure the Garage RPC secret permissions
+      ansible.builtin.file:
+        path: "{{ object_store_garage_rpc_secret_file }}"
+        state: file
+        owner: root
+        group: "{{ object_store_garage_user }}"
+        mode: "0640"
+
+    - name: Ensure the Garage metadata directory exists
+      ansible.builtin.file:
+        path: "{{ object_store_garage_meta_dir }}"
+        state: directory
+        owner: "{{ object_store_garage_user }}"
+        group: "{{ object_store_garage_user }}"
+        mode: "0750"
+
+    - name: Ensure the Garage data directory exists
+      ansible.builtin.file:
+        path: "{{ object_store_garage_data_dir }}"
+        state: directory
+        owner: "{{ object_store_garage_user }}"
+        group: "{{ object_store_garage_user }}"
+        mode: "0750"
+
+    - name: Write the Garage configuration
+      ansible.builtin.copy:
+        dest: "{{ object_store_garage_config }}"
+        owner: root
+        group: "{{ object_store_garage_user }}"
+        mode: "0640"
+        content: |
+          metadata_dir = "{{ object_store_garage_meta_dir }}"
+          data_dir = "{{ object_store_garage_data_dir }}"
+          db_engine = "sqlite"
+          replication_factor = 1
+          metadata_fsync = true
+          data_fsync = true
+          metadata_auto_snapshot_interval = "6h"
+          rpc_bind_addr = "127.0.0.1:3901"
+          rpc_secret_file = "{{ object_store_garage_rpc_secret_file }}"
+
+          [s3_api]
+          s3_region = "garage"
+          api_bind_addr = "127.0.0.1:3900"
+      notify: Restart Garage
+
+    - name: Write the Garage systemd service unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/garage.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Garage object storage server
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=simple
+          User={{ object_store_garage_user }}
+          Group={{ object_store_garage_user }}
+          Environment=GARAGE_CONFIG_FILE={{ object_store_garage_config }}
+          # Garage requires 0600 for secret files; the RPC secret is kept
+          # root:garage 0640 so only garage and root can read it.
+          Environment=GARAGE_ALLOW_WORLD_READABLE_SECRETS=true
+          ExecStart={{ object_store_garage_binary }} server --single-node
+
+          [Install]
+          WantedBy=multi-user.target
+      register: object_store_garage_unit
+      notify: Restart Garage
+
+    - name: Ensure the Garage systemd drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/system/garage.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Add the Garage systemd drop-in for mounts and network
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/garage.service.d/alexandria.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          RequiresMountsFor={{ object_store_data_mount_path }}
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          ExecStartPre=+{{ object_store_data_guard_path }}
+      register: object_store_garage_dropin
+      notify: Restart Garage
+
+    - name: Reload systemd after installing Garage units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: object_store_garage_unit.changed or object_store_garage_dropin.changed
+
+    - name: Enable and start Garage
+      ansible.builtin.systemd_service:
+        name: garage.service
+        enabled: true
+        state: started
+
+    - name: Apply pending Garage configuration handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Wait for Garage to become healthy
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - health
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_garage_health
+      until: object_store_garage_health.rc == 0
+      retries: 60
+      delay: 1
+      changed_when: false
+
+    - name: Read existing Garage key information for each app
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - GetKeyInfo
+          - "-"
+        stdin: >-
+          {{ {
+            'id': app_secrets_values[item.name][item.access_key_id_key],
+            'showSecretKey': true
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_key_info_results
+      changed_when: false
+      failed_when: false
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      when: object_store_apps | length > 0
+      no_log: true
+
+    - name: Check existing Garage key secrets against Bitwarden values
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ object_store_secret_compare_script }}"
+        stdin: >-
+          {{ {
+            'expected': app_secrets_values[key_state.item.name][key_state.item.secret_access_key_key],
+            'actual': ((key_state.stdout | from_json).secretAccessKey | default('')) if key_state.rc == 0 else ''
+          } | to_json }}
+      register: object_store_key_secret_checks
+      changed_when: false
+      failed_when: false
+      loop: "{{ object_store_key_info_results.results | default([]) }}"
+      loop_control:
+        loop_var: key_state
+        label: "{{ key_state.item.name }}"
+      when:
+        - object_store_apps | length > 0
+        - key_state.rc == 0
+      no_log: true
+
+    - name: Initialize mismatched Garage key secret list
+      ansible.builtin.set_fact:
+        object_store_key_mismatches: []
+      no_log: true
+
+    - name: Identify apps whose existing Garage key secret differs
+      ansible.builtin.set_fact:
+        object_store_key_mismatches: >-
+          {{ object_store_key_mismatches + ([secret_check.key_state.item.name] if (
+            secret_check.rc | default(0)
+          ) != 0 else []) }}
+      loop: "{{ object_store_key_secret_checks.results | default([]) }}"
+      loop_control:
+        loop_var: secret_check
+        label: "{{ secret_check.key_state.item.name | default('app') }}"
+      when:
+        - object_store_apps | length > 0
+      no_log: true
+
+    - name: Refuse a changed secret for an existing Garage key
+      ansible.builtin.fail:
+        msg: >-
+          Existing Garage key ID for app {{ item }} has a different secret
+          than Bitwarden; Garage cannot change an existing key's secret, so
+          add a new key pair and retire the old key ID
+      loop: "{{ object_store_key_mismatches | default([]) }}"
+      loop_control:
+        label: "{{ item }}"
+      when: object_store_apps | length > 0
+
+    - name: Import missing Garage app keys from Bitwarden
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - ImportKey
+          - "-"
+        stdin: >-
+          {{ {
+            'accessKeyId': app_secrets_values[key_import.item.name][key_import.item.access_key_id_key],
+            'secretAccessKey': app_secrets_values[key_import.item.name][key_import.item.secret_access_key_key],
+            'name': key_import.item.name
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_key_info_results.results | default([]) }}"
+      loop_control:
+        loop_var: key_import
+        label: "{{ key_import.item.name }}"
+      when:
+        - object_store_apps | length > 0
+        - (key_import.rc | default(1)) != 0
+      no_log: true
+
+    - name: List existing Garage buckets
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - ListBuckets
+          - "-"
+        stdin: "{}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_bucket_list_before
+      changed_when: false
+
+    - name: Initialize missing Garage app bucket list
+      ansible.builtin.set_fact:
+        object_store_missing_buckets: []
+
+    - name: Find missing Garage app buckets
+      ansible.builtin.set_fact:
+        object_store_missing_buckets: >-
+          {{ object_store_missing_buckets + ([item] if item.bucket not in (
+            object_store_bucket_list_before.stdout | from_json
+            | map(attribute='globalAliases') | flatten
+          ) else []) }}
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Create missing Garage app buckets
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - CreateBucket
+          - "-"
+        stdin: "{{ {'globalAlias': item.bucket} | to_json }}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_missing_buckets }}"
+      loop_control:
+        label: "{{ item.bucket }}"
+
+    - name: List Garage bucket details for app reconciliation
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - ListBucketsInfo
+          - "-"
+        stdin: "{}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_bucket_info_list
+      changed_when: false
+
+    - name: List Garage key permissions for app reconciliation
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - ListKeysInfo
+          - "-"
+        stdin: "{}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_key_info_list
+      changed_when: false
+      no_log: true
+
+    - name: Find an existing Garage management key
+      ansible.builtin.set_fact:
+        object_store_management_key_matches: >-
+          {{ (object_store_key_info_list.stdout | from_json)
+             | selectattr('name', 'equalto', 'alexandria-management')
+             | map(attribute='accessKeyId') | list }}
+      no_log: true
+
+    - name: Create the Garage management key
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - CreateKey
+          - "-"
+        stdin: "{{ {'name': 'alexandria-management'} | to_json }}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_management_key_created
+      changed_when: true
+      when:
+        - object_store_apps | length > 0
+        - object_store_management_key_matches | length == 0
+      no_log: true
+
+    - name: Record the Garage management key ID
+      ansible.builtin.set_fact:
+        object_store_management_key_id: >-
+          {{ object_store_management_key_matches | first
+             if object_store_management_key_matches | length > 0
+             else (object_store_management_key_created.stdout | from_json).accessKeyId }}
+      when: object_store_apps | length > 0
+      no_log: true
+
+    - name: Initialize object store app reconciliation inputs
+      ansible.builtin.set_fact:
+        object_store_app_keys: []
+      no_log: true
+
+    - name: Build object store app reconciliation inputs
+      ansible.builtin.set_fact:
+        object_store_app_keys: >-
+          {{ object_store_app_keys + [{
+            'name': item.name,
+            'bucket': item.bucket,
+            'max_size_bytes': (item.max_size_gib | int) * 1073741824,
+            'access_key_id': app_secrets_values[item.name][item.access_key_id_key],
+            'retired_access_key_ids': item.retired_access_key_ids | default([])
+          }] }}
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Compute Garage app access plan
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ object_store_access_plan_script }}"
+        stdin: >-
+          {{ {
+            'apps': object_store_app_keys,
+            'buckets': object_store_bucket_info_list.stdout | from_json,
+            'keys': object_store_key_info_list.stdout | from_json,
+            'management_key_id': object_store_management_key_id | default('')
+          } | to_json }}
+      register: object_store_plan_result
+      changed_when: false
+      no_log: true
+
+    - name: Record Garage app access plan
+      ansible.builtin.set_fact:
+        object_store_plan: "{{ object_store_plan_result.stdout | from_json }}"
+      no_log: true
+
+    - name: Refuse incomplete Garage app reconciliation
+      ansible.builtin.fail:
+        msg: >-
+          Garage app reconciliation failed:
+          {{ object_store_plan.errors | default([]) | join('; ') }}
+      when: object_store_plan.errors | default([]) | length > 0
+
+    - name: Set Garage app bucket size limits
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - UpdateBucket
+          - "-"
+        stdin: >-
+          {{ {
+            'id': item.bucket_id,
+            'body': {
+              'quotas': (
+                {'maxSize': item.max_size_bytes}
+                if item.max_objects is none
+                else {
+                  'maxSize': item.max_size_bytes,
+                  'maxObjects': item.max_objects
+                }
+              )
+            }
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.quota_updates | default([]) }}"
+      loop_control:
+        label: "{{ item.app }}"
+
+    - name: Revoke owner permission on app's own Garage bucket
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - DenyBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': item.access_key_id,
+            'permissions': {'owner': true, 'read': false, 'write': false}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.deny_own_owner | default([]) }}"
+      loop_control:
+        label: "{{ item.app }}"
+      no_log: true
+
+    - name: Revoke app key grants on other Garage buckets
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - DenyBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': item.access_key_id,
+            'permissions': {'owner': true, 'read': true, 'write': true}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.revoke_other | default([]) }}"
+      loop_control:
+        label: "{{ item.app }}"
+      no_log: true
+
+    - name: Grant each app key read and write on its own Garage bucket
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - AllowBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': item.access_key_id,
+            'permissions': {'owner': false, 'read': true, 'write': true}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.allow_own | default([]) }}"
+      loop_control:
+        label: "{{ item.app }}"
+      no_log: true
+
+    - name: Delete retired Garage app keys
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - DeleteKey
+          - "-"
+        stdin: "{{ {'id': item.key_id} | to_json }}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.delete_keys | default([]) }}"
+      loop_control:
+        label: "{{ item.app }}"
+      no_log: true
+
+    - name: Revoke read and write on app buckets from the Garage management key
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - DenyBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': item.access_key_id,
+            'permissions': {'owner': false, 'read': true, 'write': true}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.management_deny_access | default([]) }}"
+      loop_control:
+        label: "alexandria-management"
+      no_log: true
+
+    - name: Grant the Garage management key owner-only on app buckets
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - AllowBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': item.access_key_id,
+            'permissions': {'owner': true, 'read': false, 'write': false}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_plan.management_allow_owner | default([]) }}"
+      loop_control:
+        label: "alexandria-management"
+      no_log: true
+
+    - name: Initialize object store lifecycle inputs
+      ansible.builtin.set_fact:
+        object_store_lifecycle_apps: []
+
+    - name: Build object store lifecycle inputs
+      ansible.builtin.set_fact:
+        object_store_lifecycle_apps: >-
+          {{ object_store_lifecycle_apps + [{
+            'bucket': item.bucket,
+            'name': item.name,
+            'days': (item.expire_after_days | int) if item.expire_after_days is defined else none,
+            'prefix': item.expire_prefix if item.expire_prefix is defined else none
+          }] }}
+      loop: "{{ object_store_apps }}"
+      loop_control:
+        label: "{{ item.name }}"
+      no_log: true
+
+    - name: Read the Garage management key secret for lifecycle rules
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - GetKeyInfo
+          - "-"
+        stdin: >-
+          {{ {
+            'id': object_store_management_key_id,
+            'showSecretKey': true
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_management_key_info
+      changed_when: false
+      when: object_store_apps | length > 0
+      no_log: true
+
+    - name: Reconcile Garage app bucket lifecycle rules
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ object_store_lifecycle_script }}"
+        stdin: >-
+          {{ {
+            'apps': object_store_lifecycle_apps,
+            'endpoint': 'http://127.0.0.1:3900',
+            'region': 'garage',
+            'access_key_id': object_store_management_key_id,
+            'secret_access_key': (object_store_management_key_info.stdout | from_json).secretAccessKey
+          } | to_json }}
+      register: object_store_lifecycle_result
+      changed_when: >-
+        (object_store_lifecycle_result.stdout | from_json).changed
+      when: object_store_apps | length > 0
+      no_log: true
+
+    - name: List Garage keys to reconcile the backup key
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - ListKeysInfo
+          - "-"
+        stdin: "{}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_backup_keys
+      changed_when: false
+      no_log: true
+
+    - name: Find the Garage backup key
+      ansible.builtin.set_fact:
+        object_store_backup_key: >-
+          {{ ((object_store_backup_keys.stdout | from_json)
+              | selectattr('name', 'defined')
+              | selectattr('name', 'equalto', 'alexandria-backup')
+              | list | first) | default({}) }}
+      no_log: true
+
+    - name: Create the Garage backup key
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - CreateKey
+          - "-"
+        stdin: '{"name": "alexandria-backup"}'
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      when: (object_store_backup_key.accessKeyId | default('')) | length == 0
+      no_log: true
+
+    - name: List Garage keys after creating the backup key
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - ListKeysInfo
+          - "-"
+        stdin: "{}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_backup_keys_after_create
+      changed_when: false
+      when: (object_store_backup_key.accessKeyId | default('')) | length == 0
+      no_log: true
+
+    - name: Record the existing Garage backup key id
+      ansible.builtin.set_fact:
+        object_store_backup_key_id: "{{ object_store_backup_key.accessKeyId }}"
+      when: (object_store_backup_key.accessKeyId | default('')) | length > 0
+      no_log: true
+
+    - name: Record the newly created Garage backup key id
+      ansible.builtin.set_fact:
+        object_store_backup_key_id: >-
+          {{ ((object_store_backup_keys_after_create.stdout | from_json)
+              | selectattr('name', 'defined')
+              | selectattr('name', 'equalto', 'alexandria-backup')
+              | list | first).accessKeyId }}
+      when: (object_store_backup_key.accessKeyId | default('')) | length == 0
+      no_log: true
+
+    - name: Read the Garage backup key permissions
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - GetKeyInfo
+          - "-"
+        stdin: "{{ {'id': object_store_backup_key_id} | to_json }}"
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      register: object_store_backup_key_info
+      changed_when: false
+      no_log: true
+
+    - name: Compute the Garage backup key access plan
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - "{{ object_store_backup_access_plan_script }}"
+        stdin: >-
+          {{ {
+            'apps': object_store_apps | map(attribute='bucket') | list,
+            'buckets': object_store_bucket_info_list.stdout | from_json,
+            'key': object_store_backup_key_info.stdout | from_json
+          } | to_json }}
+      register: object_store_backup_plan_result
+      changed_when: false
+      no_log: true
+
+    - name: Record the Garage backup key access plan
+      ansible.builtin.set_fact:
+        object_store_backup_plan: "{{ object_store_backup_plan_result.stdout | from_json }}"
+      no_log: true
+
+    - name: Refuse incomplete Garage backup key reconciliation
+      ansible.builtin.fail:
+        msg: >-
+          Garage backup key reconciliation failed:
+          {{ object_store_backup_plan.errors | default([]) | join('; ') }}
+      when: object_store_backup_plan.errors | default([]) | length > 0
+
+    - name: Revoke drifted Garage backup key grants
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - DenyBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': object_store_backup_key_id,
+            'permissions': {'owner': true, 'read': true, 'write': true}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_backup_plan.deny | default([]) }}"
+      loop_control:
+        label: "{{ item.bucket | default('') or item.bucket_id }}"
+      no_log: true
+
+    - name: Grant the Garage backup key read-only access to app buckets
+      ansible.builtin.command:
+        argv:
+          - "{{ object_store_garage_binary }}"
+          - json-api
+          - AllowBucketKey
+          - "-"
+        stdin: >-
+          {{ {
+            'bucketId': item.bucket_id,
+            'accessKeyId': object_store_backup_key_id,
+            'permissions': {'owner': false, 'read': true, 'write': false}
+          } | to_json }}
+      environment:
+        GARAGE_CONFIG_FILE: "{{ object_store_garage_config }}"
+      changed_when: true
+      loop: "{{ object_store_backup_plan.allow | default([]) }}"
+      loop_control:
+        label: "{{ item.bucket }}"
+      no_log: true
+
+    - name: Install nginx
+      ansible.builtin.apt:
+        name: nginx
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        install_recommends: false
+
+    - name: Remove the nginx default site
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/nginx/sites-enabled/default
+        - /etc/nginx/sites-available/default
+      notify: Reload nginx
+
+    - name: Ensure the TLS certificate directory exists
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      loop: "{{ [object_store_cert_path | dirname, object_store_key_path | dirname] | unique }}"
+
+    - name: Install the object store TLS certificate
+      ansible.builtin.copy:
+        dest: "{{ object_store_cert_path }}"
+        content: "{{ vault_object_store_server_cert }}"
+        owner: root
+        group: root
+        mode: "0644"
+      no_log: true
+      notify: Reload nginx
+
+    - name: Install the object store TLS private key
+      ansible.builtin.copy:
+        dest: "{{ object_store_key_path }}"
+        content: "{{ vault_object_store_server_key }}"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+      notify: Reload nginx
+
+    - name: Write the object store nginx TLS proxy configuration
+      ansible.builtin.copy:
+        dest: /etc/nginx/conf.d/alexandria-object-store.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          server {
+              listen {{ object_store_listen_address }}:443 ssl;
+              server_name _;
+
+              ssl_certificate {{ object_store_cert_path }};
+              ssl_certificate_key {{ object_store_key_path }};
+              ssl_protocols TLSv1.2 TLSv1.3;
+
+              access_log off;
+              client_max_body_size 0;
+
+              location / {
+                  proxy_pass http://127.0.0.1:3900;
+                  proxy_set_header Host $http_host;
+                  proxy_http_version 1.1;
+                  proxy_request_buffering off;
+                  proxy_buffering off;
+                  proxy_read_timeout 300s;
+                  proxy_send_timeout 300s;
+              }
+          }
+      notify: Reload nginx
+
+    - name: Ensure the local CA certificate directory exists
+      ansible.builtin.file:
+        path: /usr/local/share/ca-certificates
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the private CA certificate for obj01 trust
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/postgresql-ca.crt"
+        dest: /usr/local/share/ca-certificates/alexandria-ca.crt
+        owner: root
+        group: root
+        mode: "0644"
+      register: object_store_ca_certificate
+
+    - name: Refresh the system CA certificate store
+      ansible.builtin.command:
+        argv:
+          - update-ca-certificates
+      when: object_store_ca_certificate.changed
+
+    - name: Ensure the nginx systemd drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/system/nginx.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Add the nginx systemd drop-in waiting for the network
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/nginx.service.d/alexandria.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Wants=network-online.target
+          After=network-online.target
+      register: object_store_nginx_dropin
+
+    - name: Reload systemd after installing the nginx drop-in
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: object_store_nginx_dropin.changed
+
+    - name: Enable and start nginx
+      ansible.builtin.systemd_service:
+        name: nginx.service
+        enabled: true
+        state: started
+
+    - name: Apply pending nginx configuration handlers
+      ansible.builtin.meta: flush_handlers
+
+    - name: Read current ufw rules
+      ansible.builtin.command:
+        argv:
+          - ufw
+          - show
+          - added
+      register: object_store_ufw_rules
+      changed_when: false
+
+    - name: Find stale object store client firewall rules
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -c
+          - |
+            import json, re, sys
+            listen = sys.argv[1]
+            rules = json.loads(sys.argv[2])
+            desired = {rule["ip"]: rule["comment"] for rule in rules}
+            pattern = re.compile(
+                r"^ufw\s+allow\s+from\s+(\S+)\s+to\s+(\S+)\s+port\s+443\s+proto\s+tcp"
+                r"(?:\s+comment\s+'(.*)')?$"
+            )
+            stale = []
+            for raw in sys.stdin.read().splitlines():
+                match = pattern.match(raw.strip())
+                if not match:
+                    continue
+                source, destination, comment = match.groups()
+                if destination != listen:
+                    continue
+                if source in desired and comment == desired[source]:
+                    continue
+                entry = {"from": source, "to": destination}
+                if comment is not None:
+                    entry["comment"] = comment
+                stale.append(entry)
+            print(json.dumps(stale))
+          - "{{ object_store_listen_address }}"
+          - "{{ object_store_firewall_rules | to_json }}"
+        stdin: "{{ object_store_ufw_rules.stdout }}"
+      register: object_store_stale_ufw_result
+      changed_when: false
+
+    - name: Record stale object store client firewall rules
+      ansible.builtin.set_fact:
+        object_store_stale_ufw_rules: "{{ object_store_stale_ufw_result.stdout | from_json }}"
+
+    - name: Remove stale object store client firewall rules
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ item.from }}"
+        to_ip: "{{ item.to }}"
+        port: "443"
+        proto: tcp
+        delete: true
+        comment: "{{ item.comment | default(omit) }}"
+      loop: "{{ object_store_stale_ufw_rules }}"
+      loop_control:
+        label: "{{ item.from }}"
+
+    - name: Allow exactly the listed object store clients through the firewall
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ item.ip }}"
+        to_ip: "{{ object_store_listen_address }}"
+        port: "443"
+        proto: tcp
+        comment: "{{ item.comment }}"
+      loop: "{{ object_store_firewall_rules }}"
+      loop_control:
+        label: "{{ item.ip }}"
+
+    - name: Write the object store backup script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-object-backup
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import errno
+          import fcntl
+          import hashlib
+          import hmac
+          import http.client
+          import json
+          import os
+          import subprocess
+          import sys
+          import urllib.parse
+          import xml.etree.ElementTree as ET
+          from datetime import datetime, timezone
+
+          GARAGE_BINARY = {{ object_store_garage_binary | to_json }}
+          GARAGE_CONFIG = {{ object_store_garage_config | to_json }}
+          GARAGE_KEY_NAME = "alexandria-backup"
+          ENDPOINT_HOST = "127.0.0.1"
+          ENDPOINT_PORT = 3900
+          REGION = "garage"
+          BUCKETS = {{ (object_store_apps | map(attribute='bucket') | list) | to_json }}
+          REPO_DIR = {{ object_store_backup_repo_dir | to_json }}
+          PASSWORD_FILE = {{ object_store_restic_password_path | to_json }}
+          SHARE_HELPER = {{ object_store_backup_share_helper | to_json }}
+          MIRROR_ROOT = {{ object_store_garage_mirror_dir | to_json }}
+          LOCK_PATH = {{ object_store_backup_lock | to_json }}
+
+
+          def log(message):
+              print("alexandria-object-backup: " + message, file=sys.stderr)
+
+
+          def redact(text, *secrets):
+              for secret in secrets:
+                  if secret:
+                      text = text.replace(secret, "[redacted]")
+              return text
+
+
+          def parse_arguments(argv):
+              allow_empty = set()
+              index = 1
+              while index < len(argv):
+                  if argv[index] == "--allow-empty" and index + 1 < len(argv):
+                      allow_empty.add(argv[index + 1])
+                      index += 2
+                      continue
+                  log("usage: alexandria-object-backup [--allow-empty BUCKET]...")
+                  raise SystemExit(2)
+              return allow_empty
+
+
+          def acquire_lock():
+              fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+              try:
+                  fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+              except OSError as error:
+                  os.close(fd)
+                  if error.errno in (errno.EACCES, errno.EAGAIN):
+                      return None
+                  raise
+              return fd
+
+
+          def check_share():
+              result = subprocess.run(
+                  [SHARE_HELPER], capture_output=True, text=True, check=False
+              )
+              if result.returncode != 0:
+                  detail = (result.stderr or result.stdout or "").strip()
+                  log(
+                      "backup share unavailable or mounted from an unexpected source"
+                      + (": " + detail if detail else "")
+                  )
+                  return False
+              return True
+
+
+          def read_backup_key():
+              environment = os.environ.copy()
+              environment["GARAGE_CONFIG_FILE"] = GARAGE_CONFIG
+              listing = subprocess.run(
+                  [GARAGE_BINARY, "json-api", "ListKeysInfo", "-"],
+                  input="{}",
+                  capture_output=True,
+                  text=True,
+                  env=environment,
+                  check=False,
+              )
+              if listing.returncode != 0:
+                  raise RuntimeError(
+                      "cannot list Garage keys: "
+                      + redact((listing.stderr or listing.stdout or "").strip())
+                  )
+              keys = json.loads(listing.stdout)
+              key = next(
+                  (entry for entry in keys if entry.get("name") == GARAGE_KEY_NAME), None
+              )
+              if key is None or not key.get("accessKeyId"):
+                  raise RuntimeError("Garage key " + GARAGE_KEY_NAME + " does not exist")
+              access_key_id = key["accessKeyId"]
+              info = subprocess.run(
+                  [GARAGE_BINARY, "json-api", "GetKeyInfo", "-"],
+                  input=json.dumps({"id": access_key_id, "showSecretKey": True}),
+                  capture_output=True,
+                  text=True,
+                  env=environment,
+                  check=False,
+              )
+              if info.returncode != 0:
+                  raise RuntimeError(
+                      "cannot read Garage backup key secret: "
+                      + redact((info.stderr or info.stdout or "").strip())
+                  )
+              body = json.loads(info.stdout)
+              secret_access_key = body.get("secretAccessKey")
+              if not secret_access_key:
+                  raise RuntimeError("Garage backup key has no secret")
+              return access_key_id, secret_access_key
+
+
+          def _sign(key, message):
+              return hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()
+
+
+          def _xml_name(tag):
+              return tag.rsplit("}", 1)[-1]
+
+
+          def list_objects(access_key_id, secret_access_key, bucket):
+              objects = {}
+              continuation = None
+              quote = lambda value: urllib.parse.quote(value, safe="-_.~")
+              while True:
+                  parameters = [("list-type", "2"), ("max-keys", "1000")]
+                  if continuation:
+                      parameters.append(("continuation-token", continuation))
+                  encoded = sorted((quote(key), quote(value)) for key, value in parameters)
+                  canonical_query = "&".join(key + "=" + value for key, value in encoded)
+                  canonical_uri = "/" + quote(bucket)
+                  now = datetime.now(timezone.utc)
+                  amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+                  date_stamp = now.strftime("%Y%m%d")
+                  payload_hash = hashlib.sha256(b"").hexdigest()
+                  host = ENDPOINT_HOST + ":" + str(ENDPOINT_PORT)
+                  canonical_headers = (
+                      "host:" + host + "\n"
+                      "x-amz-content-sha256:" + payload_hash + "\n"
+                      "x-amz-date:" + amz_date + "\n"
+                  )
+                  signed_headers = "host;x-amz-content-sha256;x-amz-date"
+                  canonical_request = "\n".join(
+                      [
+                          "GET",
+                          canonical_uri,
+                          canonical_query,
+                          canonical_headers,
+                          signed_headers,
+                          payload_hash,
+                      ]
+                  )
+                  scope = date_stamp + "/" + REGION + "/s3/aws4_request"
+                  string_to_sign = "\n".join(
+                      [
+                          "AWS4-HMAC-SHA256",
+                          amz_date,
+                          scope,
+                          hashlib.sha256(canonical_request.encode("utf-8")).hexdigest(),
+                      ]
+                  )
+                  key_date = _sign(("AWS4" + secret_access_key).encode("utf-8"), date_stamp)
+                  key_region = _sign(key_date, REGION)
+                  key_service = _sign(key_region, "s3")
+                  key_signing = _sign(key_service, "aws4_request")
+                  signature = hmac.new(
+                      key_signing, string_to_sign.encode("utf-8"), hashlib.sha256
+                  ).hexdigest()
+                  authorization = (
+                      "AWS4-HMAC-SHA256 Credential="
+                      + access_key_id
+                      + "/"
+                      + scope
+                      + ", SignedHeaders="
+                      + signed_headers
+                      + ", Signature="
+                      + signature
+                  )
+                  headers = {
+                      "Host": host,
+                      "x-amz-content-sha256": payload_hash,
+                      "x-amz-date": amz_date,
+                      "Authorization": authorization,
+                  }
+                  path = canonical_uri + ("?" + canonical_query if canonical_query else "")
+                  connection = http.client.HTTPConnection(
+                      ENDPOINT_HOST, ENDPOINT_PORT, timeout=60
+                  )
+                  try:
+                      connection.request("GET", path, headers=headers)
+                      response = connection.getresponse()
+                      body = response.read()
+                      status = response.status
+                  finally:
+                      connection.close()
+                  if status != 200:
+                      raise RuntimeError(
+                          "S3 list failed for bucket "
+                          + bucket
+                          + ": HTTP "
+                          + str(status)
+                          + " "
+                          + redact(body.decode("utf-8", "replace").strip(), secret_access_key)
+                      )
+                  root = ET.fromstring(body)
+                  for node in root:
+                      if _xml_name(node.tag) != "Contents":
+                          continue
+                      values = {}
+                      for child in node:
+                          values[_xml_name(child.tag)] = child.text or ""
+                      key = values.get("Key", "")
+                      objects[key] = {
+                          "size": int(values.get("Size", "0")),
+                          "etag": values.get("ETag", ""),
+                      }
+                  next_token = None
+                  truncated = False
+                  for node in root:
+                      name = _xml_name(node.tag)
+                      if name == "NextContinuationToken":
+                          next_token = node.text or ""
+                      elif name == "IsTruncated":
+                          truncated = (node.text or "").strip().lower() == "true"
+                  if not truncated or not next_token:
+                      break
+                  continuation = next_token
+              return objects
+
+
+          def rclone_environment(access_key_id, secret_access_key):
+              environment = os.environ.copy()
+              environment.update(
+                  {
+                      "RCLONE_CONFIG_GARAGE_TYPE": "s3",
+                      "RCLONE_CONFIG_GARAGE_PROVIDER": "Other",
+                      "RCLONE_CONFIG_GARAGE_ENV_AUTH": "false",
+                      "RCLONE_CONFIG_GARAGE_ACCESS_KEY_ID": access_key_id,
+                      "RCLONE_CONFIG_GARAGE_SECRET_ACCESS_KEY": secret_access_key,
+                      "RCLONE_CONFIG_GARAGE_ENDPOINT": "http://"
+                      + ENDPOINT_HOST
+                      + ":"
+                      + str(ENDPOINT_PORT),
+                      "RCLONE_CONFIG_GARAGE_REGION": REGION,
+                      "RCLONE_CONFIG_GARAGE_FORCE_PATH_STYLE": "true",
+                  }
+              )
+              return environment
+
+
+          {{ object_store_restic_environment_function }}
+
+
+          def run_restic(args):
+              return subprocess.run(
+                  ["restic", *args],
+                  capture_output=True,
+                  text=True,
+                  env=restic_environment(),
+                  check=False,
+              )
+
+
+          def list_snapshots(bucket):
+              result = run_restic(
+                  ["snapshots", "--host", "obj01", "--tag", "bucket=" + bucket, "--json"]
+              )
+              if result.returncode != 0:
+                  raise RuntimeError(
+                      "cannot list restic snapshots: "
+                      + redact((result.stderr or result.stdout or "").strip())
+                  )
+              return json.loads(result.stdout or "[]")
+
+
+          def parse_snapshot_time(snapshot):
+              raw = str(snapshot.get("time", ""))
+              try:
+                  value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+              except ValueError:
+                  return datetime.min.replace(tzinfo=timezone.utc)
+              if value.tzinfo is None:
+                  value = value.replace(tzinfo=timezone.utc)
+              return value.astimezone(timezone.utc)
+
+
+          def newest_snapshot(bucket):
+              snapshots = list_snapshots(bucket)
+              if not snapshots:
+                  return None
+              return max(snapshots, key=parse_snapshot_time)
+
+
+          def snapshot_ids_from_output(output):
+              ids = set()
+              for line in (output or "").splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  try:
+                      item = json.loads(line)
+                  except ValueError:
+                      continue
+                  if isinstance(item, dict):
+                      snapshot_id = item.get("snapshot_id")
+                      if isinstance(snapshot_id, str) and snapshot_id:
+                          ids.add(snapshot_id)
+              return ids
+
+
+          def snapshot_ids_at_start(bucket, started):
+              started_second = started.replace(microsecond=0)
+              ids = set()
+              for snapshot in list_snapshots(bucket):
+                  snapshot_id = snapshot.get("id")
+                  if not snapshot_id:
+                      continue
+                  parsed = parse_snapshot_time(snapshot)
+                  if parsed != datetime.min.replace(tzinfo=timezone.utc) and parsed == started_second:
+                      ids.add(str(snapshot_id))
+              return ids
+
+
+          def remove_incomplete_snapshots(bucket, started, output):
+              candidates = snapshot_ids_from_output(output)
+              if not candidates:
+                  candidates = snapshot_ids_at_start(bucket, started)
+              for snapshot_id in sorted(candidates):
+                  result = run_restic(
+                      ["forget", "--retry-lock", "5m", snapshot_id]
+                  )
+                  if result.returncode != 0:
+                      raise RuntimeError(
+                          "cannot remove incomplete snapshot "
+                          + snapshot_id
+                          + ": "
+                          + redact((result.stderr or result.stdout or "").strip())
+                      )
+
+
+          def snapshot_has_files(snapshot_id):
+              result = run_restic(["ls", "--json", snapshot_id])
+              if result.returncode != 0:
+                  raise RuntimeError(
+                      "cannot list restic snapshot contents: "
+                      + redact((result.stderr or result.stdout or "").strip())
+                  )
+              for line in result.stdout.splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  try:
+                      item = json.loads(line)
+                  except ValueError:
+                      continue
+                  items = item if isinstance(item, list) else [item]
+                  for entry in items:
+                      if not isinstance(entry, dict):
+                          continue
+                      if entry.get("struct_type") != "node":
+                          continue
+                      if entry.get("type") == "file":
+                          return True
+              return False
+
+
+          def refuse_empty_bucket(bucket, allow_empty):
+              if bucket in allow_empty:
+                  return
+              newest = newest_snapshot(bucket)
+              if newest is not None and snapshot_has_files(newest.get("id", "")):
+                  raise RuntimeError(
+                      "bucket is empty but its newest snapshot has files; "
+                      "pass --allow-empty "
+                      + bucket
+                      + " to allow this once"
+                  )
+
+
+          def mirror_has_files(objects_dir):
+              for current, dirs, files in os.walk(objects_dir):
+                  for name in files:
+                      if os.path.isfile(os.path.join(current, name)):
+                          return True
+              return False
+
+
+          def verify_mirror(
+              access_key_id, secret_access_key, bucket, initial, objects_dir
+          ):
+              mismatches = []
+              for key, metadata in initial.items():
+                  if key.endswith("/"):
+                      mismatches.append(key)
+                      continue
+                  path = os.path.join(objects_dir, key.lstrip("/"))
+                  if os.path.isfile(path) and os.path.getsize(path) == metadata["size"]:
+                      continue
+                  mismatches.append(key)
+              if not mismatches:
+                  return []
+              current = list_objects(access_key_id, secret_access_key, bucket)
+              problems = []
+              for key in sorted(mismatches):
+                  listed = initial[key]
+                  now = current.get(key)
+                  if now is None:
+                      continue
+                  if now["size"] != listed["size"] or now["etag"] != listed["etag"]:
+                      continue
+                  problems.append(key)
+              return problems
+
+
+          def backup_bucket(
+              bucket, access_key_id, secret_access_key, allow_empty
+          ):
+              started = datetime.now(timezone.utc)
+              restic_start = started.strftime("%Y-%m-%d %H:%M:%S")
+              initial = list_objects(access_key_id, secret_access_key, bucket)
+              if not initial:
+                  refuse_empty_bucket(bucket, allow_empty)
+              mirror_dir = os.path.join(MIRROR_ROOT, bucket)
+              objects_dir = os.path.join(mirror_dir, "objects")
+              os.makedirs(objects_dir, exist_ok=True)
+              sync = subprocess.run(
+                  [
+                      "rclone",
+                      "sync",
+                      "--use-server-modtime",
+                      "garage:" + bucket,
+                      objects_dir,
+                  ],
+                  capture_output=True,
+                  text=True,
+                  env=rclone_environment(access_key_id, secret_access_key),
+                  check=False,
+              )
+              if sync.returncode != 0:
+                  raise RuntimeError(
+                      "rclone sync failed: "
+                      + redact(
+                          (sync.stderr or sync.stdout or "").strip(), secret_access_key
+                      )
+                  )
+              problems = verify_mirror(
+                  access_key_id, secret_access_key, bucket, initial, objects_dir
+              )
+              if problems:
+                  raise RuntimeError(
+                      "incomplete mirror copy for object(s): " + ", ".join(problems)
+                  )
+              if not mirror_has_files(objects_dir):
+                  refuse_empty_bucket(bucket, allow_empty)
+              backup = subprocess.run(
+                  [
+                      "restic",
+                      "backup",
+                      "--host",
+                      "obj01",
+                      "--tag",
+                      "bucket=" + bucket,
+                      "--time",
+                      restic_start,
+                      "--retry-lock",
+                      "5m",
+                      "--json",
+                      ".",
+                  ],
+                  cwd=mirror_dir,
+                  capture_output=True,
+                  text=True,
+                  env=restic_environment(),
+                  check=False,
+              )
+              if backup.returncode != 0:
+                  detail = redact(
+                      (backup.stderr or backup.stdout or "").strip()
+                  )
+                  try:
+                      remove_incomplete_snapshots(bucket, started, backup.stdout)
+                  except Exception as cleanup_error:
+                      detail = (
+                          detail
+                          + "; could not remove incomplete snapshot: "
+                          + redact(str(cleanup_error))
+                      )
+                  raise RuntimeError("restic backup failed: " + detail)
+
+
+          def main():
+              allow_empty = parse_arguments(sys.argv)
+              lock_fd = acquire_lock()
+              if lock_fd is None:
+                  log("backup lock is held; skipping this run")
+                  return 0
+              try:
+                  if not check_share():
+                      return 1
+                  try:
+                      access_key_id, secret_access_key = read_backup_key()
+                  except Exception as error:
+                      log(redact(str(error)))
+                      return 1
+                  failed = False
+                  for bucket in BUCKETS:
+                      try:
+                          backup_bucket(
+                              bucket, access_key_id, secret_access_key, allow_empty
+                          )
+                      except Exception as error:
+                          log("bucket " + bucket + ": " + redact(str(error), secret_access_key))
+                          failed = True
+                  return 1 if failed else 0
+              finally:
+                  os.close(lock_fd)
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+
+
+    - name: Write the object store backup service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-backup.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Encrypted Garage object bucket backup
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          User=root
+          Group=root
+          TimeoutStartSec=900
+          ExecStart=/usr/local/sbin/alexandria-object-backup
+      register: object_store_backup_service_unit
+
+    - name: Write the object store backup timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-backup.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Encrypted Garage object bucket backup every 15 minutes
+
+          [Timer]
+          OnCalendar=*:0/15
+          AccuracySec=1s
+          Persistent=true
+          Unit=alexandria-object-backup.service
+
+          [Install]
+          WantedBy=timers.target
+      register: object_store_backup_timer_unit
+
+    - name: Reload systemd for object store backup units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: >-
+        object_store_backup_service_unit.changed or
+        object_store_backup_timer_unit.changed
+
+    - name: Enable and start the object store backup timer
+      ansible.builtin.systemd_service:
+        name: alexandria-object-backup.timer
+        enabled: true
+        state: started
+
+    - name: Ensure the object store check state directory exists
+      ansible.builtin.file:
+        path: "{{ object_store_check_success_file | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write the object store backup check script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-object-backup-check
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from datetime import datetime, timezone
+
+          APPS = [
+          {% for app in object_store_apps %}
+              {"bucket": {{ app.bucket | to_json }}, "days": {{ (app.backup_retention_days | default(63)) | int }}},
+          {% endfor %}
+          ]
+          REPO_DIR = {{ object_store_backup_repo_dir | to_json }}
+          PASSWORD_FILE = {{ object_store_restic_password_path | to_json }}
+          SUCCESS_FILE = {{ object_store_check_success_file | to_json }}
+
+
+          def log(message):
+              print("alexandria-object-backup-check: " + message, file=sys.stderr)
+
+
+          {{ object_store_restic_environment_function }}
+
+
+          def run_restic(args):
+              result = subprocess.run(
+                  ["restic", *args],
+                  capture_output=True,
+                  text=True,
+                  env=restic_environment(),
+                  check=False,
+              )
+              if result.returncode != 0:
+                  detail = (result.stderr or result.stdout or "").strip()
+                  log(
+                      "restic " + " ".join(args) + " failed"
+                      + (": " + detail if detail else "")
+                  )
+              return result.returncode == 0
+
+
+          def write_success():
+              directory = os.path.dirname(SUCCESS_FILE)
+              os.makedirs(directory, mode=0o755, exist_ok=True)
+              timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              with tempfile.NamedTemporaryFile(
+                  mode="w",
+                  encoding="utf-8",
+                  dir=directory,
+                  prefix=".object-store-check-success.",
+                  delete=False,
+              ) as handle:
+                  handle.write(timestamp + "\n")
+                  temporary = handle.name
+              os.chmod(temporary, 0o644)
+              os.replace(temporary, SUCCESS_FILE)
+
+
+          def main():
+              succeeded = True
+              for app in APPS:
+                  if not run_restic(
+                      [
+                          "forget",
+                          "--tag",
+                          "bucket=" + app["bucket"],
+                          "--group-by",
+                          "host,tags",
+                          "--keep-within",
+                          "2d",
+                          "--keep-within-hourly",
+                          str(app["days"]) + "d",
+                          "--retry-lock",
+                          "15m",
+                      ]
+                  ):
+                      succeeded = False
+              if not run_restic(["prune", "--retry-lock", "15m"]):
+                  succeeded = False
+              if not run_restic(["check", "--read-data", "--no-lock"]):
+                  succeeded = False
+              if not succeeded:
+                  return 1
+              write_success()
+              return 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+
+    - name: Write the object store backup check service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-backup-check.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Thin and verify Garage object store backups weekly
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          User=root
+          Group=root
+          TimeoutStartSec=12h
+          ExecStart=/usr/local/sbin/alexandria-object-backup-check
+      register: object_store_backup_check_service_unit
+
+    - name: Write the object store backup check timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-backup-check.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Weekly Garage object store backup retention and check
+
+          [Timer]
+          OnCalendar=Sun 03:00
+          Persistent=true
+          Unit=alexandria-object-backup-check.service
+
+          [Install]
+          WantedBy=timers.target
+      register: object_store_backup_check_timer_unit
+
+    - name: Reload systemd for object store backup check units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: >-
+        object_store_backup_check_service_unit.changed or
+        object_store_backup_check_timer_unit.changed
+
+    - name: Enable and start the object store backup check timer
+      ansible.builtin.systemd_service:
+        name: alexandria-object-backup-check.timer
+        enabled: true
+        state: started
+
+    - name: Write the object store restore script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-object-restore
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import fcntl
+          import hashlib
+          import hmac
+          import http.client
+          import json
+          import os
+          import re
+          import shutil
+          import subprocess
+          import sys
+          import urllib.parse
+          from datetime import datetime, timedelta, timezone
+
+          GARAGE_BINARY = {{ object_store_garage_binary | to_json }}
+          GARAGE_CONFIG = {{ object_store_garage_config | to_json }}
+          REPO_DIR = {{ object_store_backup_repo_dir | to_json }}
+          PASSWORD_FILE = {{ object_store_restic_password_path | to_json }}
+          LOCK_PATH = {{ object_store_backup_lock | to_json }}
+          RESTORE_DIR = {{ object_store_garage_restore_dir | to_json }}
+          DATA_DEVICE = {{ object_store_data_device | to_json }}
+          DATA_MOUNT = {{ object_store_data_mount_path | to_json }}
+          HOSTNAME = {{ object_store_hostname | to_json }}
+          APPS = {{ object_store_apps | map(attribute='name') | zip(object_store_apps | map(attribute='bucket')) | list | to_json }}
+          ENDPOINT = "https://" + HOSTNAME + ":443"
+          S3_HOST = "127.0.0.1"
+          S3_PORT = 3900
+          REGION = "garage"
+          KEY_DIR = "/root"
+          AT_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+
+
+          def log(message):
+              print("alexandria-object-restore: " + message, file=sys.stderr)
+
+
+          def redact(text, *secrets):
+              for secret in secrets:
+                  if secret:
+                      text = text.replace(secret, "[redacted]")
+              return text
+
+
+          def parse_time(raw):
+              if not AT_PATTERN.match(raw):
+                  raise ValueError(
+                      "--at must be a UTC time like 2027-01-05T14:30:00Z"
+                  )
+              try:
+                  return datetime.strptime(raw, "%Y-%m-%dT%H:%M:%SZ").replace(
+                      tzinfo=timezone.utc
+                  )
+              except ValueError as error:
+                  raise ValueError("invalid --at time " + raw + ": " + str(error))
+
+
+          def format_time(value):
+              return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+          def parse_arguments(argv):
+              if len(argv) < 2:
+                  raise ValueError(
+                      "usage: alexandria-object-restore "
+                      "{scratch,live,remove-scratch} --app NAME [--at TIME]"
+                  )
+              command = argv[1]
+              if command not in ("scratch", "live", "remove-scratch"):
+                  raise ValueError("unknown command: " + command)
+              app = None
+              at_raw = None
+              index = 2
+              while index < len(argv):
+                  if argv[index] == "--app" and index + 1 < len(argv) and app is None:
+                      app = argv[index + 1]
+                      index += 2
+                      continue
+                  if (
+                      argv[index] == "--at"
+                      and index + 1 < len(argv)
+                      and at_raw is None
+                      and command in ("scratch", "live")
+                  ):
+                      at_raw = argv[index + 1]
+                      index += 2
+                      continue
+                  raise ValueError("invalid argument: " + argv[index])
+              if not app:
+                  raise ValueError("--app NAME is required")
+              at = parse_time(at_raw) if at_raw is not None else None
+              return command, app, at
+
+
+          def acquire_lock():
+              fd = os.open(LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+              try:
+                  fcntl.flock(fd, fcntl.LOCK_EX)
+              except Exception:
+                  os.close(fd)
+                  raise
+              return fd
+
+
+          def garage_api(endpoint, payload=None, *secrets):
+              environment = os.environ.copy()
+              environment["GARAGE_CONFIG_FILE"] = GARAGE_CONFIG
+              args = [GARAGE_BINARY, "json-api", endpoint]
+              input_text = None
+              if payload is not None:
+                  args.append("-")
+                  input_text = json.dumps(payload)
+              result = subprocess.run(
+                  args,
+                  input=input_text,
+                  capture_output=True,
+                  text=True,
+                  env=environment,
+                  check=False,
+              )
+              if result.returncode != 0:
+                  detail = redact(
+                      (result.stderr or result.stdout or "").strip(), *secrets
+                  )
+                  raise RuntimeError(
+                      "Garage admin request " + endpoint + " failed: " + detail
+                  )
+              body = result.stdout.strip()
+              return json.loads(body) if body else {}
+
+
+          def list_buckets():
+              data = garage_api("ListBucketsInfo", {})
+              if isinstance(data, dict) and "buckets" in data:
+                  data = data["buckets"]
+              return data
+
+
+          def find_bucket(alias):
+              for bucket in list_buckets():
+                  if alias in (bucket.get("globalAliases") or []):
+                      return bucket
+              return None
+
+
+          def list_keys():
+              data = garage_api("ListKeysInfo", {})
+              if isinstance(data, dict) and "keys" in data:
+                  data = data["keys"]
+              return data
+
+
+          def bucket_key_permissions(bucket_id):
+              grants = []
+              for key in list_keys():
+                  key_id = key.get("accessKeyId")
+                  if not key_id:
+                      continue
+                  for entry in key.get("buckets") or []:
+                      if entry.get("id") != bucket_id:
+                          continue
+                      raw = entry.get("permissions") or {}
+                      grants.append(
+                          (
+                              key_id,
+                              {
+                                  "owner": bool(raw.get("owner")),
+                                  "read": bool(raw.get("read")),
+                                  "write": bool(raw.get("write")),
+                              },
+                          )
+                      )
+                      break
+              return grants
+
+
+          def set_bucket_key_permissions(bucket_id, key_id, permissions):
+              allowed = {
+                  "owner": bool(permissions.get("owner")),
+                  "read": bool(permissions.get("read")),
+                  "write": bool(permissions.get("write")),
+              }
+              denied = {name: not value for name, value in allowed.items()}
+              if any(allowed.values()):
+                  garage_api(
+                      "AllowBucketKey",
+                      {
+                          "bucketId": bucket_id,
+                          "accessKeyId": key_id,
+                          "permissions": allowed,
+                      },
+                  )
+              if any(denied.values()):
+                  garage_api(
+                      "DenyBucketKey",
+                      {
+                          "bucketId": bucket_id,
+                          "accessKeyId": key_id,
+                          "permissions": denied,
+                      },
+                  )
+
+
+          def suspend_bucket_writer(bucket_id, key_id):
+              garage_api(
+                  "DenyBucketKey",
+                  {
+                      "bucketId": bucket_id,
+                      "accessKeyId": key_id,
+                      "permissions": {
+                          "owner": True,
+                          "read": False,
+                          "write": True,
+                      },
+                  },
+              )
+
+
+          def create_allow_key(name, bucket):
+              created = garage_api("CreateKey", {"name": name})
+              key_id = created.get("accessKeyId")
+              if not key_id:
+                  raise RuntimeError("Garage did not return a key ID for " + name)
+              secret = created.get("secretAccessKey")
+              try:
+                  if not secret:
+                      info = garage_api(
+                          "GetKeyInfo", {"id": key_id, "showSecretKey": True}
+                      )
+                      secret = info.get("secretAccessKey")
+                  if not secret:
+                      raise RuntimeError(
+                          "Garage did not return a secret for temporary key " + name
+                      )
+                  garage_api(
+                      "AllowBucketKey",
+                      {
+                          "bucketId": bucket["id"],
+                          "accessKeyId": key_id,
+                          "permissions": {
+                              "owner": False,
+                              "read": True,
+                              "write": True,
+                          },
+                      },
+                      secret,
+                  )
+              except Exception:
+                  try:
+                      garage_api("DeleteKey", {"id": key_id}, secret or "")
+                  except Exception:
+                      pass
+                  raise
+              return key_id, secret
+
+
+          {{ object_store_restic_environment_function }}
+
+
+          def run_restic(args):
+              return subprocess.run(
+                  ["restic", *args],
+                  capture_output=True,
+                  text=True,
+                  env=restic_environment(),
+                  check=False,
+              )
+
+
+          def rclone_environment(access_key_id, secret_access_key):
+              environment = os.environ.copy()
+              environment.update(
+                  {
+                      "RCLONE_CONFIG_ALEXANDRIA_TYPE": "s3",
+                      "RCLONE_CONFIG_ALEXANDRIA_PROVIDER": "Other",
+                      "RCLONE_CONFIG_ALEXANDRIA_ENV_AUTH": "false",
+                      "RCLONE_CONFIG_ALEXANDRIA_ACCESS_KEY_ID": access_key_id,
+                      "RCLONE_CONFIG_ALEXANDRIA_SECRET_ACCESS_KEY": secret_access_key,
+                      "RCLONE_CONFIG_ALEXANDRIA_ENDPOINT": "http://127.0.0.1:3900",
+                      "RCLONE_CONFIG_ALEXANDRIA_REGION": "garage",
+                      "RCLONE_CONFIG_ALEXANDRIA_FORCE_PATH_STYLE": "true",
+                  }
+              )
+              return environment
+
+
+          def run_rclone(args, access_key_id, secret_access_key):
+              result = subprocess.run(
+                  ["rclone", *args],
+                  capture_output=True,
+                  text=True,
+                  env=rclone_environment(access_key_id, secret_access_key),
+                  check=False,
+              )
+              if result.returncode != 0:
+                  detail = redact(
+                      (result.stderr or result.stdout or "").strip(),
+                      secret_access_key,
+                  )
+                  raise RuntimeError("rclone " + args[0] + " failed: " + detail)
+              return result
+
+
+          def _s3_sign(key, message):
+              return hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()
+
+
+          def _file_sha256(path):
+              digest = hashlib.sha256()
+              with open(path, "rb") as handle:
+                  while True:
+                      chunk = handle.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+
+          def s3_put_object(
+              bucket,
+              key,
+              source_path,
+              access_key_id,
+              secret_access_key,
+              create_only=False,
+          ):
+              canonical_uri = "/" + urllib.parse.quote(bucket, safe="-_.~")
+              canonical_uri += "/" + urllib.parse.quote(key, safe="/-_.~")
+              payload_hash = _file_sha256(source_path)
+              size = os.path.getsize(source_path)
+              now = datetime.now(timezone.utc)
+              amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+              date_stamp = now.strftime("%Y%m%d")
+              host = S3_HOST + ":" + str(S3_PORT)
+              signed = [
+                  ("host", host),
+                  ("x-amz-content-sha256", payload_hash),
+                  ("x-amz-date", amz_date),
+              ]
+              if create_only:
+                  signed.append(("if-none-match", "*"))
+              signed.sort()
+              canonical_headers = "".join(
+                  name + ":" + value + "\n" for name, value in signed
+              )
+              signed_headers = ";".join(name for name, value in signed)
+              canonical_request = "\n".join(
+                  [
+                      "PUT",
+                      canonical_uri,
+                      "",
+                      canonical_headers,
+                      signed_headers,
+                      payload_hash,
+                  ]
+              )
+              scope = date_stamp + "/" + REGION + "/s3/aws4_request"
+              string_to_sign = "\n".join(
+                  [
+                      "AWS4-HMAC-SHA256",
+                      amz_date,
+                      scope,
+                      hashlib.sha256(
+                          canonical_request.encode("utf-8")
+                      ).hexdigest(),
+                  ]
+              )
+              key_date = _s3_sign(
+                  ("AWS4" + secret_access_key).encode("utf-8"), date_stamp
+              )
+              key_region = _s3_sign(key_date, REGION)
+              key_service = _s3_sign(key_region, "s3")
+              key_signing = _s3_sign(key_service, "aws4_request")
+              signature = hmac.new(
+                  key_signing,
+                  string_to_sign.encode("utf-8"),
+                  hashlib.sha256,
+              ).hexdigest()
+              authorization = (
+                  "AWS4-HMAC-SHA256 Credential="
+                  + access_key_id
+                  + "/"
+                  + scope
+                  + ", SignedHeaders="
+                  + signed_headers
+                  + ", Signature="
+                  + signature
+              )
+              headers = {
+                  "Host": host,
+                  "x-amz-content-sha256": payload_hash,
+                  "x-amz-date": amz_date,
+                  "Authorization": authorization,
+                  "Content-Length": str(size),
+              }
+              if create_only:
+                  headers["If-None-Match"] = "*"
+              connection = http.client.HTTPConnection(
+                  S3_HOST, S3_PORT, timeout=600
+              )
+              try:
+                  with open(source_path, "rb") as body:
+                      connection.request(
+                          "PUT", canonical_uri, body=body, headers=headers
+                      )
+                      response = connection.getresponse()
+                      response_body = response.read()
+                      status = response.status
+              finally:
+                  connection.close()
+              if 200 <= status < 300:
+                  return True
+              if create_only and status in (409, 412):
+                  return False
+              raise RuntimeError(
+                  "S3 PUT failed for bucket "
+                  + bucket
+                  + " key "
+                  + key
+                  + ": HTTP "
+                  + str(status)
+                  + " "
+                  + redact(
+                      response_body.decode("utf-8", "replace").strip(),
+                      secret_access_key,
+                  )
+              )
+
+
+          def list_bucket_keys(access_key_id, secret_access_key, bucket):
+              try:
+                  import boto3
+                  from botocore.config import Config
+              except Exception:
+                  raise RuntimeError("boto3 is unavailable for restore safety checks")
+              client = boto3.client(
+                  "s3",
+                  endpoint_url="http://" + S3_HOST + ":" + str(S3_PORT),
+                  region_name=REGION,
+                  aws_access_key_id=access_key_id,
+                  aws_secret_access_key=secret_access_key,
+                  config=Config(
+                      signature_version="s3v4",
+                      s3={"addressing_style": "path"},
+                      connect_timeout=10,
+                      read_timeout=60,
+                      retries={"max_attempts": 1},
+                  ),
+              )
+              keys = set()
+              token = None
+              try:
+                  while True:
+                      kwargs = {"Bucket": bucket}
+                      if token:
+                          kwargs["ContinuationToken"] = token
+                      response = client.list_objects_v2(**kwargs)
+                      for item in response.get("Contents", []) or []:
+                          key = item.get("Key")
+                          if key is not None:
+                              keys.add(key)
+                      if not response.get("IsTruncated"):
+                          break
+                      token = response.get("NextContinuationToken")
+                      if not token:
+                          break
+              except Exception as error:
+                  raise RuntimeError(
+                      "cannot list live bucket "
+                      + bucket
+                      + ": "
+                      + redact(str(error), secret_access_key)
+                  )
+              return keys
+
+
+          def snapshot_time(snapshot):
+              raw = str(snapshot.get("time", ""))
+              try:
+                  value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+              except ValueError:
+                  raise RuntimeError("cannot parse snapshot time " + raw)
+              if value.tzinfo is None:
+                  value = value.replace(tzinfo=timezone.utc)
+              return value.astimezone(timezone.utc)
+
+
+          def choose_snapshots(bucket, at):
+              result = run_restic(
+                  [
+                      "snapshots",
+                      "--host",
+                      "obj01",
+                      "--tag",
+                      "bucket=" + bucket,
+                      "--json",
+                  ]
+              )
+              if result.returncode != 0:
+                  raise RuntimeError(
+                      "cannot list restic snapshots: "
+                      + redact((result.stderr or result.stdout or "").strip())
+                  )
+              snapshots = json.loads(result.stdout or "[]")
+              if not snapshots:
+                  raise RuntimeError("no snapshots exist for app bucket " + bucket)
+              timed = [(snapshot_time(snapshot), snapshot) for snapshot in snapshots]
+              if at is None:
+                  chosen = [max(timed, key=lambda item: item[0])[1]]
+              else:
+                  before = [item for item in timed if item[0] < at]
+                  after = [item for item in timed if item[0] >= at]
+                  if not before:
+                      raise RuntimeError(
+                          "no snapshot was started before "
+                          + format_time(at)
+                          + " for app bucket "
+                          + bucket
+                      )
+                  if not after:
+                      raise RuntimeError(
+                          "no snapshot was started at or after "
+                          + format_time(at)
+                          + " for app bucket "
+                          + bucket
+                      )
+                  before_item = max(before, key=lambda item: item[0])
+                  after_item = min(after, key=lambda item: item[0])
+                  gap = after_item[0] - before_item[0]
+                  if gap >= timedelta(hours=24):
+                      raise RuntimeError(
+                          "chosen snapshots are 24 hours or more apart ("
+                          + format_time(before_item[0])
+                          + " to "
+                          + format_time(after_item[0])
+                          + ")"
+                      )
+                  chosen = [before_item[1], after_item[1]]
+              print_snapshots(chosen)
+              return chosen
+
+
+          def print_snapshots(snapshots):
+              for snapshot in snapshots:
+                  print(
+                      "chosen snapshot "
+                      + str(snapshot.get("id", ""))
+                      + " started "
+                      + str(snapshot.get("time", ""))
+                  )
+              sys.stdout.flush()
+
+
+          def object_key_from_path(path):
+              parts = [part for part in str(path).split("/") if part]
+              for index, part in enumerate(parts):
+                  if part == "objects":
+                      key = "/".join(parts[index + 1 :])
+                      if key:
+                          return key
+              return None
+
+
+          def snapshot_object_sizes(snapshot_id):
+              result = run_restic(["ls", "--json", str(snapshot_id)])
+              if result.returncode != 0:
+                  raise RuntimeError(
+                      "cannot list snapshot contents: "
+                      + redact((result.stderr or result.stdout or "").strip())
+                  )
+              sizes = {}
+              for line in result.stdout.splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
+                  try:
+                      item = json.loads(line)
+                  except ValueError:
+                      continue
+                  items = item if isinstance(item, list) else [item]
+                  for entry in items:
+                      if not isinstance(entry, dict):
+                          continue
+                      if entry.get("struct_type") != "node":
+                          continue
+                      if entry.get("type") != "file":
+                          continue
+                      key = object_key_from_path(entry.get("path", ""))
+                      if key is None:
+                          continue
+                      sizes[key] = int(entry.get("size") or 0)
+              return sizes
+
+
+          def unescape_mount_field(value):
+              return (
+                  value.replace("\\040", " ")
+                  .replace("\\011", "\t")
+                  .replace("\\012", "\n")
+                  .replace("\\134", "\\")
+              )
+
+
+          def read_mounts():
+              mounts = []
+              try:
+                  with open(
+                      "/proc/self/mountinfo", "r", encoding="utf-8", errors="replace"
+                  ) as handle:
+                      for line in handle:
+                          left, separator, right = line.partition(" - ")
+                          if not separator:
+                              continue
+                          fields = left.split()
+                          tail = right.split()
+                          if len(fields) < 5 or len(tail) < 2:
+                              continue
+                          mounts.append(
+                              {
+                                  "target": unescape_mount_field(fields[4]),
+                                  "device": fields[2],
+                                  "fstype": tail[0],
+                              }
+                          )
+              except Exception:
+                  return []
+              return mounts
+
+
+          def verify_restore_mount():
+              mounts = read_mounts()
+              matches = [
+                  mount for mount in mounts if mount["target"] == DATA_MOUNT
+              ]
+              if len(matches) != 1:
+                  raise RuntimeError(
+                      "refusing restore: "
+                      + DATA_MOUNT
+                      + " is not mounted from the expected ext4 data device"
+                  )
+              mount = matches[0]
+              if mount["fstype"] != "ext4":
+                  raise RuntimeError(
+                      "refusing restore: " + DATA_MOUNT + " is not ext4"
+                  )
+              try:
+                  device = os.stat(DATA_DEVICE).st_rdev
+              except OSError:
+                  raise RuntimeError(
+                      "refusing restore: the object store data device is missing"
+                  )
+              expected = f"{os.major(device)}:{os.minor(device)}"
+              if mount["device"] != expected:
+                  raise RuntimeError(
+                      "refusing restore: "
+                      + DATA_MOUNT
+                      + " is not mounted from the expected data device"
+                  )
+              for other in mounts:
+                  target = other["target"]
+                  if target == RESTORE_DIR or target.startswith(
+                      RESTORE_DIR.rstrip("/") + "/"
+                  ):
+                      raise RuntimeError(
+                          "refusing restore: "
+                          + RESTORE_DIR
+                          + " is on an unexpected mount"
+                      )
+
+
+          def cleanup_restore_dir():
+              if not os.path.exists(RESTORE_DIR):
+                  return
+              try:
+                  verify_restore_mount()
+              except Exception:
+                  return
+              shutil.rmtree(RESTORE_DIR, ignore_errors=True)
+
+
+          def check_capacity(projected_bytes):
+              mount = DATA_MOUNT
+              try:
+                  stats = os.statvfs(mount)
+              except OSError as error:
+                  raise RuntimeError(
+                      "cannot inspect capacity of " + mount + ": " + str(error)
+                  )
+              total = stats.f_blocks * stats.f_frsize
+              if total <= 0:
+                  raise RuntimeError("cannot determine capacity of " + mount)
+              used = total - stats.f_bfree * stats.f_frsize
+              if (used + projected_bytes) / float(total) >= 0.70:
+                  raise RuntimeError(
+                      "refusing restore: unpacking and copying "
+                      + str(projected_bytes)
+                      + " bytes would take "
+                      + mount
+                      + " to 70 percent or more used"
+                  )
+
+
+          def find_objects_dir(root):
+              candidates = []
+              for current, dirs, files in os.walk(root):
+                  if os.path.basename(current) == "objects":
+                      candidates.append(current)
+                      dirs[:] = []
+              if not candidates:
+                  return None
+              candidates.sort(key=lambda path: (path.count(os.sep), path))
+              return candidates[0]
+
+
+          def collect_objects(objects_dir):
+              found = {}
+              if not objects_dir or not os.path.isdir(objects_dir):
+                  return found
+              for current, dirs, files in os.walk(objects_dir):
+                  for name in files:
+                      path = os.path.join(current, name)
+                      if os.path.isfile(path):
+                          relative = os.path.relpath(path, objects_dir)
+                          found[relative.replace(os.sep, "/")] = path
+              return found
+
+
+          def same_content(paths):
+              base = paths[0]
+              base_size = os.path.getsize(base)
+              for other in paths[1:]:
+                  if os.path.getsize(other) != base_size:
+                      return False
+                  with open(base, "rb") as first, open(other, "rb") as second:
+                      while True:
+                          left = first.read(1024 * 1024)
+                          right = second.read(1024 * 1024)
+                          if left != right:
+                              return False
+                          if not left:
+                              break
+              return True
+
+
+          def plan_union(bucket, at):
+              chosen = choose_snapshots(bucket, at)
+              metadata_maps = [
+                  snapshot_object_sizes(str(snapshot.get("id", "")))
+                  for snapshot in chosen
+              ]
+              all_keys = sorted(set().union(*[set(m) for m in metadata_maps]))
+              size_conflicts = []
+              copy_sizes = {}
+              for key in all_keys:
+                  sizes = [m[key] for m in metadata_maps if key in m]
+                  copy_sizes[key] = max(sizes)
+                  if len(set(sizes)) > 1:
+                      size_conflicts.append(key)
+              unpacked_size = sum(
+                  sum(mapping.values()) for mapping in metadata_maps
+              )
+              return {
+                  "chosen": chosen,
+                  "unpacked_size": unpacked_size,
+                  "copy_sizes": copy_sizes,
+                  "size_conflicts": size_conflicts,
+              }
+
+
+          def materialize_union(plan, copy_bytes):
+              verify_restore_mount()
+              check_capacity(plan["unpacked_size"] + copy_bytes)
+              if os.path.exists(RESTORE_DIR):
+                  shutil.rmtree(RESTORE_DIR)
+              os.makedirs(RESTORE_DIR)
+              snapshot_objects = []
+              verify_dirs = []
+              for index, snapshot in enumerate(plan["chosen"]):
+                  snapshot_id = str(snapshot.get("id", ""))
+                  target = os.path.join(RESTORE_DIR, "snapshot-" + str(index))
+                  result = run_restic(["restore", snapshot_id, "--target", target])
+                  if result.returncode != 0:
+                      raise RuntimeError(
+                          "restic restore of snapshot "
+                          + snapshot_id
+                          + " failed: "
+                          + redact((result.stderr or result.stdout or "").strip())
+                      )
+                  objects_dir = find_objects_dir(target)
+                  if objects_dir is not None:
+                      verify_dirs.append(objects_dir)
+                  snapshot_objects.append(collect_objects(objects_dir))
+              union_paths = {}
+              content_conflicts = []
+              size_conflicts = set(plan["size_conflicts"])
+              all_keys = sorted(
+                  set().union(*[set(mapping) for mapping in snapshot_objects])
+              )
+              for key in all_keys:
+                  if key in size_conflicts:
+                      continue
+                  paths = [
+                      mapping[key]
+                      for mapping in snapshot_objects
+                      if key in mapping
+                  ]
+                  if len(paths) > 1 and not same_content(paths):
+                      content_conflicts.append(key)
+                      continue
+                  union_paths[key] = paths[0]
+              conflicts = sorted(size_conflicts | set(content_conflicts))
+              if conflicts:
+                  raise RuntimeError(
+                      "chosen snapshots hold different content under: "
+                      + ", ".join(conflicts)
+                  )
+              return union_paths, verify_dirs
+
+
+          def key_file_path(app):
+              return os.path.join(KEY_DIR, ".alexandria-object-restore-" + app + ".key")
+
+
+          def write_key_file(path, data):
+              temporary = path + ".tmp." + str(os.getpid())
+              fd = None
+              try:
+                  fd = os.open(
+                      temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600
+                  )
+                  os.fchmod(fd, 0o600)
+                  handle = os.fdopen(fd, "w", encoding="utf-8")
+                  fd = None
+                  with handle:
+                      json.dump(data, handle, sort_keys=True)
+                      handle.write("\n")
+                      handle.flush()
+                      os.fsync(handle.fileno())
+                  os.chmod(temporary, 0o600)
+                  os.replace(temporary, path)
+                  os.chmod(path, 0o600)
+              except Exception:
+                  if fd is not None:
+                      os.close(fd)
+                  try:
+                      os.unlink(temporary)
+                  except FileNotFoundError:
+                      pass
+                  raise
+
+
+          def delete_key(key_id, secret=None):
+              garage_api("DeleteKey", {"id": key_id}, secret or "")
+
+
+          def delete_bucket(bucket_id, secret=None):
+              garage_api("DeleteBucket", {"id": bucket_id}, secret or "")
+
+
+          def remove_scratch(app, bucket):
+              scratch_bucket = bucket + "-restore"
+              key_name = "alexandria-object-restore-" + app
+              path = key_file_path(app)
+              key_ids = set()
+              file_key_id = None
+              file_secret = None
+              if os.path.isfile(path):
+                  try:
+                      with open(path, "r", encoding="utf-8") as handle:
+                          data = json.load(handle)
+                      file_key_id = data.get("access_key_id")
+                      file_secret = data.get("secret_access_key")
+                  except Exception:
+                      pass
+                  if file_key_id:
+                      key_ids.add(file_key_id)
+              for key in list_keys():
+                  if key.get("name") == key_name:
+                      key_id = key.get("accessKeyId")
+                      if key_id:
+                          key_ids.add(key_id)
+              bucket_info = find_bucket(scratch_bucket)
+              if bucket_info is not None:
+                  access_id = None
+                  secret = None
+                  if file_key_id and file_secret:
+                      access_id = file_key_id
+                      secret = file_secret
+                  else:
+                      for key_id in sorted(key_ids):
+                          try:
+                              info = garage_api(
+                                  "GetKeyInfo",
+                                  {"id": key_id, "showSecretKey": True},
+                              )
+                              found = info.get("secretAccessKey")
+                              if found:
+                                  access_id = key_id
+                                  secret = found
+                                  break
+                          except Exception:
+                              continue
+                  if secret:
+                      run_rclone(
+                          ["delete", "--rmdirs", "alexandria:" + scratch_bucket],
+                          access_id,
+                          secret,
+                      )
+                  try:
+                      delete_bucket(bucket_info["id"], secret or "")
+                  except Exception as error:
+                      current = find_bucket(scratch_bucket)
+                      if current is not None:
+                          raise RuntimeError(
+                              "cannot delete scratch bucket "
+                              + scratch_bucket
+                              + ": "
+                              + redact(str(error), secret or "")
+                          )
+              for key_id in sorted(key_ids):
+                  try:
+                      delete_key(key_id, file_secret or "")
+                  except Exception:
+                      remaining = [
+                          key.get("accessKeyId") for key in list_keys()
+                      ]
+                      if key_id in remaining:
+                          raise
+              try:
+                  os.unlink(path)
+              except FileNotFoundError:
+                  pass
+
+
+          def verify_restored(verify_dirs, remote_bucket, access_key_id, secret_access_key):
+              for objects_dir in verify_dirs:
+                  if not os.path.isdir(objects_dir):
+                      continue
+                  run_rclone(
+                      [
+                          "check",
+                          "--download",
+                          "--one-way",
+                          objects_dir,
+                          "alexandria:" + remote_bucket,
+                      ],
+                      access_key_id,
+                      secret_access_key,
+                  )
+
+
+          def scratch(app, bucket, at):
+              scratch_bucket = bucket + "-restore"
+              if find_bucket(scratch_bucket) is not None:
+                  raise RuntimeError(
+                      "scratch bucket "
+                      + scratch_bucket
+                      + " already exists; run remove-scratch before restoring again"
+                  )
+              plan = plan_union(bucket, at)
+              copy_bytes = sum(plan["copy_sizes"].values())
+              union_paths, verify_dirs = materialize_union(plan, copy_bytes)
+              created = False
+              success = False
+              try:
+                  garage_api("CreateBucket", {"globalAlias": scratch_bucket})
+                  created = True
+                  bucket_info = find_bucket(scratch_bucket)
+                  if bucket_info is None:
+                      raise RuntimeError(
+                          "Garage did not create scratch bucket " + scratch_bucket
+                      )
+                  key_id, secret = create_allow_key(
+                      "alexandria-object-restore-" + app, bucket_info
+                  )
+                  path = key_file_path(app)
+                  write_key_file(
+                      path,
+                      {
+                          "access_key_id": key_id,
+                          "secret_access_key": secret,
+                          "bucket": scratch_bucket,
+                          "endpoint": ENDPOINT,
+                          "hostname": HOSTNAME,
+                      },
+                  )
+                  for key in sorted(union_paths):
+                      s3_put_object(
+                          scratch_bucket,
+                          key,
+                          union_paths[key],
+                          key_id,
+                          secret,
+                          create_only=False,
+                      )
+                  verify_restored(
+                      verify_dirs, scratch_bucket, key_id, secret
+                  )
+                  print(path)
+                  sys.stdout.flush()
+                  success = True
+              finally:
+                  if created and not success:
+                      try:
+                          remove_scratch(app, bucket)
+                      except Exception as cleanup_error:
+                          log(
+                              "could not clean up failed scratch bucket: "
+                              + redact(str(cleanup_error))
+                          )
+
+
+          def live(app, bucket, at):
+              bucket_info = find_bucket(bucket)
+              if bucket_info is None:
+                  raise RuntimeError("app bucket " + bucket + " does not exist")
+              plan = plan_union(bucket, at)
+              key_id = None
+              secret = None
+              suspended = []
+              original_error = None
+              try:
+                  key_id, secret = create_allow_key(
+                      "alexandria-object-restore-live-" + app, bucket_info
+                  )
+                  for other_key_id, permissions in bucket_key_permissions(
+                      bucket_info["id"]
+                  ):
+                      if other_key_id == key_id:
+                          continue
+                      if not (permissions["write"] or permissions["owner"]):
+                          continue
+                      suspended.append((other_key_id, permissions))
+                      suspend_bucket_writer(bucket_info["id"], other_key_id)
+                  existing = list_bucket_keys(key_id, secret, bucket)
+                  copy_bytes = sum(
+                      size
+                      for key, size in plan["copy_sizes"].items()
+                      if key not in existing
+                  )
+                  union_paths, verify_dirs = materialize_union(plan, copy_bytes)
+                  for key in sorted(union_paths):
+                      if key in existing:
+                          continue
+                      s3_put_object(
+                          bucket,
+                          key,
+                          union_paths[key],
+                          key_id,
+                          secret,
+                          create_only=True,
+                      )
+                  verify_restored(verify_dirs, bucket, key_id, secret)
+              except Exception as error:
+                  original_error = error
+                  raise
+              finally:
+                  cleanup_errors = []
+                  for other_key_id, permissions in reversed(suspended):
+                      try:
+                          set_bucket_key_permissions(
+                              bucket_info["id"], other_key_id, permissions
+                          )
+                      except Exception as error:
+                          message = (
+                              "could not restore permissions for a key on bucket "
+                              + bucket
+                              + ": "
+                              + redact(str(error))
+                          )
+                          log(message)
+                          cleanup_errors.append(message)
+                  if key_id:
+                      try:
+                          delete_key(key_id, secret or "")
+                      except Exception as error:
+                          message = (
+                              "could not delete temporary restore key: "
+                              + redact(str(error), secret or "")
+                          )
+                          log(message)
+                          cleanup_errors.append(message)
+                  if cleanup_errors:
+                      message = "; ".join(cleanup_errors)
+                      if original_error is not None:
+                          message = str(original_error) + "; " + message
+                      raise RuntimeError(message)
+
+
+          def main():
+              try:
+                  command, app, at = parse_arguments(sys.argv)
+              except ValueError as error:
+                  log(str(error))
+                  return 2
+              app_buckets = dict(APPS)
+              if app not in app_buckets:
+                  log("unknown app: " + app)
+                  return 1
+              bucket = app_buckets[app]
+              try:
+                  lock_fd = acquire_lock()
+                  try:
+                      if command == "remove-scratch":
+                          remove_scratch(app, bucket)
+                      elif command == "scratch":
+                          scratch(app, bucket, at)
+                      else:
+                          live(app, bucket, at)
+                      return 0
+                  finally:
+                      try:
+                          cleanup_restore_dir()
+                      finally:
+                          os.close(lock_fd)
+              except Exception as error:
+                  log(redact(str(error)))
+                  return 1
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+
+
+    - name: Write the object store hosts mapping script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-object-store-hosts
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import sys
+
+          ADDRESS = {{ object_store_listen_address | to_json }}
+          HOSTNAME = {{ object_store_hostname | to_json }}
+          PATH = "/etc/hosts"
+          DESIRED = ADDRESS + " " + HOSTNAME
+
+          try:
+              with open(PATH, "r", encoding="utf-8", errors="replace") as handle:
+                  original = handle.read()
+          except FileNotFoundError:
+              original = ""
+
+          lines = original.splitlines()
+          mapping_indices = []
+          for index, line in enumerate(lines):
+              tokens = line.split("#", 1)[0].split()
+              if HOSTNAME in tokens:
+                  mapping_indices.append(index)
+
+          if (
+              len(mapping_indices) == 1
+              and lines[mapping_indices[0]].strip() == DESIRED
+          ):
+              raise SystemExit(0)
+
+          mapping_set = set(mapping_indices)
+          kept = [
+              line for index, line in enumerate(lines)
+              if index not in mapping_set
+          ]
+          kept.append(DESIRED)
+          content = "\n".join(kept) + "\n"
+          try:
+              with open(PATH, "w", encoding="utf-8") as handle:
+                  handle.write(content)
+          except OSError as error:
+              sys.stderr.write("cannot update /etc/hosts: " + str(error) + "\n")
+              raise SystemExit(1)
+      register: object_store_hosts_script
+
+    - name: Write the object store hosts mapping service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-store-hosts.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Map the object store TLS name in /etc/hosts
+          After=local-fs.target
+          Before=network-online.target
+
+          [Service]
+          Type=oneshot
+          RemainAfterExit=yes
+          ExecStart=/usr/local/sbin/alexandria-object-store-hosts
+
+          [Install]
+          WantedBy=multi-user.target
+      register: object_store_hosts_unit
+
+    - name: Reload systemd for the object store hosts mapping service
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: object_store_hosts_unit.changed
+
+    - name: Enable and start the object store hosts mapping service
+      ansible.builtin.systemd_service:
+        name: alexandria-object-store-hosts.service
+        enabled: true
+        state: >-
+          {{ 'restarted' if (
+            object_store_hosts_script.changed or object_store_hosts_unit.changed
+          ) else 'started' }}
+
+    - name: Ensure the object store healthcheck configuration directory exists
+      ansible.builtin.file:
+        path: "{{ object_store_healthcheck_url_path | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Install the object store Healthchecks.io ping URL
+      ansible.builtin.copy:
+        dest: "{{ object_store_healthcheck_url_path }}"
+        content: "{{ object_store_healthchecks_url }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Write the object store healthcheck script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-object-store-healthcheck
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import http.client
+          import json
+          import os
+          import signal
+          import socket
+          import ssl
+          import subprocess
+          import sys
+          import time
+          import urllib.parse
+          from datetime import datetime, timezone
+
+          LISTEN_ADDRESS = {{ object_store_listen_address | to_json }}
+          HOSTNAME = {{ object_store_hostname | to_json }}
+          APP_BUCKETS = {{ (object_store_apps | map(attribute='bucket') | list) | to_json }}
+          DATA_DEVICE = {{ object_store_data_device | to_json }}
+          DATA_MOUNT = {{ object_store_data_mount_path | to_json }}
+          BACKUP_MOUNT = {{ object_store_backup_mount_path | to_json }}
+          BACKUP_EXPECTED_SOURCE = {{ (object_store_backup_share_server ~ ':' ~ object_store_backup_share_path) | to_json }}
+          NFS_SERVER = {{ object_store_backup_share_server | to_json }}
+          GARAGE_BINARY = {{ object_store_garage_binary | to_json }}
+          GARAGE_CONFIG = {{ object_store_garage_config | to_json }}
+          REPO_DIR = {{ object_store_backup_repo_dir | to_json }}
+          PASSWORD_FILE = {{ object_store_restic_password_path | to_json }}
+          SUCCESS_FILE = {{ object_store_check_success_file | to_json }}
+          CHECK_PATHS = {{ object_store_healthcheck_capacity_paths | to_json }}
+          CHECK_THRESHOLD = {{ object_store_healthcheck_capacity_threshold | int }}
+          BACKUP_MAX_AGE_SECONDS = {{ (object_store_backup_max_age_minutes | int) * 60 }}
+          BACKUP_MAX_AGE_MINUTES = {{ object_store_backup_max_age_minutes | int }}
+          CHECK_MAX_AGE_SECONDS = {{ (object_store_check_max_age_days | int) * 86400 }}
+          CHECK_MAX_AGE_DAYS = {{ object_store_check_max_age_days | int }}
+          CERT_MAX_AGE_SECONDS = {{ (object_store_certificate_expiry_days | int) * 86400 }}
+          CERT_MAX_AGE_DAYS = {{ object_store_certificate_expiry_days | int }}
+          URL_FILE = {{ object_store_healthcheck_url_path | to_json }}
+          CA_FILE = "/usr/local/share/ca-certificates/alexandria-ca.crt"
+          GARAGE_KEY_NAME = "alexandria-backup"
+          SIGNAL_DEADLINE = time.monotonic() + 45.0
+          PING_RESERVE_SECONDS = 5.0
+          S3_DEADLINE = SIGNAL_DEADLINE - PING_RESERVE_SECONDS
+          S3_REQUEST_TIMEOUT_CAP = 8.0
+
+          NFS_PROBE_SCRIPT = (
+              "import socket, sys\n"
+              "sock = socket.socket()\n"
+              "sock.settimeout(3)\n"
+              "try:\n"
+              "    sock.connect((sys.argv[1], int(sys.argv[2])))\n"
+              "except OSError:\n"
+              "    raise SystemExit(1)\n"
+              "finally:\n"
+              "    sock.close()\n"
+          )
+          CAPACITY_SCRIPT = (
+              "import os, sys\n"
+              "try:\n"
+              "    st = os.statvfs(sys.argv[1])\n"
+              "except OSError:\n"
+              "    raise SystemExit(1)\n"
+              "total = st.f_blocks * st.f_frsize\n"
+              "used = total - st.f_bfree * st.f_frsize\n"
+              "avail = st.f_bavail * st.f_frsize\n"
+              "print(str(used) + ' ' + str(used + avail))\n"
+          )
+
+          DETAILS = []
+
+
+          def detail(message):
+              DETAILS.append(message)
+
+
+          def remaining_timeout(cap):
+              remaining = SIGNAL_DEADLINE - time.monotonic()
+              if remaining <= 0.05:
+                  return 0.0
+              return min(float(cap), remaining)
+
+
+          def run_command(args, timeout, stdin_data=None, env=None):
+              timeout = remaining_timeout(timeout)
+              if timeout <= 0:
+                  return -1, b""
+              environment = os.environ.copy()
+              if env:
+                  environment.update(env)
+              try:
+                  process = subprocess.Popen(
+                      args,
+                      stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL,
+                      start_new_session=True,
+                      env=environment,
+                  )
+              except Exception:
+                  return -1, b""
+              try:
+                  stdout, _ = process.communicate(input=stdin_data, timeout=timeout)
+                  return process.returncode, stdout
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(process.pid, signal.SIGKILL)
+                  except Exception:
+                      pass
+                  try:
+                      stdout, _ = process.communicate(timeout=0.5)
+                      return -1, stdout
+                  except Exception:
+                      try:
+                          if process.stdout is not None:
+                              process.stdout.close()
+                      except Exception:
+                          pass
+                      return -1, b""
+              except Exception:
+                  try:
+                      process.kill()
+                  except Exception:
+                      pass
+                  return -1, b""
+
+
+          def unescape_mount_field(value):
+              return (
+                  value.replace("\\040", " ")
+                  .replace("\\011", "\t")
+                  .replace("\\012", "\n")
+                  .replace("\\134", "\\")
+              )
+
+
+          def read_mounts():
+              mounts = []
+              try:
+                  with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as handle:
+                      for line in handle:
+                          left, separator, right = line.partition(" - ")
+                          if not separator:
+                              continue
+                          fields = left.split()
+                          tail = right.split()
+                          if len(fields) < 5 or len(tail) < 2:
+                              continue
+                          mounts.append(
+                              {
+                                  "target": unescape_mount_field(fields[4]),
+                                  "device": fields[2],
+                                  "fstype": tail[0],
+                                  "source": unescape_mount_field(tail[1]),
+                              }
+                          )
+              except Exception:
+                  return []
+              return mounts
+
+
+          def mounts_at(target, mounts):
+              return [mount for mount in mounts if mount["target"] == target]
+
+
+          def mount_for_path(path, mounts):
+              best = None
+              for mount in mounts:
+                  target = mount["target"]
+                  if target == path or target == "/" or path.startswith(target + "/"):
+                      if best is None or len(target) > len(best["target"]):
+                          best = mount
+              return best
+
+
+          def nfs_reachable():
+              return run_command(
+                  [sys.executable, "-c", NFS_PROBE_SCRIPT, NFS_SERVER, "2049"],
+                  timeout=5,
+              )[0] == 0
+
+
+          def garage_mounted():
+              mounts = mounts_at(DATA_MOUNT, read_mounts())
+              if len(mounts) != 1:
+                  detail("mounts: " + DATA_MOUNT + " is not mounted from the expected ext4 data device")
+                  return False
+              mount = mounts[0]
+              if mount["fstype"] != "ext4":
+                  detail("mounts: " + DATA_MOUNT + " is not ext4")
+                  return False
+              try:
+                  device = os.stat(DATA_DEVICE).st_rdev
+              except OSError:
+                  detail("mounts: the object store data device is missing")
+                  return False
+              expected = f"{os.major(device)}:{os.minor(device)}"
+              if mount["device"] != expected:
+                  detail("mounts: " + DATA_MOUNT + " is not mounted from the expected data device")
+                  return False
+              return True
+
+
+          def backup_mounted(nfs_ok):
+              if not nfs_ok:
+                  detail("mounts: the backup share server is unreachable")
+                  return False
+              mounts = mounts_at(BACKUP_MOUNT, read_mounts())
+              if len(mounts) != 1:
+                  detail("mounts: " + BACKUP_MOUNT + " is not mounted from the expected NFS source")
+                  return False
+              mount = mounts[0]
+              if mount["fstype"] not in ("nfs", "nfs4"):
+                  detail("mounts: " + BACKUP_MOUNT + " is not NFS")
+                  return False
+              if mount["source"] != BACKUP_EXPECTED_SOURCE:
+                  detail("mounts: " + BACKUP_MOUNT + " is mounted from an unexpected source")
+                  return False
+              return True
+
+
+          def mounts_ok(nfs_ok):
+              data_ok = garage_mounted()
+              backup_ok = backup_mounted(nfs_ok)
+              return data_ok and backup_ok
+
+
+          def garage_env():
+              return {"GARAGE_CONFIG_FILE": GARAGE_CONFIG}
+
+
+          def call_garage_api(endpoint, payload, timeout=8):
+              args = [GARAGE_BINARY, "json-api", endpoint]
+              stdin_data = None
+              if payload is not None:
+                  args.append("-")
+                  stdin_data = json.dumps(payload).encode("utf-8")
+              returncode, output = run_command(
+                  args,
+                  timeout=timeout,
+                  stdin_data=stdin_data,
+                  env=garage_env(),
+              )
+              if returncode != 0:
+                  return None
+              try:
+                  return json.loads(output.decode("utf-8", "replace"))
+              except Exception:
+                  return None
+
+
+          def block_errors_empty(data):
+              if isinstance(data, list):
+                  return len(data) == 0
+              if isinstance(data, dict):
+                  if "success" in data or "error" in data:
+                      errors = data.get("error") or {}
+                      success = data.get("success") or {}
+                      if errors:
+                          return False
+                      if not isinstance(success, dict) or not success:
+                          return False
+                      for node_errors in success.values():
+                          if not isinstance(node_errors, list) or node_errors:
+                              return False
+                      return True
+                  return len(data) == 0
+              return False
+
+
+          def garage_ok():
+              health = call_garage_api("GetClusterHealth", None)
+              if not isinstance(health, dict) or health.get("status") != "healthy":
+                  detail("garage: GetClusterHealth status is not healthy")
+                  return False
+              block_errors = None
+              # Local admin endpoints are wrapped in MultiRequest; include the
+              # body field when Garage requires it.
+              for payload in ({"node": "*"}, {"node": "*", "body": None}, {"node": "*", "body": {}}):
+                  block_errors = call_garage_api("ListBlockErrors", payload)
+                  if block_errors is not None:
+                      break
+              if block_errors is None:
+                  detail("garage: ListBlockErrors failed")
+                  return False
+              if not block_errors_empty(block_errors):
+                  detail("garage: ListBlockErrors is not empty")
+                  return False
+              return True
+
+
+          def s3_remaining(cap):
+              remaining = S3_DEADLINE - time.monotonic()
+              if remaining <= 0.05:
+                  return 0.0
+              return min(float(cap), remaining)
+
+
+          def read_backup_key():
+              timeout = s3_remaining(8.0)
+              if timeout <= 0:
+                  return None
+              keys = call_garage_api("ListKeysInfo", {}, timeout=timeout)
+              if not isinstance(keys, list):
+                  return None
+              key_id = None
+              for entry in keys:
+                  if isinstance(entry, dict) and entry.get("name") == GARAGE_KEY_NAME:
+                      key_id = entry.get("accessKeyId")
+                      break
+              if not key_id:
+                  return None
+              timeout = s3_remaining(8.0)
+              if timeout <= 0:
+                  return None
+              info = call_garage_api(
+                  "GetKeyInfo",
+                  {"id": key_id, "showSecretKey": True},
+                  timeout=timeout,
+              )
+              if not isinstance(info, dict):
+                  return None
+              secret = info.get("secretAccessKey")
+              if not secret:
+                  return None
+              return str(key_id), str(secret)
+
+
+          def s3_ok():
+              credentials = read_backup_key()
+              if credentials is None:
+                  detail("s3: cannot read the Garage backup key")
+                  return False
+              access_key_id, secret_access_key = credentials
+              try:
+                  import boto3
+                  from botocore.config import Config
+              except Exception:
+                  detail("s3: boto3 is unavailable")
+                  return False
+
+              def signed_call(operation, failure_detail, **kwargs):
+                  remaining = S3_DEADLINE - time.monotonic()
+                  if remaining <= 0.1:
+                      detail("s3: request exceeded the check deadline")
+                      return False
+                  slice_timeout = min(
+                      S3_REQUEST_TIMEOUT_CAP, remaining / 2.0
+                  )
+                  try:
+                      client = boto3.client(
+                          "s3",
+                          endpoint_url="https://" + HOSTNAME + ":443",
+                          region_name="garage",
+                          aws_access_key_id=access_key_id,
+                          aws_secret_access_key=secret_access_key,
+                          verify=CA_FILE,
+                          config=Config(
+                              signature_version="s3v4",
+                              s3={"addressing_style": "path"},
+                              connect_timeout=slice_timeout,
+                              read_timeout=slice_timeout,
+                              retries={"max_attempts": 1},
+                          ),
+                      )
+                  except Exception:
+                      detail("s3: cannot initialize the S3 client")
+                      return False
+                  try:
+                      getattr(client, operation)(**kwargs)
+                  except Exception:
+                      detail(failure_detail)
+                      return False
+                  return True
+
+              if not APP_BUCKETS:
+                  return signed_call("list_buckets", "s3: signed request failed")
+              for bucket in APP_BUCKETS:
+                  if not signed_call(
+                      "list_objects_v2",
+                      "s3: listing bucket " + str(bucket) + " failed",
+                      Bucket=bucket,
+                  ):
+                      return False
+              return True
+
+
+          def parse_iso_time(raw):
+              text = str(raw or "").strip()
+              if not text:
+                  return None
+              if text.endswith("Z"):
+                  text = text[:-1] + "+00:00"
+              try:
+                  value = datetime.fromisoformat(text)
+              except ValueError:
+                  try:
+                      value = datetime.strptime(text[:19], "%Y-%m-%dT%H:%M:%S")
+                  except ValueError:
+                      return None
+              if value.tzinfo is None:
+                  value = value.replace(tzinfo=timezone.utc)
+              return value.astimezone(timezone.utc)
+
+
+          def restic_snapshots(bucket):
+              returncode, output = run_command(
+                  [
+                      "restic",
+                      "snapshots",
+                      "--no-lock",
+                      "--host",
+                      "obj01",
+                      "--tag",
+                      "bucket=" + bucket,
+                      "--json",
+                  ],
+                  timeout=15,
+                  env={
+                      "RESTIC_REPOSITORY": REPO_DIR,
+                      "RESTIC_PASSWORD_FILE": PASSWORD_FILE,
+                      "TZ": "UTC",
+                  },
+              )
+              if returncode != 0:
+                  return None
+              try:
+                  data = json.loads(output.decode("utf-8", "replace"))
+              except Exception:
+                  return None
+              if not isinstance(data, list):
+                  return None
+              return data
+
+
+          def backup_ok(nfs_ok):
+              if not APP_BUCKETS:
+                  return True
+              if not nfs_ok:
+                  detail("backup: the backup share is unreachable")
+                  return False
+              now = datetime.now(timezone.utc)
+              ok = True
+              for bucket in APP_BUCKETS:
+                  snapshots = restic_snapshots(bucket)
+                  if snapshots is None:
+                      detail("backup: cannot list snapshots for bucket " + str(bucket))
+                      ok = False
+                      continue
+                  times = []
+                  for snapshot in snapshots:
+                      if not isinstance(snapshot, dict):
+                          continue
+                      parsed = parse_iso_time(snapshot.get("time"))
+                      if parsed is not None:
+                          times.append(parsed)
+                  if not times:
+                      detail("backup: no snapshot exists for bucket " + str(bucket))
+                      ok = False
+                      continue
+                  newest = max(times)
+                  if (now - newest).total_seconds() > BACKUP_MAX_AGE_SECONDS:
+                      detail(
+                          "backup: newest snapshot for bucket "
+                          + str(bucket)
+                          + " is older than "
+                          + str(BACKUP_MAX_AGE_MINUTES)
+                          + " minutes"
+                      )
+                      ok = False
+              return ok
+
+
+          def backup_check_ok():
+              try:
+                  with open(SUCCESS_FILE, "r", encoding="utf-8") as handle:
+                      raw = handle.read()
+              except OSError:
+                  detail("backup check: the recorded success is missing")
+                  return False
+              lines = raw.strip().splitlines()
+              text = lines[0].strip() if lines else ""
+              try:
+                  recorded = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+                      tzinfo=timezone.utc
+                  )
+              except ValueError:
+                  detail("backup check: the recorded success time is invalid")
+                  return False
+              if (datetime.now(timezone.utc) - recorded).total_seconds() > CHECK_MAX_AGE_SECONDS:
+                  detail(
+                      "backup check: the recorded success is older than "
+                      + str(CHECK_MAX_AGE_DAYS)
+                      + " days"
+                  )
+                  return False
+              return True
+
+
+          def capacity_ok(nfs_ok):
+              mounts = read_mounts()
+              ok = True
+              for path in CHECK_PATHS:
+                  if not isinstance(path, str) or not path:
+                      detail("capacity: invalid capacity path")
+                      ok = False
+                      continue
+                  owner = mount_for_path(path, mounts)
+                  if owner is not None and owner["fstype"] in ("nfs", "nfs4") and not nfs_ok:
+                      detail("capacity: " + path + " is on an unreachable NFS share")
+                      ok = False
+                      continue
+                  returncode, output = run_command(
+                      [sys.executable, "-c", CAPACITY_SCRIPT, path],
+                      timeout=5,
+                  )
+                  if returncode != 0:
+                      detail("capacity: cannot measure " + path)
+                      ok = False
+                      continue
+                  try:
+                      used_text, denominator_text = output.decode(
+                          "utf-8", "replace"
+                      ).split()
+                      used = int(used_text)
+                      denominator = int(denominator_text)
+                  except Exception:
+                      detail("capacity: cannot read usage for " + path)
+                      ok = False
+                      continue
+                  if denominator <= 0:
+                      detail("capacity: invalid capacity for " + path)
+                      ok = False
+                      continue
+                  if used * 100 >= CHECK_THRESHOLD * denominator:
+                      detail(
+                          "capacity: "
+                          + path
+                          + " is at least "
+                          + str(CHECK_THRESHOLD)
+                          + " percent full"
+                      )
+                      ok = False
+              return ok
+
+
+          def tls_ok():
+              timeout = remaining_timeout(5)
+              if timeout <= 0:
+                  detail("tls: deadline exceeded")
+                  return False
+              raw = None
+              try:
+                  raw = socket.create_connection((HOSTNAME, 443), timeout=timeout)
+                  raw.settimeout(max(0.1, remaining_timeout(5)))
+                  context = ssl.create_default_context(cafile=CA_FILE)
+                  context.check_hostname = True
+                  context.verify_mode = ssl.CERT_REQUIRED
+                  with context.wrap_socket(raw, server_hostname=HOSTNAME) as tls:
+                      raw = None
+                      certificate = tls.getpeercert()
+                  if not isinstance(certificate, dict):
+                      detail("tls: the served certificate is unreadable")
+                      return False
+                  not_after = certificate.get("notAfter")
+                  if not not_after:
+                      detail("tls: the served certificate has no expiry")
+                      return False
+                  expires = ssl.cert_time_to_seconds(not_after)
+              except Exception:
+                  detail("tls: verified connection to " + HOSTNAME + " failed")
+                  return False
+              finally:
+                  if raw is not None:
+                      try:
+                          raw.close()
+                      except Exception:
+                          pass
+              if expires - time.time() <= CERT_MAX_AGE_SECONDS:
+                  detail(
+                      "tls: the served certificate expires within "
+                      + str(CERT_MAX_AGE_DAYS)
+                      + " days"
+                  )
+                  return False
+              return True
+
+
+          def parse_ping_url(url):
+              if not isinstance(url, str) or not url:
+                  raise ValueError("empty URL")
+              if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+                  raise ValueError("whitespace or control character in URL")
+              if "?" in url or "#" in url:
+                  raise ValueError("query or fragment in URL")
+              parts = urllib.parse.urlsplit(url)
+              if parts.scheme not in ("http", "https") or not parts.hostname:
+                  raise ValueError("invalid scheme or host")
+              if parts.username is not None or parts.password is not None:
+                  raise ValueError("user info in URL")
+              if parts.query or parts.fragment:
+                  raise ValueError("query or fragment in URL")
+              port = parts.port
+              if port is not None and not (1 <= port <= 65535):
+                  raise ValueError("invalid port")
+              path = parts.path or "/"
+              if not path.startswith("/"):
+                  raise ValueError("invalid path")
+              return parts.scheme, parts.hostname, port, path
+
+
+          def read_url():
+              with open(URL_FILE, "r", encoding="utf-8") as handle:
+                  raw = handle.read()
+              if raw.endswith("\n"):
+                  raw = raw[:-1]
+              if raw.endswith("\r"):
+                  raw = raw[:-1]
+              if not raw:
+                  raise ValueError("empty URL")
+              parse_ping_url(raw)
+              return raw
+
+
+          def send_ping(url, healthy):
+              scheme, hostname, port, path = parse_ping_url(url)
+              if not healthy:
+                  path = path.rstrip("/") + "/fail"
+                  if not path.startswith("/"):
+                      path = "/" + path
+              timeout = max(1.0, min(5.0, (SIGNAL_DEADLINE + 10.0) - time.monotonic()))
+              if scheme == "https":
+                  connection = http.client.HTTPSConnection(hostname, port, timeout=timeout)
+              else:
+                  connection = http.client.HTTPConnection(hostname, port, timeout=timeout)
+              try:
+                  connection.request("GET", path)
+                  response = connection.getresponse()
+                  response.read()
+                  if response.status != 200:
+                      raise RuntimeError("unexpected ping response status")
+              finally:
+                  connection.close()
+
+
+          def validate_config():
+              if not isinstance(CHECK_PATHS, list) or not CHECK_PATHS:
+                  return False
+              for path in CHECK_PATHS:
+                  if not isinstance(path, str) or not path.startswith("/"):
+                      return False
+              if not isinstance(CHECK_THRESHOLD, int) or not (1 <= CHECK_THRESHOLD <= 100):
+                  return False
+              if not isinstance(APP_BUCKETS, list):
+                  return False
+              for value in (
+                  LISTEN_ADDRESS,
+                  HOSTNAME,
+                  DATA_DEVICE,
+                  DATA_MOUNT,
+                  BACKUP_MOUNT,
+                  BACKUP_EXPECTED_SOURCE,
+                  NFS_SERVER,
+                  GARAGE_BINARY,
+                  GARAGE_CONFIG,
+                  REPO_DIR,
+                  PASSWORD_FILE,
+                  SUCCESS_FILE,
+                  URL_FILE,
+              ):
+                  if not isinstance(value, str) or not value:
+                      return False
+              if BACKUP_MAX_AGE_SECONDS <= 0 or CHECK_MAX_AGE_SECONDS <= 0:
+                  return False
+              if CERT_MAX_AGE_SECONDS <= 0:
+                  return False
+              return True
+
+
+          def safe(name, check):
+              try:
+                  return bool(check())
+              except Exception:
+                  detail(name + ": check raised an error")
+                  return False
+
+
+          def main():
+              DETAILS.clear()
+              if not validate_config():
+                  sys.stderr.write(
+                      "alexandria-object-store-healthcheck: invalid configuration\n"
+                  )
+                  return 2
+              try:
+                  url = read_url()
+              except Exception:
+                  sys.stderr.write(
+                      "alexandria-object-store-healthcheck: invalid Healthchecks.io ping URL\n"
+                  )
+                  return 2
+              try:
+                  nfs_ok = safe("mounts", nfs_reachable)
+                  healthy = all(
+                      [
+                          safe("mounts", lambda: mounts_ok(nfs_ok)),
+                          safe("garage", garage_ok),
+                          safe("s3", s3_ok),
+                          safe("backup", lambda: backup_ok(nfs_ok)),
+                          safe("backup check", backup_check_ok),
+                          safe("capacity", lambda: capacity_ok(nfs_ok)),
+                          safe("tls", tls_ok),
+                      ]
+                  )
+              except BaseException:
+                  healthy = False
+              if not healthy:
+                  message = "; ".join(DETAILS) if DETAILS else "health check failed"
+                  sys.stderr.write(
+                      "alexandria-object-store-healthcheck: " + message + "\n"
+                  )
+              try:
+                  send_ping(url, bool(healthy))
+              except Exception:
+                  return 2
+              return 0 if healthy else 1
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except Exception:
+                  sys.exit(2)
+
+    - name: Write the object store healthcheck service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-store-healthcheck.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Report Garage object store health to Healthchecks.io
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          User=root
+          Group=root
+          ExecStart=/usr/local/sbin/alexandria-object-store-healthcheck
+          TimeoutStartSec=90s
+      register: object_store_healthcheck_service_unit
+
+    - name: Write the object store healthcheck timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-store-healthcheck.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Five-minute Garage object store health check
+
+          [Timer]
+          OnCalendar=*:0/5
+          AccuracySec=1s
+          Persistent=false
+          Unit=alexandria-object-store-healthcheck.service
+
+          [Install]
+          WantedBy=timers.target
+      register: object_store_healthcheck_timer_unit
+
+    - name: Reload systemd for object store healthcheck units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: >-
+        object_store_healthcheck_service_unit.changed or
+        object_store_healthcheck_timer_unit.changed
+
+    - name: Enable and start the object store healthcheck timer
+      ansible.builtin.systemd_service:
+        name: alexandria-object-store-healthcheck.timer
+        enabled: true
+        state: started
+
+  handlers:
+    - name: Restart Garage
+      ansible.builtin.systemd_service:
+        name: garage.service
+        state: restarted
+
+    - name: Reload nginx
+      ansible.builtin.systemd_service:
+        name: nginx.service
+        state: reloaded

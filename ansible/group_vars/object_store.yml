@@ -1,0 +1,53 @@
+# Shared Garage object store settings for the Object store VM (`obj01`).
+object_store_data_device: /dev/disk/by-id/scsi-0QEMU_QEMU_HARDDISK_drive-scsi1
+object_store_data_size_bytes: "53687091200"
+object_store_data_label: garage
+object_store_data_mount_path: /srv/garage
+object_store_data_guard_path: /usr/local/sbin/alexandria-garage-disk-check
+object_store_listen_address: 192.168.0.16
+object_store_hostname: s3.infra.justinhayes.me
+# Each app entry may set backup_retention_days (a whole number of at least 3;
+# default 63) to override its own snapshot retention period.
+object_store_apps:
+  - name: mouseion
+    bucket: mouseion
+    max_size_gib: 15
+    token_var: vault_bitwarden_mouseion_machine_account_token
+    access_key_id_key: mouseion.object-store.access-key-id
+    secret_access_key_key: mouseion.object-store.secret-access-key
+    clients:
+      - name: dev01
+        address: 192.168.0.100
+object_store_garage_version: "2.6.0"
+object_store_garage_download_url: https://garagehq.deuxfleurs.fr/_releases/v2.6.0/x86_64-unknown-linux-musl/garage
+object_store_garage_sha256: c270bd65431ca32f0b0d5df23bab71e3b64a08517fdf9037968f146ed17c51c7
+object_store_garage_user: garage
+object_store_garage_binary: /usr/local/bin/garage
+object_store_garage_config: /etc/garage.toml
+object_store_garage_rpc_secret_file: /etc/garage/rpc-secret
+object_store_garage_meta_dir: /srv/garage/meta
+object_store_garage_data_dir: /srv/garage/data
+object_store_garage_mirror_dir: /srv/garage/mirror
+object_store_garage_restore_dir: /srv/garage/restore
+object_store_bws_command: bws
+object_store_bws_server_url: https://vault.bitwarden.eu
+object_store_backup_mount_path: /srv/garage-backup
+object_store_backup_share_helper: /usr/local/sbin/alexandria-object-share-ready
+object_store_backup_repo_dir: /srv/garage-backup/restic
+object_store_restic_password_path: /etc/alexandria/object-restic-password
+object_store_healthcheck_url_path: /etc/alexandria/object-healthchecks-url
+object_store_healthchecks_url: "{{ vault_object_store_healthchecks_url }}"
+object_store_healthcheck_capacity_paths:
+  - /
+  - /srv/garage
+  - /srv/garage-backup
+object_store_healthcheck_capacity_threshold: 70
+object_store_backup_max_age_minutes: 30
+object_store_check_max_age_days: 8
+object_store_certificate_expiry_days: 30
+object_store_cert_path: /etc/ssl/alexandria/object-store.crt
+object_store_key_path: /etc/ssl/alexandria/object-store.key
+object_store_check_success_file: /var/lib/alexandria/object-store-check-success
+object_store_backup_lock: /run/lock/alexandria-object-backup.lock
+object_store_backup_share_server: ""
+object_store_backup_share_path: ""

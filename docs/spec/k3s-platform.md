@@ -65,7 +65,7 @@ to the stable requirement IDs defined here.
 | `alexandria-platform` | Argo CD configuration below the root Application, platform child Applications, projects, cert-manager, ESO, Tailscale Operator resources, private DNS, Gateway and routes, Workload boundaries, live verifier | K3s, Cilium/Hubble, Gateway API CRDs, Argo CD controllers, root Application, pre-ESO credentials |
 | `mouseion` | Application source, two runtime images, versioned OCI Helm chart, release metadata, runtime health behavior | Homelab-specific values, namespace guardrails, platform credentials, PostgreSQL deployment |
 | Bitwarden Secrets Manager | Runtime platform and Mouseion secret values | Bootstrap-only credentials or a second recovery export |
-| Synology | Encrypted infrastructure recovery bundles and the PostgreSQL backup repository | Live PostgreSQL data or a second runtime-secret authority |
+| Synology | Encrypted infrastructure recovery bundles, the PostgreSQL backup repository, and the object storage backup repository | Live PostgreSQL data or a second runtime-secret authority |
 
 ## Normative requirements
 
@@ -328,9 +328,10 @@ to the stable requirement IDs defined here.
   `postgres.infra.justinhayes.me`. It has no public DNS record; each client
   environment maps it to an address. The Reconciled platform owns the in-cluster
   mapping.
-- **DATA-06:** Ansible owns the private PostgreSQL CA and one-year server
-  certificate; only the public CA is committed for application trust. The local
-  `postgres` administrator has no TCP login.
+- **DATA-06:** Ansible owns the private CA shared by PostgreSQL and the object
+  store, and one-year server certificates for both services; only the public CA
+  is committed for application trust. The local `postgres` administrator has no
+  TCP login.
 - **DATA-07:** Each app has one non-superuser login that owns only its App
   database. Mouseion's login runs its embedded application and River migrations.
   Its pool holds at most 10 connections, its role at most 20, and the server at
@@ -355,6 +356,26 @@ to the stable requirement IDs defined here.
 
 The implementation-ready procedures that satisfy `DATA-01` through `DATA-12`
 and `READY-06` live in [`docs/postgresql/`](../postgresql/README.md).
+
+### Object storage contract
+
+| ID | Requirement |
+| --- | --- |
+| `OBJ-01` | One non-HA Garage server on the Standalone VM `obj01` (§1) |
+| `OBJ-02` | Verified restore within eight hours, at most 15 minutes of lost files (§7) |
+| `OBJ-03` | VM ownership, deletion protection, guarded data disk (§1) |
+| `OBJ-04` | Pinned Garage version, replication factor 1, flushed writes (§4) |
+| `OBJ-05` | `s3.infra.justinhayes.me`, verified TLS, exact client addresses (§3) |
+| `OBJ-06` | One bucket, key, and size limit per app, with Bitwarden as key authority (§2) |
+| `OBJ-07` | Optional expiry per app, which the app's key cannot change (§2) |
+| `OBJ-08` | Encrypted snapshots of every bucket every 15 minutes (§5) |
+| `OBJ-09` | Retention per app, and a weekly read-back of all backup data (§5) |
+| `OBJ-10` | Restore to a scratch bucket first, using the two-snapshot rule (§6) |
+| `OBJ-11` | One five-minute health check covering #148's signal table |
+| `OBJ-12` | Recovery proven before any app moves, then exercised regularly (§7) |
+
+The implementation-ready procedures that satisfy `OBJ-01` through `OBJ-12`
+live in [`docs/garage/`](../garage/README.md).
 
 ### Lifecycle and recovery
 

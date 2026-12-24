@@ -1,0 +1,336 @@
+- name: Revalidate the data device identity immediately before formatting
+  ansible.builtin.command:
+    argv:
+      - readlink
+      - -f
+      - "{{ guarded_disk_device }}"
+  register: guarded_disk_preformat_device_resolved
+  changed_when: false
+  when: guarded_disk_format_device | bool
+
+- name: Confirm the data device identity is unchanged before formatting
+  ansible.builtin.fail:
+    msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} changed identity
+      before formatting; refusing to format it
+  when:
+    - guarded_disk_format_device | bool
+    - (guarded_disk_preformat_device_resolved.stdout | trim) != (guarded_disk_device_resolved.stdout | trim)
+
+- name: Revalidate the data device size immediately before formatting
+  ansible.builtin.command:
+    argv:
+      - blockdev
+      - --getsize64
+      - "{{ guarded_disk_device_resolved.stdout }}"
+  register: guarded_disk_preformat_size
+  changed_when: false
+  when: guarded_disk_format_device | bool
+
+- name: >-
+    Confirm the data device is still exactly
+    {{ (guarded_disk_expected_size_bytes | int) // 1073741824 }} GiB before formatting
+  ansible.builtin.fail:
+    msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} changed size
+      before formatting ({{ guarded_disk_preformat_size.stdout | default('') }}
+      bytes); refusing to format it
+  when:
+    - guarded_disk_format_device | bool
+    - guarded_disk_preformat_size.stdout | trim != guarded_disk_expected_size_bytes
+
+- name: Revalidate data device signatures immediately before formatting
+  ansible.builtin.command:
+    argv:
+      - wipefs
+      - --noheadings
+      - --output
+      - TYPE,LABEL
+      - "{{ guarded_disk_device_resolved.stdout }}"
+  register: guarded_disk_preformat_wipefs
+  changed_when: false
+  when: guarded_disk_format_device | bool
+
+- name: Confirm the data device is still blank before formatting
+  ansible.builtin.fail:
+    msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} gained a
+      filesystem signature before formatting; refusing to format it
+  when:
+    - guarded_disk_format_device | bool
+    - >-
+      (guarded_disk_preformat_wipefs.stdout_lines | map('trim')
+       | reject('equalto', '') | list | length) > 0
+
+- name: Revalidate data device mounts immediately before formatting
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "{{ guarded_disk_mountinfo_by_device_script }}"
+      - "{{ guarded_disk_device_resolved.stdout }}"
+  vars:
+    guarded_disk_mountinfo_by_device_script: |
+      import os
+      import sys
+
+      def unescape(value):
+          return (
+              value.replace("\\040", " ")
+              .replace("\\011", "\t")
+              .replace("\\012", "\n")
+              .replace("\\134", "\\")
+          )
+
+      device = os.stat(sys.argv[1]).st_rdev
+      key = f"{os.major(device)}:{os.minor(device)}"
+      targets = []
+      with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+          for line in handle:
+              left, separator, _right = line.partition(" - ")
+              if not separator:
+                  continue
+              fields = left.split()
+              if len(fields) < 5:
+                  continue
+              if fields[2] == key:
+                  targets.append(unescape(fields[4]))
+      print("\n".join(targets))
+  register: guarded_disk_preformat_mounts
+  changed_when: false
+  when: guarded_disk_format_device | bool
+
+- name: Confirm the data device is still unmounted before formatting
+  ansible.builtin.fail:
+    msg: >-
+      {{ guarded_disk_service_name }} data device {{ guarded_disk_device }} is mounted before
+      formatting ({{ guarded_disk_preformat_mounts.stdout_lines | join(', ') }});
+      refusing to format it
+  when:
+    - guarded_disk_format_device | bool
+    - >-
+      (guarded_disk_preformat_mounts.stdout_lines | map('trim')
+       | reject('equalto', '') | list | length) > 0
+
+- name: Format the blank data device as ext4 labelled {{ guarded_disk_label }}
+  ansible.builtin.command:
+    argv:
+      - mkfs.ext4
+      - -q
+      - -F
+      - -L
+      - "{{ guarded_disk_label }}"
+      - "{{ guarded_disk_device_resolved.stdout }}"
+  when: guarded_disk_format_device | bool
+
+- name: Read the data device UUID
+  ansible.builtin.command:
+    argv:
+      - blkid
+      - -p
+      - -s
+      - UUID
+      - -o
+      - value
+      - "{{ guarded_disk_device_resolved.stdout }}"
+  register: guarded_disk_data_device_uuid
+  changed_when: false
+
+- name: Require a data device UUID
+  ansible.builtin.assert:
+    that:
+      - guarded_disk_data_device_uuid.stdout | trim | length > 0
+    fail_msg: >-
+      Could not read a UUID from {{ guarded_disk_service_name }} data device
+      {{ guarded_disk_device }}
+
+- name: Write the {{ guarded_disk_service_name }} data filesystem boot guard
+  ansible.builtin.copy:
+    dest: "{{ guarded_disk_boot_guard_path }}"
+    owner: root
+    group: root
+    mode: "0755"
+    content: |
+      #!/usr/bin/python3
+      import os
+      import subprocess
+      import sys
+
+      MOUNT_TARGET = {{ guarded_disk_mount_path | to_json }}
+      # The stable path: the kernel can swap /dev/sdX names between boots.
+      EXPECTED_DEVICE = {{ guarded_disk_device | to_json }}
+      EXPECTED_UUID = {{ guarded_disk_data_device_uuid.stdout | trim | to_json }}
+      EXPECTED_LABEL = {{ guarded_disk_label | to_json }}
+
+      def fail(message):
+          print({{ ((guarded_disk_boot_guard_path.split('/')[-1]) ~ ': ') | to_json }} + message, file=sys.stderr)
+          raise SystemExit(1)
+
+      def unescape(value):
+          return (
+              value.replace("\\040", " ")
+              .replace("\\011", "\t")
+              .replace("\\012", "\n")
+              .replace("\\134", "\\")
+          )
+
+      mounts = []
+      try:
+          with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+              for line in handle:
+                  left, separator, right = line.partition(" - ")
+                  if not separator:
+                      continue
+                  fields = left.split()
+                  tail = right.split()
+                  if len(fields) < 5 or len(tail) < 2:
+                      continue
+                  if unescape(fields[4]) == MOUNT_TARGET:
+                      mounts.append((fields[2], fields[3], tail[0], unescape(tail[1])))
+      except OSError as error:
+          fail("cannot inspect mounts: " + str(error))
+      if len(mounts) == 0:
+          fail("no filesystem is mounted at " + MOUNT_TARGET)
+      if len(mounts) > 1:
+          fail("multiple filesystems are mounted at " + MOUNT_TARGET)
+      device_key, mount_root, fstype, _source = mounts[0]
+      if mount_root != "/":
+          fail("filesystem at " + MOUNT_TARGET + " is not a root mount")
+      if fstype != "ext4":
+          fail("filesystem at " + MOUNT_TARGET + " is " + fstype + ", expected ext4")
+      try:
+          stat_result = os.stat(EXPECTED_DEVICE)
+      except OSError as error:
+          fail("cannot inspect data device: " + str(error))
+      expected_key = (
+          str(os.major(stat_result.st_rdev)) + ":" + str(os.minor(stat_result.st_rdev))
+      )
+      if device_key != expected_key:
+          fail(
+              "filesystem at "
+              + MOUNT_TARGET
+              + " is not mounted from the configured data device"
+          )
+      try:
+          label_result = subprocess.run(
+              ["blkid", "-p", "-s", "LABEL", "-o", "value", EXPECTED_DEVICE],
+              capture_output=True,
+              text=True,
+              timeout=5,
+          )
+          uuid_result = subprocess.run(
+              ["blkid", "-p", "-s", "UUID", "-o", "value", EXPECTED_DEVICE],
+              capture_output=True,
+              text=True,
+              timeout=5,
+          )
+      except Exception as error:
+          fail("cannot inspect data device identity: " + str(error))
+      if label_result.returncode != 0 or label_result.stdout.strip() != EXPECTED_LABEL:
+          fail("data device does not carry the {{ guarded_disk_label }} label")
+      if uuid_result.returncode != 0 or uuid_result.stdout.strip() != EXPECTED_UUID:
+          fail("data device UUID does not match the configured data device")
+      raise SystemExit(0)
+
+- name: Inspect whether {{ guarded_disk_mount_path }} is already mounted
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - "{{ guarded_disk_mountinfo_at_target_script }}"
+      - "{{ guarded_disk_mount_path }}"
+  vars:
+    guarded_disk_mountinfo_at_target_script: |
+      import json
+      import sys
+
+      def unescape(value):
+          return (
+              value.replace("\\040", " ")
+              .replace("\\011", "\t")
+              .replace("\\012", "\n")
+              .replace("\\134", "\\")
+          )
+
+      target = sys.argv[1]
+      found = []
+      with open("/proc/self/mountinfo", "r", encoding="utf-8") as handle:
+          for line in handle:
+              left, separator, right = line.partition(" - ")
+              if not separator:
+                  continue
+              fields = left.split()
+              tail = right.split()
+              if len(fields) < 5 or len(tail) < 2:
+                  continue
+              mount_target = unescape(fields[4])
+              if mount_target == target:
+                  found.append(
+                      {
+                          "target": mount_target,
+                          "device": fields[2],
+                          "fstype": tail[0],
+                          "source": unescape(tail[1]),
+                      }
+                  )
+      print(json.dumps(found))
+  register: guarded_disk_target_mount_inspection
+  changed_when: false
+
+- name: Record current {{ guarded_disk_mount_path }} mounts
+  ansible.builtin.set_fact:
+    guarded_disk_target_mounts: "{{ guarded_disk_target_mount_inspection.stdout | from_json }}"
+
+- name: Refuse ambiguous stacked {{ guarded_disk_mount_path }} mounts
+  ansible.builtin.fail:
+    msg: >-
+      Multiple filesystems are mounted at {{ guarded_disk_mount_path }}; refusing to choose
+      which one is the {{ guarded_disk_service_name }} data filesystem
+  when: guarded_disk_target_mounts | length > 1
+
+- name: >-
+    Verify an existing {{ guarded_disk_mount_path }} mount before preparing
+    {{ guarded_disk_service_name }}
+  ansible.builtin.command:
+    argv:
+      - "{{ guarded_disk_boot_guard_path }}"
+  changed_when: false
+  when: guarded_disk_target_mounts | length == 1
+
+- name: Create the {{ guarded_disk_label }} mountpoint
+  ansible.builtin.file:
+    path: "{{ guarded_disk_mount_path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Mount the data device by UUID in fstab
+  ansible.builtin.lineinfile:
+    path: /etc/fstab
+    regexp: '^[^#\s]+\s+{{ guarded_disk_mount_path }}\s+'
+    line: >-
+      UUID={{ guarded_disk_data_device_uuid.stdout | trim }} {{ guarded_disk_mount_path }} ext4
+      defaults,nodev,nosuid,nofail 0 2
+    create: true
+    owner: root
+    group: root
+    mode: "0644"
+  register: guarded_disk_fstab
+
+- name: Reload systemd after changing fstab
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: guarded_disk_fstab.changed
+
+- name: Mount the {{ guarded_disk_service_name }} data filesystem
+  ansible.builtin.systemd_service:
+    name: "{{ guarded_disk_mount_path | regex_replace('^/', '') | replace('/', '-') }}.mount"
+    state: started
+  when: guarded_disk_target_mounts | length == 0
+
+- name: Verify the mounted {{ guarded_disk_service_name }} data filesystem
+  ansible.builtin.command:
+    argv:
+      - "{{ guarded_disk_boot_guard_path }}"
+  changed_when: false
