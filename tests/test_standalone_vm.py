@@ -133,6 +133,39 @@ class PrebakedObjectStoreImageTests(unittest.TestCase):
             "closing the image must remove it",
         )
 
+    def test_prebaked_image_build_refuses_wrong_garage_checksum(self) -> None:
+        require_docker()
+        image = ServerImage(prebake_object_store=True)
+        try:
+            with mock.patch.object(
+                docker_harness, "OBJECT_STORE_GARAGE_SHA256", "0" * 64
+            ):
+                with self.assertRaises(RuntimeError) as caught:
+                    image.build()
+            self.assertIn("checksum", str(caught.exception).lower())
+            self.assertTrue(
+                "garage checksum mismatch" in str(caught.exception).lower(),
+                f"unexpected build failure: {caught.exception}",
+            )
+        finally:
+            image.close()
+        for kind, name in (
+            ("image", image.name),
+            ("container", f"{image.label}-build"),
+        ):
+            result = subprocess.run(
+                ["docker", kind, "inspect", name],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            self.assertNotEqual(
+                result.returncode,
+                0,
+                f"a failed build must not leave {kind} {name} behind",
+            )
+
 
 class StandaloneVMBaselineTests(unittest.TestCase):
     @classmethod

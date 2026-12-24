@@ -6155,6 +6155,17 @@ class ObjectStoreBareImageTests(_ObjectStorePlaybookTestSupport, unittest.TestCa
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
             baseline = self._run_baseline(harness, server)
             self._assert_server_ok(baseline, server, context="bare image baseline")
+            for package in ("python3-boto3", "rclone", "restic"):
+                missing = harness.exec_in(
+                    server,
+                    ["dpkg-query", "-W", "-f=${Status}", package],
+                    check=False,
+                )
+                self.assertNotEqual(
+                    missing.stdout.strip(),
+                    "install ok installed",
+                    f"{package} must not already be installed in the bare image",
+                )
             harness.start_nfs_share(server)
             result = self._run_object_store(
                 harness,
@@ -6173,13 +6184,13 @@ class ObjectStoreBareImageTests(_ObjectStorePlaybookTestSupport, unittest.TestCa
                 self.assertEqual(
                     status.returncode,
                     0,
-                    f"{package} must be installed by the playbook\n"
+                    f"{package} must be installed after the playbook\n"
                     f"{status.stdout}{status.stderr}",
                 )
                 self.assertEqual(
                     status.stdout.strip(),
                     "install ok installed",
-                    f"{package} must be installed by the playbook",
+                    f"{package} must be installed after the playbook",
                 )
             metadata = harness.exec_in(
                 server,
