@@ -2146,10 +2146,10 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
 
             poller = (
                 "rm -f /root/cmdline-scan.log /run/cmdline-poller.pid\n"
-                "nohup sh -c 'i=0; while [ $i -lt 600 ]; do "
+                "nohup sh -c 'while true; do "
                 "for p in /proc/[0-9]*; do cat \"$p/cmdline\" "
                 "2>/dev/null >> /root/cmdline-scan.log; echo >> "
-                "/root/cmdline-scan.log; done; i=$((i+1)); sleep 0.05; "
+                "/root/cmdline-scan.log; done; sleep 0.05; "
                 "done' >/dev/null 2>&1 &\n"
                 "echo $! > /run/cmdline-poller.pid\n"
             )
@@ -2194,13 +2194,16 @@ print(json.dumps({"ok": True, "sha256": hashlib.sha256(data).hexdigest(), "size"
                     (
                         "import pathlib, sys\n"
                         "root = pathlib.Path('/srv/garage-backup')\n"
-                        "needle = sys.argv[1].encode()\n"
+                        "needles = [value.encode() for value in sys.argv[1:]]\n"
                         "for path in root.rglob('*'):\n"
-                        "    if path.is_file() and needle in path.read_bytes():\n"
-                        "        print(path)\n"
-                        "        raise SystemExit(1)\n"
+                        "    if path.is_file():\n"
+                        "        data = path.read_bytes()\n"
+                        "        if any(needle in data for needle in needles):\n"
+                        "            print(path)\n"
+                        "            raise SystemExit(1)\n"
                     ),
                     marker,
+                    multipart_marker,
                 ],
                 check=False,
                 timeout=120,
