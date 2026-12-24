@@ -1280,6 +1280,16 @@ print(len(body))
                     output,
                     "object store secrets must not appear at verbosity 3",
                 )
+            self._wait_for_garage(harness, server)
+            management_id, management_secret = self._management_key_credentials(
+                harness, server
+            )
+            for value in (management_id, management_secret):
+                self.assertNotIn(
+                    value,
+                    output,
+                    "management key credentials must not appear at verbosity 3",
+                )
 
             missing_secrets = self._object_store_token_secrets()
             del missing_secrets[BWS_TEST_TOKEN][MOUSEION_SECRET_ACCESS_KEY_KEY]
@@ -1997,6 +2007,11 @@ except ClientError as error:
                 (
                     "fractional days",
                     [self._mouseion_app(harness, expire_after_days=1.5)],
+                    "expire_after_days",
+                ),
+                (
+                    "string days",
+                    [self._mouseion_app(harness, expire_after_days="30")],
                     "expire_after_days",
                 ),
                 (

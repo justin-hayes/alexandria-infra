@@ -162,7 +162,6 @@
       )
     object_store_lifecycle_script: |
       import json
-      import os
       import sys
 
       import boto3
@@ -174,8 +173,8 @@
           "s3",
           endpoint_url=data["endpoint"],
           region_name=data["region"],
-          aws_access_key_id=os.environ["S3_ACCESS_KEY_ID"],
-          aws_secret_access_key=os.environ["S3_SECRET_ACCESS_KEY"],
+          aws_access_key_id=data["access_key_id"],
+          aws_secret_access_key=data["secret_access_key"],
           config=Config(
               signature_version="s3v4",
               s3={"addressing_style": "path"},
@@ -350,7 +349,8 @@
             == ((item.retired_access_key_ids | default([])) | length)
           - >-
             item.expire_after_days is not defined or
-            (item.expire_after_days | string) is match('^[1-9][0-9]*$')
+            (item.expire_after_days is not string and
+             (item.expire_after_days | string) is match('^[1-9][0-9]*$'))
           - >-
             item.expire_prefix is not defined or
             item.expire_after_days is defined
@@ -1088,12 +1088,10 @@
           {{ {
             'apps': object_store_lifecycle_apps,
             'endpoint': 'http://127.0.0.1:3900',
-            'region': 'garage'
+            'region': 'garage',
+            'access_key_id': object_store_management_key_id,
+            'secret_access_key': (object_store_management_key_info.stdout | from_json).secretAccessKey
           } | to_json }}
-      environment:
-        S3_ACCESS_KEY_ID: "{{ object_store_management_key_id }}"
-        S3_SECRET_ACCESS_KEY: >-
-          {{ (object_store_management_key_info.stdout | from_json).secretAccessKey }}
       register: object_store_lifecycle_result
       changed_when: >-
         (object_store_lifecycle_result.stdout | from_json).changed
