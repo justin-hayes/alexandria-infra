@@ -436,6 +436,10 @@
           - >-
             item.expire_prefix is not defined or
             (item.expire_prefix is string and item.expire_prefix | length > 0)
+          - >-
+            item.backup_retention_days is not defined or
+            (item.backup_retention_days is not string and
+             (item.backup_retention_days | string) is match('^([3-9]|[1-9][0-9]+)$'))
         fail_msg: >-
           object_store_apps entries must name an app and list its clients,
           define a bucket name of lowercase letters, digits and hyphens
@@ -444,7 +448,8 @@
           retired_access_key_ids must be an optional list of non-empty strings;
           optional expire_after_days must be a whole number of at least 1, and
           expire_prefix is allowed only with expire_after_days and must be a
-          non-empty string
+          non-empty string; optional backup_retention_days must be a whole
+          number of at least 3
       loop: "{{ object_store_apps }}"
       loop_control:
         label: "{{ item.name | default('app') }}"
@@ -2149,6 +2154,172 @@
     - name: Enable and start the object store backup timer
       ansible.builtin.systemd_service:
         name: alexandria-object-backup.timer
+        enabled: true
+        state: started
+
+    - name: Ensure the object store check state directory exists
+      ansible.builtin.file:
+        path: "{{ object_store_check_success_file | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write the object store backup check script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-object-backup-check
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import os
+          import subprocess
+          import sys
+          import tempfile
+          from datetime import datetime, timezone
+
+          APPS = [
+          {% for app in object_store_apps %}
+              {"bucket": {{ app.bucket | to_json }}, "days": {{ (app.backup_retention_days | default(63)) | int }}},
+          {% endfor %}
+          ]
+          REPO_DIR = {{ object_store_backup_repo_dir | to_json }}
+          PASSWORD_FILE = {{ object_store_restic_password_path | to_json }}
+          SUCCESS_FILE = {{ object_store_check_success_file | to_json }}
+
+
+          def log(message):
+              print("alexandria-object-backup-check: " + message, file=sys.stderr)
+
+
+          def restic_environment():
+              environment = os.environ.copy()
+              environment.update(
+                  {
+                      "RESTIC_REPOSITORY": REPO_DIR,
+                      "RESTIC_PASSWORD_FILE": PASSWORD_FILE,
+                      "TZ": "UTC",
+                  }
+              )
+              return environment
+
+
+          def run_restic(args):
+              result = subprocess.run(
+                  ["restic", *args],
+                  capture_output=True,
+                  text=True,
+                  env=restic_environment(),
+                  check=False,
+              )
+              if result.returncode != 0:
+                  detail = (result.stderr or result.stdout or "").strip()
+                  log(
+                      "restic " + " ".join(args) + " failed"
+                      + (": " + detail if detail else "")
+                  )
+              return result.returncode == 0
+
+
+          def write_success():
+              directory = os.path.dirname(SUCCESS_FILE)
+              os.makedirs(directory, mode=0o755, exist_ok=True)
+              timestamp = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+              with tempfile.NamedTemporaryFile(
+                  mode="w",
+                  encoding="utf-8",
+                  dir=directory,
+                  prefix=".object-store-check-success.",
+                  delete=False,
+              ) as handle:
+                  handle.write(timestamp + "\n")
+                  temporary = handle.name
+              os.chmod(temporary, 0o644)
+              os.replace(temporary, SUCCESS_FILE)
+
+
+          def main():
+              succeeded = True
+              for app in APPS:
+                  if not run_restic(
+                      [
+                          "forget",
+                          "--tag",
+                          "bucket=" + app["bucket"],
+                          "--group-by",
+                          "host,tags",
+                          "--keep-within",
+                          "2d",
+                          "--keep-within-hourly",
+                          str(app["days"]) + "d",
+                          "--retry-lock",
+                          "15m",
+                      ]
+                  ):
+                      succeeded = False
+              if not run_restic(["prune", "--retry-lock", "15m"]):
+                  succeeded = False
+              if not run_restic(["check", "--read-data", "--no-lock"]):
+                  succeeded = False
+              if not succeeded:
+                  return 1
+              write_success()
+              return 0
+
+
+          if __name__ == "__main__":
+              raise SystemExit(main())
+
+    - name: Write the object store backup check service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-backup-check.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Thin and verify Garage object store backups weekly
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          User=root
+          Group=root
+          TimeoutStartSec=12h
+          ExecStart=/usr/local/sbin/alexandria-object-backup-check
+      register: object_store_backup_check_service_unit
+
+    - name: Write the object store backup check timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-backup-check.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Weekly Garage object store backup retention and check
+
+          [Timer]
+          OnCalendar=Sun 03:00
+          Persistent=true
+          Unit=alexandria-object-backup-check.service
+
+          [Install]
+          WantedBy=timers.target
+      register: object_store_backup_check_timer_unit
+
+    - name: Reload systemd for object store backup check units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: >-
+        object_store_backup_check_service_unit.changed or
+        object_store_backup_check_timer_unit.changed
+
+    - name: Enable and start the object store backup check timer
+      ansible.builtin.systemd_service:
+        name: alexandria-object-backup-check.timer
         enabled: true
         state: started
 

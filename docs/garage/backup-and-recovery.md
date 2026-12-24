@@ -83,3 +83,65 @@ not reuse the directory.
 Retained evidence: record the run result, bucket names, snapshot IDs and times,
 and any `--allow-empty` use under `docs/evidence/`; never include the restic
 password, backup key secret, or snapshot data.
+
+## K2: retention and weekly check
+
+Each app entry in `object_store_apps` may set `backup_retention_days`, a whole
+number of at least 3; the default is 63 days (`OBJ-09`, ADR 0007 §5). For its
+own snapshots tagged `bucket=<bucket>`, retention keeps every snapshot from
+the last 2 days, then one per hour inside its own period, and removes snapshots
+older than that period. The default matches the longest-lived database copies,
+the eight weekly logical dumps (about 56 days). A shorter period limits which
+database restores the app's files can match to restores inside that period.
+Deleted data survives in backups for the expiry period plus the retention
+period; an app with a 30-day expiry and the default retention can keep deleted
+data for about 93 days. Removed apps' snapshots are left untouched.
+
+Every Sunday at 03:00, `alexandria-object-backup-check.timer` runs
+`/usr/local/sbin/alexandria-object-backup-check` as root. It does not take the
+backup lock, so backups continue while it verifies every repository pack file.
+It:
+
+1. For each configured app, runs `restic forget --tag bucket=<bucket>
+   --group-by host,tags --keep-within 2d --keep-within-hourly <days>d
+   --retry-lock 15m`.
+2. Runs `restic prune --retry-lock 15m`.
+3. Runs `restic check --read-data --no-lock`.
+4. Only when all three succeed, writes the UTC time as
+   `YYYY-MM-DDTHH:MM:SSZ` to `/var/lib/alexandria/object-store-check-success`.
+   The directory `/var/lib/alexandria` is `root:root` mode `0755`.
+
+Prerequisites and authoritative inputs:
+
+- `obj01` and its repository from [K1](#k1-backups).
+- The desired `object_store_apps` entries in
+  `ansible/group_vars/object_store.yml`.
+- The control machine with this repository and access to apply
+  `ansible/playbooks/object-store.yml`.
+
+Apply the playbook as in [G4](provisioning.md#g4-tls).
+
+Expected observation: the timer is active with `OnCalendar=Sun 03:00` and
+`Persistent=true`; a second playbook run reports `changed=0`; the check job
+reads back the whole repository and updates
+`/var/lib/alexandria/object-store-check-success` only on success; each app's
+older snapshots are thinned by its own retention without affecting another
+app's; and a removed app's snapshots remain untouched. A corrupted repository
+file makes the job exit non-zero and leaves the recorded success time unchanged.
+
+Hard stops: a `backup_retention_days` below 3, fractional, or not a whole
+number stops the playbook. A failed `forget`, `prune`, or `check` makes the
+weekly job fail without updating the success file. Never delete repository
+contents or snapshots by hand to clear a failure; preserve the share and
+restore or rebuild instead.
+
+Rollback: revert the changed `backup_retention_days` value and apply the
+playbook; already-pruned snapshots cannot be recovered, so restore from the
+remaining snapshots or rebuild from the live bucket. If the repository is
+damaged, stop and rebuild it by hand only after preserving the old share
+contents; do not reuse the directory.
+
+Retained evidence: record the timer result, each app's retention setting,
+snapshot counts and times removed and kept, and any failure under
+`docs/evidence/`; never include the restic password, backup key secret, or
+snapshot data.
