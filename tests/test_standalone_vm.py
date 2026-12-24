@@ -15,6 +15,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import docker_harness  # noqa: E402
 from docker_harness import (  # noqa: E402
+    OBJECT_STORE_GARAGE_BINARY,
+    OBJECT_STORE_GARAGE_SHA256,
+    OBJECT_STORE_GARAGE_VERSION,
+    OBJECT_STORE_PACKAGES,
+    SERVER_PACKAGES,
     DockerHarness,
     ServerImage,
     require_docker,
@@ -75,6 +80,58 @@ class DockerAvailabilityTests(unittest.TestCase):
                         require_docker()
             self.assertIn("CI", str(caught.exception))
             self.assertIn("timed out", str(caught.exception))
+
+
+class PrebakedObjectStoreImageTests(unittest.TestCase):
+    def test_prebaked_object_store_image_reuses_cleans_up_and_has_expected_contents(self) -> None:
+        require_docker()
+
+        def docker(*args: object, check: bool = True) -> subprocess.CompletedProcess[str]:
+            result = subprocess.run(
+                ["docker", *(str(arg) for arg in args)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            if check and result.returncode != 0:
+                self.fail(f"docker {' '.join(str(a) for a in args)} failed: {result.stderr}")
+            return result
+
+        image = ServerImage(prebake_object_store=True)
+        try:
+            name = image.build()
+            self.assertEqual(image.build(), name, "a built image must be reused")
+            image_id = docker("image", "inspect", "--format", "{{.Id}}", name).stdout.strip()
+            self.assertEqual(image.build(), name)
+            self.assertEqual(
+                docker("image", "inspect", "--format", "{{.Id}}", name).stdout.strip(),
+                image_id,
+            )
+            expected_packages = list(SERVER_PACKAGES) + [
+                package for package in OBJECT_STORE_PACKAGES if package not in SERVER_PACKAGES
+            ]
+            script = (
+                "set -eu; "
+                "for package in " + " ".join(expected_packages) + "; do "
+                "status=$(dpkg-query -W -f='${Status}' \"$package\" 2>/dev/null || true); "
+                'if [ "$status" != "install ok installed" ]; then '
+                'echo "$package: $status" >&2; exit 1; fi; done; '
+                f"test -f {OBJECT_STORE_GARAGE_BINARY}; "
+                f"test \"$(stat -c '%U:%G %a' {OBJECT_STORE_GARAGE_BINARY})\" = 'root:root 755'; "
+                f"test \"$(sha256sum {OBJECT_STORE_GARAGE_BINARY} | cut -d' ' -f1)\" = "
+                f"'{OBJECT_STORE_GARAGE_SHA256}'; "
+                f"{OBJECT_STORE_GARAGE_BINARY} --version"
+            )
+            contents = docker("run", "--rm", name, "sh", "-c", script)
+            self.assertIn(OBJECT_STORE_GARAGE_VERSION, contents.stdout)
+        finally:
+            image.close()
+        self.assertNotEqual(
+            docker("image", "inspect", name, check=False).returncode,
+            0,
+            "closing the image must remove it",
+        )
 
 
 class StandaloneVMBaselineTests(unittest.TestCase):

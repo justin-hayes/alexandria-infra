@@ -18,6 +18,10 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from docker_harness import (  # noqa: E402
+    OBJECT_STORE_GARAGE_BINARY,
+    OBJECT_STORE_GARAGE_SHA256,
+    OBJECT_STORE_GARAGE_VERSION,
+    OBJECT_STORE_PACKAGES,
     DockerHarness,
     HttpStub,
     ServerImage,
@@ -61,12 +65,58 @@ CHECK_SUCCESS_FILE = "/var/lib/alexandria/object-store-check-success"
 
 # Approximate seconds per test, used only to balance CI shards. Keys are
 # "ClassName.test_method"; a test missing here still runs and is assumed to be
-# of average length.
+# of average length. Values were measured from a full unsharded run with
+# --durations 0 on 2026-12-24 against the pre-baked object-store image.
 TEST_SECONDS = {
-    "ObjectStorePlaybookTests.test_expiry_rule_follows_configuration": 283,
-    "ObjectStorePlaybookTests.test_key_rotation": 181,
-    "ObjectStorePlaybookTests.test_existing_repository_is_reused": 172,
-    "ObjectStorePlaybookTests.test_app_keys_reach_only_their_own_bucket": 163,
+    "ObjectStorePlaybookTests.test_expiry_rule_follows_configuration": 267,
+    "ObjectStorePlaybookTests.test_key_rotation": 170,
+    "ObjectStorePlaybookTests.test_retention_is_per_app": 160,
+    "ObjectStorePlaybookTests.test_existing_repository_is_reused": 159,
+    "ObjectStorePlaybookTests.test_app_keys_reach_only_their_own_bucket": 142,
+    "ObjectStorePlaybookTests.test_listed_client_uses_verified_tls": 142,
+    "ObjectStorePlaybookTests.test_retired_keys_cannot_remove_active_or_service_keys": 138,
+    "ObjectStorePlaybookTests.test_garage_restarts_unattended_and_needs_its_disk": 135,
+    "ObjectStorePlaybookTests.test_certificate_change_reloads_nginx_only": 129,
+    "ObjectStorePlaybookTests.test_healthcheck_signals": 128,
+    "ObjectStorePlaybookTests.test_whole_server_restore": 116,
+    "ObjectStorePlaybookTests.test_removed_app_keeps_its_snapshots": 113,
+    "ObjectStorePlaybookTests.test_garage_runs_on_loopback_and_is_idempotent": 111,
+    "ObjectStorePlaybookTests.test_absent_share_fails_safely": 109,
+    "ObjectStorePlaybookTests.test_snapshots_are_complete_and_encrypted": 108,
+    "ObjectStorePlaybookTests.test_unlisted_client_is_refused": 108,
+    "ObjectStorePlaybookTests.test_app_key_cannot_change_expiry": 105,
+    "ObjectStorePlaybookTests.test_bucket_limit_refuses_writes": 105,
+    "ObjectStorePlaybookTests.test_removed_app_keeps_its_bucket": 104,
+    "ObjectStorePlaybookTests.test_restore_cleans_up": 94,
+    "ObjectStorePlaybookTests.test_restore_refuses_unsafe_choices": 90,
+    "ObjectStorePlaybookTests.test_app_secrets_are_required_and_hidden": 85,
+    "ObjectStorePlaybookTests.test_duplicate_resolved_bucket_ids_are_refused": 84,
+    "ObjectStorePlaybookTests.test_incomplete_copy_takes_no_snapshot": 83,
+    "ObjectStorePlaybookTests.test_live_restore_locks_bucket_writers": 83,
+    "ObjectStorePlaybookTests.test_failed_sync_takes_no_snapshot": 82,
+    "ObjectStorePlaybookTests.test_restore_uses_both_snapshots": 82,
+    "ObjectStorePlaybookTests.test_disk_guard_refuses_unrecognized_disks": 79,
+    "ObjectStorePlaybookTests.test_healthcheck_finishes_when_the_share_is_unreachable": 79,
+    "ObjectStorePlaybookTests.test_expired_objects_are_deleted": 78,
+    "ObjectStoreBareImageTests.test_installs_packages_and_downloads_verified_garage_binary": 77,
+    "ObjectStorePlaybookTests.test_bucket_emptied_during_sync_fails_without_allow_empty": 77,
+    "ObjectStorePlaybookTests.test_emptied_bucket_fails_and_keeps_its_snapshot": 77,
+    "ObjectStorePlaybookTests.test_live_restore_only_adds": 77,
+    "ObjectStorePlaybookTests.test_backup_waits_for_restore": 74,
+    "ObjectStorePlaybookTests.test_healthcheck_pings_carry_no_detail": 74,
+    "ObjectStorePlaybookTests.test_healthcheck_accepts_empty_bucket": 73,
+    "ObjectStorePlaybookTests.test_restore_refuses_when_capacity_would_reach_70_percent": 73,
+    "ObjectStorePlaybookTests.test_weekly_check_finds_corruption": 73,
+    "ObjectStorePlaybookTests.test_backup_runs_during_check": 72,
+    "ObjectStorePlaybookTests.test_empty_bucket_is_backed_up": 72,
+    "ObjectStorePlaybookTests.test_healthcheck_zero_app_buckets_still_probes_s3": 68,
+    "ObjectStoreBareImageTests.test_wrong_checksum_is_refused": 17,
+    "ObjectStorePlaybookTests.test_invalid_app_configuration_is_refused": 16,
+    "ObjectStorePlaybookTests.test_non_exact_client_addresses_are_refused": 16,
+    "ObjectStorePlaybookTests.test_invalid_retention_is_refused": 13,
+    "ObjectStorePlaybookTests.test_invalid_expiry_is_refused": 7,
+    "ObjectStorePlaybookTests.test_duplicate_resolved_key_ids_are_refused": 5,
+    "ObjectStorePlaybookTests.test_missing_certificate_variables_are_named": 5,
 }
 DEFAULT_TEST_SECONDS = 120
 
@@ -126,11 +176,15 @@ def load_tests(
     )
 
 
-class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
+class _ObjectStorePlaybookTestSupport(PlaybookTestSupport):
+    """Shared PKI setup and helpers for object-store playbook test classes."""
+
+    PREBAKE_OBJECT_STORE = False
+
     @classmethod
     def setUpClass(cls) -> None:
         require_docker()
-        cls.image = ServerImage()
+        cls.image = ServerImage(prebake_object_store=cls.PREBAKE_OBJECT_STORE)
         cls.addClassCleanup(cls.image.close)
         cls.image.build()
         cls.pki_dir = Path(tempfile.mkdtemp(prefix="ai-object-pki-"))
@@ -279,6 +333,10 @@ class ObjectStorePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             verbosity=verbosity,
             extra_env=env or None,
         )
+
+
+class ObjectStorePlaybookTests(_ObjectStorePlaybookTestSupport, unittest.TestCase):
+    PREBAKE_OBJECT_STORE = True
 
     def _garage_cli(self, harness: DockerHarness, server: str, *args: object):
         return harness.exec_in(
@@ -1195,38 +1253,6 @@ print(len(body))
             self.assertFalse(
                 harness.tcp_connect(server, "127.0.0.1", 3900, timeout=2.0),
                 "Garage must not answer on its S3 port without its data disk",
-            )
-        self.assertEqual(harness.remaining_resources(), [])
-
-    def test_wrong_checksum_is_refused(self) -> None:
-        harness = DockerHarness(image=self.image.name)
-        with harness:
-            server = harness.start_server()
-            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
-            with HttpStub(harness) as stub:
-                result = self._run_object_store(
-                    harness,
-                    server,
-                    self._object_store_vars(
-                        harness,
-                        disk.device,
-                        object_store_garage_download_url=f"{stub.base_url}/garage",
-                    ),
-                )
-            self.assertNotEqual(result.returncode, 0, result.diagnostics())
-            output = result.stdout + result.stderr
-            self.assertIn("checksum", output.lower())
-            active = harness.exec_in(
-                server, ["systemctl", "is-active", "garage.service"], check=False
-            )
-            self.assertNotEqual(
-                active.stdout.strip(),
-                "active",
-                "Garage must not start when its binary checksum is wrong",
-            )
-            self.assertFalse(
-                harness.tcp_connect(server, "127.0.0.1", 3900, timeout=2.0),
-                "Garage must not listen when its binary checksum is wrong",
             )
         self.assertEqual(harness.remaining_resources(), [])
 
@@ -6078,6 +6104,112 @@ for key, payload in payloads.items():
                 )
         self.assertEqual(harness.remaining_resources(), [])
 
+
+class ObjectStoreBareImageTests(_ObjectStorePlaybookTestSupport, unittest.TestCase):
+    def test_wrong_checksum_is_refused(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            missing_binary = harness.exec_in(
+                server,
+                ["sh", "-c", f"test ! -e {OBJECT_STORE_GARAGE_BINARY}"],
+                check=False,
+            )
+            self.assertEqual(
+                missing_binary.returncode,
+                0,
+                "the bare image must not already contain the Garage binary",
+            )
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            with HttpStub(harness) as stub:
+                result = self._run_object_store(
+                    harness,
+                    server,
+                    self._object_store_vars(
+                        harness,
+                        disk.device,
+                        object_store_garage_download_url=f"{stub.base_url}/garage",
+                    ),
+                )
+            self.assertNotEqual(result.returncode, 0, result.diagnostics())
+            output = result.stdout + result.stderr
+            self.assertIn("checksum", output.lower())
+            active = harness.exec_in(
+                server, ["systemctl", "is-active", "garage.service"], check=False
+            )
+            self.assertNotEqual(
+                active.stdout.strip(),
+                "active",
+                "Garage must not start when its binary checksum is wrong",
+            )
+            self.assertFalse(
+                harness.tcp_connect(server, "127.0.0.1", 3900, timeout=2.0),
+                "Garage must not listen when its binary checksum is wrong",
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_installs_packages_and_downloads_verified_garage_binary(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            baseline = self._run_baseline(harness, server)
+            self._assert_server_ok(baseline, server, context="bare image baseline")
+            harness.start_nfs_share(server)
+            result = self._run_object_store(
+                harness,
+                server,
+                self._object_store_vars(harness, disk.device),
+            )
+            self._assert_server_ok(
+                result, server, context="bare image object-store setup"
+            )
+            for package in OBJECT_STORE_PACKAGES:
+                status = harness.exec_in(
+                    server,
+                    ["dpkg-query", "-W", "-f=${Status}", package],
+                    check=False,
+                )
+                self.assertEqual(
+                    status.returncode,
+                    0,
+                    f"{package} must be installed by the playbook\n"
+                    f"{status.stdout}{status.stderr}",
+                )
+                self.assertEqual(
+                    status.stdout.strip(),
+                    "install ok installed",
+                    f"{package} must be installed by the playbook",
+                )
+            metadata = harness.exec_in(
+                server,
+                ["stat", "-c", "%U:%G %a", OBJECT_STORE_GARAGE_BINARY],
+            )
+            self.assertEqual(
+                metadata.stdout.strip(),
+                "root:root 755",
+                metadata.stdout + metadata.stderr,
+            )
+            checksum = harness.exec_in(
+                server, ["sha256sum", OBJECT_STORE_GARAGE_BINARY]
+            )
+            self.assertEqual(
+                checksum.stdout.split()[0],
+                OBJECT_STORE_GARAGE_SHA256,
+                "the downloaded Garage binary must match the pinned checksum\n"
+                + checksum.stdout
+                + checksum.stderr,
+            )
+            version = harness.exec_in(
+                server, [OBJECT_STORE_GARAGE_BINARY, "--version"]
+            )
+            self.assertEqual(version.returncode, 0, version.stdout + version.stderr)
+            self.assertIn(
+                OBJECT_STORE_GARAGE_VERSION,
+                version.stdout + version.stderr,
+                "the downloaded Garage binary must match the pinned version",
+            )
+        self.assertEqual(harness.remaining_resources(), [])
 
 
 if __name__ == "__main__":
