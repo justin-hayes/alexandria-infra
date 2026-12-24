@@ -56,7 +56,7 @@ obj01 192.168.0.16
 | Requirement | Procedure |
 | --- | --- |
 | `OBJ-01` single non-HA Garage server on `obj01` | [G1](provisioning.md#g1-create-the-vm) |
-| `OBJ-02` verified restore within eight hours and 15 minutes of lost files | not yet written |
+| `OBJ-02` verified restore within eight hours and 15 minutes of lost files | [K4](backup-and-recovery.md#k4-restore), [K5](backup-and-recovery.md#k5-recovery-exercises) |
 | `OBJ-03` VM ownership, deletion protection, and guarded data disk | [G1](provisioning.md#g1-create-the-vm), [G2](provisioning.md#g2-prepare-the-data-disk) |
 | `OBJ-04` pinned Garage version, replication factor 1, and flushed writes | [G3](provisioning.md#g3-install-garage) |
 | `OBJ-05` verified TLS name and exact client addresses | [G4](provisioning.md#g4-tls), [G5](provisioning.md#g5-client-admission) |
@@ -64,9 +64,9 @@ obj01 192.168.0.16
 | `OBJ-07` optional per-app expiry that the app's key cannot change | [G7](provisioning.md#g7-expire-files-by-age) |
 | `OBJ-08` encrypted snapshots of every bucket every 15 minutes | [K1](backup-and-recovery.md#k1-backups) |
 | `OBJ-09` per-app retention and weekly read-back of all backup data | [K2](backup-and-recovery.md#k2-retention-and-weekly-check) |
-| `OBJ-10` restore to a scratch bucket first, using the two-snapshot rule | not yet written |
+| `OBJ-10` restore to a scratch bucket first, using the two-snapshot rule | [K4](backup-and-recovery.md#k4-restore) |
 | `OBJ-11` one five-minute health check covering every signal | [K3](backup-and-recovery.md#k3-five-minute-health-check) |
-| `OBJ-12` recovery proven before any app moves, then exercised regularly | not yet written |
+| `OBJ-12` recovery proven before any app moves, then exercised regularly | [K4](backup-and-recovery.md#k4-restore), [K5](backup-and-recovery.md#k5-recovery-exercises) |
 
 ## Rules for every procedure
 
