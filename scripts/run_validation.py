@@ -32,15 +32,18 @@ class ShardResult:
     shard: Shard
     returncode: int
     log_path: Path
+    error: str | None = None
 
 
 @dataclass
-class _RunningShard:
+class _ShardState:
     shard: Shard
-    work_dir: Path
     log_path: Path
-    log_handle: TextIO
+    work_dir: Path | None = None
+    log_handle: TextIO | None = None
     process: subprocess.Popen[bytes] | None = None
+    returncode: int | None = None
+    launch_error: str | None = None
 
 
 def default_shards() -> list[Shard]:
@@ -118,54 +121,96 @@ def run_validation(
     log_dir.mkdir(parents=True, exist_ok=True)
     if work_parent is not None:
         work_parent.mkdir(parents=True, exist_ok=True)
-    entries: list[_RunningShard] = []
-    results: list[ShardResult] = []
+    states: list[_ShardState] = []
+    cleanup_errors: list[str] = []
     try:
         for shard in shards:
-            work_dir = Path(
-                tempfile.mkdtemp(
-                    prefix=f"ai-validation-{shard.name}-",
-                    dir=str(work_parent) if work_parent is not None else None,
-                )
-            )
             log_path = log_dir / f"{shard.name}.log"
-            log_handle = log_path.open("w", encoding="utf-8")
-            entry = _RunningShard(
-                shard=shard,
-                work_dir=work_dir,
-                log_path=log_path,
-                log_handle=log_handle,
-            )
-            entries.append(entry)
+            state = _ShardState(shard=shard, log_path=log_path)
+            states.append(state)
+            try:
+                state.work_dir = Path(
+                    tempfile.mkdtemp(
+                        prefix=f"ai-validation-{shard.name}-",
+                        dir=str(work_parent) if work_parent is not None else None,
+                    )
+                )
+            except OSError as exc:
+                state.launch_error = f"could not create work directory: {exc}"
+                state.returncode = 1
+                continue
+            try:
+                state.log_handle = log_path.open("w", encoding="utf-8")
+            except OSError as exc:
+                state.launch_error = f"could not open log: {exc}"
+                state.returncode = 1
+                continue
             env = os.environ.copy()
             env.update(shard.env)
-            env["TMPDIR"] = str(work_dir)
-            entry.process = subprocess.Popen(
-                list(shard.command),
-                cwd=cwd,
-                env=env,
-                stdout=log_handle,
-                stderr=subprocess.STDOUT,
-            )
-        for entry in entries:
-            assert entry.process is not None
-            returncode = entry.process.wait()
-            results.append(
-                ShardResult(
-                    shard=entry.shard,
-                    returncode=returncode,
-                    log_path=entry.log_path,
+            env["TMPDIR"] = str(state.work_dir)
+            try:
+                state.process = subprocess.Popen(
+                    list(shard.command),
+                    cwd=cwd,
+                    env=env,
+                    stdout=state.log_handle,
+                    stderr=subprocess.STDOUT,
                 )
-            )
+            except (OSError, ValueError) as exc:
+                state.launch_error = f"could not launch: {exc}"
+                state.returncode = 1
+                try:
+                    state.log_handle.close()
+                except OSError as close_exc:
+                    cleanup_errors.append(
+                        f"could not close log for {state.shard.name} "
+                        f"{_display_path(state.log_path)}: {close_exc}"
+                    )
+                state.log_handle = None
+        for state in states:
+            if state.process is None:
+                continue
+            state.returncode = state.process.wait()
     finally:
-        for entry in entries:
-            if entry.process is not None:
-                _terminate_and_wait(entry.process)
-        for entry in entries:
-            entry.log_handle.close()
-        for entry in entries:
-            shutil.rmtree(entry.work_dir, ignore_errors=True)
+        for state in states:
+            if state.process is not None:
+                try:
+                    _terminate_and_wait(state.process)
+                except OSError as exc:
+                    cleanup_errors.append(
+                        f"could not stop {state.shard.name} "
+                        f"(pid {state.process.pid}): {exc}"
+                    )
+        for state in states:
+            if state.log_handle is None:
+                continue
+            try:
+                state.log_handle.close()
+            except OSError as exc:
+                cleanup_errors.append(
+                    f"could not close log for {state.shard.name} "
+                    f"{_display_path(state.log_path)}: {exc}"
+                )
+        for state in states:
+            if state.work_dir is None:
+                continue
+            try:
+                shutil.rmtree(state.work_dir)
+            except OSError as exc:
+                cleanup_errors.append(
+                    f"could not remove work directory for {state.shard.name} "
+                    f"{_display_path(state.work_dir)}: {exc}"
+                )
 
+    results = [
+        ShardResult(
+            shard=state.shard,
+            returncode=state.returncode if state.returncode is not None else 1,
+            log_path=state.log_path,
+            error=state.launch_error,
+        )
+        for state in states
+    ]
     lines: list[str] = []
     for result in results:
         status = "PASS" if result.returncode == 0 else "FAIL"
@@ -173,6 +218,8 @@ def run_validation(
             f"{status} {result.shard.name} (exit {result.returncode}): "
             f"log {_display_path(result.log_path)}"
         )
+        if result.error is not None:
+            lines.append(f"  launch error: {result.error}")
     failed = [result for result in results if result.returncode != 0]
     if failed:
         lines.append(f"{len(failed)} of {len(results)} shards failed")
@@ -182,8 +229,11 @@ def run_validation(
             )
     else:
         lines.append(f"All {len(results)} shards passed")
+    if cleanup_errors:
+        lines.append(f"{len(cleanup_errors)} cleanup error(s):")
+        lines.extend(cleanup_errors)
     print("\n".join(lines), file=output)
-    return 1 if failed else 0
+    return 1 if failed or cleanup_errors else 0
 
 
 def main() -> int:
