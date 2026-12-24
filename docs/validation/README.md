@@ -30,9 +30,12 @@ ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/site.
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/reset.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/database.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/object-store.yml
-python3 -m unittest discover -s tests -p 'test_*.py' -v
+python3 -m unittest -v $(ls tests/test_*.py | grep -v '^tests/test_database_playbook\.py$' | grep -v '^tests/test_object_store_playbook\.py$')
 (cd tofu && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
 ```
+
+The two playbook suites are excluded from that fast gate check; run them with
+the shard or parallel commands below.
 
 To run one object-store shard locally, select it with the same environment
 variable the CI jobs use and keep verbose output so each test is named:
@@ -44,7 +47,39 @@ OBJECT_STORE_TEST_SHARD=1/4 python3 -m unittest discover -s tests -p test_object
 `--durations 0` prints every test's duration on Python 3.13; use those numbers
 to update `TEST_SECONDS` in `tests/test_object_store_playbook.py` so the four
 shards stay balanced. The same selector works for the database suite:
-`DATABASE_TEST_SHARD=1/4 python3 -m unittest discover -s tests -p test_database_playbook.py -v`.
+`DATABASE_TEST_SHARD=1/4 python3 -m unittest discover -s tests -p test_database_playbook.py -v --durations 0`.
+
+For routine work, iterate on a single test with verbose output instead of
+running a whole suite or shard:
+
+```bash
+python3 -m unittest discover -s tests -p test_database_playbook.py -k test_missing_certificate_vault_variables_are_named -v
+```
+
+Use sharded runs for a subset of a suite while working on it:
+
+```bash
+DATABASE_TEST_SHARD=2/4 python3 -m unittest discover -s tests -p test_database_playbook.py -v --durations 0
+OBJECT_STORE_TEST_SHARD=3/4 python3 -m unittest discover -s tests -p test_object_store_playbook.py -v --durations 0
+```
+
+For full local validation, run all four database shards and all four
+object-store shards concurrently:
+
+```bash
+python3 scripts/run_validation.py
+```
+
+Each shard runs in its own process with its own `TMPDIR` work directory and
+writes a verbose (`-v --durations 0`) log under
+`.validation-logs/<UTC timestamp>/`, named after the shard (for example
+`database-1-of-4.log` and `object-store-1-of-4.log`). The runner waits for every
+shard, prints a concise pass/fail summary, removes each shard's temporary work
+directory even after a failure, and exits non-zero naming every failing shard
+and its log path when any shard fails. Logs are kept for diagnosis, and the
+runner relies on the test harness cleanup to remove containers, networks,
+volumes, and loop devices. CI keeps its own four-shard matrices and does not use
+this local runner.
 
 The policy fixtures live in `tests/fixtures/policies/`. They are intentionally
 excluded from the repository-wide secret scan so the tests can pass known-bad
