@@ -21,6 +21,7 @@ UNTRACED = set(REQUIREMENTS) - {
     "OBJ-07",
     "OBJ-08",
     "OBJ-09",
+    "OBJ-11",
 }
 
 REQUIRED_FILES = ("README.md",)

@@ -9,6 +9,8 @@
       ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$
     object_store_client_ipv4_regex: >-
       ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/32)?$
+    object_store_healthchecks_url_regex: >-
+      ^https?://[^/?#@\x00-\x20\x7f]+(/[^?#@\x00-\x20\x7f]*)?$
     object_store_bucket_name_regex: >-
       ^[a-z0-9][a-z0-9-]{1,62}$
     object_store_required_vars:
@@ -368,6 +370,47 @@
           object_store_backup_share_server and object_store_backup_share_path
           must be set to the non-empty Synology backup share server and export
           path for the object store backup repository
+
+    - name: Require a valid Healthchecks.io ping URL
+      ansible.builtin.assert:
+        that:
+          - object_store_healthchecks_url is defined
+          - object_store_healthchecks_url is string
+          - object_store_healthchecks_url | trim | length > 0
+          - object_store_healthchecks_url == object_store_healthchecks_url | trim
+          - object_store_healthchecks_url is match(object_store_healthchecks_url_regex)
+        fail_msg: >-
+          Missing or invalid Healthchecks.io ping URL: set
+          vault_object_store_healthchecks_url in Ansible Vault or override
+          object_store_healthchecks_url with one http(s) URL containing no
+          query, fragment, user info, or whitespace
+
+    - name: Require valid object store healthcheck capacity settings
+      ansible.builtin.assert:
+        that:
+          - object_store_healthcheck_capacity_paths is defined
+          - object_store_healthcheck_capacity_paths is not string
+          - object_store_healthcheck_capacity_paths is sequence
+          - object_store_healthcheck_capacity_paths | length > 0
+          - object_store_healthcheck_capacity_threshold is defined
+          - >-
+            (object_store_healthcheck_capacity_threshold | string) is
+            match('^[0-9]+$')
+          - object_store_healthcheck_capacity_threshold | int > 0
+          - object_store_healthcheck_capacity_threshold | int <= 100
+        fail_msg: >-
+          object_store_healthcheck_capacity_paths must be a non-empty list of
+          absolute paths and object_store_healthcheck_capacity_threshold must
+          be an integer from 1 to 100
+
+    - name: Validate object store healthcheck capacity path entries
+      ansible.builtin.assert:
+        that:
+          - item is string
+          - item is match('^/')
+        fail_msg: >-
+          object_store_healthcheck_capacity_paths entries must be absolute paths
+      loop: "{{ object_store_healthcheck_capacity_paths }}"
 
     - name: Require a single exact object store listen address
       ansible.builtin.assert:
@@ -2320,6 +2363,787 @@
     - name: Enable and start the object store backup check timer
       ansible.builtin.systemd_service:
         name: alexandria-object-backup-check.timer
+        enabled: true
+        state: started
+
+    - name: Map the object store TLS name to its listen address
+      ansible.builtin.lineinfile:
+        path: /etc/hosts
+        regexp: '^\S+\s+{{ object_store_hostname | regex_escape }}(?:\s|$)'
+        line: "{{ object_store_listen_address }} {{ object_store_hostname }}"
+        state: present
+        unsafe_writes: true
+
+    - name: Ensure the object store healthcheck configuration directory exists
+      ansible.builtin.file:
+        path: "{{ object_store_healthcheck_url_path | dirname }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0750"
+
+    - name: Install the object store Healthchecks.io ping URL
+      ansible.builtin.copy:
+        dest: "{{ object_store_healthcheck_url_path }}"
+        content: "{{ object_store_healthchecks_url }}\n"
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Write the object store healthcheck script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-object-store-healthcheck
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import calendar
+          import http.client
+          import json
+          import os
+          import re
+          import signal
+          import socket
+          import ssl
+          import stat
+          import subprocess
+          import sys
+          import time
+          import urllib.parse
+          from datetime import datetime, timezone
+
+          LISTEN_ADDRESS = {{ object_store_listen_address | to_json }}
+          HOSTNAME = {{ object_store_hostname | to_json }}
+          APP_BUCKETS = {{ (object_store_apps | map(attribute='bucket') | list) | to_json }}
+          DATA_DEVICE = {{ object_store_data_device | to_json }}
+          DATA_MOUNT = {{ object_store_data_mount_path | to_json }}
+          BACKUP_MOUNT = {{ object_store_backup_mount_path | to_json }}
+          BACKUP_EXPECTED_SOURCE = {{ (object_store_backup_share_server ~ ':' ~ object_store_backup_share_path) | to_json }}
+          NFS_SERVER = {{ object_store_backup_share_server | to_json }}
+          GARAGE_BINARY = {{ object_store_garage_binary | to_json }}
+          GARAGE_CONFIG = {{ object_store_garage_config | to_json }}
+          REPO_DIR = {{ object_store_backup_repo_dir | to_json }}
+          PASSWORD_FILE = {{ object_store_restic_password_path | to_json }}
+          SUCCESS_FILE = {{ object_store_check_success_file | to_json }}
+          CHECK_PATHS = {{ object_store_healthcheck_capacity_paths | to_json }}
+          CHECK_THRESHOLD = {{ object_store_healthcheck_capacity_threshold | int }}
+          BACKUP_MAX_AGE_SECONDS = {{ (object_store_backup_max_age_minutes | int) * 60 }}
+          BACKUP_MAX_AGE_MINUTES = {{ object_store_backup_max_age_minutes | int }}
+          CHECK_MAX_AGE_SECONDS = {{ (object_store_check_max_age_days | int) * 86400 }}
+          CHECK_MAX_AGE_DAYS = {{ object_store_check_max_age_days | int }}
+          CERT_MAX_AGE_SECONDS = {{ (object_store_certificate_expiry_days | int) * 86400 }}
+          CERT_MAX_AGE_DAYS = {{ object_store_certificate_expiry_days | int }}
+          URL_FILE = {{ object_store_healthcheck_url_path | to_json }}
+          CA_FILE = "/usr/local/share/ca-certificates/alexandria-ca.crt"
+          GARAGE_KEY_NAME = "alexandria-backup"
+          SIGNAL_DEADLINE = time.monotonic() + 45.0
+
+          NFS_PROBE_SCRIPT = (
+              "import socket, sys\n"
+              "sock = socket.socket()\n"
+              "sock.settimeout(3)\n"
+              "try:\n"
+              "    sock.connect((sys.argv[1], int(sys.argv[2])))\n"
+              "except OSError:\n"
+              "    raise SystemExit(1)\n"
+              "finally:\n"
+              "    sock.close()\n"
+          )
+          CAPACITY_SCRIPT = (
+              "import os, sys\n"
+              "try:\n"
+              "    st = os.statvfs(sys.argv[1])\n"
+              "except OSError:\n"
+              "    raise SystemExit(1)\n"
+              "total = st.f_blocks * st.f_frsize\n"
+              "used = total - st.f_bfree * st.f_frsize\n"
+              "avail = st.f_bavail * st.f_frsize\n"
+              "print(str(used) + ' ' + str(used + avail))\n"
+          )
+
+          DETAILS = []
+
+
+          def detail(message):
+              DETAILS.append(message)
+
+
+          def remaining_timeout(cap):
+              remaining = SIGNAL_DEADLINE - time.monotonic()
+              if remaining <= 0.05:
+                  return 0.0
+              return min(float(cap), remaining)
+
+
+          def run_command(args, timeout, stdin_data=None, env=None):
+              timeout = remaining_timeout(timeout)
+              if timeout <= 0:
+                  return -1, b""
+              environment = os.environ.copy()
+              if env:
+                  environment.update(env)
+              try:
+                  process = subprocess.Popen(
+                      args,
+                      stdin=subprocess.PIPE if stdin_data is not None else subprocess.DEVNULL,
+                      stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL,
+                      start_new_session=True,
+                      env=environment,
+                  )
+              except Exception:
+                  return -1, b""
+              try:
+                  stdout, _ = process.communicate(input=stdin_data, timeout=timeout)
+                  return process.returncode, stdout
+              except subprocess.TimeoutExpired:
+                  try:
+                      os.killpg(process.pid, signal.SIGKILL)
+                  except Exception:
+                      pass
+                  try:
+                      stdout, _ = process.communicate(timeout=0.5)
+                      return -1, stdout
+                  except Exception:
+                      try:
+                          if process.stdout is not None:
+                              process.stdout.close()
+                      except Exception:
+                          pass
+                      return -1, b""
+              except Exception:
+                  try:
+                      process.kill()
+                  except Exception:
+                      pass
+                  return -1, b""
+
+
+          def unescape_mount_field(value):
+              return (
+                  value.replace("\\040", " ")
+                  .replace("\\011", "\t")
+                  .replace("\\012", "\n")
+                  .replace("\\134", "\\")
+              )
+
+
+          def read_mounts():
+              mounts = []
+              try:
+                  with open("/proc/self/mountinfo", "r", encoding="utf-8", errors="replace") as handle:
+                      for line in handle:
+                          left, separator, right = line.partition(" - ")
+                          if not separator:
+                              continue
+                          fields = left.split()
+                          tail = right.split()
+                          if len(fields) < 5 or len(tail) < 2:
+                              continue
+                          mounts.append(
+                              {
+                                  "target": unescape_mount_field(fields[4]),
+                                  "device": fields[2],
+                                  "fstype": tail[0],
+                                  "source": unescape_mount_field(tail[1]),
+                              }
+                          )
+              except Exception:
+                  return []
+              return mounts
+
+
+          def mounts_at(target, mounts):
+              return [mount for mount in mounts if mount["target"] == target]
+
+
+          def mount_for_path(path, mounts):
+              best = None
+              for mount in mounts:
+                  target = mount["target"]
+                  if target == path or target == "/" or path.startswith(target + "/"):
+                      if best is None or len(target) > len(best["target"]):
+                          best = mount
+              return best
+
+
+          def nfs_reachable():
+              return run_command(
+                  [sys.executable, "-c", NFS_PROBE_SCRIPT, NFS_SERVER, "2049"],
+                  timeout=5,
+              )[0] == 0
+
+
+          def garage_mounted():
+              mounts = mounts_at(DATA_MOUNT, read_mounts())
+              if len(mounts) != 1:
+                  detail("mounts: " + DATA_MOUNT + " is not mounted from the expected ext4 data device")
+                  return False
+              mount = mounts[0]
+              if mount["fstype"] != "ext4":
+                  detail("mounts: " + DATA_MOUNT + " is not ext4")
+                  return False
+              try:
+                  device = os.stat(DATA_DEVICE).st_rdev
+              except OSError:
+                  detail("mounts: the object store data device is missing")
+                  return False
+              expected = f"{os.major(device)}:{os.minor(device)}"
+              if mount["device"] != expected:
+                  detail("mounts: " + DATA_MOUNT + " is not mounted from the expected data device")
+                  return False
+              return True
+
+
+          def backup_mounted(nfs_ok):
+              if not nfs_ok:
+                  detail("mounts: the backup share server is unreachable")
+                  return False
+              mounts = mounts_at(BACKUP_MOUNT, read_mounts())
+              if len(mounts) != 1:
+                  detail("mounts: " + BACKUP_MOUNT + " is not mounted from the expected NFS source")
+                  return False
+              mount = mounts[0]
+              if mount["fstype"] not in ("nfs", "nfs4"):
+                  detail("mounts: " + BACKUP_MOUNT + " is not NFS")
+                  return False
+              if mount["source"] != BACKUP_EXPECTED_SOURCE:
+                  detail("mounts: " + BACKUP_MOUNT + " is mounted from an unexpected source")
+                  return False
+              return True
+
+
+          def mounts_ok(nfs_ok):
+              data_ok = garage_mounted()
+              backup_ok = backup_mounted(nfs_ok)
+              return data_ok and backup_ok
+
+
+          def garage_env():
+              return {"GARAGE_CONFIG_FILE": GARAGE_CONFIG}
+
+
+          def call_garage_api(endpoint, payload, timeout=8):
+              args = [GARAGE_BINARY, "json-api", endpoint]
+              stdin_data = None
+              if payload is not None:
+                  args.append("-")
+                  stdin_data = json.dumps(payload).encode("utf-8")
+              returncode, output = run_command(
+                  args,
+                  timeout=timeout,
+                  stdin_data=stdin_data,
+                  env=garage_env(),
+              )
+              if returncode != 0:
+                  return None
+              try:
+                  return json.loads(output.decode("utf-8", "replace"))
+              except Exception:
+                  return None
+
+
+          def block_errors_empty(data):
+              if isinstance(data, list):
+                  return len(data) == 0
+              if isinstance(data, dict):
+                  if "success" in data or "error" in data:
+                      errors = data.get("error") or {}
+                      success = data.get("success") or {}
+                      if errors:
+                          return False
+                      if not isinstance(success, dict) or not success:
+                          return False
+                      for node_errors in success.values():
+                          if not isinstance(node_errors, list) or node_errors:
+                              return False
+                      return True
+                  return len(data) == 0
+              return False
+
+
+          def garage_ok():
+              health = call_garage_api("GetClusterHealth", None)
+              if not isinstance(health, dict) or health.get("status") != "healthy":
+                  detail("garage: GetClusterHealth status is not healthy")
+                  return False
+              block_errors = None
+              # Local admin endpoints are wrapped in MultiRequest; include the
+              # body field when Garage requires it.
+              for payload in ({"node": "*"}, {"node": "*", "body": None}, {"node": "*", "body": {}}):
+                  block_errors = call_garage_api("ListBlockErrors", payload)
+                  if block_errors is not None:
+                      break
+              if block_errors is None:
+                  detail("garage: ListBlockErrors failed")
+                  return False
+              if not block_errors_empty(block_errors):
+                  detail("garage: ListBlockErrors is not empty")
+                  return False
+              return True
+
+
+          def read_backup_key():
+              keys = call_garage_api("ListKeysInfo", {})
+              if not isinstance(keys, list):
+                  return None
+              key_id = None
+              for entry in keys:
+                  if isinstance(entry, dict) and entry.get("name") == GARAGE_KEY_NAME:
+                      key_id = entry.get("accessKeyId")
+                      break
+              if not key_id:
+                  return None
+              info = call_garage_api("GetKeyInfo", {"id": key_id, "showSecretKey": True})
+              if not isinstance(info, dict):
+                  return None
+              secret = info.get("secretAccessKey")
+              if not secret:
+                  return None
+              return str(key_id), str(secret)
+
+
+          def s3_ok():
+              if not APP_BUCKETS:
+                  return True
+              credentials = read_backup_key()
+              if credentials is None:
+                  detail("s3: cannot read the Garage backup key")
+                  return False
+              access_key_id, secret_access_key = credentials
+              try:
+                  import boto3
+                  from botocore.config import Config
+              except Exception:
+                  detail("s3: boto3 is unavailable")
+                  return False
+              try:
+                  client = boto3.client(
+                      "s3",
+                      endpoint_url="https://" + HOSTNAME + ":443",
+                      region_name="garage",
+                      aws_access_key_id=access_key_id,
+                      aws_secret_access_key=secret_access_key,
+                      verify=CA_FILE,
+                      config=Config(
+                          signature_version="s3v4",
+                          s3={"addressing_style": "path"},
+                          connect_timeout=4,
+                          read_timeout=8,
+                          retries={"max_attempts": 1},
+                      ),
+                  )
+              except Exception:
+                  detail("s3: cannot initialize the S3 client")
+                  return False
+              for bucket in APP_BUCKETS:
+                  try:
+                      client.list_objects_v2(Bucket=bucket)
+                  except Exception:
+                      detail("s3: listing bucket " + str(bucket) + " failed")
+                      return False
+              return True
+
+
+          def parse_iso_time(raw):
+              text = str(raw or "").strip()
+              if not text:
+                  return None
+              if text.endswith("Z"):
+                  text = text[:-1] + "+00:00"
+              try:
+                  value = datetime.fromisoformat(text)
+              except ValueError:
+                  try:
+                      value = datetime.strptime(text[:19], "%Y-%m-%dT%H:%M:%S")
+                  except ValueError:
+                      return None
+              if value.tzinfo is None:
+                  value = value.replace(tzinfo=timezone.utc)
+              return value.astimezone(timezone.utc)
+
+
+          def restic_snapshots(bucket):
+              returncode, output = run_command(
+                  [
+                      "restic",
+                      "snapshots",
+                      "--no-lock",
+                      "--host",
+                      "obj01",
+                      "--tag",
+                      "bucket=" + bucket,
+                      "--json",
+                  ],
+                  timeout=10,
+                  env={
+                      "RESTIC_REPOSITORY": REPO_DIR,
+                      "RESTIC_PASSWORD_FILE": PASSWORD_FILE,
+                      "TZ": "UTC",
+                  },
+              )
+              if returncode != 0:
+                  return None
+              try:
+                  data = json.loads(output.decode("utf-8", "replace"))
+              except Exception:
+                  return None
+              if not isinstance(data, list):
+                  return None
+              return data
+
+
+          def backup_ok(nfs_ok):
+              if not APP_BUCKETS:
+                  return True
+              if not nfs_ok:
+                  detail("backup: the backup share is unreachable")
+                  return False
+              now = datetime.now(timezone.utc)
+              ok = True
+              for bucket in APP_BUCKETS:
+                  snapshots = restic_snapshots(bucket)
+                  if snapshots is None:
+                      detail("backup: cannot list snapshots for bucket " + str(bucket))
+                      ok = False
+                      continue
+                  times = []
+                  for snapshot in snapshots:
+                      if not isinstance(snapshot, dict):
+                          continue
+                      parsed = parse_iso_time(snapshot.get("time"))
+                      if parsed is not None:
+                          times.append(parsed)
+                  if not times:
+                      detail("backup: no snapshot exists for bucket " + str(bucket))
+                      ok = False
+                      continue
+                  newest = max(times)
+                  if (now - newest).total_seconds() > BACKUP_MAX_AGE_SECONDS:
+                      detail(
+                          "backup: newest snapshot for bucket "
+                          + str(bucket)
+                          + " is older than "
+                          + str(BACKUP_MAX_AGE_MINUTES)
+                          + " minutes"
+                      )
+                      ok = False
+              return ok
+
+
+          def backup_check_ok():
+              try:
+                  with open(SUCCESS_FILE, "r", encoding="utf-8") as handle:
+                      raw = handle.read()
+              except OSError:
+                  detail("backup check: the recorded success is missing")
+                  return False
+              lines = raw.strip().splitlines()
+              text = lines[0].strip() if lines else ""
+              try:
+                  recorded = datetime.strptime(text, "%Y-%m-%dT%H:%M:%SZ").replace(
+                      tzinfo=timezone.utc
+                  )
+              except ValueError:
+                  detail("backup check: the recorded success time is invalid")
+                  return False
+              if (datetime.now(timezone.utc) - recorded).total_seconds() > CHECK_MAX_AGE_SECONDS:
+                  detail(
+                      "backup check: the recorded success is older than "
+                      + str(CHECK_MAX_AGE_DAYS)
+                      + " days"
+                  )
+                  return False
+              return True
+
+
+          def capacity_ok(nfs_ok):
+              mounts = read_mounts()
+              ok = True
+              for path in CHECK_PATHS:
+                  if not isinstance(path, str) or not path:
+                      detail("capacity: invalid capacity path")
+                      ok = False
+                      continue
+                  owner = mount_for_path(path, mounts)
+                  if owner is not None and owner["fstype"] in ("nfs", "nfs4") and not nfs_ok:
+                      detail("capacity: " + path + " is on an unreachable NFS share")
+                      ok = False
+                      continue
+                  returncode, output = run_command(
+                      [sys.executable, "-c", CAPACITY_SCRIPT, path],
+                      timeout=5,
+                  )
+                  if returncode != 0:
+                      detail("capacity: cannot measure " + path)
+                      ok = False
+                      continue
+                  try:
+                      used_text, denominator_text = output.decode(
+                          "utf-8", "replace"
+                      ).split()
+                      used = int(used_text)
+                      denominator = int(denominator_text)
+                  except Exception:
+                      detail("capacity: cannot read usage for " + path)
+                      ok = False
+                      continue
+                  if denominator <= 0:
+                      detail("capacity: invalid capacity for " + path)
+                      ok = False
+                      continue
+                  if used * 100 >= CHECK_THRESHOLD * denominator:
+                      detail(
+                          "capacity: "
+                          + path
+                          + " is at least "
+                          + str(CHECK_THRESHOLD)
+                          + " percent full"
+                      )
+                      ok = False
+              return ok
+
+
+          def tls_ok():
+              timeout = remaining_timeout(5)
+              if timeout <= 0:
+                  detail("tls: deadline exceeded")
+                  return False
+              raw = None
+              try:
+                  raw = socket.create_connection((HOSTNAME, 443), timeout=timeout)
+                  raw.settimeout(max(0.1, remaining_timeout(5)))
+                  context = ssl.create_default_context(cafile=CA_FILE)
+                  context.check_hostname = True
+                  context.verify_mode = ssl.CERT_REQUIRED
+                  with context.wrap_socket(raw, server_hostname=HOSTNAME) as tls:
+                      raw = None
+                      certificate = tls.getpeercert()
+                  if not isinstance(certificate, dict):
+                      detail("tls: the served certificate is unreadable")
+                      return False
+                  not_after = certificate.get("notAfter")
+                  if not not_after:
+                      detail("tls: the served certificate has no expiry")
+                      return False
+                  expires = ssl.cert_time_to_seconds(not_after)
+              except Exception:
+                  detail("tls: verified connection to " + HOSTNAME + " failed")
+                  return False
+              finally:
+                  if raw is not None:
+                      try:
+                          raw.close()
+                      except Exception:
+                          pass
+              if expires - time.time() <= CERT_MAX_AGE_SECONDS:
+                  detail(
+                      "tls: the served certificate expires within "
+                      + str(CERT_MAX_AGE_DAYS)
+                      + " days"
+                  )
+                  return False
+              return True
+
+
+          def parse_ping_url(url):
+              if not isinstance(url, str) or not url:
+                  raise ValueError("empty URL")
+              if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+                  raise ValueError("whitespace or control character in URL")
+              if "?" in url or "#" in url:
+                  raise ValueError("query or fragment in URL")
+              parts = urllib.parse.urlsplit(url)
+              if parts.scheme not in ("http", "https") or not parts.hostname:
+                  raise ValueError("invalid scheme or host")
+              if parts.username is not None or parts.password is not None:
+                  raise ValueError("user info in URL")
+              if parts.query or parts.fragment:
+                  raise ValueError("query or fragment in URL")
+              port = parts.port
+              if port is not None and not (1 <= port <= 65535):
+                  raise ValueError("invalid port")
+              path = parts.path or "/"
+              if not path.startswith("/"):
+                  raise ValueError("invalid path")
+              return parts.scheme, parts.hostname, port, path
+
+
+          def read_url():
+              with open(URL_FILE, "r", encoding="utf-8") as handle:
+                  raw = handle.read()
+              if raw.endswith("\n"):
+                  raw = raw[:-1]
+              if raw.endswith("\r"):
+                  raw = raw[:-1]
+              if not raw:
+                  raise ValueError("empty URL")
+              parse_ping_url(raw)
+              return raw
+
+
+          def send_ping(url, healthy):
+              scheme, hostname, port, path = parse_ping_url(url)
+              if not healthy:
+                  path = path.rstrip("/") + "/fail"
+                  if not path.startswith("/"):
+                      path = "/" + path
+              timeout = max(1.0, min(5.0, (SIGNAL_DEADLINE + 10.0) - time.monotonic()))
+              if scheme == "https":
+                  connection = http.client.HTTPSConnection(hostname, port, timeout=timeout)
+              else:
+                  connection = http.client.HTTPConnection(hostname, port, timeout=timeout)
+              try:
+                  connection.request("GET", path)
+                  response = connection.getresponse()
+                  response.read()
+                  if response.status != 200:
+                      raise RuntimeError("unexpected ping response status")
+              finally:
+                  connection.close()
+
+
+          def validate_config():
+              if not isinstance(CHECK_PATHS, list) or not CHECK_PATHS:
+                  return False
+              for path in CHECK_PATHS:
+                  if not isinstance(path, str) or not path.startswith("/"):
+                      return False
+              if not isinstance(CHECK_THRESHOLD, int) or not (1 <= CHECK_THRESHOLD <= 100):
+                  return False
+              if not isinstance(APP_BUCKETS, list):
+                  return False
+              for value in (
+                  LISTEN_ADDRESS,
+                  HOSTNAME,
+                  DATA_DEVICE,
+                  DATA_MOUNT,
+                  BACKUP_MOUNT,
+                  BACKUP_EXPECTED_SOURCE,
+                  NFS_SERVER,
+                  GARAGE_BINARY,
+                  GARAGE_CONFIG,
+                  REPO_DIR,
+                  PASSWORD_FILE,
+                  SUCCESS_FILE,
+                  URL_FILE,
+              ):
+                  if not isinstance(value, str) or not value:
+                      return False
+              if BACKUP_MAX_AGE_SECONDS <= 0 or CHECK_MAX_AGE_SECONDS <= 0:
+                  return False
+              if CERT_MAX_AGE_SECONDS <= 0:
+                  return False
+              return True
+
+
+          def safe(name, check):
+              try:
+                  return bool(check())
+              except Exception:
+                  detail(name + ": check raised an error")
+                  return False
+
+
+          def main():
+              DETAILS.clear()
+              if not validate_config():
+                  sys.stderr.write(
+                      "alexandria-object-store-healthcheck: invalid configuration\n"
+                  )
+                  return 2
+              try:
+                  url = read_url()
+              except Exception:
+                  sys.stderr.write(
+                      "alexandria-object-store-healthcheck: invalid Healthchecks.io ping URL\n"
+                  )
+                  return 2
+              try:
+                  nfs_ok = safe("mounts", nfs_reachable)
+                  healthy = all(
+                      [
+                          safe("mounts", lambda: mounts_ok(nfs_ok)),
+                          safe("garage", garage_ok),
+                          safe("s3", s3_ok),
+                          safe("backup", lambda: backup_ok(nfs_ok)),
+                          safe("backup check", backup_check_ok),
+                          safe("capacity", lambda: capacity_ok(nfs_ok)),
+                          safe("tls", tls_ok),
+                      ]
+                  )
+              except BaseException:
+                  healthy = False
+              if not healthy:
+                  message = "; ".join(DETAILS) if DETAILS else "health check failed"
+                  sys.stderr.write(
+                      "alexandria-object-store-healthcheck: " + message + "\n"
+                  )
+              try:
+                  send_ping(url, bool(healthy))
+              except Exception:
+                  return 2
+              return 0 if healthy else 1
+
+
+          if __name__ == "__main__":
+              try:
+                  sys.exit(main())
+              except Exception:
+                  sys.exit(2)
+
+    - name: Write the object store healthcheck service
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-store-healthcheck.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Report Garage object store health to Healthchecks.io
+          Wants=network-online.target
+          After=network-online.target
+
+          [Service]
+          Type=oneshot
+          User=root
+          Group=root
+          ExecStart=/usr/local/sbin/alexandria-object-store-healthcheck
+          TimeoutStartSec=90s
+      register: object_store_healthcheck_service_unit
+
+    - name: Write the object store healthcheck timer
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-object-store-healthcheck.timer
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=Five-minute Garage object store health check
+
+          [Timer]
+          OnCalendar=*:0/5
+          AccuracySec=1s
+          Persistent=false
+          Unit=alexandria-object-store-healthcheck.service
+
+          [Install]
+          WantedBy=timers.target
+      register: object_store_healthcheck_timer_unit
+
+    - name: Reload systemd for object store healthcheck units
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: >-
+        object_store_healthcheck_service_unit.changed or
+        object_store_healthcheck_timer_unit.changed
+
+    - name: Enable and start the object store healthcheck timer
+      ansible.builtin.systemd_service:
+        name: alexandria-object-store-healthcheck.timer
         enabled: true
         state: started
 

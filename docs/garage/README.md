@@ -65,7 +65,7 @@ obj01 192.168.0.16
 | `OBJ-08` encrypted snapshots of every bucket every 15 minutes | [K1](backup-and-recovery.md#k1-backups) |
 | `OBJ-09` per-app retention and weekly read-back of all backup data | [K2](backup-and-recovery.md#k2-retention-and-weekly-check) |
 | `OBJ-10` restore to a scratch bucket first, using the two-snapshot rule | not yet written |
-| `OBJ-11` one five-minute health check covering every signal | not yet written |
+| `OBJ-11` one five-minute health check covering every signal | [K3](backup-and-recovery.md#k3-five-minute-health-check) |
 | `OBJ-12` recovery proven before any app moves, then exercised regularly | not yet written |
 
 ## Rules for every procedure
