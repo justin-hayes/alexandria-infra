@@ -11,6 +11,8 @@
       ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/32)?$
     object_store_healthchecks_url_regex: >-
       ^https?://[^/?#@\x00-\x20\x7f]+(/[^?#@\x00-\x20\x7f]*)?$
+    # Garage caps bucket aliases at 63 characters, so configured bucket names
+    # are capped at 55 characters to leave room for the <bucket>-restore alias.
     object_store_bucket_name_regex: >-
       ^[a-z0-9][a-z0-9-]{1,62}$
     object_store_required_vars:
@@ -80,6 +82,17 @@
               allow.append({"bucket_id": bucket_id, "bucket": desired[bucket_id]})
 
       print(json.dumps({"deny": deny, "allow": allow, "errors": errors}))
+    object_store_restic_environment_function: |
+      def restic_environment():
+          environment = os.environ.copy()
+          environment.update(
+              {
+                  "RESTIC_REPOSITORY": REPO_DIR,
+                  "RESTIC_PASSWORD_FILE": PASSWORD_FILE,
+                  "TZ": "UTC",
+              }
+          )
+          return environment
     object_store_secret_compare_script: |
       import json
       import sys
@@ -493,6 +506,8 @@
             item.bucket is string and
             item.bucket is match(object_store_bucket_name_regex)
           - >-
+            item.bucket is string and item.bucket | length <= 55
+          - >-
             item.bucket is string and not item.bucket.endswith('-restore')
           - >-
             item.max_size_gib is defined and
@@ -533,9 +548,11 @@
             (item.backup_retention_days is not string and
              (item.backup_retention_days | string) is match('^([3-9]|[1-9][0-9]+)$'))
         fail_msg: >-
-          object_store_apps entries must name an app and list its clients,
-          define a bucket name of lowercase letters, digits and hyphens
-          (not ending in -restore), a whole max_size_gib of at least 1, and
+          object_store_apps entries (app {{ item.name | default('app') }})
+          must name an app and list its clients, define a bucket name of
+          lowercase letters, digits and hyphens, at most 55 characters so
+          <bucket>-restore fits Garage's 63-character alias limit,
+          not ending in -restore, a whole max_size_gib of at least 1, and
           non-empty token_var, access_key_id_key, and secret_access_key_key;
           retired_access_key_ids must be an optional list of non-empty strings;
           optional expire_after_days must be a whole number of at least 1, and
@@ -2041,16 +2058,7 @@
               return environment
 
 
-          def restic_environment():
-              environment = os.environ.copy()
-              environment.update(
-                  {
-                      "RESTIC_REPOSITORY": REPO_DIR,
-                      "RESTIC_PASSWORD_FILE": PASSWORD_FILE,
-                      "TZ": "UTC",
-                  }
-              )
-              return environment
+          {{ object_store_restic_environment_function }}
 
 
           def run_restic(args):
@@ -2063,7 +2071,7 @@
               )
 
 
-          def newest_snapshot(bucket):
+          def list_snapshots(bucket):
               result = run_restic(
                   ["snapshots", "--host", "obj01", "--tag", "bucket=" + bucket, "--json"]
               )
@@ -2072,18 +2080,72 @@
                       "cannot list restic snapshots: "
                       + redact((result.stderr or result.stdout or "").strip())
                   )
-              snapshots = json.loads(result.stdout or "[]")
+              return json.loads(result.stdout or "[]")
+
+
+          def parse_snapshot_time(snapshot):
+              raw = str(snapshot.get("time", ""))
+              try:
+                  value = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+              except ValueError:
+                  return datetime.min.replace(tzinfo=timezone.utc)
+              if value.tzinfo is None:
+                  value = value.replace(tzinfo=timezone.utc)
+              return value.astimezone(timezone.utc)
+
+
+          def newest_snapshot(bucket):
+              snapshots = list_snapshots(bucket)
               if not snapshots:
                   return None
+              return max(snapshots, key=parse_snapshot_time)
 
-              def parsed_time(snapshot):
-                  raw = str(snapshot.get("time", ""))
+
+          def snapshot_ids_from_output(output):
+              ids = set()
+              for line in (output or "").splitlines():
+                  line = line.strip()
+                  if not line:
+                      continue
                   try:
-                      return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+                      item = json.loads(line)
                   except ValueError:
-                      return datetime.min.replace(tzinfo=timezone.utc)
+                      continue
+                  if isinstance(item, dict):
+                      snapshot_id = item.get("snapshot_id")
+                      if isinstance(snapshot_id, str) and snapshot_id:
+                          ids.add(snapshot_id)
+              return ids
 
-              return max(snapshots, key=parsed_time)
+
+          def snapshot_ids_at_start(bucket, started):
+              started_second = started.replace(microsecond=0)
+              ids = set()
+              for snapshot in list_snapshots(bucket):
+                  snapshot_id = snapshot.get("id")
+                  if not snapshot_id:
+                      continue
+                  parsed = parse_snapshot_time(snapshot)
+                  if parsed != datetime.min.replace(tzinfo=timezone.utc) and parsed == started_second:
+                      ids.add(str(snapshot_id))
+              return ids
+
+
+          def remove_incomplete_snapshots(bucket, started, output):
+              candidates = snapshot_ids_from_output(output)
+              if not candidates:
+                  candidates = snapshot_ids_at_start(bucket, started)
+              for snapshot_id in sorted(candidates):
+                  result = run_restic(
+                      ["forget", "--retry-lock", "5m", snapshot_id]
+                  )
+                  if result.returncode != 0:
+                      raise RuntimeError(
+                          "cannot remove incomplete snapshot "
+                          + snapshot_id
+                          + ": "
+                          + redact((result.stderr or result.stdout or "").strip())
+                      )
 
 
           def snapshot_has_files(snapshot_id):
@@ -2108,6 +2170,27 @@
                       if entry.get("struct_type") != "node":
                           continue
                       if entry.get("type") == "file":
+                          return True
+              return False
+
+
+          def refuse_empty_bucket(bucket, allow_empty):
+              if bucket in allow_empty:
+                  return
+              newest = newest_snapshot(bucket)
+              if newest is not None and snapshot_has_files(newest.get("id", "")):
+                  raise RuntimeError(
+                      "bucket is empty but its newest snapshot has files; "
+                      "pass --allow-empty "
+                      + bucket
+                      + " to allow this once"
+                  )
+
+
+          def mirror_has_files(objects_dir):
+              for current, dirs, files in os.walk(objects_dir):
+                  for name in files:
+                      if os.path.isfile(os.path.join(current, name)):
                           return True
               return False
 
@@ -2145,15 +2228,8 @@
               started = datetime.now(timezone.utc)
               restic_start = started.strftime("%Y-%m-%d %H:%M:%S")
               initial = list_objects(access_key_id, secret_access_key, bucket)
-              if not initial and bucket not in allow_empty:
-                  newest = newest_snapshot(bucket)
-                  if newest is not None and snapshot_has_files(newest.get("id", "")):
-                      raise RuntimeError(
-                          "bucket is empty but its newest snapshot has files; "
-                          "pass --allow-empty "
-                          + bucket
-                          + " to allow this once"
-                      )
+              if not initial:
+                  refuse_empty_bucket(bucket, allow_empty)
               mirror_dir = os.path.join(MIRROR_ROOT, bucket)
               objects_dir = os.path.join(mirror_dir, "objects")
               os.makedirs(objects_dir, exist_ok=True)
@@ -2184,6 +2260,8 @@
                   raise RuntimeError(
                       "incomplete mirror copy for object(s): " + ", ".join(problems)
                   )
+              if not mirror_has_files(objects_dir):
+                  refuse_empty_bucket(bucket, allow_empty)
               backup = subprocess.run(
                   [
                       "restic",
@@ -2196,6 +2274,7 @@
                       restic_start,
                       "--retry-lock",
                       "5m",
+                      "--json",
                       ".",
                   ],
                   cwd=mirror_dir,
@@ -2205,10 +2284,18 @@
                   check=False,
               )
               if backup.returncode != 0:
-                  raise RuntimeError(
-                      "restic backup failed: "
-                      + redact((backup.stderr or backup.stdout or "").strip())
+                  detail = redact(
+                      (backup.stderr or backup.stdout or "").strip()
                   )
+                  try:
+                      remove_incomplete_snapshots(bucket, started, backup.stdout)
+                  except Exception as cleanup_error:
+                      detail = (
+                          detail
+                          + "; could not remove incomplete snapshot: "
+                          + redact(str(cleanup_error))
+                      )
+                  raise RuntimeError("restic backup failed: " + detail)
 
 
           def main():
@@ -2332,16 +2419,7 @@
               print("alexandria-object-backup-check: " + message, file=sys.stderr)
 
 
-          def restic_environment():
-              environment = os.environ.copy()
-              environment.update(
-                  {
-                      "RESTIC_REPOSITORY": REPO_DIR,
-                      "RESTIC_PASSWORD_FILE": PASSWORD_FILE,
-                      "TZ": "UTC",
-                  }
-              )
-              return environment
+          {{ object_store_restic_environment_function }}
 
 
           def run_restic(args):
@@ -2471,12 +2549,16 @@
         content: |
           #!/usr/bin/python3
           import fcntl
+          import hashlib
+          import hmac
+          import http.client
           import json
           import os
           import re
           import shutil
           import subprocess
           import sys
+          import urllib.parse
           from datetime import datetime, timedelta, timezone
 
           GARAGE_BINARY = {{ object_store_garage_binary | to_json }}
@@ -2485,9 +2567,14 @@
           PASSWORD_FILE = {{ object_store_restic_password_path | to_json }}
           LOCK_PATH = {{ object_store_backup_lock | to_json }}
           RESTORE_DIR = {{ object_store_garage_restore_dir | to_json }}
+          DATA_DEVICE = {{ object_store_data_device | to_json }}
+          DATA_MOUNT = {{ object_store_data_mount_path | to_json }}
           HOSTNAME = {{ object_store_hostname | to_json }}
           APPS = {{ object_store_apps | map(attribute='name') | zip(object_store_apps | map(attribute='bucket')) | list | to_json }}
           ENDPOINT = "https://" + HOSTNAME + ":443"
+          S3_HOST = "127.0.0.1"
+          S3_PORT = 3900
+          REGION = "garage"
           KEY_DIR = "/root"
           AT_PATTERN = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 
@@ -2649,16 +2736,7 @@
               return key_id, secret
 
 
-          def restic_environment():
-              environment = os.environ.copy()
-              environment.update(
-                  {
-                      "RESTIC_REPOSITORY": REPO_DIR,
-                      "RESTIC_PASSWORD_FILE": PASSWORD_FILE,
-                      "TZ": "UTC",
-                  }
-              )
-              return environment
+          {{ object_store_restic_environment_function }}
 
 
           def run_restic(args):
@@ -2703,6 +2781,179 @@
                   )
                   raise RuntimeError("rclone " + args[0] + " failed: " + detail)
               return result
+
+
+          def _s3_sign(key, message):
+              return hmac.new(key, message.encode("utf-8"), hashlib.sha256).digest()
+
+
+          def _file_sha256(path):
+              digest = hashlib.sha256()
+              with open(path, "rb") as handle:
+                  while True:
+                      chunk = handle.read(1024 * 1024)
+                      if not chunk:
+                          break
+                      digest.update(chunk)
+              return digest.hexdigest()
+
+
+          def s3_put_object(
+              bucket,
+              key,
+              source_path,
+              access_key_id,
+              secret_access_key,
+              create_only=False,
+          ):
+              canonical_uri = "/" + urllib.parse.quote(bucket, safe="-_.~")
+              canonical_uri += "/" + urllib.parse.quote(key, safe="/-_.~")
+              payload_hash = _file_sha256(source_path)
+              size = os.path.getsize(source_path)
+              now = datetime.now(timezone.utc)
+              amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+              date_stamp = now.strftime("%Y%m%d")
+              host = S3_HOST + ":" + str(S3_PORT)
+              signed = [
+                  ("host", host),
+                  ("x-amz-content-sha256", payload_hash),
+                  ("x-amz-date", amz_date),
+              ]
+              if create_only:
+                  signed.append(("if-none-match", "*"))
+              signed.sort()
+              canonical_headers = "".join(
+                  name + ":" + value + "\n" for name, value in signed
+              )
+              signed_headers = ";".join(name for name, value in signed)
+              canonical_request = "\n".join(
+                  [
+                      "PUT",
+                      canonical_uri,
+                      "",
+                      canonical_headers,
+                      signed_headers,
+                      payload_hash,
+                  ]
+              )
+              scope = date_stamp + "/" + REGION + "/s3/aws4_request"
+              string_to_sign = "\n".join(
+                  [
+                      "AWS4-HMAC-SHA256",
+                      amz_date,
+                      scope,
+                      hashlib.sha256(
+                          canonical_request.encode("utf-8")
+                      ).hexdigest(),
+                  ]
+              )
+              key_date = _s3_sign(
+                  ("AWS4" + secret_access_key).encode("utf-8"), date_stamp
+              )
+              key_region = _s3_sign(key_date, REGION)
+              key_service = _s3_sign(key_region, "s3")
+              key_signing = _s3_sign(key_service, "aws4_request")
+              signature = hmac.new(
+                  key_signing,
+                  string_to_sign.encode("utf-8"),
+                  hashlib.sha256,
+              ).hexdigest()
+              authorization = (
+                  "AWS4-HMAC-SHA256 Credential="
+                  + access_key_id
+                  + "/"
+                  + scope
+                  + ", SignedHeaders="
+                  + signed_headers
+                  + ", Signature="
+                  + signature
+              )
+              headers = {
+                  "Host": host,
+                  "x-amz-content-sha256": payload_hash,
+                  "x-amz-date": amz_date,
+                  "Authorization": authorization,
+                  "Content-Length": str(size),
+              }
+              if create_only:
+                  headers["If-None-Match"] = "*"
+              connection = http.client.HTTPConnection(
+                  S3_HOST, S3_PORT, timeout=600
+              )
+              try:
+                  with open(source_path, "rb") as body:
+                      connection.request(
+                          "PUT", canonical_uri, body=body, headers=headers
+                      )
+                      response = connection.getresponse()
+                      response_body = response.read()
+                      status = response.status
+              finally:
+                  connection.close()
+              if 200 <= status < 300:
+                  return True
+              if create_only and status in (409, 412):
+                  return False
+              raise RuntimeError(
+                  "S3 PUT failed for bucket "
+                  + bucket
+                  + " key "
+                  + key
+                  + ": HTTP "
+                  + str(status)
+                  + " "
+                  + redact(
+                      response_body.decode("utf-8", "replace").strip(),
+                      secret_access_key,
+                  )
+              )
+
+
+          def list_bucket_keys(access_key_id, secret_access_key, bucket):
+              try:
+                  import boto3
+                  from botocore.config import Config
+              except Exception:
+                  raise RuntimeError("boto3 is unavailable for restore safety checks")
+              client = boto3.client(
+                  "s3",
+                  endpoint_url="http://" + S3_HOST + ":" + str(S3_PORT),
+                  region_name=REGION,
+                  aws_access_key_id=access_key_id,
+                  aws_secret_access_key=secret_access_key,
+                  config=Config(
+                      signature_version="s3v4",
+                      s3={"addressing_style": "path"},
+                      connect_timeout=10,
+                      read_timeout=60,
+                      retries={"max_attempts": 1},
+                  ),
+              )
+              keys = set()
+              token = None
+              try:
+                  while True:
+                      kwargs = {"Bucket": bucket}
+                      if token:
+                          kwargs["ContinuationToken"] = token
+                      response = client.list_objects_v2(**kwargs)
+                      for item in response.get("Contents", []) or []:
+                          key = item.get("Key")
+                          if key is not None:
+                              keys.add(key)
+                      if not response.get("IsTruncated"):
+                          break
+                      token = response.get("NextContinuationToken")
+                      if not token:
+                          break
+              except Exception as error:
+                  raise RuntimeError(
+                      "cannot list live bucket "
+                      + bucket
+                      + ": "
+                      + redact(str(error), secret_access_key)
+                  )
+              return keys
 
 
           def snapshot_time(snapshot):
@@ -2823,8 +3074,94 @@
               return sizes
 
 
+          def unescape_mount_field(value):
+              return (
+                  value.replace("\\040", " ")
+                  .replace("\\011", "\t")
+                  .replace("\\012", "\n")
+                  .replace("\\134", "\\")
+              )
+
+
+          def read_mounts():
+              mounts = []
+              try:
+                  with open(
+                      "/proc/self/mountinfo", "r", encoding="utf-8", errors="replace"
+                  ) as handle:
+                      for line in handle:
+                          left, separator, right = line.partition(" - ")
+                          if not separator:
+                              continue
+                          fields = left.split()
+                          tail = right.split()
+                          if len(fields) < 5 or len(tail) < 2:
+                              continue
+                          mounts.append(
+                              {
+                                  "target": unescape_mount_field(fields[4]),
+                                  "device": fields[2],
+                                  "fstype": tail[0],
+                              }
+                          )
+              except Exception:
+                  return []
+              return mounts
+
+
+          def verify_restore_mount():
+              mounts = read_mounts()
+              matches = [
+                  mount for mount in mounts if mount["target"] == DATA_MOUNT
+              ]
+              if len(matches) != 1:
+                  raise RuntimeError(
+                      "refusing restore: "
+                      + DATA_MOUNT
+                      + " is not mounted from the expected ext4 data device"
+                  )
+              mount = matches[0]
+              if mount["fstype"] != "ext4":
+                  raise RuntimeError(
+                      "refusing restore: " + DATA_MOUNT + " is not ext4"
+                  )
+              try:
+                  device = os.stat(DATA_DEVICE).st_rdev
+              except OSError:
+                  raise RuntimeError(
+                      "refusing restore: the object store data device is missing"
+                  )
+              expected = f"{os.major(device)}:{os.minor(device)}"
+              if mount["device"] != expected:
+                  raise RuntimeError(
+                      "refusing restore: "
+                      + DATA_MOUNT
+                      + " is not mounted from the expected data device"
+                  )
+              for other in mounts:
+                  target = other["target"]
+                  if target == RESTORE_DIR or target.startswith(
+                      RESTORE_DIR.rstrip("/") + "/"
+                  ):
+                      raise RuntimeError(
+                          "refusing restore: "
+                          + RESTORE_DIR
+                          + " is on an unexpected mount"
+                      )
+
+
+          def cleanup_restore_dir():
+              if not os.path.exists(RESTORE_DIR):
+                  return
+              try:
+                  verify_restore_mount()
+              except Exception:
+                  return
+              shutil.rmtree(RESTORE_DIR, ignore_errors=True)
+
+
           def check_capacity(projected_bytes):
-              mount = os.path.dirname(RESTORE_DIR.rstrip("/"))
+              mount = DATA_MOUNT
               try:
                   stats = os.statvfs(mount)
               except OSError as error:
@@ -2887,35 +3224,40 @@
               return True
 
 
-          def prepare_union(bucket, at):
+          def plan_union(bucket, at):
               chosen = choose_snapshots(bucket, at)
               metadata_maps = [
                   snapshot_object_sizes(str(snapshot.get("id", "")))
                   for snapshot in chosen
               ]
-              union_sizes = {}
-              size_conflicts = []
               all_keys = sorted(set().union(*[set(m) for m in metadata_maps]))
+              size_conflicts = []
+              copy_sizes = {}
               for key in all_keys:
                   sizes = [m[key] for m in metadata_maps if key in m]
+                  copy_sizes[key] = max(sizes)
                   if len(set(sizes)) > 1:
                       size_conflicts.append(key)
-                  else:
-                      union_sizes[key] = sizes[0]
-              if size_conflicts:
-                  raise RuntimeError(
-                      "chosen snapshots hold different content under: "
-                      + ", ".join(sorted(size_conflicts))
-                  )
               unpacked_size = sum(
                   sum(mapping.values()) for mapping in metadata_maps
               )
-              check_capacity(unpacked_size)
+              return {
+                  "chosen": chosen,
+                  "unpacked_size": unpacked_size,
+                  "copy_sizes": copy_sizes,
+                  "size_conflicts": size_conflicts,
+              }
+
+
+          def materialize_union(plan, copy_bytes):
+              verify_restore_mount()
+              check_capacity(plan["unpacked_size"] + copy_bytes)
               if os.path.exists(RESTORE_DIR):
                   shutil.rmtree(RESTORE_DIR)
               os.makedirs(RESTORE_DIR)
               snapshot_objects = []
-              for index, snapshot in enumerate(chosen):
+              verify_dirs = []
+              for index, snapshot in enumerate(plan["chosen"]):
                   snapshot_id = str(snapshot.get("id", ""))
                   target = os.path.join(RESTORE_DIR, "snapshot-" + str(index))
                   result = run_restic(["restore", snapshot_id, "--target", target])
@@ -2926,15 +3268,19 @@
                           + " failed: "
                           + redact((result.stderr or result.stdout or "").strip())
                       )
-                  snapshot_objects.append(
-                      collect_objects(find_objects_dir(target))
-                  )
+                  objects_dir = find_objects_dir(target)
+                  if objects_dir is not None:
+                      verify_dirs.append(objects_dir)
+                  snapshot_objects.append(collect_objects(objects_dir))
               union_paths = {}
+              content_conflicts = []
+              size_conflicts = set(plan["size_conflicts"])
               all_keys = sorted(
                   set().union(*[set(mapping) for mapping in snapshot_objects])
               )
-              content_conflicts = []
               for key in all_keys:
+                  if key in size_conflicts:
+                      continue
                   paths = [
                       mapping[key]
                       for mapping in snapshot_objects
@@ -2944,22 +3290,13 @@
                       content_conflicts.append(key)
                       continue
                   union_paths[key] = paths[0]
-              if content_conflicts:
+              conflicts = sorted(size_conflicts | set(content_conflicts))
+              if conflicts:
                   raise RuntimeError(
                       "chosen snapshots hold different content under: "
-                      + ", ".join(sorted(content_conflicts))
+                      + ", ".join(conflicts)
                   )
-              union_dir = os.path.join(RESTORE_DIR, "union")
-              union_objects = os.path.join(union_dir, "objects")
-              os.makedirs(union_objects, exist_ok=True)
-              for key, source in union_paths.items():
-                  destination = os.path.join(union_objects, key)
-                  os.makedirs(os.path.dirname(destination), exist_ok=True)
-                  try:
-                      os.link(source, destination)
-                  except OSError:
-                      shutil.copy2(source, destination)
-              return union_objects
+              return union_paths, verify_dirs
 
 
           def key_file_path(app):
@@ -3077,6 +3414,23 @@
                   pass
 
 
+          def verify_restored(verify_dirs, remote_bucket, access_key_id, secret_access_key):
+              for objects_dir in verify_dirs:
+                  if not os.path.isdir(objects_dir):
+                      continue
+                  run_rclone(
+                      [
+                          "check",
+                          "--download",
+                          "--one-way",
+                          objects_dir,
+                          "alexandria:" + remote_bucket,
+                      ],
+                      access_key_id,
+                      secret_access_key,
+                  )
+
+
           def scratch(app, bucket, at):
               scratch_bucket = bucket + "-restore"
               if find_bucket(scratch_bucket) is not None:
@@ -3085,7 +3439,9 @@
                       + scratch_bucket
                       + " already exists; run remove-scratch before restoring again"
                   )
-              union_objects = prepare_union(bucket, at)
+              plan = plan_union(bucket, at)
+              copy_bytes = sum(plan["copy_sizes"].values())
+              union_paths, verify_dirs = materialize_union(plan, copy_bytes)
               created = False
               success = False
               try:
@@ -3110,21 +3466,17 @@
                           "hostname": HOSTNAME,
                       },
                   )
-                  run_rclone(
-                      ["copy", union_objects, "alexandria:" + scratch_bucket],
-                      key_id,
-                      secret,
-                  )
-                  run_rclone(
-                      [
-                          "check",
-                          "--download",
-                          "--one-way",
-                          union_objects,
-                          "alexandria:" + scratch_bucket,
-                      ],
-                      key_id,
-                      secret,
+                  for key in sorted(union_paths):
+                      s3_put_object(
+                          scratch_bucket,
+                          key,
+                          union_paths[key],
+                          key_id,
+                          secret,
+                          create_only=False,
+                      )
+                  verify_restored(
+                      verify_dirs, scratch_bucket, key_id, secret
                   )
                   print(path)
                   sys.stdout.flush()
@@ -3144,7 +3496,7 @@
               bucket_info = find_bucket(bucket)
               if bucket_info is None:
                   raise RuntimeError("app bucket " + bucket + " does not exist")
-              union_objects = prepare_union(bucket, at)
+              plan = plan_union(bucket, at)
               key_id = None
               secret = None
               cleanup_error = None
@@ -3152,27 +3504,25 @@
                   key_id, secret = create_allow_key(
                       "alexandria-object-restore-live-" + app, bucket_info
                   )
-                  run_rclone(
-                      [
-                          "copy",
-                          "--ignore-existing",
-                          union_objects,
-                          "alexandria:" + bucket,
-                      ],
-                      key_id,
-                      secret,
+                  existing = list_bucket_keys(key_id, secret, bucket)
+                  copy_bytes = sum(
+                      size
+                      for key, size in plan["copy_sizes"].items()
+                      if key not in existing
                   )
-                  run_rclone(
-                      [
-                          "check",
-                          "--download",
-                          "--one-way",
-                          union_objects,
-                          "alexandria:" + bucket,
-                      ],
-                      key_id,
-                      secret,
-                  )
+                  union_paths, verify_dirs = materialize_union(plan, copy_bytes)
+                  for key in sorted(union_paths):
+                      if key in existing:
+                          continue
+                      s3_put_object(
+                          bucket,
+                          key,
+                          union_paths[key],
+                          key_id,
+                          secret,
+                          create_only=True,
+                      )
+                  verify_restored(verify_dirs, bucket, key_id, secret)
               except Exception as error:
                   cleanup_error = error
                   raise
@@ -3204,23 +3554,23 @@
                   return 1
               bucket = app_buckets[app]
               try:
-                  if command == "remove-scratch":
-                      remove_scratch(app, bucket)
-                      return 0
                   lock_fd = acquire_lock()
                   try:
-                      if command == "scratch":
+                      if command == "remove-scratch":
+                          remove_scratch(app, bucket)
+                      elif command == "scratch":
                           scratch(app, bucket, at)
                       else:
                           live(app, bucket, at)
+                      return 0
                   finally:
-                      os.close(lock_fd)
-                  return 0
+                      try:
+                          cleanup_restore_dir()
+                      finally:
+                          os.close(lock_fd)
               except Exception as error:
                   log(redact(str(error)))
                   return 1
-              finally:
-                  shutil.rmtree(RESTORE_DIR, ignore_errors=True)
 
 
           if __name__ == "__main__":
