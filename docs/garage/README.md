@@ -7,7 +7,9 @@ recovery was proven on 2026-12-25
 Mouseion's files there was rehearsed the same day
 ([evidence](../evidence/garage/2026-12-25-mouseion-move-rehearsal.md)), and live
 Mouseion moved to `obj01` later that day
-([evidence](../evidence/garage/2026-12-25-mouseion-move.md)).
+([evidence](../evidence/garage/2026-12-25-mouseion-move.md)). Its old
+store on dev01 was then removed
+([evidence](../evidence/garage/2026-12-25-old-garage-removal.md)).
 
 The decisions are in [ADR 0007](../adr/0007-garage-on-obj01.md). These
 procedures will satisfy `OBJ-01` through `OBJ-12` of the
