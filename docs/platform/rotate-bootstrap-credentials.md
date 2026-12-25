@@ -1,0 +1,240 @@
+# Rotate Bootstrap credentials
+
+This runbook rotates each Bootstrap credential: the Argo CD repository GitHub
+App private key every 180 days (`ACCESS-09`) and the two Bitwarden
+machine-account tokens every 90 days (`SECRET-07`). Replacement is proven
+before old material is revoked, and every accepted Ansible Vault mutation is
+followed by a new recovery bundle (`LIFE-08`). It covers `LIFE-11` and ADR 0008
+§3 (Ansible owns all Argo CD configuration and repository Secrets) and §4.
+
+Run everything from the trusted control machine, using the canonical trusted
+checkout `/home/justin/Code/alexandria-infra` for the git-ignored Ansible Vault
+files. Never print or record a key, token, passphrase, or Secret value.
+
+## Prerequisites
+
+- The canonical trusted checkout with the git-ignored files
+  `ansible/group_vars/all/vault.yml` and
+  `ansible/group_vars/all/bitwarden-vault.yml` (mode `0600`), and
+  `ansible/group_vars/all/vars.yml`. Never copy these into Git.
+- `ansible-vault` and `ansible-playbook` with the collections pinned in
+  `ansible/requirements.yml`, plus `gh`, `bws` (Bitwarden Secrets Manager CLI),
+  and `jq`.
+- The Ansible Vault passphrase obtainable through a protected file
+  (`ANSIBLE_VAULT_PASSWORD_FILE`, mode `0600`, outside the repository) or an
+  interactive prompt. Never pass it on a command line or in a log.
+- Owner access to the GitHub App settings at
+  `https://github.com/settings/apps/alexandria-argo-cd-repository`, and admin
+  access to both Bitwarden machine accounts.
+- The Synology NFS export mounted at `/srv/alexandria-recovery` with its
+  recovery bundle passphrase, for the post-mutation bundle step.
+- The admin kubeconfig at `~/.kube/config` with context `k3s-ansible`, plus
+  `kubectl` and `python3`.
+
+## Authoritative inputs
+
+- [docs/platform/github-app.md](github-app.md): the GitHub App contract (App
+  ID `6392746`, installation ID `197377577`, only Metadata read and Contents
+  read, installed only on `justin-hayes/alexandria-platform`), the 180-day
+  rotation and revocation procedure, and the last/next rotation dates and
+  reminder issue.
+- [docs/bitwarden/runtime-authority.md](../bitwarden/runtime-authority.md): the
+  two machine accounts, their only `alexandria-platform` and `mouseion`
+  projects, the 90-day rotation procedure, boundary verification, and current
+  expiry.
+- `ansible/group_vars/all/vars.yml`: plain `argocd_repository_app_id` and
+  `argocd_repository_app_installation_id`.
+- `ansible/group_vars/all/vault.yml`: `vault_argocd_repository_app_private_key`
+  (Ansible Vault). `ansible/vault.yml.example` holds only the placeholder.
+- `ansible/group_vars/all/bitwarden-vault.yml` (Ansible Vault):
+  `vault_bitwarden_platform_machine_account_token` and
+  `vault_bitwarden_mouseion_machine_account_token`.
+- `ansible/playbooks/bootstrap-argocd.yml`: owns the Argo CD repository Secret
+  `argocd-repository-alexandria-platform` in namespace `argocd` and its GitHub
+  App keys.
+- `ansible/playbooks/bootstrap-credentials.yml`: delivers the two tokens to
+  `external-secrets/bitwarden-platform-token` and
+  `external-secrets/bitwarden-mouseion-token`, key `token`.
+- [docs/platform/recovery-bundle.md](recovery-bundle.md): creating, verifying,
+  and restoring the encrypted bundle.
+
+## Commands
+
+### Rotate the GitHub App private key
+
+1. Follow the detailed steps in
+   [docs/platform/github-app.md](github-app.md). In the GitHub App settings,
+   under **Private keys**, generate a new private key and keep the old key
+   active.
+
+2. Update the canonical encrypted Vault file without printing its contents:
+
+   ```bash
+   export ANSIBLE_VAULT_PASSWORD_FILE=<path-to-protected-vault-passphrase-file>
+   ansible-vault edit /home/justin/Code/alexandria-infra/ansible/group_vars/all/vault.yml
+   ```
+
+   Replace `vault_argocd_repository_app_private_key` with the new private key,
+   keep the file mode `0600`, and never commit or log it.
+
+3. Update the Argo CD repository Secret from Ansible:
+
+   ```bash
+   cd /home/justin/Code/alexandria-infra/ansible
+   ansible-playbook -i inventory.yml --ask-vault-pass playbooks/bootstrap-argocd.yml
+   ```
+
+4. Prove the replacement before revoking the old key:
+
+   ```bash
+   python3 scripts/verify_platform.py --gate repository-scope --context k3s-ansible
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+   ```
+
+   Follow the token checks in [docs/platform/github-app.md](github-app.md) to
+   confirm the installation still has only Metadata read and Contents read,
+   reading `justin-hayes/alexandria-platform` succeeds, and reading
+   `justin-hayes/alexandria-infra` returns 404. Confirm Argo CD's repository
+   connection is healthy and `root` remains Synced and Healthy.
+
+5. Only after step 4 proves the new key, delete the old private key in GitHub
+   App settings and repeat the proof. Record the new rotation date and next
+   date, and schedule the replacement reminder issue as described in
+   [docs/platform/github-app.md](github-app.md).
+
+### Rotate both Bitwarden machine-account tokens
+
+1. Follow [docs/bitwarden/runtime-authority.md](../bitwarden/runtime-authority.md)
+   sections **Rotate machine tokens (every 90 days)**. In each machine
+   account's **Access tokens** tab, create a new token with a 90-day expiry and
+   a month-suffixed name; keep the old token active.
+
+2. From the canonical trusted checkout, run the authority wizard, skip stage 2,
+   paste the new tokens in stages 3 and 4, and confirm the Vault replacement in
+   stage 5:
+
+   ```bash
+   cd /home/justin/Code/alexandria-infra
+   ./scripts/setup-bitwarden-authority.sh
+   ```
+
+3. Run the boundary verification from
+   [docs/bitwarden/runtime-authority.md](../bitwarden/runtime-authority.md).
+   Confirm each account sees only its expected project and keys.
+
+4. Reconcile the Kubernetes Secrets with the exact credentials playbook
+   command from `ansible/`:
+
+   ```bash
+   cd /home/justin/Code/alexandria-infra/ansible
+   ansible-playbook -i inventory.yml --ask-vault-pass playbooks/bootstrap-credentials.yml
+   ```
+
+   Run it a second time and expect no drift reported. Check only the Secret
+   names and status, never their data:
+
+   ```bash
+   kubectl --context k3s-ansible -n external-secrets get secret \
+     bitwarden-platform-token bitwarden-mouseion-token
+   ```
+
+5. Prove the new tokens work as in
+   [docs/bitwarden/runtime-authority.md](../bitwarden/runtime-authority.md)
+   before revoking either old token. Only then revoke the old tokens in each
+   machine account's **Access tokens** tab, rerun the boundary verification to
+   prove the Vault does not depend on a revoked token, and update the expiry
+   date in [docs/bitwarden/runtime-authority.md](../bitwarden/runtime-authority.md).
+
+### Bundle and validate after any accepted Vault mutation
+
+6. Whenever an accepted change was made to either Vault file, create and verify
+   a new recovery bundle as in
+   [docs/platform/recovery-bundle.md](recovery-bundle.md):
+
+   ```bash
+   export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
+   cd /home/justin/Code/alexandria-infra
+   python3 scripts/recovery_bundle.py create --source-root /home/justin/Code/alexandria-infra
+   python3 scripts/recovery_bundle.py verify
+   ```
+
+7. Prove no credential material is committed and readiness still passes:
+
+   ```bash
+   python3 scripts/validate_repository.py all
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+   ```
+
+## Expected results
+
+- The GitHub App replacement key authenticates Argo CD: `repository-scope`
+  passes, `root` is Synced and Healthy, the App still has only Metadata read
+  and Contents read on `justin-hayes/alexandria-platform`, and the old key is
+  revoked only after this proof. The rotation date, next date, and reminder
+  issue are updated in [docs/platform/github-app.md](github-app.md).
+- Each Bitwarden machine account sees only its expected project and keys, and
+  the two token Secrets in `external-secrets` hold the new tokens. The
+  credentials playbook is idempotent on its second run, old tokens are revoked
+  only after verification, and the boundary and expiry are updated in
+  [docs/bitwarden/runtime-authority.md](../bitwarden/runtime-authority.md).
+- A new bundle is created and verified on `/srv/alexandria-recovery`; the
+  newest good bundle is untouched on failure. The old bundle remains until
+  retention prunes it.
+- `python3 scripts/validate_repository.py all` exits 0 and no private key,
+  token, passphrase, or Vault content appears in Git, output, or logs.
+
+## Hard stops
+
+- Never revoke an old GitHub App key or Bitwarden token before the replacement
+  is stored, rolled out, and proven (`ACCESS-09`, `SECRET-07`). If proof fails,
+  do not revoke old material.
+- Never print, echo, copy into a file, or record the private key, installation
+  token, Bitwarden token, Vault passphrase, bundle passphrase, or Secret data.
+  Never run a command that displays Vault contents; never pass a passphrase on
+  a command line or in logs.
+- Never commit `vault.yml`, `bitwarden-vault.yml`, a private key, or a token.
+  The Vault files stay mode `0600` and git-ignored.
+- A missing Vault variable must stop the playbook naming the missing variable;
+  fix the Vault before changing any Secret. Do not create placeholder or fake
+  credential values.
+- If the GitHub App shows any extra permission, repository, webhook, or user
+  authorization, revoke the installation and key before continuing.
+- If the recovery share is not the mounted `192.168.0.189:/volume1/alexandria-recovery`
+  export at `/srv/alexandria-recovery`, or `recovery_bundle.py verify` fails, or
+  the bundle passphrase is wrong, stop. Never delete or overwrite the newest
+  good bundle and never put Bitwarden runtime values in the bundle.
+- Never leave the old key or old tokens active after the replacement proof
+  succeeds, and never delete the only working credential before proof.
+
+## Rollback or rebuild
+
+- If verification fails after updating `vault.yml` or the Argo CD repository
+  Secret, restore the previous encrypted `vault.yml` from the newest verified
+  recovery bundle as in [docs/platform/recovery-bundle.md](recovery-bundle.md),
+  re-run `playbooks/bootstrap-argocd.yml` to restore the previous repository
+  Secret, and investigate. Do not revoke the old key.
+- If verification fails after updating `bitwarden-vault.yml` or the token
+  Secrets, restore the previous encrypted `bitwarden-vault.yml` from the newest
+  verified recovery bundle, re-run `playbooks/bootstrap-credentials.yml` to
+  restore the previous token Secrets, and investigate. Do not revoke the old
+  tokens.
+- If a bundle or restore fails, keep the newest good bundle and repeat the
+  recovery-bundle commands; if no verified bundle exists, stop and rebuild the
+  authority inputs by hand before creating a bundle.
+- If a failed credential change leaves the cluster unable to reach or reconcile
+  from Git, use [break-glass access](break-glass-argocd-port-forward.md) and
+  then follow [rollback or rebuild](rollback-or-rebuild.md) or
+  [rebuild from empty Nodes](rebuild-from-empty-nodes.md) as required.
+
+## Retained evidence
+
+Record under `docs/evidence/platform/`, and update the rotation dates and
+boundary tables in [docs/platform/github-app.md](github-app.md) and
+[docs/bitwarden/runtime-authority.md](../bitwarden/runtime-authority.md):
+the UTC date and time, which credential was rotated (never its value), the new
+GitHub App rotation and next-rotation dates and reminder issue URL, token names
+and expiry dates, the commands run, boundary verification results,
+`verify_platform.py` results, `validate_repository.py all` result, and the new
+bundle path and `verify` result. Never record secret values, private keys,
+tokens, installation tokens, passphrases, Vault values, bundle contents, raw
+GitHub API responses containing credentials, or raw Secret data.
