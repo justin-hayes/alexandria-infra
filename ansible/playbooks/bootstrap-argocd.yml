@@ -5,6 +5,8 @@
   gather_facts: false
   vars:
     kubeconfig_path: "{{ lookup('env', 'HOME') }}/.kube/config"
+    argocd_repository_secret_name: argocd-repository-alexandria-platform
+    argocd_repository_url: https://github.com/justin-hayes/alexandria-platform.git
     argocd_values:
       configs:
         cm:
@@ -26,6 +28,33 @@
           enabled: false
         service:
           type: ClusterIP
+
+  pre_tasks:
+    - name: Initialize missing Argo CD repository variable facts
+      ansible.builtin.set_fact:
+        argocd_repository_missing_variables: []
+      no_log: true
+
+    - name: Find missing Argo CD repository GitHub App variables
+      ansible.builtin.set_fact:
+        argocd_repository_missing_variables: >-
+          {{ argocd_repository_missing_variables + [item] }}
+      loop:
+        - vault_argocd_repository_app_private_key
+        - argocd_repository_app_id
+        - argocd_repository_app_installation_id
+      when: >-
+        item not in vars or
+        vars[item] is none or
+        (vars[item] | string | trim | length) == 0
+      no_log: true
+
+    - name: Require the Argo CD repository GitHub App variables
+      ansible.builtin.fail:
+        msg: >-
+          Missing required Ansible Vault or GitHub App variable(s):
+          {{ argocd_repository_missing_variables | unique | join(', ') }}
+      when: argocd_repository_missing_variables | length > 0
 
   tasks:
     - name: Require the trusted control-machine tools
@@ -96,6 +125,54 @@
       changed_when: false
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Read the Argo CD repository Secret
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Secret
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ argocd_repository_secret_name }}"
+      register: argocd_repository_secret_info
+      no_log: true
+
+    - name: Check whether the Argo CD repository Secret differs from the declared GitHub App
+      ansible.builtin.set_fact:
+        argocd_repository_secret_drifted: >-
+          {{ (argocd_repository_secret_info.resources | length != 1) or
+             ((argocd_repository_secret_info.resources[0].metadata.labels | default({})).get('argocd.argoproj.io/secret-type') != 'repository') or
+             ((argocd_repository_secret_info.resources[0].data | default({})) != {
+               'type': 'git' | b64encode,
+               'url': argocd_repository_url | b64encode,
+               'githubAppID': argocd_repository_app_id | string | b64encode,
+               'githubAppInstallationID': argocd_repository_app_installation_id | string | b64encode,
+               'githubAppPrivateKey': vars['vault_argocd_repository_app_private_key'] | string | b64encode
+             }) }}
+      no_log: true
+
+    - name: Create or update the Argo CD repository Secret
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: "{{ argocd_repository_secret_name }}"
+            namespace: "{{ argocd_namespace }}"
+            labels:
+              argocd.argoproj.io/secret-type: repository
+          type: Opaque
+          data:
+            type: "{{ 'git' | b64encode }}"
+            url: "{{ argocd_repository_url | b64encode }}"
+            githubAppID: "{{ argocd_repository_app_id | string | b64encode }}"
+            githubAppInstallationID: "{{ argocd_repository_app_installation_id | string | b64encode }}"
+            githubAppPrivateKey: "{{ vars['vault_argocd_repository_app_private_key'] | string | b64encode }}"
+      when: argocd_repository_secret_drifted | bool
+      no_log: true
 
     - name: Read the running Argo CD server Deployment
       kubernetes.core.k8s_info:

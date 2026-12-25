@@ -1,6 +1,5 @@
 {
   "BootstrapReady": {
-    "repository-scope": "https://github.com/justin-hayes/alexandria-infra/issues/193",
     "root-handoff": "https://github.com/justin-hayes/alexandria-infra/issues/59"
   }
 }

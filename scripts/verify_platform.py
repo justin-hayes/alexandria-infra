@@ -5,11 +5,14 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hashlib
+import hmac
 import json
 import re
 import subprocess
 import sys
 import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -112,7 +115,7 @@ class KubernetesCluster:
             ) from error
         self._api = client.ApiClient()
 
-    def get(self, path: str) -> Response:
+    def get(self, path: str, headers: dict[str, str] | None = None) -> Response:
         from kubernetes.client.exceptions import ApiException
 
         try:
@@ -120,6 +123,7 @@ class KubernetesCluster:
                 path,
                 "GET",
                 auth_settings=["BearerToken"],
+                header_params=headers or {},
                 response_type="object",
                 _return_http_data_only=True,
                 _request_timeout=30,
@@ -149,7 +153,8 @@ class RecordedCluster:
     def __init__(self, answers: Any):
         self._answers = answers
 
-    def get(self, path: str) -> Response:
+    def get(self, path: str, headers: dict[str, str] | None = None) -> Response:
+        del headers
         if not isinstance(self._answers, dict):
             raise ClusterUnreachable("recorded answers must be a JSON object")
         if self._answers.get("unreachable") is True:
@@ -170,13 +175,16 @@ class Evaluation:
     def __init__(self, cluster: Any, root: Path):
         self.cluster = cluster
         self.root = Path(root)
-        self._cache: dict[str, Response] = {}
+        self._cache: dict[Any, Response] = {}
         self._vars: dict[str, Any] | None = None
 
-    def get(self, path: str) -> Response:
-        if path not in self._cache:
-            self._cache[path] = self.cluster.get(path)
-        return self._cache[path]
+    def get(self, path: str, headers: dict[str, str] | None = None) -> Response:
+        cache_key: Any = (
+            path if headers is None else (path, tuple(sorted(headers.items())))
+        )
+        if cache_key not in self._cache:
+            self._cache[cache_key] = self.cluster.get(path, headers)
+        return self._cache[cache_key]
 
     def variables(self) -> dict[str, Any]:
         if self._vars is None:
@@ -250,9 +258,14 @@ def _status(obj: dict[str, Any]) -> dict[str, Any]:
     return status if isinstance(status, dict) else {}
 
 
-def _get_json(context: Evaluation, path: str, what: str | None = None) -> dict[str, Any] | None:
+def _get_json(
+    context: Evaluation,
+    path: str,
+    what: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> dict[str, Any] | None:
     label = what or path
-    response = context.get(path)
+    response = context.get(path, headers)
     if response.status == 404:
         return None
     if response.status in (401, 403):
@@ -726,6 +739,58 @@ def _decode_secret_field(data: dict[str, Any], key: str) -> str | None:
     return decoded
 
 
+def _base64url(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
+
+
+def _argocd_auth_headers(context: Evaluation) -> dict[str, str]:
+    """Mint a short-lived local Argo CD session cookie using GET-only reads.
+
+    The Kubernetes API proxy strips Authorization headers, while the Argo CD
+    server accepts its session JWT in the AuthCookieName cookie. The JWT is
+    signed locally with the signing key Argo CD holds in argocd-secret; the key
+    and token are never printed.
+    """
+    secret = _get_json(
+        context,
+        "/api/v1/namespaces/argocd/secrets/argocd-secret",
+        "Argo CD server signing Secret",
+    )
+    if secret is None:
+        raise ClusterUnreachable("Argo CD server signing Secret not found")
+    data = secret.get("data", {})
+    if not isinstance(data, dict):
+        raise ClusterUnreachable("malformed Argo CD server signing Secret data")
+    signing_key = _decode_secret_field(data, "server.secretkey")
+    if not signing_key:
+        raise ClusterUnreachable("Argo CD server signing key is missing")
+    now = int(time.time())
+    issued = now - 60
+    header = _base64url(
+        json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode(
+            "utf-8"
+        )
+    )
+    claims = _base64url(
+        json.dumps(
+            {
+                "iss": "argocd",
+                "sub": "admin:login",
+                "iat": issued,
+                "nbf": issued,
+                "exp": now + 300,
+                "jti": uuid.uuid4().hex,
+            },
+            separators=(",", ":"),
+        ).encode("utf-8")
+    )
+    signing_input = f"{header}.{claims}".encode("utf-8")
+    signature = _base64url(
+        hmac.new(signing_key.encode("utf-8"), signing_input, hashlib.sha256).digest()
+    )
+    return {"Cookie": f"argocd.token={header}.{claims}.{signature}"}
+
+
 def gate_repository_scope(context: Evaluation) -> tuple[bool, str]:
     secrets = _list_items(
         context, "/api/v1/namespaces/argocd/secrets", "argocd Secrets"
@@ -771,8 +836,9 @@ def gate_repository_scope(context: Evaluation) -> tuple[bool, str]:
         return False, "repository Secret type is not git"
     repositories_document = _get_json(
         context,
-        "/api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories",
+        "/api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories?forceRefresh=true",
         "Argo CD repositories API",
+        headers=_argocd_auth_headers(context),
     )
     if repositories_document is None:
         return False, "Argo CD repositories API not found"

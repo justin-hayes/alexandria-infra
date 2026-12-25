@@ -223,7 +223,16 @@
         ]
       }
     },
-    "GET /api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories": {
+    "GET /api/v1/namespaces/argocd/secrets/argocd-secret": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "argocd-secret", "namespace": "argocd"},
+        "data": {
+          "server.secretkey": "dGVzdC1zZW50aW5lbC1hcmdvY2Qtc2lnbmluZy1zZWNyZXQ="
+        }
+      }
+    },
+    "GET /api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories?forceRefresh=true": {
       "status": 200,
       "body": {
         "items": [
