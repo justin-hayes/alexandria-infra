@@ -28,8 +28,10 @@ Synology and the required hosted authorities remain available (`DATA-02`).
 Mouseion on dev01 is the first client. Kubernetes access, Garage, and
 development or test databases are out of scope.
 
-**Known gap:** Mouseion's book files and covers live in Garage, and its database
-holds only references to them. These backups cannot restore those files.
+Mouseion's database holds only references to its book files and covers. The files
+live on `obj01`, which has its own backups: see [`docs/garage/`](../garage/README.md).
+To restore both together, follow
+[K6](../garage/backup-and-recovery.md#k6-restore-mouseions-files-and-database-together).
 
 ## Ownership
 

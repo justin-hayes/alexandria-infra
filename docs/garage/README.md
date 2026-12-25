@@ -5,8 +5,9 @@ Status: `obj01` was commissioned on 2026-12-24
 recovery was proven on 2026-12-25
 ([evidence](../evidence/garage/2026-12-25-obj01-recovery-drill.md)). Moving
 Mouseion's files there was rehearsed the same day
-([evidence](../evidence/garage/2026-12-25-mouseion-move-rehearsal.md)). No app
-uses it yet.
+([evidence](../evidence/garage/2026-12-25-mouseion-move-rehearsal.md)), and live
+Mouseion moved to `obj01` later that day
+([evidence](../evidence/garage/2026-12-25-mouseion-move.md)).
 
 The decisions are in [ADR 0007](../adr/0007-garage-on-obj01.md). These
 procedures will satisfy `OBJ-01` through `OBJ-12` of the
