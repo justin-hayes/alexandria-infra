@@ -2,15 +2,26 @@
 
 This runbook covers the encrypted Synology recovery bundle for the Ansible Vault
 and OpenTofu state (`LIFE-07`, `LIFE-08`). Run it from the trusted control
-machine. The destination is the mounted Synology recovery share, supplied at
-runtime in `RECOVERY_BUNDLE_DIR`; no share path is committed until the Synology
-recovery location is confirmed (#185 G1).
+machine. The destination is the Synology NFS export
+`192.168.0.189:/volume1/alexandria-recovery`, mounted at
+`/srv/alexandria-recovery` and supplied at runtime in `RECOVERY_BUNDLE_DIR`.
 
 ## Prerequisites and authoritative inputs
 
 - `gpg` (GnuPG) on the trusted control machine.
-- The mounted Synology recovery share, exported only to the trusted control
-  machine, in `RECOVERY_BUNDLE_DIR`.
+- The Synology NFS export `192.168.0.189:/volume1/alexandria-recovery`,
+  exported only to the trusted control machine (dev01), mounted at
+  `/srv/alexandria-recovery` and persisted in `/etc/fstab` with
+  `_netdev,nofail`. Before writing any bundle, confirm the mount:
+
+  ```bash
+  findmnt -T /srv/alexandria-recovery -o TARGET,SOURCE,FSTYPE
+  ```
+
+  The output must show `/srv/alexandria-recovery` mounted from
+  `192.168.0.189:/volume1/alexandria-recovery` as `nfs`/`nfs4`. Stop if it does
+  not.
+- `RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery`.
 - The canonical local trusted files in `/home/justin/Code/alexandria-infra`:
   - `ansible/group_vars/all/vault.yml`
   - `ansible/group_vars/all/bitwarden-vault.yml`
@@ -43,7 +54,7 @@ above.
 Set the destination to the mounted Synology recovery share:
 
 ```bash
-export RECOVERY_BUNDLE_DIR=<mounted-synology-recovery-share>
+export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
 ```
 
 Every accepted change to the Ansible Vault or to OpenTofu state is followed by
@@ -123,6 +134,9 @@ symlinks, and never overwrites a path outside or inside the target directory.
 - A missing `RECOVERY_BUNDLE_DIR`, vault file, OpenTofu state file, or recovery
   input document; a non-directory destination; or a `tofu` directory with no
   `*.tfstate` file.
+- A `RECOVERY_BUNDLE_DIR` that is not the mounted NFS export
+  `192.168.0.189:/volume1/alexandria-recovery` at `/srv/alexandria-recovery`
+  (confirm with `findmnt -T /srv/alexandria-recovery`).
 - Pointing `RECOVERY_BUNDLE_DIR` at `~/backups/alexandria-infra`, which holds the
   ad-hoc copy that must stay untouched; use the mounted Synology recovery
   share.
