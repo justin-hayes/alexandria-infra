@@ -1,0 +1,8 @@
+{
+  "bootstrap": ["cilium"],
+  "reconciled": ["platform-catalog"],
+  "resource_claims": {
+    "bootstrap": ["v1/ConfigMap/argocd/argocd-cm"],
+    "reconciled": ["v1/ConfigMap/argocd/argocd-cm"]
+  }
+}

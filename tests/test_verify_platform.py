@@ -1,0 +1,575 @@
+from __future__ import annotations
+
+import base64
+import contextlib
+import copy
+import importlib.util
+import io
+import json
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+
+import jinja2
+import yaml
+
+
+ROOT = Path(__file__).parents[1]
+SCRIPT = ROOT / "scripts/verify_platform.py"
+FIXTURE_DIR = ROOT / "tests/fixtures/readiness"
+PASSING_FIXTURE = FIXTURE_DIR / "bootstrap-ready-answers.json"
+UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
+PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
+ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
+REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
+ISSUE_URL = "https://github.com/justin-hayes/alexandria-infra/issues/62"
+
+
+def load_verify_module():
+    spec = importlib.util.spec_from_file_location("verify_platform_under_test", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def passing_answers():
+    answers = load_json(PASSING_FIXTURE)
+    variables = yaml.safe_load(
+        (ROOT / "ansible/group_vars/all/vars.yml").read_text(encoding="utf-8")
+    )
+    gateway_version = variables["gateway_api_version"]
+    cilium_version = str(variables["cilium_version"])
+    requests = answers["requests"]
+    for crd in requests[
+        "GET /apis/apiextensions.k8s.io/v1/customresourcedefinitions"
+    ]["body"]["items"]:
+        if crd["metadata"]["name"].endswith(".gateway.networking.k8s.io"):
+            crd["metadata"]["annotations"][
+                "gateway.networking.k8s.io/bundle-version"
+            ] = gateway_version
+    image_tag = cilium_version if cilium_version.startswith("v") else f"v{cilium_version}"
+    cilium_daemonset = requests["GET /apis/apps/v1/namespaces/kube-system/daemonsets/cilium"]
+    cilium_daemonset["body"]["spec"]["template"]["spec"]["containers"][0][
+        "image"
+    ] = f"quay.io/cilium/cilium:{image_tag}"
+    requests[
+        "GET /api/v1/namespaces/kube-system/configmaps/alexandria-bootstrap-verified"
+    ]["body"]["data"]["cilium-version"] = cilium_version
+    return answers
+
+
+class VerifyPlatformTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.verify = load_verify_module()
+
+    def setUp(self) -> None:
+        self.temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp_dir.cleanup)
+        self.tmp = Path(self.temp_dir.name)
+
+    def write_allowlist(self, document) -> Path:
+        path = self.tmp / "allowlist.json"
+        path.write_text(json.dumps(document), encoding="utf-8")
+        return path
+
+    def run_command(
+        self,
+        arguments: list[str],
+        *,
+        answers=None,
+        allowlist=None,
+        report: Path | None = None,
+        root: Path = ROOT,
+        now: datetime | None = None,
+    ):
+        allowlist_path = self.write_allowlist(
+            {"BootstrapReady": {}} if allowlist is None else allowlist
+        )
+        if answers is None:
+            answers = passing_answers()
+        cluster = self.verify.RecordedCluster(answers)
+        argv = list(arguments)
+        if report is not None:
+            argv.extend(["--report", str(report)])
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = self.verify.run(
+                argv,
+                cluster=cluster,
+                root=root,
+                allowlist_path=allowlist_path,
+                now=now,
+            )
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_passing_gate_exits_zero(self) -> None:
+        code, output, _ = self.run_command(["--gate", "api-reachable"])
+        self.assertEqual(code, 0)
+        self.assertIn("PASS api-reachable", output)
+
+    def test_passing_bootstrap_verdict_exits_zero(self) -> None:
+        code, output, _ = self.run_command(["--verdict", "BootstrapReady"])
+        self.assertEqual(code, 0, output)
+        self.assertIn("BootstrapReady: granted", output)
+        for gate in self.verify.BOOTSTRAP_GATES:
+            self.assertIn(f"PASS {gate}", output)
+
+    def test_failing_gate_exits_one(self) -> None:
+        answers = passing_answers()
+        deployment = answers["requests"][
+            "GET /apis/apps/v1/namespaces/kube-system/deployments/coredns"
+        ]["body"]
+        deployment["status"]["readyReplicas"] = 0
+        deployment["status"]["conditions"] = []
+        code, output, _ = self.run_command(
+            ["--gate", "coredns-healthy"], answers=answers
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL coredns-healthy", output)
+
+    def test_unreachable_api_exits_two(self) -> None:
+        answers = load_json(UNREACHABLE_FIXTURE)
+        code, output, _ = self.run_command(
+            ["--verdict", "BootstrapReady"], answers=answers
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR", output)
+
+    def test_api_server_error_cannot_be_evaluated_exits_two(self) -> None:
+        answers = passing_answers()
+        answers["requests"][
+            "GET /apis/apps/v1/namespaces/kube-system/deployments/coredns"
+        ]["status"] = 500
+        code, output, _ = self.run_command(
+            ["--gate", "coredns-healthy"], answers=answers
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR coredns-healthy", output)
+
+    def test_unreadable_ownership_precondition_exits_two(self) -> None:
+        root = self.tmp / "bad-ownership-root"
+        ownership = root / "docs/validation/ownership.json"
+        ownership.parent.mkdir(parents=True)
+        ownership.write_text("{not json", encoding="utf-8")
+        code, output, _ = self.run_command(
+            ["--gate", "ownership-disjoint"],
+            answers=passing_answers(),
+            root=root,
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR ownership-disjoint", output)
+
+    def test_allowlisted_failure_withholds_verdict_and_prints_ticket(self) -> None:
+        answers = passing_answers()
+        deployment = answers["requests"][
+            "GET /apis/apps/v1/namespaces/kube-system/deployments/coredns"
+        ]["body"]
+        deployment["status"]["readyReplicas"] = 0
+        deployment["status"]["conditions"] = []
+        allowlist = {"BootstrapReady": {"coredns-healthy": ISSUE_URL}}
+        report_dir = self.tmp / "reports"
+        code, output, _ = self.run_command(
+            ["--verdict", "BootstrapReady"],
+            answers=answers,
+            allowlist=allowlist,
+            report=report_dir,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL coredns-healthy", output)
+        self.assertIn(ISSUE_URL, output)
+        self.assertIn("BootstrapReady: withheld", output)
+        reports = list(report_dir.glob("*-BootstrapReady.md"))
+        self.assertEqual(len(reports), 1)
+        report_text = reports[0].read_text(encoding="utf-8")
+        self.assertIn(ISSUE_URL, report_text)
+        self.assertIn("BootstrapReady: withheld", report_text)
+
+    def test_passing_gate_still_allowlisted_is_a_failure(self) -> None:
+        allowlist = {"BootstrapReady": {"api-reachable": ISSUE_URL}}
+        code, output, _ = self.run_command(
+            ["--verdict", "BootstrapReady"], allowlist=allowlist
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("still allowlisted", output)
+        self.assertIn(ISSUE_URL, output)
+        self.assertIn("BootstrapReady: withheld", output)
+
+    def test_real_allowlist_names_existing_gates_and_issue_urls(self) -> None:
+        document = load_json(ALLOWLIST)
+        self.assertEqual(self.verify.validate_allowlist(document), [])
+        for verdict, entries in document.items():
+            self.assertIn(verdict, self.verify.VERDICT_GATES)
+            for gate, url in entries.items():
+                self.assertIn(gate, self.verify.VERDICT_GATES[verdict])
+                self.assertRegex(
+                    url,
+                    r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$",
+                )
+
+    def test_invalid_allowlist_is_refused_with_exit_two(self) -> None:
+        for document in (
+            {"BootstrapReady": {"not-a-gate": ISSUE_URL}},
+            {"BootstrapReady": {"api-reachable": "not-a-url"}},
+            {"UnknownVerdict": {"api-reachable": ISSUE_URL}},
+            [],
+        ):
+            with self.subTest(document=document):
+                code, _, stderr = self.run_command(
+                    ["--gate", "api-reachable"], allowlist=document
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR", stderr)
+
+    def test_report_is_sanitized_and_contains_required_fields(self) -> None:
+        report_dir = self.tmp / "reports"
+        fixed_now = datetime(2026, 12, 25, 12, 34, 56, tzinfo=timezone.utc)
+        code, output, _ = self.run_command(
+            ["--verdict", "BootstrapReady"],
+            report=report_dir,
+            now=fixed_now,
+        )
+        self.assertEqual(code, 0, output)
+        report_path = report_dir / "20261225T123456Z-BootstrapReady.md"
+        self.assertTrue(report_path.exists())
+        report_text = report_path.read_text(encoding="utf-8")
+        for required in (
+            "- Date: 2026-12-25T12:34:56Z",
+            "- Duration:",
+            "- Source revisions: alexandria-infra ",
+            "- Component pin K3s:",
+            "- Component pin Cilium:",
+            "- Component pin Gateway API:",
+            "| Gate | Result | Ticket | Detail |",
+            "BootstrapReady: granted",
+        ):
+            self.assertIn(required, report_text)
+        for sentinel in (
+            "test-sentinel-private-key-0003",
+            "test-sentinel-admin-password-0004",
+            "test-sentinel-certificate-0005",
+            "-----BEGIN CERTIFICATE-----",
+            "test-sentinel",
+            base64.b64encode(REPOSITORY_URL.encode()).decode(),
+        ):
+            self.assertNotIn(sentinel, report_text)
+            self.assertNotIn(sentinel, output)
+
+    def test_sanitize_redacts_secret_material(self) -> None:
+        private_key = (
+            "-----BEGIN " + "PRIVATE KEY-----abc" + "-----END PRIVATE KEY-----"
+        )
+        token = "gh" + "p_" + "1234567890abcdef"
+        assignment = "pass" + "word: test-sentinel-value-123456"
+        redacted = self.verify.sanitize_text(
+            "\n".join((private_key, token, assignment))
+        )
+        self.assertNotIn("abc", redacted)
+        self.assertNotIn(token, redacted)
+        self.assertNotIn("test-sentinel-value-123456", redacted)
+        self.assertIn("[redacted", redacted)
+
+    def test_repository_scope_negative_cases(self) -> None:
+        path = "GET /api/v1/namespaces/argocd/secrets"
+        cases = []
+        two = passing_answers()
+        duplicate = copy.deepcopy(two["requests"][path]["body"]["items"][0])
+        duplicate["metadata"]["name"] = "second-repository"
+        two["requests"][path]["body"]["items"].append(duplicate)
+        cases.append(("two repository Secrets", two, "found 2"))
+
+        wrong_url = passing_answers()
+        wrong = b"https://github.com/example/other.git"
+        wrong_url["requests"][path]["body"]["items"][0]["data"]["url"] = (
+            base64.b64encode(wrong).decode()
+        )
+        cases.append(("wrong URL", wrong_url, "URL does not match"))
+
+        repo_creds = passing_answers()
+        repo_creds["requests"][path]["body"]["items"].append(
+            {
+                "metadata": {
+                    "name": "robot-creds",
+                    "namespace": "argocd",
+                    "labels": {"argocd.argoproj.io/secret-type": "repo-creds"},
+                },
+                "data": {},
+            }
+        )
+        cases.append(("repo-creds present", repo_creds, "repo-creds"))
+
+        failed_connection = passing_answers()
+        failed_connection["requests"][
+            "GET /api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories"
+        ]["body"]["items"][0]["connectionState"]["status"] = "Failed"
+        cases.append(("connection not successful", failed_connection, "not Successful"))
+
+        for label, answers, expected in cases:
+            with self.subTest(case=label):
+                code, output, _ = self.run_command(
+                    ["--gate", "repository-scope"], answers=answers
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL repository-scope", output)
+                self.assertIn(expected, output)
+
+    def test_ownership_disjoint_negative_cases(self) -> None:
+        answers = passing_answers()
+        tracking = answers["requests"][
+            "GET /api/v1/namespaces/argocd/configmaps/argocd-cm"
+        ]["body"]
+        tracking["metadata"]["annotations"] = {
+            "argocd.argoproj.io/tracking-id": "test-tracking"
+        }
+        code, output, _ = self.run_command(
+            ["--gate", "ownership-disjoint"], answers=answers
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("tracking-id annotation", output)
+
+        legacy = passing_answers()
+        legacy["requests"][
+            "GET /api/v1/namespaces/argocd/configmaps/argocd-cm"
+        ]["body"]["metadata"]["labels"] = {"argocd.argoproj.io/instance": "x"}
+        code, output, _ = self.run_command(
+            ["--gate", "ownership-disjoint"], answers=legacy
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("instance label", output)
+
+        missing = passing_answers()
+        missing["requests"][
+            "GET /api/v1/namespaces/argocd/configmaps/argocd-cmd-params-cm"
+        ] = {"status": 404, "body": {}}
+        code, output, _ = self.run_command(
+            ["--gate", "ownership-disjoint"], answers=missing
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("bootstrap claim v1/ConfigMap/argocd/argocd-cmd-params-cm is missing", output)
+
+        root = self.tmp / "ownership-overlap-root"
+        ownership = root / "docs/validation/ownership.json"
+        ownership.parent.mkdir(parents=True)
+        overlap = {
+            "bootstrap": ["cilium"],
+            "reconciled": ["platform-catalog"],
+            "resource_claims": {
+                "bootstrap": ["v1/ConfigMap/argocd/argocd-cm"],
+                "reconciled": ["v1/ConfigMap/argocd/argocd-cm"],
+            },
+        }
+        ownership.write_text(json.dumps(overlap), encoding="utf-8")
+        code, output, _ = self.run_command(
+            ["--gate", "ownership-disjoint"], answers=passing_answers(), root=root
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("resource claims overlap", output)
+
+    def test_other_gate_negative_cases(self) -> None:
+        crd_path = "GET /apis/apiextensions.k8s.io/v1/customresourcedefinitions"
+        extra_crd = passing_answers()
+        extra_crd["requests"][crd_path]["body"]["items"].append(
+            {
+                "metadata": {
+                    "name": "listenersets.gateway.networking.k8s.io",
+                    "annotations": {
+                        "gateway.networking.k8s.io/bundle-version": "v1.6.1"
+                    },
+                },
+                "spec": {"group": "gateway.networking.k8s.io"},
+            }
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "gateway-crds"], answers=extra_crd
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("unexpected listenersets", output)
+
+        legacy = passing_answers()
+        legacy["requests"]["GET /apis/apps/v1/deployments"]["body"]["items"].append(
+            {"metadata": {"name": "traefik", "namespace": "kube-system"}}
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "legacy-datapath-absent"], answers=legacy
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("deployment/kube-system/traefik", output)
+
+        mismatch = passing_answers()
+        mismatch["requests"][
+            "GET /api/v1/namespaces/kube-system/configmaps/alexandria-bootstrap-verified"
+        ]["body"]["data"]["cilium-version"] = "1.99.0"
+        code, output, _ = self.run_command(
+            ["--gate", "cross-node-connectivity"], answers=mismatch
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("running", output)
+
+        bad_time = passing_answers()
+        bad_time["requests"][
+            "GET /api/v1/namespaces/kube-system/configmaps/alexandria-bootstrap-verified"
+        ]["body"]["data"]["verified-at"] = "yesterday"
+        code, output, _ = self.run_command(
+            ["--gate", "cross-node-connectivity"], answers=bad_time
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("RFC3339", output)
+
+        proxy = passing_answers()
+        proxy["requests"][
+            "GET /apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy"
+        ] = {
+            "status": 200,
+            "body": {"metadata": {"name": "kube-proxy", "namespace": "kube-system"}},
+        }
+        code, output, _ = self.run_command(
+            ["--gate", "kube-proxy-replaced"], answers=proxy
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("kube-proxy", output)
+
+        root_wrong = passing_answers()
+        root_wrong["requests"]["GET /apis/argoproj.io/v1alpha1/applications"]["body"][
+            "items"
+        ][0]["spec"]["source"]["path"] = "clusters/homelab/bootstrap"
+        code, output, _ = self.run_command(
+            ["--gate", "root-handoff"], answers=root_wrong
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("clusters/homelab", output)
+
+    def test_other_verdicts_are_accepted_but_withheld(self) -> None:
+        for verdict in ("PlatformReady", "MouseionOnboardingReady"):
+            with self.subTest(verdict=verdict):
+                report_dir = self.tmp / f"reports-{verdict}"
+                code, output, _ = self.run_command(
+                    ["--verdict", verdict], report=report_dir
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(f"{verdict}: withheld", output)
+                reports = list(report_dir.glob(f"*-{verdict}.md"))
+                self.assertEqual(len(reports), 1)
+                report_text = reports[0].read_text(encoding="utf-8")
+                self.assertIn(f"{verdict}: withheld", report_text)
+                self.assertIn("No gates are defined", report_text)
+
+    def test_cli_requires_one_verdict_or_gate_selection(self) -> None:
+        for arguments in (
+            [],
+            ["--verdict", "BootstrapReady", "--gate", "api-reachable"],
+            ["--gate", "unknown-gate"],
+            ["--verdict", "UnknownVerdict"],
+        ):
+            with self.subTest(arguments=arguments):
+                code, _, stderr = self.run_command(arguments)
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR", stderr)
+
+    def test_playbook_records_verification_marker_after_connectivity(self) -> None:
+        playbook = yaml.safe_load(PLAYBOOK.read_text(encoding="utf-8"))
+        tasks = playbook[0]["tasks"]
+        connectivity_index = next(
+            index
+            for index, task in enumerate(tasks)
+            if task.get("name")
+            == "Verify cross-Node connectivity and service translation"
+        )
+        marker_index = next(
+            index
+            for index, task in enumerate(tasks)
+            if task.get("name") == "Record the bootstrap verification marker"
+        )
+        read_index = next(
+            index
+            for index, task in enumerate(tasks)
+            if task.get("name") == "Read the bootstrap verification marker"
+        )
+        self.assertGreater(marker_index, connectivity_index)
+        self.assertGreater(marker_index, read_index)
+
+        read_task = tasks[read_index]
+        info = read_task["kubernetes.core.k8s_info"]
+        self.assertEqual(info["kind"], "ConfigMap")
+        self.assertEqual(info["namespace"], "kube-system")
+        self.assertEqual(info["name"], "alexandria-bootstrap-verified")
+        self.assertEqual(read_task["register"], "bootstrap_verified")
+
+        marker = tasks[marker_index]
+        k8s = marker["kubernetes.core.k8s"]
+        self.assertEqual(k8s["state"], "present")
+        self.assertTrue(k8s["apply"])
+        self.assertEqual(k8s["server_side_apply"]["field_manager"], "alexandria-infra")
+        definition = k8s["definition"]
+        self.assertEqual(definition["kind"], "ConfigMap")
+        self.assertEqual(
+            definition["metadata"]["name"], "alexandria-bootstrap-verified"
+        )
+        self.assertEqual(definition["metadata"]["namespace"], "kube-system")
+        data = definition["data"]
+        self.assertIn("cilium-version", data)
+        self.assertIn("verified-at", data)
+
+        environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
+
+        def fake_now(**kwargs):
+            if kwargs.get("utc") is not True or kwargs.get("fmt") != "%Y-%m-%dT%H:%M:%SZ":
+                raise AssertionError("unexpected now() arguments")
+            return "2026-12-25T12:00:00Z"
+
+        environment.globals["now"] = fake_now
+        rendered = environment.from_string(data["cilium-version"]).render(
+            cilium_version="1.20.2"
+        )
+        self.assertEqual(rendered, "1.20.2")
+        rendered_time = environment.from_string(data["verified-at"]).render()
+        self.assertRegex(
+            rendered_time,
+            r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$",
+        )
+
+        condition = environment.compile_expression(marker["when"])
+        matching = {
+            "resources": [
+                {
+                    "data": {
+                        "cilium-version": "1.20.2",
+                        "verified-at": "2026-12-25T12:00:00Z",
+                    }
+                }
+            ]
+        }
+        self.assertFalse(condition(bootstrap_verified=matching, cilium_version="1.20.2"))
+        changed_version = {
+            "resources": [
+                {
+                    "data": {
+                        "cilium-version": "1.20.1",
+                        "verified-at": "2026-12-25T12:00:00Z",
+                    }
+                }
+            ]
+        }
+        self.assertTrue(condition(bootstrap_verified=changed_version, cilium_version="1.20.2"))
+        self.assertTrue(
+            condition(
+                bootstrap_verified={"resources": []}, cilium_version="1.20.2"
+            )
+        )
+        missing_time = {
+            "resources": [{"data": {"cilium-version": "1.20.2"}}]
+        }
+        self.assertTrue(
+            condition(bootstrap_verified=missing_time, cilium_version="1.20.2")
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,256 @@
+{
+  "requests": {
+    "GET /readyz": {"status": 200, "body": "ok"},
+    "GET /api/v1/nodes": {
+      "status": 200,
+      "body": {
+        "kind": "NodeList",
+        "items": [
+          {"metadata": {"name": "node01"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+          {"metadata": {"name": "node02"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}},
+          {"metadata": {"name": "node03"}, "status": {"conditions": [{"type": "Ready", "status": "True"}]}}
+        ]
+      }
+    },
+    "GET /apis/apiextensions.k8s.io/v1/customresourcedefinitions": {
+      "status": 200,
+      "body": {
+        "kind": "CustomResourceDefinitionList",
+        "items": [
+          {"metadata": {"name": "gatewayclasses.gateway.networking.k8s.io", "annotations": {"gateway.networking.k8s.io/bundle-version": "v1.6.1"}}, "spec": {"group": "gateway.networking.k8s.io"}},
+          {"metadata": {"name": "gateways.gateway.networking.k8s.io", "annotations": {"gateway.networking.k8s.io/bundle-version": "v1.6.1"}}, "spec": {"group": "gateway.networking.k8s.io"}},
+          {"metadata": {"name": "httproutes.gateway.networking.k8s.io", "annotations": {"gateway.networking.k8s.io/bundle-version": "v1.6.1"}}, "spec": {"group": "gateway.networking.k8s.io"}},
+          {"metadata": {"name": "grpcroutes.gateway.networking.k8s.io", "annotations": {"gateway.networking.k8s.io/bundle-version": "v1.6.1"}}, "spec": {"group": "gateway.networking.k8s.io"}},
+          {"metadata": {"name": "backendtlspolicies.gateway.networking.k8s.io", "annotations": {"gateway.networking.k8s.io/bundle-version": "v1.6.1"}}, "spec": {"group": "gateway.networking.k8s.io"}},
+          {"metadata": {"name": "referencegrants.gateway.networking.k8s.io", "annotations": {"gateway.networking.k8s.io/bundle-version": "v1.6.1"}}, "spec": {"group": "gateway.networking.k8s.io"}},
+          {"metadata": {"name": "tlsroutes.gateway.networking.k8s.io", "annotations": {"gateway.networking.k8s.io/bundle-version": "v1.6.1"}}, "spec": {"group": "gateway.networking.k8s.io"}},
+          {"metadata": {"name": "applications.argoproj.io"}, "spec": {"group": "argoproj.io"}},
+          {"metadata": {"name": "appprojects.argoproj.io"}, "spec": {"group": "argoproj.io"}}
+        ]
+      }
+    },
+    "GET /apis/apps/v1/namespaces/kube-system/deployments/coredns": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "coredns", "namespace": "kube-system"},
+        "spec": {"replicas": 1},
+        "status": {"readyReplicas": 1, "availableReplicas": 1, "conditions": [{"type": "Available", "status": "True"}]}
+      }
+    },
+    "GET /apis/apps/v1/namespaces/kube-system/daemonsets/cilium": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "cilium", "namespace": "kube-system"},
+        "spec": {"template": {"spec": {"containers": [{"name": "cilium-agent", "image": "quay.io/cilium/cilium:v1.20.2"}]}}},
+        "status": {"desiredNumberScheduled": 3, "numberReady": 3}
+      }
+    },
+    "GET /apis/apps/v1/namespaces/kube-system/daemonsets/cilium-envoy": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "cilium-envoy", "namespace": "kube-system"},
+        "status": {"desiredNumberScheduled": 3, "numberReady": 3}
+      }
+    },
+    "GET /apis/apps/v1/namespaces/kube-system/deployments/cilium-operator": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "cilium-operator", "namespace": "kube-system"},
+        "spec": {"replicas": 1},
+        "status": {"readyReplicas": 1, "availableReplicas": 1}
+      }
+    },
+    "GET /apis/apps/v1/namespaces/kube-system/deployments/hubble-relay": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "hubble-relay", "namespace": "kube-system"},
+        "spec": {"replicas": 1},
+        "status": {"readyReplicas": 1, "availableReplicas": 1}
+      }
+    },
+    "GET /api/v1/namespaces/kube-system/configmaps/cilium-config": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "cilium-config", "namespace": "kube-system"},
+        "data": {
+          "kube-proxy-replacement": "true",
+          "routing-mode": "tunnel",
+          "tunnel-protocol": "vxlan",
+          "ipam": "cluster-pool",
+          "enable-l7-proxy": "true"
+        }
+      }
+    },
+    "GET /apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy": {
+      "status": 404,
+      "body": {}
+    },
+    "GET /apis/discovery.k8s.io/v1/namespaces/kube-system/endpointslices": {
+      "status": 200,
+      "body": {
+        "kind": "EndpointSliceList",
+        "items": [
+          {
+            "metadata": {"name": "hubble-peer-abcde", "namespace": "kube-system", "labels": {"kubernetes.io/service-name": "hubble-peer"}},
+            "endpoints": [
+              {"conditions": {"ready": true}},
+              {"conditions": {"ready": true}},
+              {"conditions": {"ready": true}}
+            ]
+          }
+        ]
+      }
+    },
+    "GET /apis/apps/v1/daemonsets": {
+      "status": 200,
+      "body": {
+        "kind": "DaemonSetList",
+        "items": [
+          {"metadata": {"name": "cilium", "namespace": "kube-system"}},
+          {"metadata": {"name": "cilium-envoy", "namespace": "kube-system"}}
+        ]
+      }
+    },
+    "GET /apis/apps/v1/deployments": {
+      "status": 200,
+      "body": {
+        "kind": "DeploymentList",
+        "items": [
+          {"metadata": {"name": "coredns", "namespace": "kube-system"}},
+          {"metadata": {"name": "cilium-operator", "namespace": "kube-system"}},
+          {"metadata": {"name": "hubble-relay", "namespace": "kube-system"}},
+          {"metadata": {"name": "argocd-server", "namespace": "argocd"}},
+          {"metadata": {"name": "argocd-repo-server", "namespace": "argocd"}}
+        ]
+      }
+    },
+    "GET /api/v1/namespaces/kube-system/configmaps/alexandria-bootstrap-verified": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "alexandria-bootstrap-verified", "namespace": "kube-system"},
+        "data": {"cilium-version": "1.20.2", "verified-at": "2026-12-25T12:00:00Z"}
+      }
+    },
+    "GET /apis/apps/v1/namespaces/argocd/deployments/argocd-server": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "argocd-server", "namespace": "argocd"},
+        "spec": {"replicas": 1},
+        "status": {"readyReplicas": 1, "availableReplicas": 1}
+      }
+    },
+    "GET /apis/apps/v1/namespaces/argocd/deployments/argocd-repo-server": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "argocd-repo-server", "namespace": "argocd"},
+        "spec": {"replicas": 1},
+        "status": {"readyReplicas": 1, "availableReplicas": 1}
+      }
+    },
+    "GET /apis/apps/v1/namespaces/argocd/statefulsets/argocd-application-controller": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "argocd-application-controller", "namespace": "argocd"},
+        "spec": {"replicas": 1},
+        "status": {"readyReplicas": 1, "availableReplicas": 1}
+      }
+    },
+    "GET /apis/apps/v1/namespaces/argocd/deployments/argocd-application-controller": {
+      "status": 404,
+      "body": {}
+    },
+    "GET /apis/apps/v1/namespaces/argocd/deployments/argocd-redis": {
+      "status": 404,
+      "body": {}
+    },
+    "GET /apis/apps/v1/namespaces/argocd/statefulsets/argocd-redis": {
+      "status": 404,
+      "body": {}
+    },
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-cm": {
+      "status": 200,
+      "body": {"metadata": {"name": "argocd-cm", "namespace": "argocd"}}
+    },
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-cmd-params-cm": {
+      "status": 200,
+      "body": {"metadata": {"name": "argocd-cmd-params-cm", "namespace": "argocd"}}
+    },
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-rbac-cm": {
+      "status": 200,
+      "body": {"metadata": {"name": "argocd-rbac-cm", "namespace": "argocd"}}
+    },
+    "GET /api/v1/namespaces/argocd/secrets": {
+      "status": 200,
+      "body": {
+        "kind": "SecretList",
+        "items": [
+          {
+            "metadata": {
+              "name": "argocd-repository-alexandria-platform",
+              "namespace": "argocd",
+              "labels": {"argocd.argoproj.io/secret-type": "repository"}
+            },
+            "data": {
+              "url": "aHR0cHM6Ly9naXRodWIuY29tL2p1c3Rpbi1oYXllcy9hbGV4YW5kcmlhLXBsYXRmb3JtLmdpdA==",
+              "type": "Z2l0",
+              "githubAppID": "test-app-id-0001",
+              "githubAppInstallationID": "test-installation-id-0002",
+              "githubAppPrivateKey": "test-sentinel-private-key-0003"
+            }
+          },
+          {
+            "metadata": {
+              "name": "argocd-initial-admin-secret",
+              "namespace": "argocd"
+            },
+            "data": {
+              "password": "test-sentinel-admin-password-0004",
+              "tls.crt": "-----BEGIN CERTIFICATE-----test-sentinel-certificate-0005-----END CERTIFICATE-----"
+            }
+          }
+        ]
+      }
+    },
+    "GET /api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "repo": "https://github.com/justin-hayes/alexandria-platform.git",
+            "connectionState": {"status": "Successful"}
+          }
+        ]
+      }
+    },
+    "GET /apis/argoproj.io/v1alpha1/applications": {
+      "status": 200,
+      "body": {
+        "kind": "ApplicationList",
+        "items": [
+          {
+            "metadata": {"name": "root", "namespace": "argocd"},
+            "spec": {
+              "project": "default",
+              "source": {
+                "repoURL": "https://github.com/justin-hayes/alexandria-platform.git",
+                "targetRevision": "main",
+                "path": "clusters/homelab"
+              }
+            },
+            "status": {"sync": {"status": "Synced"}, "health": {"status": "Healthy"}}
+          }
+        ]
+      }
+    },
+    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects": {
+      "status": 200,
+      "body": {
+        "kind": "AppProjectList",
+        "items": [
+          {"metadata": {"name": "platform", "namespace": "argocd"}},
+          {"metadata": {"name": "mouseion", "namespace": "argocd"}}
+        ]
+      }
+    }
+  }
+}

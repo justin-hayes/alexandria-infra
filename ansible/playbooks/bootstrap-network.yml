@@ -364,3 +364,35 @@
             api_version: v1
             kind: Namespace
             name: cilium-test
+
+    - name: Read the bootstrap verification marker
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: ConfigMap
+        namespace: kube-system
+        name: alexandria-bootstrap-verified
+      register: bootstrap_verified
+
+    - name: Record the bootstrap verification marker
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        apply: true
+        server_side_apply:
+          field_manager: alexandria-infra
+        definition:
+          apiVersion: v1
+          kind: ConfigMap
+          metadata:
+            name: alexandria-bootstrap-verified
+            namespace: kube-system
+          data:
+            cilium-version: "{{ cilium_version }}"
+            verified-at: "{{ now(utc=true, fmt='%Y-%m-%dT%H:%M:%SZ') }}"
+      when: >-
+        bootstrap_verified.resources | length == 0 or
+        (bootstrap_verified.resources[0].data | default({})).get('cilium-version', '') != cilium_version or
+        (bootstrap_verified.resources[0].data | default({})).get('verified-at', '') == ''

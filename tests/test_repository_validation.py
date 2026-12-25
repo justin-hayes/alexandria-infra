@@ -37,6 +37,13 @@ class RepositoryValidationTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("both bootstrap and reconciled", result.stderr)
 
+    def test_resource_claim_overlap_fixture_is_rejected(self) -> None:
+        result = self.run_validator(
+            "ownership", FIXTURES / "ownership-resource-overlap.json"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("both bootstrap and reconciled", result.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
