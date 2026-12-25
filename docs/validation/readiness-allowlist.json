@@ -1,0 +1,14 @@
+{
+  "BootstrapReady": {
+    "gateway-crds": "https://github.com/justin-hayes/alexandria-infra/issues/192",
+    "cilium-healthy": "https://github.com/justin-hayes/alexandria-infra/issues/192",
+    "kube-proxy-replaced": "https://github.com/justin-hayes/alexandria-infra/issues/192",
+    "hubble-relay": "https://github.com/justin-hayes/alexandria-infra/issues/192",
+    "legacy-datapath-absent": "https://github.com/justin-hayes/alexandria-infra/issues/192",
+    "cross-node-connectivity": "https://github.com/justin-hayes/alexandria-infra/issues/192",
+    "argocd-healthy": "https://github.com/justin-hayes/alexandria-infra/issues/62",
+    "repository-scope": "https://github.com/justin-hayes/alexandria-infra/issues/193",
+    "root-handoff": "https://github.com/justin-hayes/alexandria-infra/issues/59",
+    "ownership-disjoint": "https://github.com/justin-hayes/alexandria-infra/issues/62"
+  }
+}

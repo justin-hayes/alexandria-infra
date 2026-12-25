@@ -1,0 +1,1270 @@
+#!/usr/bin/env python3
+"""Read-only platform readiness verification (ADR 0008 §4)."""
+
+from __future__ import annotations
+
+import argparse
+import base64
+import json
+import re
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import yaml
+
+
+ROOT = Path(__file__).resolve().parents[1]
+ALLOWLIST_RELATIVE = Path("docs/validation/readiness-allowlist.json")
+OWNERSHIP_RELATIVE = Path("docs/validation/ownership.json")
+VARS_RELATIVE = Path("ansible/group_vars/all/vars.yml")
+INVENTORY_RELATIVE = Path("ansible/inventory.yml")
+
+VERDICTS = ("BootstrapReady", "PlatformReady", "MouseionOnboardingReady")
+BOOTSTRAP_GATES = (
+    "api-reachable",
+    "nodes-ready",
+    "gateway-crds",
+    "coredns-healthy",
+    "cilium-healthy",
+    "kube-proxy-replaced",
+    "hubble-relay",
+    "legacy-datapath-absent",
+    "cross-node-connectivity",
+    "argocd-healthy",
+    "repository-scope",
+    "root-handoff",
+    "ownership-disjoint",
+)
+VERDICT_GATES: dict[str, tuple[str, ...]] = {
+    "BootstrapReady": BOOTSTRAP_GATES,
+    "PlatformReady": (),
+    "MouseionOnboardingReady": (),
+}
+
+EXPECTED_REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
+GITHUB_ISSUE_URL = re.compile(
+    r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$"
+)
+RFC3339 = re.compile(
+    r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
+)
+
+CLAIM_KIND_PLURALS = {
+    "ConfigMap": "configmaps",
+    "Secret": "secrets",
+    "Namespace": "namespaces",
+    "Service": "services",
+    "Application": "applications",
+    "AppProject": "appprojects",
+}
+
+PEM_BLOCK = re.compile(
+    r"-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----", re.DOTALL
+)
+TOKEN_LIKE = re.compile(r"\b(?:gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9_\-]{12,}\b")
+INLINE_SECRET = re.compile(
+    r"(?i)\b(?:password|secret|token|private[_-]?key|api[_-]?key|access[_-]?key)\b"
+    r"\s*[:=]\s*[\"']?[^\s\"',|}]{8,}[\"']?"
+)
+
+
+class ClusterUnreachable(Exception):
+    """The API answer could not be obtained or parsed (exit 2)."""
+
+
+class GateFailed(Exception):
+    """The platform answered and failed a gate (exit 1)."""
+
+
+class _ArgumentParser(argparse.ArgumentParser):
+    def error(self, message: str) -> None:
+        raise ValueError(message)
+
+
+@dataclass
+class Response:
+    status: int
+    body: Any
+
+
+class KubernetesCluster:
+    """Read-only Kubernetes adapter: GET requests only, never mutates."""
+
+    def __init__(self, kubeconfig: str | None = None, context: str | None = None):
+        try:
+            from kubernetes import client, config
+        except ImportError as error:
+            raise ClusterUnreachable(
+                f"kubernetes Python package is unavailable: {error}"
+            ) from error
+        try:
+            config.load_kube_config(
+                config_file=kubeconfig or "~/.kube/config", context=context
+            )
+        except Exception as error:
+            raise ClusterUnreachable(
+                f"cannot load kubeconfig context: {type(error).__name__}"
+            ) from error
+        self._api = client.ApiClient()
+
+    def get(self, path: str) -> Response:
+        from kubernetes.client.exceptions import ApiException
+
+        try:
+            body = self._api.call_api(
+                path,
+                "GET",
+                auth_settings=["BearerToken"],
+                response_type="object",
+                _return_http_data_only=True,
+                _request_timeout=30,
+            )
+        except ApiException as error:
+            if error.status == 404:
+                return Response(404, {})
+            if error.status in (401, 403):
+                raise ClusterUnreachable(
+                    f"Kubernetes API authorization failed with HTTP {error.status}"
+                ) from error
+            if error.status >= 500:
+                return Response(error.status, {})
+            raise ClusterUnreachable(
+                f"Kubernetes API returned HTTP {error.status} for {path}"
+            ) from error
+        except Exception as error:
+            raise ClusterUnreachable(
+                f"Kubernetes API request failed: {type(error).__name__}"
+            ) from error
+        return Response(200, body)
+
+
+class RecordedCluster:
+    """Replays recorded Kubernetes GET answers without a cluster."""
+
+    def __init__(self, answers: Any):
+        self._answers = answers
+
+    def get(self, path: str) -> Response:
+        if not isinstance(self._answers, dict):
+            raise ClusterUnreachable("recorded answers must be a JSON object")
+        if self._answers.get("unreachable") is True:
+            raise ClusterUnreachable("recorded Kubernetes API is unreachable")
+        requests = self._answers.get("requests")
+        if not isinstance(requests, dict):
+            raise ClusterUnreachable("recorded answers must contain a requests object")
+        entry = requests.get(f"GET {path}")
+        if not isinstance(entry, dict):
+            raise ClusterUnreachable(f"recorded answers have no answer for GET {path}")
+        status = entry.get("status")
+        if not isinstance(status, int) or "body" not in entry:
+            raise ClusterUnreachable(f"recorded answer for GET {path} is malformed")
+        return Response(status, entry["body"])
+
+
+class Evaluation:
+    def __init__(self, cluster: Any, root: Path):
+        self.cluster = cluster
+        self.root = Path(root)
+        self._cache: dict[str, Response] = {}
+        self._vars: dict[str, Any] | None = None
+
+    def get(self, path: str) -> Response:
+        if path not in self._cache:
+            self._cache[path] = self.cluster.get(path)
+        return self._cache[path]
+
+    def variables(self) -> dict[str, Any]:
+        if self._vars is None:
+            path = self.root / VARS_RELATIVE
+            try:
+                document = yaml.safe_load(path.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError) as error:
+                raise ClusterUnreachable(
+                    f"cannot read pin variables: {type(error).__name__}"
+                ) from error
+            if not isinstance(document, dict):
+                raise ClusterUnreachable("ansible/group_vars/all/vars.yml is not a mapping")
+            self._vars = document
+        return self._vars
+
+
+def sanitize_text(text: str) -> str:
+    text = PEM_BLOCK.sub("[redacted certificate or key]", text)
+    text = TOKEN_LIKE.sub("[redacted token]", text)
+
+    def redact_assignment(match: re.Match[str]) -> str:
+        value = match.group(0)
+        index = value.find(":")
+        equals = value.find("=")
+        if index == -1 or (equals != -1 and equals < index):
+            index = equals
+        return f"{value[:index].rstrip()}: [redacted]"
+
+    return INLINE_SECRET.sub(redact_assignment, text)
+
+
+def sanitize_detail(text: str, limit: int = 240) -> str:
+    cleaned = sanitize_text(str(text)).replace("\n", " ").strip()
+    if len(cleaned) > limit:
+        return cleaned[: limit - 3] + "..."
+    return cleaned
+
+
+def _metadata(obj: dict[str, Any]) -> dict[str, Any]:
+    metadata = obj.get("metadata")
+    return metadata if isinstance(metadata, dict) else {}
+
+
+def _name(obj: dict[str, Any]) -> str:
+    name = _metadata(obj).get("name")
+    return name if isinstance(name, str) else ""
+
+
+def _namespace(obj: dict[str, Any]) -> str:
+    namespace = _metadata(obj).get("namespace")
+    return namespace if isinstance(namespace, str) else ""
+
+
+def _labels(obj: dict[str, Any]) -> dict[str, Any]:
+    labels = _metadata(obj).get("labels")
+    return labels if isinstance(labels, dict) else {}
+
+
+def _annotations(obj: dict[str, Any]) -> dict[str, Any]:
+    annotations = _metadata(obj).get("annotations")
+    return annotations if isinstance(annotations, dict) else {}
+
+
+def _spec(obj: dict[str, Any]) -> dict[str, Any]:
+    spec = obj.get("spec")
+    return spec if isinstance(spec, dict) else {}
+
+
+def _status(obj: dict[str, Any]) -> dict[str, Any]:
+    status = obj.get("status")
+    return status if isinstance(status, dict) else {}
+
+
+def _get_json(context: Evaluation, path: str, what: str | None = None) -> dict[str, Any] | None:
+    label = what or path
+    response = context.get(path)
+    if response.status == 404:
+        return None
+    if response.status != 200:
+        raise GateFailed(f"{label} returned HTTP {response.status}")
+    if not isinstance(response.body, dict):
+        raise ClusterUnreachable(f"malformed Kubernetes response for {label}")
+    return response.body
+
+
+def _list_items(
+    context: Evaluation, path: str, what: str
+) -> list[dict[str, Any]]:
+    document = _get_json(context, path, what)
+    if document is None:
+        raise GateFailed(f"{what} not found")
+    items = document.get("items", [])
+    if not isinstance(items, list):
+        raise ClusterUnreachable(f"malformed {what} list")
+    if not all(isinstance(item, dict) for item in items):
+        raise ClusterUnreachable(f"malformed {what} item")
+    return items
+
+
+def _has_condition(obj: dict[str, Any], condition_type: str) -> bool:
+    conditions = _status(obj).get("conditions")
+    if not isinstance(conditions, list):
+        return False
+    return any(
+        isinstance(condition, dict)
+        and condition.get("type") == condition_type
+        and condition.get("status") == "True"
+        for condition in conditions
+    )
+
+
+def _replicas_ready(obj: dict[str, Any]) -> bool:
+    desired = _spec(obj).get("replicas", 1)
+    if not isinstance(desired, int):
+        desired = 1
+    status = _status(obj)
+    ready = status.get("readyReplicas", 0)
+    available = status.get("availableReplicas", ready)
+    try:
+        return (
+            desired >= 1
+            and int(ready) >= desired
+            and int(available) >= desired
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _daemonset_ready(obj: dict[str, Any], expected_nodes: int | None = None) -> bool:
+    status = _status(obj)
+    try:
+        desired = int(status.get("desiredNumberScheduled", 0))
+        ready = int(status.get("numberReady", 0))
+    except (TypeError, ValueError):
+        return False
+    if desired < 1 or ready != desired:
+        return False
+    if expected_nodes is not None and desired != expected_nodes:
+        return False
+    return True
+
+
+def _summarize(values: list[str], limit: int = 6) -> str:
+    if len(values) <= limit:
+        return ", ".join(values)
+    return ", ".join(values[:limit]) + f" (and {len(values) - limit} more)"
+
+
+def _strip_v(version: str) -> str:
+    return version[1:] if version.startswith("v") else version
+
+
+def _is_rfc3339(value: Any) -> bool:
+    if not isinstance(value, str) or not RFC3339.match(value):
+        return False
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return parsed.tzinfo is not None
+
+
+def _identity_to_path(identity: Any) -> str:
+    if not isinstance(identity, str):
+        raise ValueError("resource claim must be a string")
+    parts = identity.split("/")
+    if len(parts) < 4:
+        raise ValueError("claim must be <apiVersion>/<Kind>/<namespace>/<name>")
+    api_version = "/".join(parts[:-3])
+    kind, namespace, name = parts[-3:]
+    if not api_version or not kind or not name:
+        raise ValueError("claim must include apiVersion, kind, namespace and name")
+    plural = CLAIM_KIND_PLURALS.get(kind)
+    if plural is None:
+        raise ValueError(f"unsupported resource claim kind {kind}")
+    if kind == "Namespace":
+        if namespace:
+            raise ValueError("Namespace resource claims use an empty namespace")
+        return f"/api/v1/namespaces/{name}"
+    if not namespace:
+        raise ValueError(f"{kind} resource claims must name a namespace")
+    base = "/api/v1" if api_version == "v1" else f"/apis/{api_version}"
+    return f"{base}/namespaces/{namespace}/{plural}/{name}"
+
+
+def gate_api_reachable(context: Evaluation) -> tuple[bool, str]:
+    response = context.get("/readyz")
+    if response.status == 404:
+        raise GateFailed("/readyz returned HTTP 404")
+    if response.status != 200:
+        raise GateFailed(f"/readyz returned HTTP {response.status}")
+    body = response.body
+    if isinstance(body, str):
+        text = body.strip()
+    elif isinstance(body, dict):
+        text = str(body.get("status", "")).strip()
+    else:
+        raise ClusterUnreachable("malformed /readyz response")
+    if text.lower() != "ok":
+        return False, "/readyz did not return ok"
+    return True, "/readyz returned ok"
+
+
+def gate_nodes_ready(context: Evaluation) -> tuple[bool, str]:
+    nodes = _list_items(context, "/api/v1/nodes", "Nodes")
+    if len(nodes) != 3:
+        return False, f"expected 3 Nodes, found {len(nodes)}"
+    ready = [node for node in nodes if _has_condition(node, "Ready")]
+    if len(ready) != 3:
+        return False, f"{len(ready)}/3 Nodes Ready"
+    return True, "3/3 Nodes Ready"
+
+
+def gate_gateway_crds(context: Evaluation) -> tuple[bool, str]:
+    variables = context.variables()
+    gateway_version = variables.get("gateway_api_version")
+    expected_crds = variables.get("gateway_api_crds")
+    if not isinstance(gateway_version, str) or not isinstance(expected_crds, list):
+        raise ClusterUnreachable("Gateway API pins are missing from vars.yml")
+    if len(expected_crds) != 7 or not all(isinstance(item, str) for item in expected_crds):
+        raise ClusterUnreachable("Gateway API pins must name the seven standard CRDs")
+    crds = _list_items(
+        context,
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        "CustomResourceDefinitions",
+    )
+    installed: dict[str, dict[str, Any]] = {}
+    for crd in crds:
+        name = _name(crd)
+        group = _spec(crd).get("group")
+        if group == "gateway.networking.k8s.io" or name.endswith(
+            ".gateway.networking.k8s.io"
+        ):
+            suffix = name.split(".", 1)[0]
+            installed[suffix] = crd
+    missing = sorted(set(expected_crds) - set(installed))
+    extra = sorted(set(installed) - set(expected_crds))
+    wrong_version = sorted(
+        name
+        for name in expected_crds
+        if name in installed
+        and _annotations(installed[name]).get(
+            "gateway.networking.k8s.io/bundle-version"
+        )
+        != gateway_version
+    )
+    problems = []
+    if missing:
+        problems.append("missing " + _summarize(missing))
+    if extra:
+        problems.append("unexpected " + _summarize(extra))
+    if wrong_version:
+        problems.append(
+            f"bundle version is not {gateway_version} for " + _summarize(wrong_version)
+        )
+    if problems:
+        return False, "; ".join(problems)
+    return True, f"7 standard CRDs at {gateway_version}; no others"
+
+
+def gate_coredns_healthy(context: Evaluation) -> tuple[bool, str]:
+    deployment = _get_json(
+        context, "/apis/apps/v1/namespaces/kube-system/deployments/coredns"
+    )
+    if deployment is None:
+        return False, "deployment/kube-system/coredns not found"
+    ready = _status(deployment).get("readyReplicas", 0)
+    try:
+        ready_count = int(ready)
+    except (TypeError, ValueError):
+        ready_count = 0
+    if ready_count < 1 or not _has_condition(deployment, "Available"):
+        return False, "deployment/kube-system/coredns is not available with a ready replica"
+    return True, "deployment/kube-system/coredns available with 1 ready replica"
+
+
+def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    daemonsets = {
+        "cilium": "/apis/apps/v1/namespaces/kube-system/daemonsets/cilium",
+        "cilium-envoy": "/apis/apps/v1/namespaces/kube-system/daemonsets/cilium-envoy",
+    }
+    for name, path in daemonsets.items():
+        daemonset = _get_json(context, path)
+        if daemonset is None:
+            problems.append(f"daemonset/kube-system/{name} missing")
+        elif not _daemonset_ready(daemonset, expected_nodes=3):
+            problems.append(f"daemonset/kube-system/{name} is not ready on 3 Nodes")
+    deployments = {
+        "cilium-operator": "/apis/apps/v1/namespaces/kube-system/deployments/cilium-operator",
+        "hubble-relay": "/apis/apps/v1/namespaces/kube-system/deployments/hubble-relay",
+    }
+    for name, path in deployments.items():
+        deployment = _get_json(context, path)
+        if deployment is None:
+            problems.append(f"deployment/kube-system/{name} missing")
+        elif not _replicas_ready(deployment):
+            problems.append(f"deployment/kube-system/{name} not ready")
+    configmap = _get_json(
+        context, "/api/v1/namespaces/kube-system/configmaps/cilium-config"
+    )
+    expected_settings = {
+        "kube-proxy-replacement": "true",
+        "routing-mode": "tunnel",
+        "tunnel-protocol": "vxlan",
+        "ipam": "cluster-pool",
+        "enable-l7-proxy": "true",
+    }
+    if configmap is None:
+        problems.append("configmap/kube-system/cilium-config missing")
+    else:
+        data = configmap.get("data", {})
+        if not isinstance(data, dict):
+            raise ClusterUnreachable("malformed cilium-config ConfigMap data")
+        mismatched = sorted(
+            key for key, value in expected_settings.items() if data.get(key) != value
+        )
+        if mismatched:
+            problems.append("cilium-config differs for " + _summarize(mismatched))
+    if problems:
+        return False, "; ".join(problems)
+    return True, "Cilium, Envoy, operator and Hubble Relay ready; datapath settings match; 3 Nodes covered"
+
+
+def gate_kube_proxy_replaced(context: Evaluation) -> tuple[bool, str]:
+    configmap = _get_json(
+        context, "/api/v1/namespaces/kube-system/configmaps/cilium-config"
+    )
+    problems: list[str] = []
+    if configmap is None:
+        problems.append("configmap/kube-system/cilium-config missing")
+    else:
+        data = configmap.get("data", {})
+        if not isinstance(data, dict):
+            raise ClusterUnreachable("malformed cilium-config ConfigMap data")
+        if data.get("kube-proxy-replacement") != "true":
+            problems.append("kube-proxy-replacement is not true")
+    proxy = _get_json(
+        context, "/apis/apps/v1/namespaces/kube-system/daemonsets/kube-proxy"
+    )
+    if proxy is not None:
+        problems.append("daemonset/kube-system/kube-proxy is present")
+    if problems:
+        return False, "; ".join(problems)
+    return True, "cilium-config replaces kube-proxy and no kube-proxy DaemonSet exists"
+
+
+def gate_hubble_relay(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    deployment = _get_json(
+        context, "/apis/apps/v1/namespaces/kube-system/deployments/hubble-relay"
+    )
+    if deployment is None:
+        problems.append("deployment/kube-system/hubble-relay missing")
+    elif not _replicas_ready(deployment):
+        problems.append("deployment/kube-system/hubble-relay not ready")
+    slices = _list_items(
+        context,
+        "/apis/discovery.k8s.io/v1/namespaces/kube-system/endpointslices",
+        "EndpointSlices",
+    )
+    ready_peers = 0
+    for endpoint_slice in slices:
+        if (
+            _labels(endpoint_slice).get("kubernetes.io/service-name")
+            != "hubble-peer"
+        ):
+            continue
+        endpoints = endpoint_slice.get("endpoints", [])
+        if not isinstance(endpoints, list):
+            raise ClusterUnreachable("malformed hubble-peer EndpointSlice endpoints")
+        for endpoint in endpoints:
+            if not isinstance(endpoint, dict):
+                raise ClusterUnreachable("malformed hubble-peer EndpointSlice endpoint")
+            conditions = endpoint.get("conditions")
+            if isinstance(conditions, dict) and conditions.get("ready") is True:
+                ready_peers += 1
+    if ready_peers != 3:
+        problems.append(f"hubble-peer has {ready_peers}/3 ready peers")
+    if problems:
+        return False, "; ".join(problems)
+    return True, "hubble-relay ready; hubble-peer has 3/3 ready peers"
+
+
+def gate_legacy_datapath_absent(context: Evaluation) -> tuple[bool, str]:
+    daemonsets = _list_items(context, "/apis/apps/v1/daemonsets", "DaemonSets")
+    deployments = _list_items(context, "/apis/apps/v1/deployments", "Deployments")
+    crds = _list_items(
+        context,
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        "CustomResourceDefinitions",
+    )
+    offenders: set[str] = set()
+    for daemonset in daemonsets:
+        name = _name(daemonset)
+        namespace = _namespace(daemonset)
+        if name in {"kube-proxy", "kube-flannel-ds"} or name.startswith("svclb-"):
+            offenders.add(f"daemonset/{namespace}/{name}")
+    for deployment in deployments:
+        name = _name(deployment)
+        namespace = _namespace(deployment)
+        if name == "traefik":
+            offenders.add(f"deployment/{namespace}/{name}")
+    for crd in crds:
+        name = _name(crd)
+        group = _spec(crd).get("group")
+        if (
+            isinstance(group, str)
+            and (group == "traefik.io" or group.endswith(".traefik.io"))
+        ) or name.endswith(".traefik.io"):
+            offenders.add(f"crd/{name}")
+    if offenders:
+        ordered = sorted(offenders)
+        return (
+            False,
+            f"{len(ordered)} forbidden resources remain: {_summarize(ordered)}",
+        )
+    return True, "no Traefik, ServiceLB, Flannel or kube-proxy resources"
+
+
+def gate_cross_node_connectivity(context: Evaluation) -> tuple[bool, str]:
+    configmap = _get_json(
+        context,
+        "/api/v1/namespaces/kube-system/configmaps/alexandria-bootstrap-verified",
+    )
+    if configmap is None:
+        return False, "configmap/kube-system/alexandria-bootstrap-verified missing"
+    data = configmap.get("data", {})
+    if not isinstance(data, dict):
+        raise ClusterUnreachable("malformed alexandria-bootstrap-verified data")
+    recorded_version = data.get("cilium-version")
+    verified_at = data.get("verified-at")
+    if not isinstance(recorded_version, str) or not recorded_version:
+        return False, "alexandria-bootstrap-verified has no cilium-version"
+    if not _is_rfc3339(verified_at):
+        return False, "alexandria-bootstrap-verified verified-at is not RFC3339"
+    daemonset = _get_json(
+        context, "/apis/apps/v1/namespaces/kube-system/daemonsets/cilium"
+    )
+    if daemonset is None:
+        return False, "daemonset/kube-system/cilium missing"
+    template_spec = _spec(daemonset).get("template", {})
+    pod_spec = template_spec.get("spec", {}) if isinstance(template_spec, dict) else {}
+    containers = pod_spec.get("containers", []) if isinstance(pod_spec, dict) else []
+    if not isinstance(containers, list):
+        raise ClusterUnreachable("malformed cilium DaemonSet containers")
+    image = None
+    for container in containers:
+        if (
+            isinstance(container, dict)
+            and container.get("name") == "cilium-agent"
+            and isinstance(container.get("image"), str)
+        ):
+            image = container["image"]
+            break
+    if image is None:
+        return False, "cilium-agent container image not found"
+    image_name = image.split("@", 1)[0]
+    last_segment = image_name.rsplit("/", 1)[-1]
+    if ":" not in last_segment:
+        return False, "cilium-agent image has no version tag"
+    running_version = last_segment.split(":", 1)[1]
+    if _strip_v(recorded_version) != _strip_v(running_version):
+        return (
+            False,
+            f"alexandria-bootstrap-verified reports Cilium {recorded_version}, running {running_version}",
+        )
+    return (
+        True,
+        f"cross-Node connectivity verified with Cilium {_strip_v(running_version)} at {verified_at}",
+    )
+
+
+def gate_argocd_healthy(context: Evaluation) -> tuple[bool, str]:
+    crds = _list_items(
+        context,
+        "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
+        "CustomResourceDefinitions",
+    )
+    crd_names = {_name(crd) for crd in crds}
+    missing_crds = [
+        name
+        for name in ("applications.argoproj.io", "appprojects.argoproj.io")
+        if name not in crd_names
+    ]
+    if missing_crds:
+        return False, "Argo CD CRDs missing: " + _summarize(missing_crds)
+    problems: list[str] = []
+    for name in ("argocd-server", "argocd-repo-server"):
+        deployment = _get_json(
+            context, f"/apis/apps/v1/namespaces/argocd/deployments/{name}"
+        )
+        if deployment is None:
+            problems.append(f"deployment/argocd/{name} missing")
+        elif not _replicas_ready(deployment):
+            problems.append(f"deployment/argocd/{name} not ready")
+    controller = _get_json(
+        context,
+        "/apis/apps/v1/namespaces/argocd/statefulsets/argocd-application-controller",
+    )
+    if controller is not None:
+        if not _replicas_ready(controller):
+            problems.append(
+                "statefulset/argocd/argocd-application-controller not ready"
+            )
+    else:
+        deployment = _get_json(
+            context,
+            "/apis/apps/v1/namespaces/argocd/deployments/argocd-application-controller",
+        )
+        if deployment is None:
+            problems.append("argocd-application-controller missing")
+        elif not _replicas_ready(deployment):
+            problems.append(
+                "deployment/argocd/argocd-application-controller not ready"
+            )
+    for kind in ("deployments", "statefulsets"):
+        redis = _get_json(
+            context, f"/apis/apps/v1/namespaces/argocd/{kind}/argocd-redis"
+        )
+        if redis is not None and not _replicas_ready(redis):
+            problems.append(f"{kind.rstrip('s')}/argocd/argocd-redis not ready")
+    configmap = _get_json(
+        context, "/api/v1/namespaces/argocd/configmaps/argocd-cm"
+    )
+    if configmap is None:
+        problems.append("configmap/argocd/argocd-cm missing")
+    if problems:
+        return False, "; ".join(problems)
+    return True, "Argo CD CRDs, controllers and argocd-cm are present and ready"
+
+
+def _decode_secret_field(data: dict[str, Any], key: str) -> str | None:
+    value = data.get(key)
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        decoded = base64.b64decode(value, validate=True).decode("utf-8")
+    except Exception as error:
+        raise ClusterUnreachable(f"malformed base64 in Secret field {key}") from error
+    return decoded
+
+
+def gate_repository_scope(context: Evaluation) -> tuple[bool, str]:
+    secrets = _list_items(
+        context, "/api/v1/namespaces/argocd/secrets", "argocd Secrets"
+    )
+    repo_creds = []
+    repositories = []
+    for secret in secrets:
+        secret_type = _labels(secret).get("argocd.argoproj.io/secret-type")
+        if secret_type == "repo-creds":
+            repo_creds.append(secret)
+        elif secret_type == "repository":
+            repositories.append(secret)
+    if repo_creds:
+        return False, f"{len(repo_creds)} repo-creds Secret(s) present"
+    if len(repositories) != 1:
+        return (
+            False,
+            f"expected exactly one repository Secret, found {len(repositories)}",
+        )
+    secret = repositories[0]
+    data = secret.get("data", {})
+    if not isinstance(data, dict):
+        raise ClusterUnreachable("malformed repository Secret data")
+    required_keys = (
+        "url",
+        "type",
+        "githubAppID",
+        "githubAppInstallationID",
+        "githubAppPrivateKey",
+    )
+    missing_keys = [
+        key
+        for key in required_keys
+        if not isinstance(data.get(key), str) or not data.get(key)
+    ]
+    if missing_keys:
+        return False, "repository Secret is missing keys: " + _summarize(missing_keys)
+    url = _decode_secret_field(data, "url")
+    if url != EXPECTED_REPOSITORY_URL:
+        return False, "repository Secret URL does not match alexandria-platform.git"
+    secret_git_type = _decode_secret_field(data, "type")
+    if secret_git_type != "git":
+        return False, "repository Secret type is not git"
+    repositories_document = _get_json(
+        context,
+        "/api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories",
+        "Argo CD repositories API",
+    )
+    if repositories_document is None:
+        return False, "Argo CD repositories API not found"
+    items = repositories_document.get("items", [])
+    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
+        raise ClusterUnreachable("malformed Argo CD repositories response")
+    if len(items) != 1:
+        return (
+            False,
+            f"Argo CD reports {len(items)} repositories, expected 1",
+        )
+    repository = items[0]
+    repo_url = repository.get("repo", repository.get("url"))
+    if repo_url != EXPECTED_REPOSITORY_URL:
+        return False, "Argo CD repository URL does not match alexandria-platform.git"
+    connection = repository.get("connectionState")
+    if not isinstance(connection, dict) or connection.get("status") != "Successful":
+        return False, "Argo CD repository connection state is not Successful"
+    return True, "one repository Secret with GitHub App keys; connection state Successful"
+
+
+def gate_root_handoff(context: Evaluation) -> tuple[bool, str]:
+    applications = _list_items(
+        context,
+        "/apis/argoproj.io/v1alpha1/applications",
+        "Argo CD Applications",
+    )
+    default_applications = [
+        application
+        for application in applications
+        if _spec(application).get("project") == "default"
+    ]
+    problems: list[str] = []
+    if len(default_applications) != 1:
+        problems.append(
+            f"expected exactly one Application in the default project, found {len(default_applications)}"
+        )
+    else:
+        root = default_applications[0]
+        if _name(root) != "root" or _namespace(root) != "argocd":
+            problems.append("default-project Application is not argocd/root")
+        source = _spec(root).get("source", {})
+        if not isinstance(source, dict):
+            problems.append("root Application source is malformed")
+        else:
+            if source.get("repoURL") != EXPECTED_REPOSITORY_URL:
+                problems.append("root Application repoURL does not match alexandria-platform.git")
+            if source.get("targetRevision") != "main":
+                problems.append("root Application targetRevision is not main")
+            if source.get("path") != "clusters/homelab":
+                problems.append("root Application path is not clusters/homelab")
+        status = _status(root)
+        sync = status.get("sync", {})
+        health = status.get("health", {})
+        if not isinstance(sync, dict) or sync.get("status") != "Synced":
+            problems.append("root Application is not Synced")
+        if not isinstance(health, dict) or health.get("status") != "Healthy":
+            problems.append("root Application is not Healthy")
+    projects = _list_items(
+        context,
+        "/apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects",
+        "Argo CD AppProjects",
+    )
+    project_names = {_name(project) for project in projects}
+    for project in ("platform", "mouseion"):
+        if project not in project_names:
+            problems.append(f"AppProject {project} missing")
+    if problems:
+        return False, "; ".join(problems)
+    return True, "root Application Synced and Healthy at clusters/homelab; platform and mouseion projects exist"
+
+
+def _ownership_items(document: dict[str, Any], key: str, label: str) -> list[str]:
+    value = document.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
+        raise GateFailed(f"ownership.json {label} must be a list of strings")
+    return value
+
+
+def gate_ownership_disjoint(context: Evaluation) -> tuple[bool, str]:
+    path = context.root / OWNERSHIP_RELATIVE
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        return False, f"ownership.json is not readable JSON: {type(error).__name__}"
+    if not isinstance(document, dict):
+        return False, "ownership.json must be a JSON object"
+    bootstrap = set(_ownership_items(document, "bootstrap", "bootstrap"))
+    reconciled = set(_ownership_items(document, "reconciled", "reconciled"))
+    resource_claims = document.get("resource_claims", {})
+    if not isinstance(resource_claims, dict):
+        return False, "ownership.json resource_claims must be a JSON object"
+    bootstrap_claims = set(
+        _ownership_items(resource_claims, "bootstrap", "resource_claims.bootstrap")
+    )
+    reconciled_claims = set(
+        _ownership_items(
+            resource_claims, "reconciled", "resource_claims.reconciled"
+        )
+    )
+    static_problems: list[str] = []
+    capability_overlap = sorted(bootstrap & reconciled)
+    if capability_overlap:
+        static_problems.append(
+            "capabilities overlap: " + _summarize(capability_overlap)
+        )
+    claim_overlap = sorted(bootstrap_claims & reconciled_claims)
+    if claim_overlap:
+        static_problems.append(
+            "resource claims overlap: " + _summarize(claim_overlap)
+        )
+    if static_problems:
+        return False, "; ".join(static_problems)
+    problems: list[str] = []
+    for identity in sorted(bootstrap_claims):
+        try:
+            request_path = _identity_to_path(identity)
+        except ValueError as error:
+            problems.append(f"malformed claim {identity!r}: {error}")
+            continue
+        resource = _get_json(context, request_path, f"bootstrap claim {identity}")
+        if resource is None:
+            problems.append(f"bootstrap claim {identity} is missing")
+            continue
+        if "argocd.argoproj.io/tracking-id" in _annotations(resource):
+            problems.append(
+                f"bootstrap claim {identity} carries Argo CD tracking-id annotation"
+            )
+        if "argocd.argoproj.io/instance" in _labels(resource):
+            problems.append(
+                f"bootstrap claim {identity} carries Argo CD instance label"
+            )
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"{len(bootstrap_claims)} bootstrap resource claims exist without Argo CD tracking metadata",
+    )
+
+
+EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
+    "api-reachable": gate_api_reachable,
+    "nodes-ready": gate_nodes_ready,
+    "gateway-crds": gate_gateway_crds,
+    "coredns-healthy": gate_coredns_healthy,
+    "cilium-healthy": gate_cilium_healthy,
+    "kube-proxy-replaced": gate_kube_proxy_replaced,
+    "hubble-relay": gate_hubble_relay,
+    "legacy-datapath-absent": gate_legacy_datapath_absent,
+    "cross-node-connectivity": gate_cross_node_connectivity,
+    "argocd-healthy": gate_argocd_healthy,
+    "repository-scope": gate_repository_scope,
+    "root-handoff": gate_root_handoff,
+    "ownership-disjoint": gate_ownership_disjoint,
+}
+
+
+def validate_allowlist(document: Any) -> list[str]:
+    if not isinstance(document, dict):
+        return ["readiness allowlist must be a JSON object"]
+    errors: list[str] = []
+    for verdict, entries in document.items():
+        if verdict not in VERDICT_GATES:
+            errors.append(f"unknown verdict {verdict!r} in readiness allowlist")
+            continue
+        if not isinstance(entries, dict):
+            errors.append(
+                f"allowlist for {verdict} must be a JSON object mapping gates to issue URLs"
+            )
+            continue
+        known_gates = set(VERDICT_GATES[verdict])
+        for gate, url in entries.items():
+            if gate not in known_gates:
+                errors.append(
+                    f"allowlist entry {gate!r} for {verdict} does not name an existing gate"
+                )
+            if not isinstance(url, str) or not GITHUB_ISSUE_URL.match(url):
+                errors.append(
+                    f"allowlist entry {gate!r} for {verdict} must name a GitHub issue URL"
+                )
+    return errors
+
+
+@dataclass
+class GateResult:
+    gate: str
+    result: str
+    detail: str
+    ticket: str | None = None
+
+
+def _ticket_for_gate(
+    allowlist: dict[str, Any], gate: str, verdict: str | None
+) -> str | None:
+    if verdict is not None:
+        entries = allowlist.get(verdict, {})
+        if isinstance(entries, dict):
+            value = entries.get(gate)
+            if isinstance(value, str):
+                return value
+        return None
+    for candidate, gates in VERDICT_GATES.items():
+        if gate not in gates:
+            continue
+        entries = allowlist.get(candidate, {})
+        if isinstance(entries, dict) and isinstance(entries.get(gate), str):
+            return entries[gate]
+    return None
+
+
+def _source_revision(root: Path) -> str:
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except Exception:
+        return "unknown"
+    return result.stdout.strip() or "unknown"
+
+
+def _component_pins(root: Path) -> dict[str, str]:
+    pins: dict[str, str] = {}
+    try:
+        variables = yaml.safe_load((root / VARS_RELATIVE).read_text(encoding="utf-8"))
+    except Exception:
+        variables = {}
+    try:
+        inventory = yaml.safe_load((root / INVENTORY_RELATIVE).read_text(encoding="utf-8"))
+    except Exception:
+        inventory = {}
+    k3s_vars: dict[str, Any] = {}
+    if isinstance(inventory, dict):
+        all_group = inventory.get("all", {})
+        children = all_group.get("children", {}) if isinstance(all_group, dict) else {}
+        k3s_group = children.get("k3s_cluster", {}) if isinstance(children, dict) else {}
+        if isinstance(k3s_group, dict) and isinstance(k3s_group.get("vars"), dict):
+            k3s_vars = k3s_group["vars"]
+    if isinstance(variables, dict):
+        variable_labels = (
+            ("cilium_version", "Cilium"),
+            ("gateway_api_version", "Gateway API"),
+            ("argocd_chart_version", "Argo CD chart"),
+            ("argocd_version", "Argo CD"),
+        )
+        for key, label in variable_labels:
+            value = variables.get(key)
+            pins[label] = str(value) if value is not None else "not declared yet"
+    else:
+        variables = {}
+    for key, label in (
+        ("cilium_version", "Cilium"),
+        ("gateway_api_version", "Gateway API"),
+        ("argocd_chart_version", "Argo CD chart"),
+        ("argocd_version", "Argo CD"),
+    ):
+        pins.setdefault(label, "not declared yet")
+    k3s_version = k3s_vars.get("k3s_version")
+    pins["K3s"] = str(k3s_version) if k3s_version is not None else "not declared yet"
+    return pins
+
+
+def build_report(
+    *,
+    label: str,
+    timestamp: datetime,
+    duration_seconds: float,
+    root: Path,
+    results: list[GateResult],
+    verdict: str | None,
+    verdict_state: str | None,
+) -> str:
+    lines = [
+        "# Platform readiness report",
+        "",
+        f"- Date: {timestamp.isoformat(timespec='seconds').replace('+00:00', 'Z')}",
+        f"- Duration: {duration_seconds:.2f} s",
+        f"- Source revisions: alexandria-infra {_source_revision(root)}",
+    ]
+    pins = _component_pins(root)
+    for name in ("K3s", "Cilium", "Gateway API", "Argo CD chart", "Argo CD"):
+        lines.append(f"- Component pin {name}: {pins.get(name, 'not declared yet')}")
+    lines.extend(["", "## Gates", ""])
+    if results:
+        lines.extend(
+            [
+                "| Gate | Result | Ticket | Detail |",
+                "| --- | --- | --- | --- |",
+            ]
+        )
+        for result in results:
+            ticket = result.ticket or ""
+            detail = sanitize_detail(result.detail).replace("|", "\\|")
+            lines.append(
+                f"| {result.gate} | {result.result} | {ticket} | {detail} |"
+            )
+    else:
+        lines.append("No gates are defined for this verdict yet.")
+    lines.extend(["", "## Final verdict", ""])
+    if verdict is not None:
+        lines.append(f"- {verdict}: {verdict_state or 'withheld'}")
+    else:
+        lines.append(f"- Gate selection only ({label}): no verdict requested")
+    lines.append("")
+    return sanitize_text("\n".join(lines))
+
+
+def run(
+    argv: list[str] | None = None,
+    *,
+    cluster: Any = None,
+    root: Path | None = None,
+    allowlist_path: Path | None = None,
+    now: datetime | None = None,
+) -> int:
+    arguments = list(sys.argv[1:] if argv is None else argv)
+    repository_root = Path(root) if root is not None else ROOT
+    allowlist_file = (
+        Path(allowlist_path)
+        if allowlist_path is not None
+        else repository_root / ALLOWLIST_RELATIVE
+    )
+    parser = _ArgumentParser(description=__doc__)
+    parser.add_argument("--verdict", choices=VERDICTS)
+    parser.add_argument("--gate", action="append", dest="gates", metavar="GATE")
+    parser.add_argument("--report", type=Path, metavar="DIRECTORY")
+    parser.add_argument(
+        "--kubeconfig",
+        help="kubeconfig path (default: the operator's current admin context)",
+    )
+    parser.add_argument("--context", help="kubeconfig context (default: current context)")
+    try:
+        args = parser.parse_args(arguments)
+    except ValueError as error:
+        print(f"ERROR: {error}", file=sys.stderr)
+        return 2
+
+    if (args.verdict is None) == (not args.gates):
+        print(
+            "ERROR: pass exactly one of --verdict or one or more --gate",
+            file=sys.stderr,
+        )
+        return 2
+
+    all_known_gates = {
+        gate for gates in VERDICT_GATES.values() for gate in gates
+    }
+    requested_gates: list[str] = []
+    if args.gates:
+        for gate in args.gates:
+            if gate not in all_known_gates:
+                print(f"ERROR: unknown gate {gate!r}", file=sys.stderr)
+                return 2
+            if gate not in requested_gates:
+                requested_gates.append(gate)
+    else:
+        requested_gates = list(VERDICT_GATES[args.verdict])
+
+    try:
+        allowlist_document = json.loads(allowlist_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as error:
+        print(
+            f"ERROR: cannot read readiness allowlist {allowlist_file}: {error}",
+            file=sys.stderr,
+        )
+        return 2
+    allowlist_errors = validate_allowlist(allowlist_document)
+    if allowlist_errors:
+        for error in allowlist_errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 2
+
+    started = time.monotonic()
+    timestamp = now if now is not None else datetime.now(timezone.utc)
+    if timestamp.tzinfo is None:
+        timestamp = timestamp.replace(tzinfo=timezone.utc)
+    timestamp = timestamp.astimezone(timezone.utc)
+
+    results: list[GateResult] = []
+    if requested_gates:
+        cluster_error: str | None = None
+        if cluster is None:
+            try:
+                cluster = KubernetesCluster(
+                    kubeconfig=args.kubeconfig, context=args.context
+                )
+            except ClusterUnreachable as error:
+                cluster_error = str(error)
+        if cluster_error is not None:
+            for gate in requested_gates:
+                results.append(
+                    GateResult(gate, "ERROR", sanitize_detail(cluster_error))
+                )
+        else:
+            evaluation = Evaluation(cluster, repository_root)
+            for gate in requested_gates:
+                try:
+                    passed, detail = EVALUATORS[gate](evaluation)
+                except ClusterUnreachable as error:
+                    results.append(
+                        GateResult(gate, "ERROR", sanitize_detail(str(error)))
+                    )
+                    continue
+                except GateFailed as error:
+                    passed, detail = False, str(error)
+                detail = sanitize_detail(detail)
+                ticket = _ticket_for_gate(allowlist_document, gate, args.verdict)
+                if passed:
+                    if ticket is not None:
+                        results.append(
+                            GateResult(
+                                gate,
+                                "PASS",
+                                f"passing gate is still allowlisted; {detail}",
+                                ticket,
+                            )
+                        )
+                    else:
+                        results.append(GateResult(gate, "PASS", detail, None))
+                else:
+                    results.append(GateResult(gate, "FAIL", detail, ticket))
+
+    has_error = any(result.result == "ERROR" for result in results)
+    failures = [result for result in results if result.result == "FAIL"]
+    stale = [
+        result
+        for result in results
+        if result.result == "PASS" and result.ticket is not None
+    ]
+    no_verdict_gates = args.verdict is not None and not requested_gates
+    withheld = bool(has_error or failures or stale or no_verdict_gates)
+
+    verdict_state: str | None = None
+    if args.verdict is not None:
+        if no_verdict_gates:
+            verdict_state = "withheld (no gates are defined for this verdict yet)"
+        elif has_error:
+            verdict_state = "withheld (gate evaluation error)"
+        elif stale:
+            verdict_state = "withheld (stale allowlist)"
+        elif failures:
+            verdict_state = "withheld"
+        else:
+            verdict_state = "granted"
+
+    for result in results:
+        if result.result == "ERROR":
+            print(f"ERROR {result.gate}: {result.detail}")
+        elif result.result == "PASS" and result.ticket is not None:
+            print(
+                f"FAIL {result.gate}: passing gate is still allowlisted "
+                f"({result.ticket}): {result.detail}"
+            )
+        elif result.result == "PASS":
+            print(f"PASS {result.gate}: {result.detail}")
+        else:
+            ticket = f" [allowlisted: {result.ticket}]" if result.ticket else ""
+            print(f"FAIL {result.gate}: {result.detail}{ticket}")
+    if args.verdict is not None:
+        print(f"{args.verdict}: {verdict_state}")
+
+    if has_error:
+        exit_code = 2
+    elif withheld:
+        exit_code = 1
+    else:
+        exit_code = 0
+
+    if args.report is not None:
+        duration_seconds = time.monotonic() - started
+        label = args.verdict or "gates"
+        report_text = build_report(
+            label=label,
+            timestamp=timestamp,
+            duration_seconds=duration_seconds,
+            root=repository_root,
+            results=results,
+            verdict=args.verdict,
+            verdict_state=verdict_state,
+        )
+        report_name = f"{timestamp.strftime('%Y%m%dT%H%M%SZ')}-{label}.md"
+        report_path = args.report / report_name
+        try:
+            args.report.mkdir(parents=True, exist_ok=True)
+            report_path.write_text(report_text, encoding="utf-8")
+        except OSError as error:
+            print(f"ERROR: cannot write report: {error}", file=sys.stderr)
+            return 2
+        print(f"Report: {report_path}")
+    return exit_code
+
+
+def main() -> int:
+    return run(sys.argv[1:])
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

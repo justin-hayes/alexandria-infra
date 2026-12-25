@@ -127,6 +127,19 @@ def check_ownership(paths: Iterable[Path]) -> list[str]:
         reconciled = set(document.get("reconciled", []))
         for resource in sorted(bootstrap & reconciled):
             failures.append(report(path, f"{resource!r} is owned by both bootstrap and reconciled"))
+        claims = document.get("resource_claims", {})
+        if not isinstance(claims, dict):
+            failures.append(report(path, "resource_claims must be a JSON object"))
+            continue
+        bootstrap_claims = set(claims.get("bootstrap", []))
+        reconciled_claims = set(claims.get("reconciled", []))
+        for resource in sorted(bootstrap_claims & reconciled_claims):
+            failures.append(
+                report(
+                    path,
+                    f"resource claim {resource!r} is owned by both bootstrap and reconciled",
+                )
+            )
     return failures
 
 
