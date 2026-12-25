@@ -36,8 +36,10 @@ python3 -m unittest -v --durations 0 $(ls tests/test_*.py | grep -v '^tests/test
 ```
 
 Both OpenTofu checks are credential-free: `tofu/external` initializes and
-validates without `DESEC_API_TOKEN` because provider authentication is only
-read from the environment at plan or apply time.
+validates without `DESEC_API_TOKEN` or `TAILSCALE_API_KEY` because provider
+authentication is only read from the environment at plan or apply time. The
+tailnet policy's own tests run at Tailscale during a plan, so this check does
+not run them.
 
 The two playbook suites are excluded from that fast gate check; run them with
 the shard or parallel commands below.

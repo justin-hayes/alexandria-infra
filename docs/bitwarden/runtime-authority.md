@@ -53,6 +53,14 @@ recovery bundle. Only its non-secret token ID enters the `tofu/external`
 variables. See [docs/platform/desec-token.md](../platform/desec-token.md) for
 creation, rotation, and removal.
 
+It also holds `tailscale.operator-oauth.client_id` and
+`tailscale.operator-oauth.client_secret`, the OAuth client that the Tailscale
+Operator uses, limited to `tag:k8s-operator`. The client is created in the
+Tailscale admin console outside OpenTofu (`EDGE-09`), and neither value enters
+HCL, variables, state, or the recovery bundle. See
+[docs/platform/tailnet-policy.md](../platform/tailnet-policy.md) for creation,
+rotation, and revocation.
+
 The current tokens were created on 2026-10-29 with a 90-day expiry, so they
 expire around 2027-01-27. Rotate them before that date.
 
@@ -84,7 +92,9 @@ bws_as mouseion secret list -o json | jq -r '.[].key'
 Expected:
 
 - `platform` sees only `809297cc-559a-41bb-be0e-b4f201360555 alexandria-platform`
-  and only the keys `platform.canary.value` and `platform-gateway.desec.token`.
+  and only the keys `platform.canary.value`, `platform-gateway.desec.token`,
+  `tailscale.operator-oauth.client_id`, and
+  `tailscale.operator-oauth.client_secret`.
 - `mouseion` sees only `e15e2d44-2708-4305-abb4-b4f2013616d0 mouseion` and only
   the keys `mouseion.canary.value`, `mouseion.database.password`,
   `mouseion.database-readonly.password`

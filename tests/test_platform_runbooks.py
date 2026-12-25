@@ -20,6 +20,7 @@ REQUIRED_RUNBOOKS = (
     "rotate-bootstrap-credentials.md",
     "return-to-git.md",
     "desec-token.md",
+    "tailnet-policy.md",
 )
 EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md")
 REQUIRED_SECTIONS = (
@@ -63,6 +64,12 @@ RUNBOOK_REQUIREMENTS = {
     "desec-token.md": (
         "EDGE-07",
         "EDGE-08",
+        "EDGE-09",
+        "LIFE-11",
+    ),
+    "tailnet-policy.md": (
+        "EDGE-01",
+        "EDGE-05",
         "EDGE-09",
         "LIFE-11",
     ),
