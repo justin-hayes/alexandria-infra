@@ -108,13 +108,17 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. Only
-`certificates-internal` is implemented: it passes when the cert-manager
-controller, cainjector, and webhook deployments are available and the
-`external-secrets/bitwarden-tls-certs` Certificate reports `Ready`. The other
-ten platform gates fail with the owning ticket URL and are allowlisted under
-`PlatformReady`, so `PlatformReady` stays withheld until those tickets replace
-their stubs and remove their allowlist entries. `MouseionOnboardingReady` has no
-gates yet, so it stays withheld.
+`certificates-internal` and `store-platform` are implemented:
+`certificates-internal` passes when the cert-manager controller, cainjector, and
+webhook deployments are available and the
+`external-secrets/bitwarden-tls-certs` Certificate reports `Ready`;
+`store-platform` passes when the `bitwarden-platform` `ClusterSecretStore`
+reports `Ready` and the `external-secrets/platform-canary` `ExternalSecret`
+reports `Ready` with a successful `refreshTime` within the last two hours. The
+other nine platform gates fail with the owning ticket URL and are allowlisted
+under `PlatformReady`, so `PlatformReady` stays withheld until those tickets
+replace their stubs and remove their allowlist entries.
+`MouseionOnboardingReady` has no gates yet, so it stays withheld.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a
