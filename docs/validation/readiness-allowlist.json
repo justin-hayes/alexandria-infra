@@ -1,7 +1,6 @@
 {
   "BootstrapReady": {},
   "PlatformReady": {
-    "store-platform": "https://github.com/justin-hayes/alexandria-platform/issues/2",
     "store-mouseion": "https://github.com/justin-hayes/alexandria-platform/issues/11",
     "wildcard-certificate": "https://github.com/justin-hayes/alexandria-platform/issues/10",
     "tailscale-operator": "https://github.com/justin-hayes/alexandria-platform/issues/3",

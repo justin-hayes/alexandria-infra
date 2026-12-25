@@ -14,7 +14,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -68,7 +68,6 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
 PLATFORM_ISSUE_URL = "https://github.com/justin-hayes/alexandria-platform/issues/"
 INFRA_ISSUE_URL = "https://github.com/justin-hayes/alexandria-infra/issues/"
 PLATFORM_GATE_TICKETS = {
-    "store-platform": f"{PLATFORM_ISSUE_URL}2",
     "store-mouseion": f"{PLATFORM_ISSUE_URL}11",
     "wildcard-certificate": f"{PLATFORM_ISSUE_URL}10",
     "tailscale-operator": f"{PLATFORM_ISSUE_URL}3",
@@ -198,11 +197,18 @@ class RecordedCluster:
 
 
 class Evaluation:
-    def __init__(self, cluster: Any, root: Path):
+    def __init__(self, cluster: Any, root: Path, now: datetime | None = None):
         self.cluster = cluster
         self.root = Path(root)
         self._cache: dict[Any, Response] = {}
         self._vars: dict[str, Any] | None = None
+        self._now = now
+
+    def now(self) -> datetime:
+        current = self._now if self._now is not None else datetime.now(timezone.utc)
+        if current.tzinfo is None:
+            current = current.replace(tzinfo=timezone.utc)
+        return current.astimezone(timezone.utc)
 
     def get(self, path: str, headers: dict[str, str] | None = None) -> Response:
         cache_key: Any = (
@@ -1166,6 +1172,62 @@ def gate_certificates_internal(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def _parse_rfc3339(value: Any) -> datetime | None:
+    if not _is_rfc3339(value):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.astimezone(timezone.utc)
+
+
+def gate_store_platform(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    store = _get_json(
+        context,
+        "/apis/external-secrets.io/v1/clustersecretstores/bitwarden-platform",
+        "ClusterSecretStore bitwarden-platform",
+    )
+    if store is None:
+        problems.append("ClusterSecretStore bitwarden-platform missing")
+    elif not _has_condition(store, "Ready"):
+        problems.append("ClusterSecretStore bitwarden-platform is not Ready")
+    canary = _get_json(
+        context,
+        "/apis/external-secrets.io/v1/namespaces/external-secrets/externalsecrets/platform-canary",
+        "ExternalSecret external-secrets/platform-canary",
+    )
+    if canary is None:
+        problems.append("ExternalSecret external-secrets/platform-canary missing")
+    else:
+        if not _has_condition(canary, "Ready"):
+            problems.append("ExternalSecret external-secrets/platform-canary is not Ready")
+        refresh_time = _parse_rfc3339(_status(canary).get("refreshTime"))
+        if refresh_time is None:
+            problems.append(
+                "ExternalSecret external-secrets/platform-canary has no valid refreshTime"
+            )
+        else:
+            age = context.now() - refresh_time
+            if age < timedelta(0):
+                problems.append(
+                    "ExternalSecret external-secrets/platform-canary refreshTime is in the future"
+                )
+            elif age > timedelta(hours=2):
+                problems.append(
+                    "ExternalSecret external-secrets/platform-canary last synced more than 2 hours ago"
+                )
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "ClusterSecretStore bitwarden-platform is Ready and ExternalSecret external-secrets/platform-canary synced within the last two hours",
+    )
+
+
 def _stub_platform_gate(gate: str) -> Callable[[Evaluation], tuple[bool, str]]:
     issue_url = PLATFORM_GATE_TICKETS[gate]
 
@@ -1191,6 +1253,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "root-handoff": gate_root_handoff,
     "ownership-disjoint": gate_ownership_disjoint,
     "certificates-internal": gate_certificates_internal,
+    "store-platform": gate_store_platform,
     **{
         gate: _stub_platform_gate(gate) for gate in PLATFORM_GATE_TICKETS
     },
@@ -1466,7 +1529,7 @@ def run(
                     GateResult(gate, "ERROR", sanitize_detail(cluster_error))
                 )
         else:
-            evaluation = Evaluation(cluster, repository_root)
+            evaluation = Evaluation(cluster, repository_root, now=timestamp)
             for gate in requested_gates:
                 try:
                     passed, detail = EVALUATORS[gate](evaluation)

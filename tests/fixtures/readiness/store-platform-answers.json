@@ -1,0 +1,72 @@
+{
+  "requests": {
+    "GET /apis/external-secrets.io/v1/clustersecretstores/bitwarden-platform": {
+      "status": 200,
+      "body": {
+        "apiVersion": "external-secrets.io/v1",
+        "kind": "ClusterSecretStore",
+        "metadata": {
+          "name": "bitwarden-platform"
+        },
+        "spec": {
+          "conditions": [
+            {
+              "namespaces": [
+                "external-secrets",
+                "platform-gateway",
+                "tailscale",
+                "argocd"
+              ]
+            }
+          ]
+        },
+        "status": {
+          "conditions": [
+            {
+              "type": "Ready",
+              "status": "True",
+              "reason": "Valid",
+              "message": "store validated"
+            }
+          ]
+        }
+      }
+    },
+    "GET /apis/external-secrets.io/v1/namespaces/external-secrets/externalsecrets/platform-canary": {
+      "status": 200,
+      "body": {
+        "apiVersion": "external-secrets.io/v1",
+        "kind": "ExternalSecret",
+        "metadata": {
+          "name": "platform-canary",
+          "namespace": "external-secrets"
+        },
+        "spec": {
+          "refreshInterval": "1h0m0s",
+          "refreshPolicy": "Periodic",
+          "secretStoreRef": {
+            "kind": "ClusterSecretStore",
+            "name": "bitwarden-platform"
+          },
+          "target": {
+            "name": "platform-canary",
+            "creationPolicy": "Owner",
+            "deletionPolicy": "Retain"
+          }
+        },
+        "status": {
+          "conditions": [
+            {
+              "type": "Ready",
+              "status": "True",
+              "reason": "SecretSynced",
+              "message": "Secret was successfully updated at 2026-12-25 12:00:00 +0000 UTC"
+            }
+          ],
+          "refreshTime": "2026-12-25T12:00:00Z",
+          "syncedResourceVersion": "1-0000000000000000"
+        }
+      }
+    }
+  }
+}

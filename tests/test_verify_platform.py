@@ -21,6 +21,7 @@ SCRIPT = ROOT / "scripts/verify_platform.py"
 FIXTURE_DIR = ROOT / "tests/fixtures/readiness"
 PASSING_FIXTURE = FIXTURE_DIR / "bootstrap-ready-answers.json"
 CERTIFICATES_FIXTURE = FIXTURE_DIR / "certificates-internal-answers.json"
+STORE_PLATFORM_FIXTURE = FIXTURE_DIR / "store-platform-answers.json"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -808,9 +809,81 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("ERROR certificates-internal", output)
 
+    def test_store_platform_passes(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        code, output, _ = self.run_command(
+            ["--gate", "store-platform"],
+            answers=load_json(STORE_PLATFORM_FIXTURE),
+            now=now,
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS store-platform", output)
+
+    def test_store_platform_fails_when_store_not_ready(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        answers = load_json(STORE_PLATFORM_FIXTURE)
+        store = answers["requests"][
+            "GET /apis/external-secrets.io/v1/clustersecretstores/bitwarden-platform"
+        ]["body"]
+        store["status"]["conditions"][0]["status"] = "False"
+        code, output, _ = self.run_command(
+            ["--gate", "store-platform"], answers=answers, now=now
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL store-platform", output)
+        self.assertIn("bitwarden-platform is not Ready", output)
+
+    def test_store_platform_fails_when_canary_not_ready(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        answers = load_json(STORE_PLATFORM_FIXTURE)
+        canary = answers["requests"][
+            "GET /apis/external-secrets.io/v1/namespaces/external-secrets/externalsecrets/platform-canary"
+        ]["body"]
+        canary["status"]["conditions"][0]["status"] = "False"
+        code, output, _ = self.run_command(
+            ["--gate", "store-platform"], answers=answers, now=now
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL store-platform", output)
+        self.assertIn("platform-canary is not Ready", output)
+
+    def test_store_platform_fails_when_canary_is_stale(self) -> None:
+        now = datetime(2026, 12, 25, 15, 30, tzinfo=timezone.utc)
+        code, output, _ = self.run_command(
+            ["--gate", "store-platform"],
+            answers=load_json(STORE_PLATFORM_FIXTURE),
+            now=now,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL store-platform", output)
+        self.assertIn("last synced more than 2 hours ago", output)
+
+    def test_store_platform_fails_when_objects_missing(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        answers = load_json(STORE_PLATFORM_FIXTURE)
+        answers["requests"][
+            "GET /apis/external-secrets.io/v1/namespaces/external-secrets/externalsecrets/platform-canary"
+        ] = {"status": 404, "body": {}}
+        code, output, _ = self.run_command(
+            ["--gate", "store-platform"], answers=answers, now=now
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL store-platform", output)
+        self.assertIn("platform-canary missing", output)
+
+    def test_store_platform_error_answer_exits_two(self) -> None:
+        answers = load_json(STORE_PLATFORM_FIXTURE)
+        answers["requests"].pop(
+            "GET /apis/external-secrets.io/v1/clustersecretstores/bitwarden-platform"
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "store-platform"], answers=answers
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR store-platform", output)
+
     def test_platform_ready_gates_are_registered_and_stubs_withhold(self) -> None:
         expected_stub_gates = (
-            "store-platform",
             "store-mouseion",
             "wildcard-certificate",
             "tailscale-operator",
@@ -823,25 +896,30 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(
             self.verify.VERDICT_GATES["PlatformReady"],
-            ("certificates-internal",) + expected_stub_gates,
+            ("certificates-internal", "store-platform") + expected_stub_gates,
         )
         allowlist = load_json(ALLOWLIST)
         self.assertEqual(
             set(allowlist["PlatformReady"]), set(expected_stub_gates)
         )
         self.assertNotIn("certificates-internal", allowlist["PlatformReady"])
+        self.assertNotIn("store-platform", allowlist["PlatformReady"])
         for gate in expected_stub_gates:
             self.assertEqual(
                 allowlist["PlatformReady"][gate],
                 self.verify.PLATFORM_GATE_TICKETS[gate],
             )
+        answers = load_json(CERTIFICATES_FIXTURE)
+        answers["requests"].update(load_json(STORE_PLATFORM_FIXTURE)["requests"])
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
-            answers=load_json(CERTIFICATES_FIXTURE),
+            answers=answers,
             allowlist=allowlist,
+            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
         )
         self.assertEqual(code, 1)
         self.assertIn("PASS certificates-internal", output)
+        self.assertIn("PASS store-platform", output)
         self.assertIn("PlatformReady: withheld", output)
         for gate in expected_stub_gates:
             self.assertIn(f"FAIL {gate}", output)
