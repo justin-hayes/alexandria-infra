@@ -63,7 +63,11 @@ def load_credentials_play() -> dict:
 class BootstrapCredentialsTests(unittest.TestCase):
     """Bitwarden machine tokens reach external-secrets without leaking."""
 
-    def run_without_vault(self, extra: dict[str, str] | None = None):
+    def run_without_vault(
+        self,
+        extra: dict[str, str] | None = None,
+        raw_extra: list[str] | None = None,
+    ):
         with tempfile.TemporaryDirectory() as temporary:
             directory = Path(temporary)
             playbook_copy = directory / "bootstrap-credentials.yml"
@@ -92,6 +96,8 @@ class BootstrapCredentialsTests(unittest.TestCase):
             ]
             for key, value in (extra or {}).items():
                 command.extend(["-e", f"{key}={value}"])
+            for value in raw_extra or []:
+                command.extend(["-e", value])
             command.append(str(playbook_copy))
             return subprocess.run(
                 command,
@@ -120,6 +126,16 @@ class BootstrapCredentialsTests(unittest.TestCase):
         self.assertIn(MOUSEION_VAR, output)
         self.assertNotIn(PLATFORM_VAR, output)
         self.assertNotIn(sentinel, output)
+
+    def test_null_vault_variable_is_treated_as_missing(self) -> None:
+        result = self.run_without_vault(
+            extra={PLATFORM_VAR: "unit-test-platform-token-sentinel"},
+            raw_extra=[json.dumps({MOUSEION_VAR: None})],
+        )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("Missing required Ansible Vault variable(s)", output)
+        self.assertIn(MOUSEION_VAR, output)
 
     def test_playbook_defines_namespace_and_token_secrets_without_tracking(self) -> None:
         play = load_credentials_play()
