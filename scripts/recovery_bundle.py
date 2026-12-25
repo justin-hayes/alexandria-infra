@@ -34,6 +34,7 @@ VAULT_PATHS = (
     "ansible/group_vars/all/vault.yml",
     "ansible/group_vars/all/bitwarden-vault.yml",
 )
+TOFU_ROOTS = ("tofu", "tofu/external")
 MAX_TRANSACTION_BUNDLES = 10
 MAX_MONTHLY_BUNDLES = 12
 NON_SECRET_KEYS = (
@@ -358,6 +359,27 @@ def _parse_non_secret_inputs(source_root: Path) -> dict[str, str]:
     return {key: parsed[key] for key in NON_SECRET_KEYS}
 
 
+def _tofu_root_sources(
+    source_root: Path, root: str
+) -> tuple[dict[str, Path], bool]:
+    selected: dict[str, Path] = {}
+    root_dir = source_root / root
+    has_state = False
+    if not root_dir.is_dir():
+        return selected, has_state
+    for pattern in ("*.tfstate", "*.tfstate.backup", "*.tfvars"):
+        for path in sorted(root_dir.glob(pattern)):
+            if not path.is_file():
+                continue
+            if path.name.endswith(".example"):
+                continue
+            relative = f"{root}/{path.name}"
+            selected[relative] = path
+            if pattern == "*.tfstate":
+                has_state = True
+    return selected, has_state
+
+
 def _selected_sources(source_root: Path) -> tuple[dict[str, Path], dict[str, str]]:
     if not source_root.is_dir():
         raise RecoveryBundleError(f"source root is not a directory: {source_root}")
@@ -367,26 +389,13 @@ def _selected_sources(source_root: Path) -> tuple[dict[str, Path], dict[str, str
         if not path.is_file():
             raise RecoveryBundleError(f"missing required input: {relative}")
         selected[relative] = path
-    tofu_dir = source_root / "tofu"
-    state_paths: list[Path] = []
-    for pattern in ("*.tfstate", "*.tfstate.backup", "*.tfvars"):
-        if not tofu_dir.is_dir():
-            break
-        for path in sorted(tofu_dir.glob(pattern)):
-            if not path.is_file():
-                continue
-            if pattern == "*.tfvars" and (
-                path.name.endswith(".tfvars.example") or path.name.endswith(".example")
-            ):
-                continue
-            relative = f"tofu/{path.name}"
-            selected[relative] = path
-            if pattern == "*.tfstate":
-                state_paths.append(path)
-    if not state_paths:
-        raise RecoveryBundleError(
-            "missing required input: tofu state file (*.tfstate)"
-        )
+    for root in TOFU_ROOTS:
+        root_selected, has_state = _tofu_root_sources(source_root, root)
+        selected.update(root_selected)
+        if not has_state:
+            raise RecoveryBundleError(
+                f"missing required input: {root} state file (*.tfstate)"
+            )
     non_secret = _parse_non_secret_inputs(source_root)
     return selected, non_secret
 
@@ -494,18 +503,21 @@ def _extract_tar_safely(archive_path: Path, destination: Path) -> list[str]:
 def _allowed_bundle_path(relative: str) -> bool:
     if relative in (*VAULT_PATHS, NON_SECRET_INPUTS_PATH):
         return True
-    if not relative.startswith("tofu/"):
-        return False
-    name = relative[len("tofu/") :]
-    if "/" in name or not name:
-        return False
-    if name.endswith(".tfvars.example"):
-        return False
-    return (
-        name.endswith(".tfstate")
-        or name.endswith(".tfstate.backup")
-        or name.endswith(".tfvars")
-    )
+    for root in ("tofu/external", "tofu"):
+        prefix = root + "/"
+        if not relative.startswith(prefix):
+            continue
+        name = relative[len(prefix) :]
+        if "/" in name or not name:
+            return False
+        if name.endswith(".example"):
+            return False
+        return (
+            name.endswith(".tfstate")
+            or name.endswith(".tfstate.backup")
+            or name.endswith(".tfvars")
+        )
+    return False
 
 
 def _validate_contents(contents_dir: Path, extracted: list[str]) -> None:
@@ -544,13 +556,17 @@ def _validate_contents(contents_dir: Path, extracted: list[str]) -> None:
     for relative in (*VAULT_PATHS, NON_SECRET_INPUTS_PATH):
         if relative not in checksums:
             raise RecoveryBundleError(f"recovery bundle is missing {relative}")
-    if not any(
-        relative.startswith("tofu/")
-        and "/" not in relative[len("tofu/") :]
-        and relative.endswith(".tfstate")
-        for relative in checksums
-    ):
-        raise RecoveryBundleError("recovery bundle is missing a tofu state file")
+    for root in TOFU_ROOTS:
+        prefix = root + "/"
+        if not any(
+            relative.startswith(prefix)
+            and "/" not in relative[len(prefix) :]
+            and relative.endswith(".tfstate")
+            for relative in checksums
+        ):
+            raise RecoveryBundleError(
+                f"recovery bundle is missing a {root} state file"
+            )
     try:
         inputs = json.loads(
             (contents_dir / PurePosixPath(NON_SECRET_INPUTS_PATH)).read_text(

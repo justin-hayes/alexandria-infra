@@ -37,7 +37,9 @@ machine. The destination is the Synology NFS export
   - `ansible/group_vars/all/vault.yml`
   - `ansible/group_vars/all/bitwarden-vault.yml`
   - every `tofu/*.tfstate`, `tofu/*.tfstate.backup` and `tofu/*.tfvars`
-    (never `*.tfvars.example`)
+  - every `tofu/external/*.tfstate`, `tofu/external/*.tfstate.backup` and
+    `tofu/external/*.tfvars`
+  - never `*.example` files or anything under `.terraform/`
 - `docs/bitwarden/runtime-authority.md`, whose seven documented non-secret
   recovery inputs (region, web vault, organization ID, API server URL,
   identity server URL, and the `alexandria-platform` and `mouseion` project
@@ -55,10 +57,13 @@ Where each key is kept:
 | Bitwarden machine-account tokens | `ansible/group_vars/all/bitwarden-vault.yml` (Ansible Vault), which is inside the bundle; never in Git or in output. |
 
 The bundle contains both Ansible Vault files, every OpenTofu state and variable
-file, the generated `recovery/non-secret-inputs.json`, and `manifest.sha256`
-with the SHA-256 checksum of every other archived file. It never contains
-Bitwarden runtime values, certificates, application data, or any key listed
-above.
+file from both `tofu/` and `tofu/external/`, the generated
+`recovery/non-secret-inputs.json`, and `manifest.sha256` with the SHA-256
+checksum of every other archived file. It never contains `.terraform/`
+directories or their contents, `*.example` files, Bitwarden runtime values,
+certificates, application data, or any key listed above. Because this repository
+uses both OpenTofu roots, `create` and `verify` require at least one `*.tfstate`
+file in `tofu/` and at least one in `tofu/external/`.
 
 ## Commands
 
@@ -153,7 +158,7 @@ python3 scripts/recovery_bundle.py verify --bundle <path-to-bundle>
 ```
 
 Restore a verified bundle into a new or empty directory, preserving paths
-(`ansible/group_vars/all/`, `tofu/`, `recovery/`):
+(`ansible/group_vars/all/`, `tofu/`, `tofu/external/`, `recovery/`):
 
 ```bash
 python3 scripts/recovery_bundle.py restore --to <restore-directory>
@@ -186,8 +191,8 @@ symlinks, and never overwrites a path outside or inside the target directory.
 ## Hard stops
 
 - A missing `RECOVERY_BUNDLE_DIR`, vault file, OpenTofu state file, or recovery
-  input document; a non-directory destination; or a `tofu` directory with no
-  `*.tfstate` file.
+  input document; a non-directory destination; or a `tofu` or `tofu/external`
+  directory with no `*.tfstate` file.
 - A `RECOVERY_BUNDLE_DIR` that is not the mounted NFS export
   `192.168.0.189:/volume1/alexandria-recovery` at `/srv/alexandria-recovery`
   (confirm with `findmnt -T /srv/alexandria-recovery`).
@@ -195,7 +200,10 @@ symlinks, and never overwrites a path outside or inside the target directory.
   ad-hoc copy that must stay untouched; use the mounted Synology recovery
   share.
 - A wrong passphrase, damaged or tampered bundle, malformed manifest, missing
-  manifest entry, checksum mismatch, or unexpected file in the bundle.
+  manifest entry, checksum mismatch, or unexpected file in the bundle, including
+  a `.terraform/` path, a `*.example` file, a path nested deeper than a root's
+  direct state/backup/tfvars files, or a bundle missing a state file for either
+  OpenTofu root.
 - A transaction name that already exists, a failed decrypt/parse check before
   rename, or an interrupted `create`.
 - A restore path that is absolute, contains `..`, is a symlink, or already
@@ -211,11 +219,16 @@ symlinks, and never overwrites a path outside or inside the target directory.
 
 A failed `create` or `restore` leaves the newest good bundle untouched; fix the
 reported input or error and run the command again. If `verify` fails, preserve
-the damaged bundle for diagnosis and restore the previous verified bundle.
-Restore `ansible/group_vars/all/{vault.yml,bitwarden-vault.yml}` and the
-`tofu/` state and variable files from the newest verified bundle before
-investigating. If no verified bundle exists, stop and rebuild the Ansible Vault
-and OpenTofu authority inputs by hand before running `create` again.
+the damaged bundle for diagnosis and restore the previous verified bundle that
+covers both OpenTofu roots. A bundle created before `tofu/external/` was added
+does not verify under the two-root rule; until a bundle covering both roots
+exists, stop and rebuild the missing root's authority inputs by hand rather
+than indexing on an unverifiable bundle. Restore
+`ansible/group_vars/all/{vault.yml,bitwarden-vault.yml}` and the `tofu/` and
+`tofu/external/` state and variable files from the newest verified bundle
+before investigating. If no verified bundle exists, stop and rebuild the
+Ansible Vault and OpenTofu authority inputs by hand before running `create`
+again.
 
 The ad-hoc `~/backups/alexandria-infra/alexandria-recovery-20261224T213039Z.tar.gz.gpg`
 copy is left untouched; #192 creates the first bundle under this command.
