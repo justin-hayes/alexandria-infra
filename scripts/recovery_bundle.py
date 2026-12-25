@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import getpass
 import hashlib
 import json
@@ -602,6 +603,17 @@ def _install_monthly_copy(transaction: Path, monthly: Path) -> bool:
                 os.link(temporary, monthly)
             except FileExistsError:
                 return False
+            except OSError as error:
+                if error.errno not in (
+                    errno.EPERM,
+                    errno.EACCES,
+                    errno.EOPNOTSUPP,
+                    errno.ENOSYS,
+                ):
+                    raise
+                if monthly.exists():
+                    return False
+                os.replace(temporary, monthly)
             return True
     except OSError:
         raise RecoveryBundleError(
@@ -634,8 +646,13 @@ def create_bundle(source_root: Path, passphrase: str) -> list[Path]:
                 raise RecoveryBundleError(f"recovery bundle already exists: {target}")
             os.replace(temporary, target)
             os.chmod(target, 0o600)
-        installed_monthly = _install_monthly_copy(target, monthly)
-        pruned = _prune_bundles(destination)
+        try:
+            installed_monthly = _install_monthly_copy(target, monthly)
+            pruned = _prune_bundles(destination)
+        except RecoveryBundleError as error:
+            raise RecoveryBundleError(
+                f"{error}; the transaction bundle remains at {target}"
+            ) from None
         print(f"Created: {target}")
         print(f"Verified: {target}")
         if installed_monthly:

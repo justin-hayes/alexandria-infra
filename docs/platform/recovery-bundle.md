@@ -123,6 +123,9 @@ symlinks, and never overwrites a path outside or inside the target directory.
 - A missing `RECOVERY_BUNDLE_DIR`, vault file, OpenTofu state file, or recovery
   input document; a non-directory destination; or a `tofu` directory with no
   `*.tfstate` file.
+- Pointing `RECOVERY_BUNDLE_DIR` at `~/backups/alexandria-infra`, which holds the
+  ad-hoc copy that must stay untouched; use the mounted Synology recovery
+  share.
 - A wrong passphrase, damaged or tampered bundle, malformed manifest, missing
   manifest entry, checksum mismatch, or unexpected file in the bundle.
 - A transaction name that already exists, a failed decrypt/parse check before

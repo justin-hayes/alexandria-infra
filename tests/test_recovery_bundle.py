@@ -557,6 +557,29 @@ class RecoveryBundleTestCase(unittest.TestCase):
             self.assert_no_plaintext([destination, tmp])
             self.assert_repo_has_no_plaintext()
 
+    def test_passphrase_from_prompt_when_no_file_descriptor_given(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            source, _, tmp, env = self.make_environment(work)
+            child_env = os.environ.copy()
+            child_env.update(env)
+            result = subprocess.run(
+                [sys.executable, str(SCRIPT), "create", "--source-root", str(source)],
+                cwd=ROOT,
+                env=child_env,
+                input=PASSPHRASE + "\n",
+                capture_output=True,
+                text=True,
+                check=False,
+                start_new_session=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assert_output_has_no_secrets(result)
+            verify = self.run_script("verify", env_extra=env)
+            self.assertEqual(verify.returncode, 0, verify.stderr)
+            self.assert_clean_temp(tmp)
+
     def test_damaged_file_is_refused(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:
             work = Path(temporary)
