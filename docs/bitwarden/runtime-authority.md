@@ -22,6 +22,7 @@ as non-secret recovery inputs (`LIFE-07`).
 | `alexandria-platform` project ID | `809297cc-559a-41bb-be0e-b4f201360555` |
 | `mouseion` project ID | `e15e2d44-2708-4305-abb4-b4f2013616d0` |
 | Platform canary | `external-secrets/platform-canary` |
+| Mouseion canary | `external-secrets/mouseion-canary` |
 
 ## Boundary
 
@@ -38,6 +39,9 @@ Canary values are harmless and are never copied out of Bitwarden. The platform
 canary is `ExternalSecret external-secrets/platform-canary`, backed by
 `ClusterSecretStore bitwarden-platform`; it materializes Secret
 `external-secrets/platform-canary` key `value` from `platform.canary.value`.
+The mouseion canary is `ExternalSecret external-secrets/mouseion-canary`,
+backed by `ClusterSecretStore bitwarden-mouseion`; it materializes Secret
+`external-secrets/mouseion-canary` key `value` from `mouseion.canary.value`.
 
 The `alexandria-platform` project also holds `platform-gateway.desec.token`,
 the limited deSEC API token `alexandria-cert-manager` used by the cert-manager
