@@ -183,7 +183,7 @@ class ArgoCDRepositorySecretTests(unittest.TestCase):
 
     def test_missing_vault_variable_is_named_and_supplied_values_are_hidden(self) -> None:
         app_id = "unit-test-app-id-0001"
-        private_key = "unit-test-private-key-sentinel"
+        private_key = "test-private-key-sentinel"
         result = self.run_without_vault(
             extra={APP_ID_VAR: app_id, PRIVATE_KEY_VAR: private_key}
         )
