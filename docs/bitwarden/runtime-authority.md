@@ -91,9 +91,11 @@ tokens share an expiry, so rotate them together.
    new tokens in stages 3 and 4, and confirm the vault replacement in stage 5.
 3. Run [Verify the boundary](#verify-the-boundary). Both accounts must list
    their expected project and canary using the new tokens.
-4. Reconcile every consumer of the tokens. Until the platform reconciles
-   External Secrets, there are none. After that, re-run the Ansible play that
-   owns the token Secrets in `external-secrets`, and confirm that both
+4. Reconcile every consumer of the tokens. Run the credentials playbook to
+   update the two token Secrets in `external-secrets`:
+   `ansible-playbook -i inventory.yml --ask-vault-pass playbooks/bootstrap-credentials.yml`
+   (from `ansible/`; `site.yml` includes it). Until the platform reconciles
+   External Secrets, there are no other consumers. After that, confirm that both
    `ClusterSecretStore` resources and both canaries report healthy in Argo CD
    (`SECRET-06`).
 5. Revoke the old tokens in each machine account's **Access tokens** tab.

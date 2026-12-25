@@ -121,3 +121,6 @@
 
 - name: Install the pinned Argo CD bootstrap controllers
   ansible.builtin.import_playbook: bootstrap-argocd.yml
+
+- name: Deliver the Bitwarden machine-account tokens to the cluster
+  ansible.builtin.import_playbook: bootstrap-credentials.yml
