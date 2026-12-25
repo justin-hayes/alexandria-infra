@@ -819,6 +819,63 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn("PASS store-platform", output)
 
+    def test_store_platform_fails_when_sdk_server_missing(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        answers = load_json(STORE_PLATFORM_FIXTURE)
+        answers["requests"][
+            "GET /apis/apps/v1/namespaces/external-secrets/deployments/bitwarden-sdk-server"
+        ] = {"status": 404, "body": {}}
+        code, output, _ = self.run_command(
+            ["--gate", "store-platform"], answers=answers, now=now
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL store-platform", output)
+        self.assertIn(
+            "deployment/external-secrets/bitwarden-sdk-server missing", output
+        )
+
+    def test_store_platform_fails_when_sdk_server_scaled_to_zero(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        answers = load_json(STORE_PLATFORM_FIXTURE)
+        deployment = answers["requests"][
+            "GET /apis/apps/v1/namespaces/external-secrets/deployments/bitwarden-sdk-server"
+        ]["body"]
+        deployment["spec"]["replicas"] = 0
+        deployment["status"]["readyReplicas"] = 0
+        deployment["status"]["availableReplicas"] = 0
+        code, output, _ = self.run_command(
+            ["--gate", "store-platform"], answers=answers, now=now
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL store-platform", output)
+        self.assertIn(
+            "deployment/external-secrets/bitwarden-sdk-server is not available",
+            output,
+        )
+
+    def test_store_platform_fails_when_sdk_server_not_available(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        for scenario in ("condition-false", "no-ready-replicas"):
+            with self.subTest(scenario=scenario):
+                answers = load_json(STORE_PLATFORM_FIXTURE)
+                deployment = answers["requests"][
+                    "GET /apis/apps/v1/namespaces/external-secrets/deployments/bitwarden-sdk-server"
+                ]["body"]
+                if scenario == "condition-false":
+                    deployment["status"]["conditions"][0]["status"] = "False"
+                else:
+                    deployment["status"]["readyReplicas"] = 0
+                    deployment["status"]["availableReplicas"] = 0
+                code, output, _ = self.run_command(
+                    ["--gate", "store-platform"], answers=answers, now=now
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL store-platform", output)
+                self.assertIn(
+                    "deployment/external-secrets/bitwarden-sdk-server is not available",
+                    output,
+                )
+
     def test_store_platform_fails_when_store_not_ready(self) -> None:
         now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
         answers = load_json(STORE_PLATFORM_FIXTURE)

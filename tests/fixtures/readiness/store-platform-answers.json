@@ -1,5 +1,31 @@
 {
   "requests": {
+    "GET /apis/apps/v1/namespaces/external-secrets/deployments/bitwarden-sdk-server": {
+      "status": 200,
+      "body": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "bitwarden-sdk-server",
+          "namespace": "external-secrets"
+        },
+        "spec": {
+          "replicas": 1
+        },
+        "status": {
+          "readyReplicas": 1,
+          "availableReplicas": 1,
+          "conditions": [
+            {
+              "type": "Available",
+              "status": "True",
+              "reason": "MinimumReplicasAvailable",
+              "message": "Deployment has minimum availability."
+            }
+          ]
+        }
+      }
+    },
     "GET /apis/external-secrets.io/v1/clustersecretstores/bitwarden-platform": {
       "status": 200,
       "body": {
