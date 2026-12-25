@@ -60,6 +60,11 @@ def render(value: Any, variables: dict, *, expose_vars: bool = False) -> Any:
     environment.filters["b64encode"] = lambda item: base64.b64encode(
         str(item).encode("utf-8")
     ).decode("ascii")
+    environment.filters["bool"] = lambda item: (
+        item.lower() in ("yes", "on", "1", "true")
+        if isinstance(item, str)
+        else bool(item)
+    )
     context = dict(variables)
     if expose_vars:
         context["vars"] = dict(variables)
@@ -73,6 +78,28 @@ def render(value: Any, variables: dict, *, expose_vars: bool = False) -> Any:
             for key, item in value.items()
         }
     return value
+
+
+def play_variables(play: dict, variables: dict) -> dict:
+    rendered = dict(variables)
+    for key, value in play.get("vars", {}).items():
+        rendered[key] = render(value, rendered)
+    return rendered
+
+
+def evaluate_expression(
+    expression: str, variables: dict, *, expose_vars: bool = False
+) -> Any:
+    expression = expression.strip()
+    if not (expression.startswith("{{") and expression.endswith("}}")):
+        expression = "{{ " + expression + " }}"
+    rendered = render(expression, variables, expose_vars=expose_vars)
+    text = str(rendered).strip()
+    if text.lower() == "true":
+        return True
+    if text.lower() == "false":
+        return False
+    return rendered
 
 
 def iter_tasks(play: dict):
@@ -93,10 +120,18 @@ def secret_tasks(play: dict) -> list[dict]:
     return tasks
 
 
+def delete_secret_tasks(play: dict) -> list[dict]:
+    return [
+        task
+        for task in iter_tasks(play)
+        if isinstance(task.get("kubernetes.core.k8s"), dict)
+        and task["kubernetes.core.k8s"].get("state") == "absent"
+        and task["kubernetes.core.k8s"].get("kind") == "Secret"
+    ]
+
+
 def rendered_secret_definition(play: dict, variables: dict) -> dict:
-    play_vars = dict(variables)
-    for key, value in play.get("vars", {}).items():
-        play_vars[key] = render(value, play_vars)
+    play_vars = play_variables(play, variables)
     play_vars[PRIVATE_KEY_VAR] = "unit-test-private-key-sentinel"
     tasks = secret_tasks(play)
     if len(tasks) != 1:
@@ -118,6 +153,51 @@ def secret_fields(definition: dict) -> dict[str, str]:
             decoded[key] = base64.b64decode(str(value)).decode("utf-8")
         return decoded
     raise AssertionError("Secret definition has neither data nor stringData")
+
+
+def encoded(value: Any) -> str:
+    return base64.b64encode(str(value).encode("utf-8")).decode("ascii")
+
+
+def expected_secret_data(variables: dict) -> dict[str, str]:
+    return {
+        "type": encoded("git"),
+        "url": encoded(REPOSITORY_URL),
+        "githubAppID": encoded(variables[APP_ID_VAR]),
+        "githubAppInstallationID": encoded(variables[INSTALLATION_ID_VAR]),
+        "githubAppPrivateKey": encoded("unit-test-private-key-sentinel"),
+    }
+
+
+def existing_secret(variables: dict, data: dict[str, str]) -> dict:
+    return {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+            "name": SECRET_NAME,
+            "namespace": NAMESPACE,
+            "labels": {SECRET_TYPE_LABEL: "repository"},
+        },
+        "type": "Opaque",
+        "data": data,
+    }
+
+
+def drift_result(play: dict, resources: list[dict]) -> bool:
+    variables = play_variables(play, load_variables())
+    variables[PRIVATE_KEY_VAR] = "unit-test-private-key-sentinel"
+    variables["argocd_repository_secret_info"] = {"resources": resources}
+    task = next(
+        task
+        for task in iter_tasks(play)
+        if "argocd_repository_secret_drifted"
+        in (task.get("ansible.builtin.set_fact") or {})
+    )
+    expression = str(
+        task["ansible.builtin.set_fact"]["argocd_repository_secret_drifted"]
+    )
+    result = evaluate_expression(expression, variables, expose_vars=True)
+    return bool(result)
 
 
 class ArgoCDRepositorySecretTests(unittest.TestCase):
@@ -235,11 +315,97 @@ class ArgoCDRepositorySecretTests(unittest.TestCase):
         self.assertIn(APP_ID_VAR, variables)
         self.assertIn(INSTALLATION_ID_VAR, variables)
 
+    def test_forbidden_credential_fields_make_secret_drifted(self) -> None:
+        play = load_playbook()
+        variables = load_variables()
+        exact = expected_secret_data(variables)
+        self.assertFalse(
+            drift_result(play, [existing_secret(variables, exact)]),
+            "an exact declared repository Secret must not drift",
+        )
+        for forbidden in (
+            "project",
+            "username",
+            "password",
+            "sshPrivateKey",
+            "tlsClientCertData",
+        ):
+            drifted = dict(exact)
+            drifted[forbidden] = encoded("forbidden")
+            self.assertTrue(
+                drift_result(play, [existing_secret(variables, drifted)]),
+                f"a forbidden {forbidden} field must make the repository Secret drift",
+            )
+        wrong_app_id = dict(exact)
+        wrong_app_id["githubAppID"] = encoded("999999")
+        self.assertTrue(
+            drift_result(play, [existing_secret(variables, wrong_app_id)]),
+            "a repository Secret with the wrong App ID must drift",
+        )
+        self.assertFalse(
+            drift_result(play, []),
+            "a missing repository Secret is created by the normal task, not drift deletion",
+        )
+
+    def test_reconciliation_deletes_drifted_secret_before_exact_recreate(self) -> None:
+        play = load_playbook()
+        variables = play_variables(play, load_variables())
+        variables[PRIVATE_KEY_VAR] = "unit-test-private-key-sentinel"
+        delete_tasks = delete_secret_tasks(play)
+        self.assertEqual(len(delete_tasks), 1)
+        delete_task = delete_tasks[0]
+        self.assertIs(delete_task.get("no_log"), True)
+        self.assertIn("argocd_repository_secret_drifted", str(delete_task.get("when", "")))
+
+        create_task = secret_tasks(play)[0]
+        self.assertIn(
+            "argocd_repository_secret_drifted", str(create_task.get("when", ""))
+        )
+        self.assertIn("resources | length == 0", str(create_task.get("when", "")))
+        tasks = list(iter_tasks(play))
+        self.assertLess(tasks.index(delete_task), tasks.index(create_task))
+
+        existing = existing_secret(variables, expected_secret_data(variables))
+        drifted_existing = existing_secret(
+            variables,
+            {**expected_secret_data(variables), "project": encoded("platform")},
+        )
+        context = dict(variables)
+        context["argocd_repository_secret_info"] = {"resources": [drifted_existing]}
+        context["argocd_repository_secret_drifted"] = True
+        self.assertTrue(
+            bool(
+                evaluate_expression(
+                    str(create_task["when"]), context, expose_vars=True
+                )
+            )
+        )
+        context["argocd_repository_secret_drifted"] = False
+        self.assertFalse(bool(evaluate_expression(
+            str(create_task["when"]), context, expose_vars=True
+        )))
+        context["argocd_repository_secret_info"] = {"resources": []}
+        self.assertTrue(bool(evaluate_expression(
+            str(create_task["when"]), context, expose_vars=True
+        )))
+        context["argocd_repository_secret_info"] = {"resources": [existing]}
+        context["argocd_repository_secret_drifted"] = False
+        self.assertFalse(bool(evaluate_expression(
+            str(create_task["when"]), context, expose_vars=True
+        )))
+
+        definition = rendered_secret_definition(play, load_variables())
+        fields = secret_fields(definition)
+        self.assertEqual(set(fields), set(EXPECTED_FIELDS))
+        self.assertNotIn("project", fields)
+
     def test_secret_tasks_hide_values_from_output(self) -> None:
         play = load_playbook()
         tasks = secret_tasks(play)
         self.assertEqual(len(tasks), 1)
         self.assertIs(tasks[0].get("no_log"), True)
+        for delete_task in delete_secret_tasks(play):
+            self.assertIs(delete_task.get("no_log"), True)
 
         secret_read_tasks = [
             task
@@ -247,8 +413,9 @@ class ArgoCDRepositorySecretTests(unittest.TestCase):
             if isinstance(task.get("kubernetes.core.k8s_info"), dict)
             and task["kubernetes.core.k8s_info"].get("kind") == "Secret"
         ]
-        self.assertEqual(len(secret_read_tasks), 1)
-        self.assertIs(secret_read_tasks[0].get("no_log"), True)
+        self.assertEqual(len(secret_read_tasks), 2)
+        for task in secret_read_tasks:
+            self.assertIs(task.get("no_log"), True)
 
         for task in iter_tasks(play):
             serialized = yaml.safe_dump(task, sort_keys=True)

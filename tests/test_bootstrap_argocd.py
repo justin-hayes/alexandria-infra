@@ -41,6 +41,29 @@ def site_imports() -> list[str]:
     return imports
 
 
+def play_tasks(play: dict) -> list[dict]:
+    tasks: list[dict] = []
+    for section in ("pre_tasks", "tasks", "post_tasks"):
+        tasks.extend(play.get(section, []) or [])
+    return tasks
+
+
+def task_by_name(play: dict, name: str) -> dict | None:
+    return next((task for task in play_tasks(play) if task.get("name") == name), None)
+
+
+def command_text(task: dict | None) -> str:
+    if not isinstance(task, dict):
+        return ""
+    command = task.get("ansible.builtin.command")
+    if not isinstance(command, dict):
+        return ""
+    argv = command.get("argv")
+    if isinstance(argv, list):
+        return " ".join(str(item) for item in argv)
+    return str(command.get("cmd", ""))
+
+
 def render(value: Any, variables: dict) -> Any:
     environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
     environment.globals["lookup"] = lambda *args, **kwargs: "/test"
@@ -164,6 +187,99 @@ def bootstrap_argocd_errors(
             "Argo CD server Service must be ClusterIP, not a LoadBalancer (ACCESS-01, C7)"
         )
 
+    for task in play_tasks(play):
+        helm_task = task.get("kubernetes.core.helm")
+        if isinstance(helm_task, dict) and helm_task.get("force"):
+            errors.append(
+                "the Argo CD Helm release must not force-replace every object"
+            )
+
+    manifest_task = task_by_name(play, "Read the pinned Argo CD release manifest")
+    if command_text(manifest_task) != "helm get manifest argocd --namespace {{ argocd_namespace }} --kube-context {{ kube_context }}":
+        errors.append("the playbook must read the deployed Helm release manifest")
+    if manifest_task is not None and manifest_task.get("no_log") is not True:
+        errors.append("the deployed Helm release manifest task must set no_log")
+
+    diff_task = task_by_name(
+        play, "Compare the live Argo CD release with the pinned manifest"
+    )
+    diff_command = command_text(diff_task)
+    for token in ("kubectl", "diff", "--server-side", "--force-conflicts", "-f", "-"):
+        if token not in diff_command:
+            errors.append(f"live Argo CD drift detection must call kubectl diff ({token})")
+    if diff_task is not None:
+        if diff_task.get("changed_when") is not False:
+            errors.append("live Argo CD drift detection must not report changed")
+        if diff_task.get("no_log") is not True:
+            errors.append("live Argo CD drift detection must set no_log")
+        failed_when = str(diff_task.get("failed_when", ""))
+        if "0" not in failed_when or "1" not in failed_when:
+            errors.append("kubectl diff must accept exit codes 0 and 1")
+
+    reconcile_task = task_by_name(
+        play, "Reconcile live Argo CD drift with the pinned release"
+    )
+    reconcile_command = command_text(reconcile_task)
+    if "helm upgrade argocd argo/argo-cd" not in reconcile_command:
+        errors.append("live drift must be reconciled with helm upgrade")
+    if "--reuse-values" not in reconcile_command or "--force" in reconcile_command:
+        errors.append("drift reconciliation must reuse pinned values without --force")
+    if reconcile_task is not None and "argocd_live_diff.rc == 1" not in str(
+        reconcile_task.get("when", "")
+    ):
+        errors.append("helm upgrade must run only when live drift was detected")
+
+    configmap_delete = task_by_name(
+        play, "Remove drifted Argo CD ConfigMaps so the pinned release recreates them"
+    )
+    delete_module = (
+        configmap_delete.get("kubernetes.core.k8s", {})
+        if isinstance(configmap_delete, dict)
+        else {}
+    )
+    if (
+        not isinstance(delete_module, dict)
+        or delete_module.get("state") != "absent"
+        or delete_module.get("kind") != "ConfigMap"
+        or "argocd_drifted_configmaps" not in str(
+            (configmap_delete or {}).get("loop", "")
+        )
+    ):
+        errors.append(
+            "drifted Argo CD ConfigMaps must be removed before the pinned release recreates them"
+        )
+
+    configmap_assert = task_by_name(
+        play, "Confirm Argo CD owns its configuration with the declared values"
+    )
+    assertion_text = (
+        " ".join(
+            str(condition)
+            for condition in configmap_assert.get("ansible.builtin.assert", {}).get(
+                "that", []
+            )
+        )
+        if isinstance(configmap_assert, dict)
+        else ""
+    )
+    for required in (
+        "resource.customizations.health.argoproj.io_Application",
+        "resource.customizations.health.argoproj.io_Application.lua",
+        "application.resourceTrackingMethod",
+        "server.insecure",
+        "policy.csv",
+        "policy.default",
+        "policy.matchMode",
+        "scopes",
+        "argocd_declared_configmap_data['argocd-cm']",
+        "argocd_declared_configmap_data['argocd-cmd-params-cm']",
+        "argocd_declared_configmap_data['argocd-rbac-cm']",
+    ):
+        if required not in assertion_text:
+            errors.append(
+                f"the Argo CD ConfigMap assertion must verify exact configuration ({required})"
+            )
+
     if "bootstrap-network.yml" not in imports:
         errors.append("site.yml must import bootstrap-network.yml")
     if "bootstrap-argocd.yml" not in imports:
@@ -237,6 +353,52 @@ class BootstrapArgocdTests(unittest.TestCase):
         errors = bootstrap_argocd_errors(load_playbook(), load_variables(), imports)
         self.assertIn(
             "site.yml must import bootstrap-argocd.yml after bootstrap-network.yml (BOOT-05)",
+            errors,
+        )
+
+    def test_force_helm_release_is_rejected(self) -> None:
+        play = copy.deepcopy(load_playbook())
+        next(
+            task["kubernetes.core.helm"]
+            for task in play["tasks"]
+            if "kubernetes.core.helm" in task
+        )["force"] = True
+        errors = bootstrap_argocd_errors(play, load_variables(), site_imports())
+        self.assertIn(
+            "the Argo CD Helm release must not force-replace every object", errors
+        )
+
+    def test_missing_live_drift_reconciliation_is_rejected(self) -> None:
+        play = copy.deepcopy(load_playbook())
+        play["tasks"] = [
+            task
+            for task in play["tasks"]
+            if task.get("name")
+            not in (
+                "Compare the live Argo CD release with the pinned manifest",
+                "Reconcile live Argo CD drift with the pinned release",
+            )
+        ]
+        errors = bootstrap_argocd_errors(play, load_variables(), site_imports())
+        self.assertIn("live Argo CD drift detection must call kubectl diff (kubectl)", errors)
+        self.assertIn("live drift must be reconciled with helm upgrade", errors)
+
+    def test_weak_configmap_assertion_is_rejected(self) -> None:
+        play = copy.deepcopy(load_playbook())
+        assertion = next(
+            task["ansible.builtin.assert"]
+            for task in play["tasks"]
+            if task.get("name")
+            == "Confirm Argo CD owns its configuration with the declared values"
+        )
+        assertion["that"] = [
+            condition
+            for condition in assertion["that"]
+            if "server.insecure" not in str(condition)
+        ]
+        errors = bootstrap_argocd_errors(play, load_variables(), site_imports())
+        self.assertIn(
+            "the Argo CD ConfigMap assertion must verify exact configuration (server.insecure)",
             errors,
         )
 
