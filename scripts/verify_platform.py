@@ -1198,8 +1198,17 @@ def gate_store_platform(context: Evaluation) -> tuple[bool, str]:
     elif not _replicas_ready(sdk_server) or not _has_condition(
         sdk_server, "Available"
     ):
+        sdk_status = _status(sdk_server)
+        desired = _spec(sdk_server).get("replicas", 1)
+        ready = sdk_status.get("readyReplicas", 0)
+        available = sdk_status.get("availableReplicas", ready)
+        available_condition = (
+            "True" if _has_condition(sdk_server, "Available") else "not True"
+        )
         problems.append(
-            "deployment/external-secrets/bitwarden-sdk-server is not available"
+            "deployment/external-secrets/bitwarden-sdk-server is not available "
+            f"(desired replicas {desired}, ready {ready}, available {available}, "
+            f"Available condition {available_condition})"
         )
     store = _get_json(
         context,

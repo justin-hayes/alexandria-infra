@@ -855,7 +855,11 @@ class VerifyPlatformTests(unittest.TestCase):
 
     def test_store_platform_fails_when_sdk_server_not_available(self) -> None:
         now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
-        for scenario in ("condition-false", "no-ready-replicas"):
+        for scenario in (
+            "condition-false",
+            "no-ready-replicas",
+            "available-replicas-short",
+        ):
             with self.subTest(scenario=scenario):
                 answers = load_json(STORE_PLATFORM_FIXTURE)
                 deployment = answers["requests"][
@@ -863,6 +867,8 @@ class VerifyPlatformTests(unittest.TestCase):
                 ]["body"]
                 if scenario == "condition-false":
                     deployment["status"]["conditions"][0]["status"] = "False"
+                elif scenario == "available-replicas-short":
+                    deployment["status"]["availableReplicas"] = 0
                 else:
                     deployment["status"]["readyReplicas"] = 0
                     deployment["status"]["availableReplicas"] = 0
