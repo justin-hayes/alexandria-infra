@@ -50,13 +50,16 @@ for `justinhayes.me` and must keep the domain delegated to deSEC's nameservers
   by `tofu/external` to manage token policies. It is removed from the shell
   after the commands.
 - The Hover registrar delegation to `ns1.desec.io` and `ns2.desec.org`.
-- The current public baseline for comparison: apex A records
-  `185.199.108.153` through `185.199.111.153`, four `mxext*.mailbox.org` MX
-  records at preference 10, apex TXT SPF `v=spf1 include:mailbox.org ~all`,
-  NS `ns1.desec.io` and `ns2.desec.org`, and no public `apps.justinhayes.me`
-  application records.
+- The zone's records in [Zone records](#zone-records), for comparison and for
+  restoring them. There are no public `apps.justinhayes.me` records.
 
 ## Commands
+
+deSEC treats a token with no policies as unrestricted: it can write every
+record in every zone of the account. Never remove the two policies from a token
+that still exists. Delete the token instead; deSEC then deletes its policies.
+For the same reason, never run `tofu -chdir=tofu/external destroy` while the
+token exists.
 
 1. Confirm the manual registrar delegation. In Hover's domain settings for
    `justinhayes.me`, confirm that nameservers are `ns1.desec.io` and
@@ -160,7 +163,7 @@ for `justinhayes.me` and must keep the domain delegated to deSEC's nameservers
 
    The allowed write and delete return 2xx (or 204 on delete); the two writes
    outside the policy, the token listing, and the `A` write are refused with
-   HTTP 403. The apex NS, A, MX, and TXT answers match the baseline above and
+   HTTP 403. The answers match [Zone records](#zone-records) and
    no public `apps.justinhayes.me` A record appears.
 
 7. After the accepted `tofu/external` state change, create and verify a new
@@ -182,30 +185,78 @@ for `justinhayes.me` and must keep the domain delegated to deSEC's nameservers
    never the token secret; re-create or read the secret from Bitwarden on a
    clean rebuild.
 
-8. To rotate the token: create a replacement limited token `alexandria-cert-manager`
-   in deSEC with the same no-domain/no-token-management permissions; update
-   `TF_VAR_desec_token_id` (or the git-ignored tfvars) to its ID; run
-   `tofu -chdir=tofu/external plan` and `apply` so only the two policies move to
-   the replacement token; store the replacement secret in Bitwarden as
-   `platform-gateway.desec.token`; refresh the ExternalSecret consumer in the
-   platform repository; verify the limited-token write/delete and refusals in
-   step 6 with the replacement token; only then delete the old token in deSEC.
-   Create and verify a new recovery bundle after the accepted state change.
+8. To rotate the token, keep the old token's policies in place until the old
+   token is deleted. Changing `desec_token_id` without the `state rm` below
+   would remove them first and leave the old token unrestricted.
 
-9. To remove the token and its policies: `tofu -chdir=tofu/external destroy`
-   removes only the token policies; confirm the zone and site/mail records are
-   still present, delete the token in deSEC, remove the Bitwarden key
-   `platform-gateway.desec.token`, and reconcile or remove the platform
-   ExternalSecret and certificate resources that referenced it. Create and
-   verify a recovery bundle after the state change.
+   1. Create a replacement `alexandria-cert-manager` token as in step 2. Do not
+      store its secret in Bitwarden yet: it is unrestricted until its policies
+      exist.
+   2. Make OpenTofu forget the old policies without deleting them, set the
+      replacement token's ID in `tofu/external/terraform.tfvars`, and apply:
 
-10. To restore deleted or altered zone records if a mistake occurs, use deSEC
-    zone administration (outside OpenTofu, with the administration credential)
-    to restore the apex A, MX, TXT, and nameserver baseline listed under
-    Authoritative inputs. Never add the zone to OpenTofu or import it into
-    `tofu/external` to restore records; a `tofu` destroy must remain unable to
-    remove the zone.
+      ```bash
+      tofu -chdir=tofu/external state rm \
+        desec_token_policy.apps_acme_challenge_txt desec_token_policy.default
+      tofu -chdir=tofu/external plan -out=external-token-policies.plan
+      tofu -chdir=tofu/external apply external-token-policies.plan
+      rm -f tofu/external/external-token-policies.plan
+      ```
 
+      The plan must create two policies and destroy nothing.
+   3. Run step 6 with the replacement token.
+   4. Store the replacement secret in Bitwarden as
+      `platform-gateway.desec.token` and wait for the platform ExternalSecret
+      to refresh.
+   5. Delete the old token in deSEC, by its ID.
+   6. Create and verify a recovery bundle as in step 7.
+
+9. To remove the token, for example after a leak, delete it in deSEC first. That
+   revokes it at once and deletes its policies. Then make OpenTofu forget them;
+   `destroy` and `plan` fail once the token is gone, because the provider cannot
+   read its policies:
+
+   ```bash
+   tofu -chdir=tofu/external state rm \
+     desec_token_policy.apps_acme_challenge_txt desec_token_policy.default
+   ```
+
+   Remove the Bitwarden key `platform-gateway.desec.token` and the platform
+   ExternalSecret and certificate resources that use it, or continue with
+   step 8 from its first item to issue a replacement. Create and verify a
+   recovery bundle.
+
+10. To restore the zone's records after a mistake, use deSEC's web interface or
+    API with the administration credential, outside OpenTofu, and set the
+    records listed in [Zone records](#zone-records). Compare the result with
+    public resolvers. Never add the zone to OpenTofu or import it into
+    `tofu/external`.
+
+    If the zone itself was deleted, create `justinhayes.me` again in deSEC and
+    add the records. deSEC generates new DNSSEC keys, so replace the DS record
+    at Hover with the one deSEC shows; until then validating resolvers reject
+    the zone.
+
+### Zone records
+
+Exported from deSEC on 2026-12-25. Every record has a TTL of 3600. Update this
+table when you change a site or mail record.
+
+| Name | Type | Value |
+| --- | --- | --- |
+| `@` | A | `185.199.108.153`<br>`185.199.109.153`<br>`185.199.110.153`<br>`185.199.111.153` |
+| `@` | MX | `10 mxext1.mailbox.org.`<br>`10 mxext2.mailbox.org.`<br>`10 mxext3.mailbox.org.`<br>`10 mxext4.mailbox.org.` |
+| `@` | NS | `ns1.desec.io.`<br>`ns2.desec.org.` |
+| `@` | TXT | `"v=spf1 include:mailbox.org ~all"` |
+| `_dmarc` | TXT | `"v=DMARC1; p=none; rua=mailto:postmaster@justinhayes.me"` |
+| `_github-pages-challenge-justin-hayes` | TXT | `"ec518da59d5b323f524d6b633d0829"` |
+| `d9863c6555b497cee88806bb1a1371c54e9d82a6` | TXT | `"d1960b7f36eabfbbaea27b042b7e55f0f59ebff1"` |
+| `mail` | CNAME | `mail.hover.com.cust.hostedemail.com.` |
+| `mbo0001._domainkey` | CNAME | `mbo0001._domainkey.mailbox.org.` |
+| `mbo0002._domainkey` | CNAME | `mbo0002._domainkey.mailbox.org.` |
+| `mbo0003._domainkey` | CNAME | `mbo0003._domainkey.mailbox.org.` |
+| `mbo0004._domainkey` | CNAME | `mbo0004._domainkey.mailbox.org.` |
+| `www` | CNAME | `justin-hayes.github.io.` |
 ## Expected results
 
 - The deSEC token `alexandria-cert-manager` exists with no domain-management or
@@ -240,6 +291,8 @@ for `justinhayes.me` and must keep the domain delegated to deSEC's nameservers
   token-management permission, or any write access outside the
   `_acme-challenge.apps` TXT RRset. Never widen the token; stop and recreate it
   with only the intended scope.
+- A plan would destroy or replace a policy of a token that still exists. That
+  leaves the token unrestricted; follow step 8 or 9.
 - `tofu -chdir=tofu/external plan` proposes managing a zone, domain, or
   site/mail record, or `state list` shows anything other than the two token
   policies; stop and do not apply or import the zone.
@@ -257,16 +310,14 @@ for `justinhayes.me` and must keep the domain delegated to deSEC's nameservers
 
 - If a plan touches anything other than the two token policies, do not apply it;
   correct `tofu/external` and rerun `plan`.
-- To roll back the policy change, remove the two `desec_token_policy` resources
-  with `tofu -chdir=tofu/external destroy` (or restore the previous variable/state
-  from the newest verified bundle) and confirm the zone and site/mail records are
-  unchanged. Removing policies cannot remove the zone because OpenTofu never
-  owns it.
+- To roll back, delete the token in deSEC as in step 9. Do not destroy the
+  policies of a token that still exists: that leaves it unrestricted.
 - If a token secret or administration credential was exposed, remove or rotate
-  the token in deSEC, update Bitwarden, reconcile the platform ExternalSecret,
-  and create a new recovery bundle; never widen the replacement token.
+  the token in deSEC (steps 8 and 9), update Bitwarden, reconcile the platform
+  ExternalSecret, and create a new recovery bundle; never widen the
+  replacement token.
 - If DNS records were changed by mistake, restore them manually in deSEC from
-  the recorded baseline and verify with public resolvers.
+  [Zone records](#zone-records) and verify with public resolvers.
 - If the trusted machine or cluster is rebuilt, restore the newest verified
   recovery bundle, then read or recreate the limited token secret in Bitwarden
   and reapply `tofu/external` policies with the administration credential as
