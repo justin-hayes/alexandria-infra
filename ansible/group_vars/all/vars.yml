@@ -20,3 +20,7 @@ gateway_api_crds:
   - backendtlspolicies
   - referencegrants
   - tlsroutes
+
+# GitHub App that lets Argo CD read justin-hayes/alexandria-platform.
+argocd_repository_app_id: "6392746"
+argocd_repository_app_installation_id: "197377577"
