@@ -7,12 +7,14 @@ import argparse
 import base64
 import hashlib
 import hmac
-import ipaddress
 import json
 import re
 import subprocess
 import sys
 import time
+import urllib.error
+import urllib.parse
+import urllib.request
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -198,56 +200,133 @@ class RecordedCluster:
         return Response(status, entry["body"])
 
 
-class LocalProbe:
-    """Read-only control-machine probes; never changes the cluster or tailnet."""
+class TailnetClient:
+    """Read-only Tailscale API probe: OAuth exchange plus device listing."""
 
-    def tailnet_status(self) -> dict[str, Any]:
+    TOKEN_URL = "https://api.tailscale.com/api/v2/oauth/token"
+    DEVICES_URL = "https://api.tailscale.com/api/v2/tailnet/-/devices?fields=all"
+
+    def __init__(
+        self, opener: Callable[..., Any] | None = None, timeout: int = 30
+    ):
+        self._opener = opener
+        self._timeout = timeout
+
+    def _read_json(
+        self, request: urllib.request.Request, what: str
+    ) -> dict[str, Any]:
+        opener = self._opener or urllib.request.urlopen
         try:
-            result = subprocess.run(
-                ["tailscale", "status", "--json"],
-                capture_output=True,
-                text=True,
-                timeout=30,
-                check=False,
-            )
-        except (OSError, subprocess.SubprocessError) as error:
+            with opener(request, timeout=self._timeout) as response:
+                status = getattr(response, "status", 200)
+                raw = response.read()
+        except urllib.error.HTTPError as error:
             raise ClusterUnreachable(
-                f"tailnet probe failed: {type(error).__name__}"
+                f"{what} failed with HTTP {error.code}"
             ) from error
-        if result.returncode != 0:
-            raise ClusterUnreachable(
-                f"tailnet probe tailscale status exited with status {result.returncode}"
+        except (urllib.error.URLError, OSError, TimeoutError) as error:
+            reason = getattr(error, "reason", None)
+            detail = (
+                type(reason).__name__
+                if reason is not None
+                else type(error).__name__
             )
+            raise ClusterUnreachable(f"{what} failed: {detail}") from error
+        except Exception as error:
+            raise ClusterUnreachable(
+                f"{what} failed: {type(error).__name__}"
+            ) from error
+        if status != 200:
+            raise ClusterUnreachable(f"{what} returned HTTP {status}")
         try:
-            document = json.loads(result.stdout)
-        except json.JSONDecodeError as error:
-            raise ClusterUnreachable(
-                "tailnet probe tailscale status returned invalid JSON"
-            ) from error
+            document = json.loads(raw)
+        except (json.JSONDecodeError, UnicodeDecodeError) as error:
+            raise ClusterUnreachable(f"{what} returned invalid JSON") from error
         if not isinstance(document, dict):
-            raise ClusterUnreachable(
-                "tailnet probe tailscale status did not return a JSON object"
-            )
+            raise ClusterUnreachable(f"{what} did not return a JSON object")
         return document
 
+    def list_devices(
+        self, client_id: str, client_secret: str
+    ) -> list[dict[str, Any]]:
+        payload = urllib.parse.urlencode(
+            {
+                "grant_type": "client_credentials",
+                "client_id": client_id,
+                "client_secret": client_secret,
+            }
+        ).encode("utf-8")
+        token_request = urllib.request.Request(
+            self.TOKEN_URL,
+            data=payload,
+            headers={"Content-Type": "application/x-www-form-urlencoded"},
+            method="POST",
+        )
+        token_document = self._read_json(
+            token_request, "Tailscale OAuth token exchange"
+        )
+        token = token_document.get("access_token")
+        if not isinstance(token, str) or not token:
+            raise ClusterUnreachable(
+                "Tailscale OAuth token exchange returned no access token"
+            )
+        devices_request = urllib.request.Request(
+            self.DEVICES_URL,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+            },
+            method="GET",
+        )
+        devices_document = self._read_json(
+            devices_request, "Tailscale devices query"
+        )
+        devices = devices_document.get("devices")
+        if not isinstance(devices, list) or not all(
+            isinstance(device, dict) for device in devices
+        ):
+            raise ClusterUnreachable(
+                "Tailscale devices query returned a malformed device list"
+            )
+        return devices
 
-class RecordedProbe:
-    """Replays recorded tailnet probe answers without running commands."""
+
+class RecordedTailnetClient:
+    """Replays recorded Tailscale API answers without network access."""
 
     def __init__(self, answers: Any):
         self._answers = answers
 
-    def tailnet_status(self) -> dict[str, Any]:
+    def list_devices(
+        self, client_id: str, client_secret: str
+    ) -> list[dict[str, Any]]:
+        del client_id, client_secret
         if not isinstance(self._answers, dict):
             raise ClusterUnreachable("recorded probe answers must be a JSON object")
         if self._answers.get("unreachable") is True:
-            raise ClusterUnreachable("recorded tailnet probe is unreachable")
-        status = self._answers.get("tailnet_status")
-        if not isinstance(status, dict):
+            raise ClusterUnreachable("recorded Tailscale API is unreachable")
+        error = self._answers.get("error")
+        if error == "oauth":
             raise ClusterUnreachable(
-                "recorded probe answers must contain a tailnet_status object"
+                "recorded Tailscale OAuth token exchange failed"
             )
-        return status
+        if error == "devices":
+            raise ClusterUnreachable("recorded Tailscale devices query failed")
+        if error is not None:
+            raise ClusterUnreachable(
+                "recorded probe answers contain an unknown error"
+            )
+        recorded = self._answers.get("tailnet_devices")
+        if not isinstance(recorded, dict):
+            raise ClusterUnreachable(
+                "recorded probe answers must contain a tailnet_devices object"
+            )
+        devices = recorded.get("devices")
+        if not isinstance(devices, list) or not all(
+            isinstance(device, dict) for device in devices
+        ):
+            raise ClusterUnreachable("recorded tailnet devices are malformed")
+        return devices
 
 
 class Evaluation:
@@ -256,14 +335,14 @@ class Evaluation:
         cluster: Any,
         root: Path,
         now: datetime | None = None,
-        probe: Any = None,
+        tailnet_client: Any = None,
     ):
         self.cluster = cluster
         self.root = Path(root)
         self._cache: dict[Any, Response] = {}
         self._vars: dict[str, Any] | None = None
         self._now = now
-        self._probe = probe
+        self._tailnet_client = tailnet_client
 
     def now(self) -> datetime:
         current = self._now if self._now is not None else datetime.now(timezone.utc)
@@ -293,10 +372,12 @@ class Evaluation:
             self._vars = document
         return self._vars
 
-    def tailnet_status(self) -> dict[str, Any]:
-        if self._probe is None:
-            self._probe = LocalProbe()
-        return self._probe.tailnet_status()
+    def tailnet_devices(
+        self, client_id: str, client_secret: str
+    ) -> list[dict[str, Any]]:
+        if self._tailnet_client is None:
+            self._tailnet_client = TailnetClient()
+        return self._tailnet_client.list_devices(client_id, client_secret)
 
 
 def sanitize_text(text: str) -> str:
@@ -1357,33 +1438,17 @@ def gate_store_mouseion(context: Evaluation) -> tuple[bool, str]:
 
 
 def _device_label(device: dict[str, Any]) -> str:
-    hostname = device.get("HostName")
+    hostname = device.get("hostname")
     if isinstance(hostname, str) and hostname:
         return hostname
-    dns_name = device.get("DNSName")
-    if isinstance(dns_name, str) and dns_name:
-        return dns_name.rstrip(".")
+    name = device.get("name")
+    if isinstance(name, str) and name:
+        return name.rstrip(".").split(".", 1)[0]
     return "unknown"
 
 
-def _tailnet_devices(status: dict[str, Any]) -> list[dict[str, Any]]:
-    devices: list[dict[str, Any]] = []
-    self_device = status.get("Self")
-    if isinstance(self_device, dict):
-        devices.append(self_device)
-    peers = status.get("Peer")
-    if peers is not None:
-        if not isinstance(peers, dict):
-            raise ClusterUnreachable("malformed tailscale status Peer map")
-        for peer in peers.values():
-            if not isinstance(peer, dict):
-                raise ClusterUnreachable("malformed tailscale status Peer entry")
-            devices.append(peer)
-    return devices
-
-
 def _device_tags(device: dict[str, Any]) -> set[str]:
-    raw = device.get("Tags")
+    raw = device.get("tags")
     if raw is None:
         return set()
     if not isinstance(raw, list) or not all(
@@ -1397,68 +1462,127 @@ def _device_tags(device: dict[str, Any]) -> set[str]:
 
 def _operator_device_names(device: dict[str, Any]) -> set[str]:
     names: set[str] = set()
-    hostname = device.get("HostName")
+    hostname = device.get("hostname")
     if isinstance(hostname, str) and hostname:
         names.add(hostname.lower())
-    dns_name = device.get("DNSName")
-    if isinstance(dns_name, str) and dns_name:
-        names.add(dns_name.rstrip(".").split(".", 1)[0].lower())
+    name = device.get("name")
+    if isinstance(name, str) and name:
+        names.add(name.rstrip(".").split(".", 1)[0].lower())
     return names
 
 
-def _advertised_routes(device: dict[str, Any]) -> list[str]:
-    label = _device_label(device)
-    routes: set[str] = set()
-    own_prefixes: set[
-        ipaddress.IPv4Network | ipaddress.IPv6Network
-    ] = set()
-    tailscale_ips = device.get("TailscaleIPs")
-    if tailscale_ips is not None:
-        if not isinstance(tailscale_ips, list) or not all(
-            isinstance(address, str) for address in tailscale_ips
-        ):
-            raise ClusterUnreachable(
-                f"malformed TailscaleIPs for tailnet device {label}"
+def _device_routes(device: dict[str, Any], field: str) -> list[str]:
+    raw = device.get(field)
+    if raw is None:
+        return []
+    if not isinstance(raw, list) or not all(
+        isinstance(route, str) for route in raw
+    ):
+        raise ClusterUnreachable(
+            f"malformed {field} for tailnet device {_device_label(device)}"
+        )
+    return sorted({route for route in raw if route})
+
+
+def _operator_oauth_credentials(
+    context: Evaluation, problems: list[str]
+) -> tuple[str, str] | None:
+    secret = _get_json(
+        context,
+        "/api/v1/namespaces/tailscale/secrets/operator-oauth",
+        "Secret tailscale/operator-oauth",
+    )
+    if secret is None:
+        problems.append("Secret tailscale/operator-oauth missing")
+        return None
+    data = secret.get("data")
+    if not isinstance(data, dict):
+        raise ClusterUnreachable(
+            "malformed Secret tailscale/operator-oauth data"
+        )
+    client_id = _decode_secret_field(data, "client_id")
+    client_secret = _decode_secret_field(data, "client_secret")
+    missing = [
+        key
+        for key, value in (
+            ("client_id", client_id),
+            ("client_secret", client_secret),
+        )
+        if not value
+    ]
+    if missing:
+        problems.append(
+            "Secret tailscale/operator-oauth is missing " + ", ".join(missing)
+        )
+        return None
+    assert client_id is not None and client_secret is not None
+    return client_id, client_secret
+
+
+def _check_tailnet_devices(
+    devices: list[dict[str, Any]], problems: list[str]
+) -> None:
+    operator_devices = [
+        device
+        for device in devices
+        if TAILSCALE_OPERATOR_DEVICE in _operator_device_names(device)
+    ]
+    if not operator_devices:
+        problems.append(
+            f"tailnet device {TAILSCALE_OPERATOR_DEVICE} missing"
+        )
+    elif len(operator_devices) > 1:
+        problems.append(
+            f"tailnet has multiple devices named {TAILSCALE_OPERATOR_DEVICE}"
+        )
+    checked_devices: set[int] = set()
+    for device in operator_devices:
+        checked_devices.add(id(device))
+        tags = _device_tags(device)
+        missing = sorted({TAILSCALE_OPERATOR_TAG} - tags)
+        extra = sorted(
+            tag
+            for tag in tags
+            if tag != TAILSCALE_OPERATOR_TAG
+        )
+        if missing:
+            problems.append(
+                "operator device is missing " + ", ".join(missing)
             )
-        for address in tailscale_ips:
-            try:
-                own_prefixes.add(ipaddress.ip_network(address, strict=False))
-            except ValueError as error:
-                raise ClusterUnreachable(
-                    f"malformed TailscaleIPs for tailnet device {label}"
-                ) from error
-    allowed = device.get("AllowedIPs")
-    if allowed is not None:
-        if not isinstance(allowed, list) or not all(
-            isinstance(prefix, str) for prefix in allowed
-        ):
-            raise ClusterUnreachable(
-                f"malformed AllowedIPs for tailnet device {label}"
+        if extra:
+            problems.append(
+                "operator device has unexpected tags: " + ", ".join(extra)
             )
-        for prefix in allowed:
-            try:
-                network = ipaddress.ip_network(prefix, strict=False)
-            except ValueError as error:
-                raise ClusterUnreachable(
-                    f"malformed AllowedIPs for tailnet device {label}"
-                ) from error
-            if network not in own_prefixes:
-                routes.add(str(network))
-    for field in ("PrimaryRoutes", "AdvertisedRoutes"):
-        value = device.get(field)
-        if value is None:
+        if device.get("authorized") is not True:
+            problems.append("operator device is not authorized")
+        advertised = _device_routes(device, "advertisedRoutes")
+        enabled = _device_routes(device, "enabledRoutes")
+        if advertised:
+            problems.append(
+                f"operator device advertises routes: {', '.join(advertised)}"
+            )
+        if enabled:
+            problems.append(
+                f"operator device has enabled routes: {', '.join(enabled)}"
+            )
+    for device in devices:
+        if id(device) in checked_devices:
             continue
-        if isinstance(value, list):
-            routes.update(
-                item for item in value if isinstance(item, str) and item
+        tags = _device_tags(device)
+        if not tags & {TAILSCALE_OPERATOR_TAG, TAILSCALE_PROXY_TAG}:
+            continue
+        advertised = _device_routes(device, "advertisedRoutes")
+        enabled = _device_routes(device, "enabledRoutes")
+        if advertised:
+            problems.append(
+                f"cluster device {_device_label(device)} advertises routes: "
+                + ", ".join(advertised)
             )
-        elif isinstance(value, dict):
-            routes.update(
-                item for item in value.values() if isinstance(item, str) and item
+        if enabled:
+            problems.append(
+                f"cluster device {_device_label(device)} has enabled routes: "
+                + ", ".join(enabled)
             )
-    if device.get("ExitNodeOption") is True:
-        routes.add("exit-node")
-    return sorted(routes)
 
 
 def gate_tailscale_operator(context: Evaluation) -> tuple[bool, str]:
@@ -1485,67 +1609,16 @@ def gate_tailscale_operator(context: Evaluation) -> tuple[bool, str]:
             f"(desired replicas {desired}, ready {ready}, available {available}, "
             f"Available condition {available_condition})"
         )
-    status = context.tailnet_status()
-    backend = status.get("BackendState")
-    if backend != "Running":
-        raise ClusterUnreachable(
-            f"tailnet probe reports BackendState {backend!r}, not Running"
-        )
-    devices = _tailnet_devices(status)
-    operator_devices = [
-        device
-        for device in devices
-        if TAILSCALE_OPERATOR_DEVICE in _operator_device_names(device)
-    ]
-    if not operator_devices:
-        problems.append(
-            f"tailnet device {TAILSCALE_OPERATOR_DEVICE} missing"
-        )
-    elif len(operator_devices) > 1:
-        problems.append(
-            f"tailnet has multiple devices named {TAILSCALE_OPERATOR_DEVICE}"
-        )
-    for device in operator_devices:
-        tags = _device_tags(device)
-        missing = sorted({TAILSCALE_OPERATOR_TAG} - tags)
-        extra = sorted(
-            tag
-            for tag in tags
-            if tag != TAILSCALE_OPERATOR_TAG
-        )
-        if missing:
-            problems.append(
-                "operator device is missing " + ", ".join(missing)
-            )
-        if extra:
-            problems.append(
-                "operator device has unexpected tags: " + ", ".join(extra)
-            )
-    checked_devices: set[int] = set()
-    for device in operator_devices:
-        checked_devices.add(id(device))
-        routes = _advertised_routes(device)
-        if routes:
-            problems.append(
-                f"operator device advertises routes: {', '.join(routes)}"
-            )
-    for device in devices:
-        if id(device) in checked_devices:
-            continue
-        tags = _device_tags(device)
-        if not tags & {TAILSCALE_OPERATOR_TAG, TAILSCALE_PROXY_TAG}:
-            continue
-        routes = _advertised_routes(device)
-        if routes:
-            problems.append(
-                f"cluster device {_device_label(device)} advertises routes: "
-                + ", ".join(routes)
-            )
+    credentials = _operator_oauth_credentials(context, problems)
+    if credentials is not None:
+        client_id, client_secret = credentials
+        devices = context.tailnet_devices(client_id, client_secret)
+        _check_tailnet_devices(devices, problems)
     if problems:
         return False, "; ".join(problems)
     return (
         True,
-        "deployment/tailscale/operator is available; tailnet device tailscale-operator joined with only tag:k8s-operator and no advertised routes",
+        "deployment/tailscale/operator is available; tailnet device tailscale-operator joined with only tag:k8s-operator and no advertised or enabled routes",
     )
 
 
@@ -1771,7 +1844,7 @@ def run(
     root: Path | None = None,
     allowlist_path: Path | None = None,
     now: datetime | None = None,
-    probe: Any = None,
+    tailnet_client: Any = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     repository_root = Path(root) if root is not None else ROOT
@@ -1854,7 +1927,10 @@ def run(
                 )
         else:
             evaluation = Evaluation(
-                cluster, repository_root, now=timestamp, probe=probe
+                cluster,
+                repository_root,
+                now=timestamp,
+                tailnet_client=tailnet_client,
             )
             for gate in requested_gates:
                 try:

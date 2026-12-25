@@ -99,8 +99,10 @@ this local runner.
 verdicts (`docs/adr/0008-cilium-gateway-and-readiness-command.md` §4). It runs
 on the trusted control machine against the operator's current admin kubeconfig
 context (`~/.kube/config` by default, or `--kubeconfig`/`--context`). It reads
-the cluster with `GET` requests and the tailnet device list with read-only
-`tailscale status --json`; it never changes either.
+the cluster with `GET` requests and queries the Tailscale API for the tailnet
+device list using the Operator's OAuth client read from the
+`tailscale/operator-oauth` Secret; it never changes either, and OAuth
+credentials and tokens are never printed or written to reports.
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
@@ -129,9 +131,11 @@ successful `refreshTime` within the last two hours; `store-mouseion` passes
 under the same SDK-server, store, and canary checks for `bitwarden-mouseion` and
 `external-secrets/mouseion-canary`; `tailscale-operator` passes when the
 `tailscale/operator` Deployment reports the `Available` condition with ready and
-available replicas meeting `spec.replicas`, the `tailscale-operator` device in
-the read-only tailnet status carries only `tag:k8s-operator`, and no
-cluster-tagged device advertises routes. The other seven platform gates fail
+available replicas meeting `spec.replicas`, its `operator-oauth` Secret provides
+`client_id`/`client_secret` for the Tailscale API, the `tailscale-operator`
+device is authorized and carries only `tag:k8s-operator`, and no device tagged
+`tag:k8s-operator` or `tag:alexandria-platform` advertises or has enabled
+routes. The other seven platform gates fail
 with the owning ticket URL and are allowlisted under `PlatformReady`, so
 `PlatformReady` stays withheld until those tickets replace their stubs and
 remove their allowlist entries. `MouseionOnboardingReady` has no gates yet, so
@@ -165,7 +169,7 @@ validates its own declaration, and the live gate checks that every declared
 Infra bootstrap claim exists without Argo CD tracking metadata.
 
 Without a cluster or tailnet access, the unit tests replay recorded Kubernetes
-and read-only tailnet probe answers from `tests/fixtures/readiness/`:
+and Tailscale API answers from `tests/fixtures/readiness/`:
 
 ```bash
 python3 -m unittest discover -s tests -p test_verify_platform.py -v --durations 0
