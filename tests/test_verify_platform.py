@@ -9,6 +9,7 @@ import json
 import sys
 import tempfile
 import unittest
+import urllib.error
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -24,6 +25,8 @@ CERTIFICATES_FIXTURE = FIXTURE_DIR / "certificates-internal-answers.json"
 STORE_PLATFORM_FIXTURE = FIXTURE_DIR / "store-platform-answers.json"
 STORE_MOUSEION_FIXTURE = FIXTURE_DIR / "store-mouseion-answers.json"
 TAILSCALE_OPERATOR_FIXTURE = FIXTURE_DIR / "tailscale-operator-answers.json"
+TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
+TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -100,7 +103,7 @@ class VerifyPlatformTests(unittest.TestCase):
         if answers is None:
             answers = passing_answers()
         cluster = self.verify.RecordedCluster(answers)
-        probe = self.verify.RecordedProbe(
+        tailnet_client = self.verify.RecordedTailnetClient(
             answers.get("probe", {}) if isinstance(answers, dict) else {}
         )
         argv = list(arguments)
@@ -115,7 +118,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 root=root,
                 allowlist_path=allowlist_path,
                 now=now,
-                probe=probe,
+                tailnet_client=tailnet_client,
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -1097,13 +1100,23 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("ERROR store-mouseion", output)
 
     def test_tailscale_operator_passes(self) -> None:
-        code, output, _ = self.run_command(
+        answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+        report_dir = self.tmp / "tailscale-report"
+        code, output, stderr = self.run_command(
             ["--gate", "tailscale-operator"],
-            answers=load_json(TAILSCALE_OPERATOR_FIXTURE),
+            answers=answers,
+            report=report_dir,
         )
         self.assertEqual(code, 0, output)
         self.assertIn("PASS tailscale-operator", output)
         self.assertIn("only tag:k8s-operator", output)
+        self.assertNotIn(TAILSCALE_FIXTURE_CLIENT_ID, output)
+        self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, output)
+        self.assertNotIn(TAILSCALE_FIXTURE_CLIENT_ID, stderr)
+        self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, stderr)
+        report_text = next(report_dir.glob("*-gates.md")).read_text(encoding="utf-8")
+        self.assertNotIn(TAILSCALE_FIXTURE_CLIENT_ID, report_text)
+        self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, report_text)
 
     def test_tailscale_operator_fails_when_deployment_missing(self) -> None:
         answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
@@ -1138,15 +1151,79 @@ class VerifyPlatformTests(unittest.TestCase):
                     "deployment/tailscale/operator is not available", output
                 )
 
+    def test_tailscale_operator_fails_when_oauth_secret_missing(self) -> None:
+        answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+        answers["requests"][
+            "GET /api/v1/namespaces/tailscale/secrets/operator-oauth"
+        ] = {"status": 404, "body": {}}
+        code, output, _ = self.run_command(
+            ["--gate", "tailscale-operator"], answers=answers
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL tailscale-operator", output)
+        self.assertIn("Secret tailscale/operator-oauth missing", output)
+
+    def test_tailscale_operator_fails_when_oauth_secret_fields_missing(self) -> None:
+        for key in ("client_id", "client_secret"):
+            with self.subTest(key=key):
+                answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+                del answers["requests"][
+                    "GET /api/v1/namespaces/tailscale/secrets/operator-oauth"
+                ]["body"]["data"][key]
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"], answers=answers
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL tailscale-operator", output)
+                self.assertIn(
+                    f"Secret tailscale/operator-oauth is missing {key}", output
+                )
+
+    def test_tailscale_operator_malformed_oauth_secret_exits_two(self) -> None:
+        for scenario in ("data-not-object", "invalid-base64"):
+            with self.subTest(scenario=scenario):
+                answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+                secret = answers["requests"][
+                    "GET /api/v1/namespaces/tailscale/secrets/operator-oauth"
+                ]["body"]
+                if scenario == "data-not-object":
+                    secret["data"] = "bad"
+                else:
+                    secret["data"]["client_id"] = "not base64!"
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"], answers=answers
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR tailscale-operator", output)
+                self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, output)
+
     def test_tailscale_operator_fails_when_device_missing(self) -> None:
         answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
-        answers["probe"]["tailnet_status"]["Peer"] = {}
+        devices = answers["probe"]["tailnet_devices"]["devices"]
+        devices[:] = [
+            device
+            for device in devices
+            if device["hostname"] != "tailscale-operator"
+        ]
         code, output, _ = self.run_command(
             ["--gate", "tailscale-operator"], answers=answers
         )
         self.assertEqual(code, 1)
         self.assertIn("FAIL tailscale-operator", output)
         self.assertIn("tailnet device tailscale-operator missing", output)
+
+    def test_tailscale_operator_fails_when_device_is_duplicated(self) -> None:
+        answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+        devices = answers["probe"]["tailnet_devices"]["devices"]
+        devices.append(copy.deepcopy(devices[0]))
+        code, output, _ = self.run_command(
+            ["--gate", "tailscale-operator"], answers=answers
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL tailscale-operator", output)
+        self.assertIn(
+            "tailnet has multiple devices named tailscale-operator", output
+        )
 
     def test_tailscale_operator_fails_with_wrong_or_additional_tags(self) -> None:
         cases = (
@@ -1157,10 +1234,8 @@ class VerifyPlatformTests(unittest.TestCase):
         for tags, expected in cases:
             with self.subTest(tags=tags):
                 answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
-                device = answers["probe"]["tailnet_status"]["Peer"][
-                    "operator-node-key"
-                ]
-                device["Tags"] = tags
+                device = answers["probe"]["tailnet_devices"]["devices"][0]
+                device["tags"] = tags
                 code, output, _ = self.run_command(
                     ["--gate", "tailscale-operator"], answers=answers
                 )
@@ -1168,52 +1243,89 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertIn("FAIL tailscale-operator", output)
                 self.assertIn(expected, output)
 
-    def test_tailscale_operator_fails_when_operator_advertises_routes(self) -> None:
-        cases = (
-            ("AllowedIPs", "192.168.0.240/32"),
-            ("PrimaryRoutes", "192.168.1.0/24"),
-            ("ExitNodeOption", True),
-        )
-        for field, value in cases:
-            with self.subTest(field=field):
+    def test_tailscale_operator_fails_when_device_not_authorized(self) -> None:
+        for authorized in (False, None):
+            with self.subTest(authorized=authorized):
                 answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
-                device = answers["probe"]["tailnet_status"]["Peer"][
-                    "operator-node-key"
-                ]
-                if field == "AllowedIPs":
-                    device[field].append(value)
-                elif field == "PrimaryRoutes":
-                    device[field].append(value)
+                device = answers["probe"]["tailnet_devices"]["devices"][0]
+                if authorized is None:
+                    device.pop("authorized")
                 else:
-                    device[field] = value
+                    device["authorized"] = authorized
                 code, output, _ = self.run_command(
                     ["--gate", "tailscale-operator"], answers=answers
                 )
                 self.assertEqual(code, 1)
                 self.assertIn("FAIL tailscale-operator", output)
-                self.assertIn("operator device advertises routes", output)
-                if isinstance(value, str):
-                    self.assertIn(value, output)
+                self.assertIn("operator device is not authorized", output)
+
+    def test_tailscale_operator_fails_when_operator_advertises_routes(self) -> None:
+        cases = (
+            ("advertisedRoutes", "192.168.0.240/32", "operator device advertises routes"),
+            ("enabledRoutes", "192.168.1.0/24", "operator device has enabled routes"),
+        )
+        for field, value, expected in cases:
+            with self.subTest(field=field):
+                answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+                device = answers["probe"]["tailnet_devices"]["devices"][0]
+                device[field].append(value)
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"], answers=answers
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL tailscale-operator", output)
+                self.assertIn(expected, output)
+                self.assertIn(value, output)
 
     def test_tailscale_operator_fails_on_cluster_device_routes(self) -> None:
+        cases = (
+            ("advertisedRoutes", "192.168.0.240/32", "advertises routes"),
+            ("enabledRoutes", "192.168.1.0/24", "has enabled routes"),
+        )
+        for field, value, expected in cases:
+            with self.subTest(field=field):
+                answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+                answers["probe"]["tailnet_devices"]["devices"].append(
+                    {
+                        "name": "alexandria-proxy.taildc9a7d.ts.net",
+                        "hostname": "alexandria-proxy",
+                        "tags": ["tag:alexandria-platform"],
+                        "authorized": True,
+                        "advertisedRoutes": [value] if field == "advertisedRoutes" else [],
+                        "enabledRoutes": [value] if field == "enabledRoutes" else [],
+                    }
+                )
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"], answers=answers
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL tailscale-operator", output)
+                self.assertIn(
+                    f"cluster device alexandria-proxy {expected}", output
+                )
+                self.assertIn(value, output)
+
+    def test_tailscale_operator_ignores_routes_on_non_cluster_devices(self) -> None:
         answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
-        answers["probe"]["tailnet_status"]["Peer"]["proxy-node-key"] = {
-            "HostName": "alexandria-proxy",
-            "DNSName": "alexandria-proxy.taildc9a7d.ts.net.",
-            "Tags": ["tag:alexandria-platform"],
-            "TailscaleIPs": ["100.64.10.6"],
-            "AllowedIPs": ["100.64.10.6/32", "192.168.0.240/32"],
-        }
+        device = answers["probe"]["tailnet_devices"]["devices"][1]
+        device["advertisedRoutes"] = ["192.168.0.240/32"]
+        device["enabledRoutes"] = ["192.168.0.240/32"]
         code, output, _ = self.run_command(
             ["--gate", "tailscale-operator"], answers=answers
         )
-        self.assertEqual(code, 1)
-        self.assertIn("FAIL tailscale-operator", output)
-        self.assertIn("cluster device alexandria-proxy advertises routes", output)
-        self.assertIn("192.168.0.240/32", output)
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS tailscale-operator", output)
 
     def test_tailscale_operator_probe_error_exits_two(self) -> None:
-        for probe in ({"unreachable": True}, {}, {"tailnet_status": "bad"}):
+        for probe in (
+            {"unreachable": True},
+            {},
+            {"tailnet_devices": "bad"},
+            {"tailnet_devices": {"devices": "bad"}},
+            {"error": "oauth"},
+            {"error": "devices"},
+            {"tailnet_status": "bad"},
+        ):
             with self.subTest(probe=probe):
                 answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
                 answers["probe"] = probe
@@ -1222,6 +1334,173 @@ class VerifyPlatformTests(unittest.TestCase):
                 )
                 self.assertEqual(code, 2)
                 self.assertIn("ERROR tailscale-operator", output)
+                self.assertNotIn(TAILSCALE_FIXTURE_CLIENT_ID, output)
+                self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, output)
+
+    def test_tailscale_operator_oauth_and_api_errors_do_not_leak_secrets(self) -> None:
+        for error in ("oauth", "devices"):
+            with self.subTest(error=error):
+                answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+                answers["probe"] = {"error": error}
+                report_dir = self.tmp / f"error-report-{error}"
+                code, output, stderr = self.run_command(
+                    ["--gate", "tailscale-operator"],
+                    answers=answers,
+                    report=report_dir,
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR tailscale-operator", output)
+                report_text = next(report_dir.glob("*-gates.md")).read_text(
+                    encoding="utf-8"
+                )
+                for text in (output, stderr, report_text):
+                    self.assertNotIn(TAILSCALE_FIXTURE_CLIENT_ID, text)
+                    self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, text)
+
+    def test_tailscale_operator_client_exchanges_oauth_and_lists_devices(self) -> None:
+        requests = []
+
+        class Response:
+            def __init__(self, body):
+                self.status = 200
+                self._body = json.dumps(body).encode("utf-8")
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._body
+
+        def opener(request, timeout):
+            self.assertEqual(timeout, 30)
+            requests.append(request)
+            if request.full_url == self.verify.TailnetClient.TOKEN_URL:
+                return Response({"access_token": "short-lived-token"})
+            self.assertEqual(
+                request.full_url, self.verify.TailnetClient.DEVICES_URL
+            )
+            return Response({"devices": [{"hostname": "tailscale-operator"}]})
+
+        client = self.verify.TailnetClient(opener=opener)
+        devices = client.list_devices(
+            TAILSCALE_FIXTURE_CLIENT_ID, TAILSCALE_FIXTURE_SECRET_VALUE
+        )
+        self.assertEqual(devices, [{"hostname": "tailscale-operator"}])
+        self.assertEqual(len(requests), 2)
+        token_request, devices_request = requests
+        self.assertEqual(token_request.get_method(), "POST")
+        self.assertEqual(
+            token_request.full_url, self.verify.TailnetClient.TOKEN_URL
+        )
+        token_body = token_request.data.decode("utf-8")
+        self.assertIn("grant_type=client_credentials", token_body)
+        self.assertEqual(devices_request.get_method(), "GET")
+        self.assertEqual(
+            devices_request.full_url,
+            self.verify.TailnetClient.DEVICES_URL,
+        )
+        self.assertEqual(
+            devices_request.get_header("Authorization"),
+            "Bearer short-lived-token",
+        )
+        self.assertEqual(devices_request.get_header("Accept"), "application/json")
+
+    def test_tailscale_operator_client_errors_are_sanitized(self) -> None:
+        cases = (
+            (
+                "oauth-401",
+                lambda request: urllib.error.HTTPError(
+                    request.full_url,
+                    401,
+                    "Unauthorized",
+                    {},
+                    io.BytesIO(b'{"error":"invalid_client"}'),
+                ),
+                "Tailscale OAuth token exchange failed with HTTP 401",
+            ),
+            (
+                "devices-500",
+                lambda request: urllib.error.HTTPError(
+                    request.full_url,
+                    500,
+                    "Server Error",
+                    {},
+                    io.BytesIO(b"upstream detail"),
+                )
+                if request.full_url == self.verify.TailnetClient.DEVICES_URL
+                else _successful_token_response(),
+                "Tailscale devices query failed with HTTP 500",
+            ),
+            (
+                "invalid-json",
+                lambda request: _raw_response(
+                    b'{"access_token": "token-without-closing-brace'
+                ),
+                "Tailscale OAuth token exchange returned invalid JSON",
+            ),
+            (
+                "malformed-devices",
+                lambda request: _raw_response(
+                    b'{"access_token": "short-lived-token"}'
+                )
+                if request.full_url == self.verify.TailnetClient.TOKEN_URL
+                else _raw_response(b'{"devices": "bad"}'),
+                "Tailscale devices query returned a malformed device list",
+            ),
+            (
+                "missing-token",
+                lambda request: _raw_response(b'{"token_type": "bearer"}'),
+                "Tailscale OAuth token exchange returned no access token",
+            ),
+        )
+
+        class RawResponse:
+            def __init__(self, body):
+                self.status = 200
+                self._body = body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._body
+
+        def _raw_response(body):
+            return RawResponse(body)
+
+        def _successful_token_response():
+            return RawResponse(b'{"access_token": "short-lived-token"}')
+
+        for name, behavior, expected in cases:
+            with self.subTest(name=name):
+                def opener(request, timeout):
+                    del timeout
+                    result = behavior(request)
+                    if isinstance(result, Exception):
+                        raise result
+                    return result
+
+                client = self.verify.TailnetClient(opener=opener)
+                with self.assertRaises(
+                    self.verify.ClusterUnreachable
+                ) as raised:
+                    client.list_devices(
+                        TAILSCALE_FIXTURE_CLIENT_ID,
+                        TAILSCALE_FIXTURE_SECRET_VALUE,
+                    )
+                message = str(raised.exception)
+                self.assertIn(expected, message)
+                self.assertNotIn(TAILSCALE_FIXTURE_CLIENT_ID, message)
+                self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, message)
+                self.assertNotIn("short-lived-token", message)
+                self.assertNotIn("invalid_client", message)
+                self.assertNotIn("upstream detail", message)
 
     def test_platform_ready_gates_are_registered_and_stubs_withhold(self) -> None:
         expected_stub_gates = (

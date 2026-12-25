@@ -25,27 +25,45 @@
           ]
         }
       }
+    },
+    "GET /api/v1/namespaces/tailscale/secrets/operator-oauth": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+          "name": "operator-oauth",
+          "namespace": "tailscale"
+        },
+        "data": {
+          "client_id": "cmVhZGluZXNzLWZpeHR1cmUtY2xpZW50LWlk",
+          "client_secret": "cmVhZGluZXNzLWZpeHR1cmUtY2xpZW50LXNlY3JldA=="
+        }
+      }
     }
   },
   "probe": {
-    "tailnet_status": {
-      "BackendState": "Running",
-      "Self": {
-        "HostName": "dev01",
-        "DNSName": "dev01.taildc9a7d.ts.net.",
-        "TailscaleIPs": ["100.77.140.13", "fd7a:115c:a1e0::6f34:8c10"],
-        "AllowedIPs": ["100.77.140.13/32", "fd7a:115c:a1e0::6f34:8c10/128"]
-      },
-      "Peer": {
-        "operator-node-key": {
-          "HostName": "tailscale-operator",
-          "DNSName": "tailscale-operator.taildc9a7d.ts.net.",
-          "Tags": ["tag:k8s-operator"],
-          "TailscaleIPs": ["100.64.10.5", "fd7a:115c:a1e0::a:5"],
-          "AllowedIPs": ["100.64.10.5/32", "fd7a:115c:a1e0::a:5/128"],
-          "PrimaryRoutes": []
+    "tailnet_devices": {
+      "devices": [
+        {
+          "name": "tailscale-operator.taildc9a7d.ts.net",
+          "hostname": "tailscale-operator",
+          "tags": ["tag:k8s-operator"],
+          "authorized": true,
+          "addresses": ["100.65.195.53", "fd7a:115c:a1e0::1f"],
+          "advertisedRoutes": [],
+          "enabledRoutes": []
+        },
+        {
+          "name": "dev01.taildc9a7d.ts.net",
+          "hostname": "dev01",
+          "tags": [],
+          "authorized": true,
+          "addresses": ["100.77.140.13", "fd7a:115c:a1e0::6f34:8c10"],
+          "advertisedRoutes": [],
+          "enabledRoutes": []
         }
-      }
+      ]
     }
   }
 }
