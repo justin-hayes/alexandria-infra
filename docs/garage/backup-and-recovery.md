@@ -294,7 +294,8 @@ Then choose the path that fits:
 - **Files and database together:** choose a time `T` no later than the start of
   the newest snapshot. Restore the objects before starting the app on the
   restored database. Never point a test copy of an app at the live bucket:
-  its cleanup would delete live files.
+  its cleanup would delete live files. For Mouseion, follow
+  [K6](#k6-restore-mouseions-files-and-database-together).
 
 Expected observation: the chosen snapshots are printed; the scratch bucket
 matches the restored objects byte-for-byte; the live bucket gains missing
@@ -325,3 +326,624 @@ under `docs/evidence/`; never include key secrets.
 Both must also show no more than 15 minutes between the last write and the
 restored state (`OBJ-12`, ADR 0007 §7). Record the date, snapshots used, target
 times, measured loss and duration, and verdict under `docs/evidence/`.
+
+[K6's](#k6-restore-mouseions-files-and-database-together) test restore meets both
+quarterly exercises, this one and
+[B5's](../postgresql/backup-and-recovery.md#b5-recovery-exercises), when files and
+database are restored together. It passes only if `check-objects` does. K6 covers
+only the `mouseion` bucket, so restore any other app's bucket with K4.
+
+## K6: restore Mouseion's files and database together
+
+Mouseion's database holds references to its files, so a restore is good only if
+both halves come from the same time and match (`OBJ-10`, `OBJ-12`, `DATA-10`).
+Mouseion's `check-objects` command proves it: it reads every file the database
+references and compares its SHA-256 with its name.
+
+[Test restore](#test-restore) works on copies and never touches live Mouseion.
+[Real recovery](#real-recovery) replaces live data.
+
+### Test restore
+
+Prerequisites and authoritative inputs:
+
+- The `mouseion` bucket on `obj01` holds Mouseion's files, with at least two
+  snapshots, and both health checks are green.
+- `ssh` from dev01 to `justin@192.168.0.15` (`db01`) and `justin@192.168.0.16`
+  (`obj01`), with `sudo` that asks for no password.
+- `docker`, `jq`, and `openssl` on dev01.
+- A Mouseion checkout on dev01 at the commit being tested, which must include
+  `check-objects` and `compose.external-s3.yaml`, and the images built from it.
+
+**Hard stops.** Mouseion's cleanup and queued jobs run as soon as `web` starts,
+so a wrong setting can change live data. Never start `web` if:
+
+- the bucket setting names `mouseion` instead of `mouseion-restore`; or
+- the database address is `db01`'s, `192.168.0.15`.
+
+`restore_check` in step 5 tests both. Also stop if K4 or B4 reports one of its
+own hard stops, or `check-objects` fails.
+
+Run every step on dev01, from the root of this repository, in one `bash` shell.
+Stop at the first command that fails. If the shell is lost, set the variables
+again and redefine the two functions in step 5.
+
+**1. Choose the time `T`.** List the newest snapshots:
+
+```bash
+set -o pipefail
+ssh justin@192.168.0.16 "sudo restic --repo /srv/garage-backup/restic \
+  --password-file /etc/alexandria/object-restic-password --no-lock \
+  snapshots --host obj01 --tag bucket=mouseion --json" |
+  jq -r 'sort_by(.time) | .[-12:][] | "\(.time)  \(.short_id)"'
+```
+
+Pick one that started at least 30 minutes ago, with another less than 24 hours
+before it. The 30 minutes let `db01` archive its WAL past `T`. Use the
+snapshot's start time as `T`, in UTC:
+
+```bash
+T=$(date -u -d "<snapshot start time>" +%Y-%m-%dT%H:%M:%SZ)
+PG_TARGET=$(date -u -d "$T" '+%Y-%m-%d %H:%M:%S+00')
+echo "$T | $PG_TARGET"
+```
+
+**2. Restore the files** to the scratch bucket `mouseion-restore`
+([K4](#k4-restore)):
+
+```bash
+ssh justin@192.168.0.16 \
+  "sudo /usr/local/sbin/alexandria-object-restore scratch --app mouseion --at $T"
+```
+
+It prints the two chosen snapshots and the path of the scratch key,
+`/root/.alexandria-object-restore-mouseion.key`. Step 5 reads the key from there.
+
+**3. Restore the database** to a scratch cluster on `db01`, following
+[B4](../postgresql/backup-and-recovery.md#b4-restore). First confirm that a
+second copy of the data keeps `/srv/pgdata` below 70 percent:
+
+```bash
+ssh justin@192.168.0.15 "df -h /srv/pgdata && sudo du -sh /srv/pgdata/19/main"
+```
+
+```bash
+ssh justin@192.168.0.15 "sudo pg_createcluster 19 scratch \
+  --datadir=/srv/pgdata/19/scratch --port=5543"
+ssh justin@192.168.0.15 "sudo -u postgres pgbackrest --stanza=main \
+  --pg1-path=/srv/pgdata/19/scratch --delta --archive-mode=off --type=time \
+  --target='$PG_TARGET' --target-action=promote restore"
+ssh justin@192.168.0.15 "sudo pg_ctlcluster 19 scratch start"
+```
+
+Validate it. The first command must print `f`; repeat it while recovery is still
+running. The second must print a time no later than `T`, and the third must
+report no error:
+
+```bash
+ssh justin@192.168.0.15 "sudo -u postgres psql -p 5543 -d mouseion -Atqc \
+  'SELECT pg_is_in_recovery()'"
+ssh justin@192.168.0.15 "sudo -u postgres psql -p 5543 -d mouseion -Atqc \
+  'SELECT max(created_at) FROM river_job'"
+ssh justin@192.168.0.15 "sudo -u postgres /usr/lib/postgresql/19/bin/pg_amcheck \
+  --port=5543 --all --install-missing"
+```
+
+**4. Copy the scratch database to a disposable container on dev01.** Mouseion
+cannot use the scratch cluster directly: the firewall does not admit port 5543,
+and Mouseion's external database overlay always uses 5432.
+
+The container has its own name, address, throwaway CA, and throwaway password, so
+settings meant for it cannot connect to `db01`:
+
+```bash
+RESTORE_DIR=$HOME/.cache/mouseion-restore
+RESTORE_DB_HOST=postgres.mouseion-restore.test
+RESTORE_DB_ADDRESS=10.167.0.10
+(umask 077 && mkdir "$RESTORE_DIR")
+RESTORE_DB_PASSWORD=$(openssl rand -hex 24)
+(umask 077 && printf 'POSTGRES_PASSWORD=%s\n' "$RESTORE_DB_PASSWORD" \
+  > "$RESTORE_DIR/db.env")
+
+scripts/issue-postgresql-certificate.sh init-ca --out "$RESTORE_DIR/ca"
+scripts/issue-postgresql-certificate.sh issue --ca-dir "$RESTORE_DIR/ca" \
+  --out "$RESTORE_DIR/tls" --name "$RESTORE_DB_HOST" \
+  --address "$RESTORE_DB_ADDRESS"
+
+docker network create --subnet 10.167.0.0/24 mouseion-restore
+docker run -d --name mouseion-restore-db --network mouseion-restore \
+  --ip "$RESTORE_DB_ADDRESS" --shm-size 1g --env-file "$RESTORE_DIR/db.env" \
+  --mount "type=bind,src=$RESTORE_DIR/tls,dst=/tls,readonly" \
+  --entrypoint bash postgres:19 -c '
+    install -o postgres -g postgres -m 0600 /tls/server.crt /tls/server.key \
+      /var/lib/postgresql/ &&
+    exec docker-entrypoint.sh postgres -c ssl=on \
+      -c ssl_cert_file=/var/lib/postgresql/server.crt \
+      -c ssl_key_file=/var/lib/postgresql/server.key'
+until docker exec mouseion-restore-db pg_isready -q -h "$RESTORE_DB_ADDRESS"; do
+  sleep 1
+done
+```
+
+Create the login with the same limits as on `db01`, copy the database, and run
+`ANALYZE` as `mouseion`. Without `ANALYZE`, the first queries can take a minute:
+
+```bash
+docker exec -i mouseion-restore-db psql -q -U postgres -v ON_ERROR_STOP=1 <<SQL
+CREATE ROLE mouseion LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION
+  NOBYPASSRLS CONNECTION LIMIT 20 PASSWORD '$RESTORE_DB_PASSWORD';
+CREATE DATABASE mouseion OWNER mouseion TEMPLATE template0;
+SQL
+
+ssh justin@192.168.0.15 "sudo -u postgres pg_dump -p 5543 -Fc \
+  --exclude-extension=amcheck mouseion" |
+  docker exec -i mouseion-restore-db pg_restore -U mouseion -d mouseion \
+    --no-owner --no-privileges --exit-on-error
+docker exec mouseion-restore-db psql -U mouseion -d mouseion -c 'ANALYZE'
+```
+
+**5. Prepare a separate Mouseion stack.** Use a new worktree, so the live
+stack's `.env` is never read. By default this tests what live Mouseion runs: its
+images, and the commit its checkout is on. To test another build, set
+`RESTORE_COMMIT` and the three images to that build instead:
+
+```bash
+MOUSEION_DIR=$HOME/Code/mouseion
+RESTORE_COMMIT=$(git -C "$MOUSEION_DIR" rev-parse HEAD)
+RESTORE_WEB_IMAGE=$(docker inspect -f '{{.Image}}' mouseion-web-1)
+RESTORE_NLP_IMAGE=$(docker inspect -f '{{.Image}}' mouseion-nlp-1)
+RESTORE_NLP_INIT_IMAGE=$(docker inspect -f '{{.Image}}' mouseion-nlp-init-1)
+
+git -C "$MOUSEION_DIR" worktree add --detach "$RESTORE_DIR/mouseion" \
+  "$RESTORE_COMMIT"
+cp ansible/files/postgresql-ca.crt "$RESTORE_DIR/s3-ca.crt"
+chmod 644 "$RESTORE_DIR/s3-ca.crt"
+```
+
+Write the settings. The last command adds the scratch key without printing it.
+`unused` fills settings that Compose requires but the overlays remove:
+
+```bash
+(umask 077 && cat > "$RESTORE_DIR/restore.env" <<EOF
+RESTORE_WEB_IMAGE=$RESTORE_WEB_IMAGE
+RESTORE_NLP_IMAGE=$RESTORE_NLP_IMAGE
+RESTORE_NLP_INIT_IMAGE=$RESTORE_NLP_INIT_IMAGE
+MOUSEION_DB_HOST=$RESTORE_DB_HOST
+MOUSEION_DB_ADDRESS=$RESTORE_DB_ADDRESS
+MOUSEION_DB_PASSWORD=$RESTORE_DB_PASSWORD
+MOUSEION_DB_CA_FILE=$RESTORE_DIR/ca/ca.crt
+MOUSEION_DATABASE_MAX_CONNS=10
+MOUSEION_S3_HOST=s3.infra.justinhayes.me
+MOUSEION_S3_ADDRESS=192.168.0.16
+MOUSEION_S3_CA_FILE=$RESTORE_DIR/s3-ca.crt
+MOUSEION_S3_BUCKET=mouseion-restore
+MOUSEION_S3_REGION=garage
+MOUSEION_DICTIONARY_HOST_DIR=$MOUSEION_DIR/dictionary
+MOUSEION_LLM_ENABLED=false
+MOUSEION_PUBLIC_URL=
+TS_AUTHKEY=unused
+GARAGE_RPC_SECRET=unused
+GARAGE_ADMIN_TOKEN=unused
+
+## K6: restore Mouseion's files and database together
+
+Mouseion's database holds references to its files, so a restore is good only if
+both halves come from the same time and match (`OBJ-10`, `OBJ-12`, `DATA-10`).
+Mouseion's `check-objects` command proves it: it reads every file the database
+references and compares its SHA-256 with its name.
+
+[Test restore](#test-restore) works on copies and never touches live Mouseion.
+[Real recovery](#real-recovery) replaces live data.
+
+### Test restore
+
+Prerequisites and authoritative inputs:
+
+- The `mouseion` bucket on `obj01` holds Mouseion's files, with at least two
+  snapshots, and both health checks are green.
+- `ssh` from dev01 to `justin@192.168.0.15` (`db01`) and `justin@192.168.0.16`
+  (`obj01`), with `sudo` that asks for no password.
+- `docker`, `jq`, and `openssl` on dev01.
+- A Mouseion checkout on dev01 at the commit being tested, which must include
+  `check-objects` and `compose.external-s3.yaml`, and the images built from it.
+
+**Hard stops.** Mouseion's cleanup and queued jobs run as soon as `web` starts,
+so a wrong setting can change live data. Never start `web` if:
+
+- the bucket setting names `mouseion` instead of `mouseion-restore`; or
+- the database address is `db01`'s, `192.168.0.15`.
+
+`restore_check` in step 5 tests both. Also stop if K4 or B4 reports one of its
+own hard stops, or `check-objects` fails.
+
+Run every step on dev01, from the root of this repository, in one `bash` shell.
+Stop at the first command that fails. If the shell is lost, set the variables
+again and redefine the two functions in step 5.
+
+**1. Choose the time `T`.** List the newest snapshots:
+
+```bash
+set -o pipefail
+ssh justin@192.168.0.16 "sudo restic --repo /srv/garage-backup/restic \
+  --password-file /etc/alexandria/object-restic-password --no-lock \
+  snapshots --host obj01 --tag bucket=mouseion --json" |
+  jq -r 'sort_by(.time) | .[-12:][] | "\(.time)  \(.short_id)"'
+```
+
+Pick one that started at least 30 minutes ago, with another less than 24 hours
+before it. The 30 minutes let `db01` archive its WAL past `T`. Use the
+snapshot's start time as `T`, in UTC:
+
+```bash
+T=$(date -u -d "<snapshot start time>" +%Y-%m-%dT%H:%M:%SZ)
+PG_TARGET=$(date -u -d "$T" '+%Y-%m-%d %H:%M:%S+00')
+echo "$T | $PG_TARGET"
+```
+
+**2. Restore the files** to the scratch bucket `mouseion-restore`
+([K4](#k4-restore)):
+
+```bash
+ssh justin@192.168.0.16 \
+  "sudo /usr/local/sbin/alexandria-object-restore scratch --app mouseion --at $T"
+```
+
+It prints the two chosen snapshots and the path of the scratch key,
+`/root/.alexandria-object-restore-mouseion.key`. Step 5 reads the key from there.
+
+**3. Restore the database** to a scratch cluster on `db01`, following
+[B4](../postgresql/backup-and-recovery.md#b4-restore). First confirm that a
+second copy of the data keeps `/srv/pgdata` below 70 percent:
+
+```bash
+ssh justin@192.168.0.15 "df -h /srv/pgdata && sudo du -sh /srv/pgdata/19/main"
+```
+
+```bash
+ssh justin@192.168.0.15 "sudo pg_createcluster 19 scratch \
+  --datadir=/srv/pgdata/19/scratch --port=5543"
+ssh justin@192.168.0.15 "sudo -u postgres pgbackrest --stanza=main \
+  --pg1-path=/srv/pgdata/19/scratch --delta --archive-mode=off --type=time \
+  --target='$PG_TARGET' --target-action=promote restore"
+ssh justin@192.168.0.15 "sudo pg_ctlcluster 19 scratch start"
+```
+
+Validate it. The first command must print `f`; repeat it while recovery is still
+running. The second must print a time no later than `T`, and the third must
+report no error:
+
+```bash
+ssh justin@192.168.0.15 "sudo -u postgres psql -p 5543 -d mouseion -Atqc \
+  'SELECT pg_is_in_recovery()'"
+ssh justin@192.168.0.15 "sudo -u postgres psql -p 5543 -d mouseion -Atqc \
+  'SELECT max(created_at) FROM river_job'"
+ssh justin@192.168.0.15 "sudo -u postgres /usr/lib/postgresql/19/bin/pg_amcheck \
+  --port=5543 --all --install-missing"
+```
+
+**4. Copy the scratch database to a disposable container on dev01.** Mouseion
+cannot use the scratch cluster directly: the firewall does not admit port 5543,
+and Mouseion's external database overlay always uses 5432.
+
+The container has its own name, address, throwaway CA, and throwaway password, so
+settings meant for it cannot connect to `db01`:
+
+```bash
+RESTORE_DIR=$HOME/.cache/mouseion-restore
+RESTORE_DB_HOST=postgres.mouseion-restore.test
+RESTORE_DB_ADDRESS=10.167.0.10
+(umask 077 && mkdir -p "$HOME/.cache" && mkdir "$RESTORE_DIR")
+RESTORE_DB_PASSWORD=$(openssl rand -hex 24)
+(umask 077 && printf 'POSTGRES_PASSWORD=%s\n' "$RESTORE_DB_PASSWORD" \
+  > "$RESTORE_DIR/db.env")
+
+scripts/issue-postgresql-certificate.sh init-ca --out "$RESTORE_DIR/ca"
+scripts/issue-postgresql-certificate.sh issue --ca-dir "$RESTORE_DIR/ca" \
+  --out "$RESTORE_DIR/tls" --name "$RESTORE_DB_HOST" \
+  --address "$RESTORE_DB_ADDRESS"
+
+docker network create --subnet 10.167.0.0/24 mouseion-restore
+docker run -d --name mouseion-restore-db --network mouseion-restore \
+  --ip "$RESTORE_DB_ADDRESS" --shm-size 1g --env-file "$RESTORE_DIR/db.env" \
+  --mount "type=bind,src=$RESTORE_DIR/tls,dst=/tls,readonly" \
+  --entrypoint bash postgres:19 -c '
+    install -o postgres -g postgres -m 0600 /tls/server.crt /tls/server.key \
+      /var/lib/postgresql/ &&
+    exec docker-entrypoint.sh postgres -c ssl=on \
+      -c ssl_cert_file=/var/lib/postgresql/server.crt \
+      -c ssl_key_file=/var/lib/postgresql/server.key'
+until docker exec mouseion-restore-db pg_isready -q -h "$RESTORE_DB_ADDRESS"; do
+  sleep 1
+done
+```
+
+Create the login with the same limits as on `db01`, copy the database, and run
+`ANALYZE` as `mouseion`. Without `ANALYZE`, startup jobs can take a minute. Its
+`permission denied to analyze "pg_..."` warnings are expected:
+
+```bash
+docker exec -i mouseion-restore-db psql -q -U postgres -v ON_ERROR_STOP=1 <<SQL
+CREATE ROLE mouseion LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION
+  NOBYPASSRLS CONNECTION LIMIT 20 PASSWORD '$RESTORE_DB_PASSWORD';
+CREATE DATABASE mouseion OWNER mouseion TEMPLATE template0;
+SQL
+
+ssh justin@192.168.0.15 "sudo -u postgres pg_dump -p 5543 -Fc \
+  --exclude-extension=amcheck mouseion" |
+  docker exec -i mouseion-restore-db pg_restore -U mouseion -d mouseion \
+    --no-owner --no-privileges --exit-on-error
+docker exec mouseion-restore-db psql -U mouseion -d mouseion -c 'ANALYZE'
+```
+
+**5. Prepare a separate Mouseion stack.** Use a new worktree, so the live
+stack's `.env` is never read. By default this tests what live Mouseion runs: its
+images, and the commit its checkout is on. To test another build, set
+`RESTORE_COMMIT` and the three images to that build instead:
+
+```bash
+MOUSEION_DIR=$HOME/Code/mouseion
+RESTORE_COMMIT=$(git -C "$MOUSEION_DIR" rev-parse HEAD)
+RESTORE_WEB_IMAGE=$(docker inspect -f '{{.Image}}' mouseion-web-1)
+RESTORE_NLP_IMAGE=$(docker inspect -f '{{.Image}}' mouseion-nlp-1)
+RESTORE_NLP_INIT_IMAGE=$(docker inspect -f '{{.Image}}' mouseion-nlp-init-1)
+
+git -C "$MOUSEION_DIR" worktree add --detach "$RESTORE_DIR/mouseion" \
+  "$RESTORE_COMMIT"
+cp ansible/files/postgresql-ca.crt "$RESTORE_DIR/s3-ca.crt"
+chmod 644 "$RESTORE_DIR/s3-ca.crt"
+```
+
+Write the settings. The last command adds the scratch key without printing it.
+`unused` fills settings that Compose requires but the overlays remove:
+
+```bash
+(umask 077 && cat > "$RESTORE_DIR/restore.env" <<EOF
+RESTORE_WEB_IMAGE=$RESTORE_WEB_IMAGE
+RESTORE_NLP_IMAGE=$RESTORE_NLP_IMAGE
+RESTORE_NLP_INIT_IMAGE=$RESTORE_NLP_INIT_IMAGE
+MOUSEION_DB_HOST=$RESTORE_DB_HOST
+MOUSEION_DB_ADDRESS=$RESTORE_DB_ADDRESS
+MOUSEION_DB_PASSWORD=$RESTORE_DB_PASSWORD
+MOUSEION_DB_CA_FILE=$RESTORE_DIR/ca/ca.crt
+MOUSEION_DATABASE_MAX_CONNS=10
+MOUSEION_S3_HOST=s3.infra.justinhayes.me
+MOUSEION_S3_ADDRESS=192.168.0.16
+MOUSEION_S3_CA_FILE=$RESTORE_DIR/s3-ca.crt
+MOUSEION_S3_BUCKET=mouseion-restore
+MOUSEION_S3_REGION=garage
+MOUSEION_DICTIONARY_HOST_DIR=$MOUSEION_DIR/dictionary
+MOUSEION_LLM_ENABLED=false
+MOUSEION_PUBLIC_URL=
+TS_AUTHKEY=unused
+GARAGE_RPC_SECRET=unused
+GARAGE_ADMIN_TOKEN=unused
+EOF
+)
+ssh justin@192.168.0.16 \
+  "sudo cat /root/.alexandria-object-restore-mouseion.key" |
+  jq -r '"MOUSEION_S3_ACCESS_KEY_ID=\(.access_key_id)",
+    "MOUSEION_S3_SECRET_ACCESS_KEY=\(.secret_access_key)"' \
+  >> "$RESTORE_DIR/restore.env"
+```
+
+Add a third overlay that uses the chosen images, removes `tailscale`, and
+publishes `web` on dev01's loopback only:
+
+```bash
+cat > "$RESTORE_DIR/compose.restore.yaml" <<'EOF'
+services:
+  tailscale: !reset null
+  nlp-init:
+    build: !reset null
+    image: ${RESTORE_NLP_INIT_IMAGE:?}
+    pull_policy: never
+  nlp:
+    build: !reset null
+    image: ${RESTORE_NLP_IMAGE:?}
+    pull_policy: never
+    restart: "no"
+  web:
+    build: !reset null
+    image: ${RESTORE_WEB_IMAGE:?}
+    pull_policy: never
+    restart: "no"
+    ports:
+      - "127.0.0.1:18080:8080"
+volumes:
+  tailscale-state: !reset null
+networks:
+  default:
+    name: mouseion-restore
+    external: true
+EOF
+```
+
+Define the two functions. `restore_compose` always names the project and all four
+files, with the database overlay before the object store overlay. The other
+order brings `garage-init` back, and Compose refuses the project.
+`restore_check` prints the settings that matter and fails on either hard stop:
+
+```bash
+restore_compose() {
+  docker compose --project-name mouseion-restore \
+    --project-directory "$RESTORE_DIR/mouseion" \
+    --env-file "$RESTORE_DIR/restore.env" \
+    -f "$RESTORE_DIR/mouseion/compose.yaml" \
+    -f "$RESTORE_DIR/mouseion/compose.external-db.yaml" \
+    -f "$RESTORE_DIR/mouseion/compose.external-s3.yaml" \
+    -f "$RESTORE_DIR/compose.restore.yaml" "$@"
+}
+
+restore_check() {
+  restore_compose config --format json | jq -e '
+    { project: .name,
+      services: (.services | keys),
+      bucket: .services.web.environment.MOUSEION_S3_BUCKET,
+      database: (.services.web.environment.MOUSEION_DATABASE_URL
+        | sub("^.*@"; "") | sub("/.*$"; "")),
+      hosts: (.services.web.extra_hosts | sort),
+      llm: .services.web.environment.MOUSEION_LLM_ENABLED }
+    | ., (. == {
+        project: "mouseion-restore",
+        services: ["nlp", "nlp-init", "web"],
+        bucket: "mouseion-restore",
+        database: "postgres.mouseion-restore.test:5432",
+        hosts: ["postgres.mouseion-restore.test=10.167.0.10",
+          "s3.infra.justinhayes.me=192.168.0.16"],
+        llm: "false" })'
+}
+
+restore_check
+```
+
+The last line must be `true`. Anything else is a hard stop: correct the settings
+and run it again.
+
+**6. Check the pair, then test Mouseion.** Run `check-objects` before `web`
+starts:
+
+```bash
+restore_check && restore_compose run --rm --no-deps web check-objects
+```
+
+It must exit zero and end with `0 missing, 0 damaged`. If it does not, do not
+start `web`: the exercise has failed. Keep its output as evidence and go to
+step 7.
+
+Start the stack. This downloads about 5 GB of language models. `web` is healthy
+before the language service is ready, and an upload fails until then, so wait for
+both:
+
+```bash
+restore_check && restore_compose up -d --wait web
+until restore_compose logs nlp | grep 'server listening' > /dev/null; do
+  sleep 5
+done
+```
+
+`web` answers on `http://127.0.0.1:18080`. From another machine, forward the port
+first:
+
+```bash
+ssh -L 18080:127.0.0.1:18080 <user>@192.168.0.100
+```
+
+Then test each of these:
+
+1. **Sign-in:** the usual account and password work.
+2. **A book:** one opens from the library and its text loads.
+3. **A cover:** a book's cover image is shown.
+4. **An upload:** on **Devices & sync**, add a Calibre library named `restore`.
+   Push an EPUB that Mouseion does not already hold, using the login that the
+   page shows once:
+
+   ```bash
+   printf '{"uuid":"%s","title":"Restore test","authors":["Restore test"],"languages":["<ISO 639-2 code, such as deu>"],"main_text_confirmed":true}' \
+     "$(cat /proc/sys/kernel/random/uuid)" > "$RESTORE_DIR/upload.json"
+   read -rp 'Username: ' CALIBRE_USER
+   read -rsp 'Password: ' CALIBRE_PASSWORD; echo
+   printf 'X-Auth-User: %s\nX-Auth-Key: %s\n' "$CALIBRE_USER" "$CALIBRE_PASSWORD" |
+     curl --fail-with-body --header @- \
+     --form "metadata=<$RESTORE_DIR/upload.json" --form "epub=@<file>.epub" \
+     http://127.0.0.1:18080/calibre/v1/books
+   ```
+
+   It prints a `book_id`. Run `check-objects` again: it must pass and count at
+   least one more object.
+
+   ```bash
+   restore_check && restore_compose run --rm --no-deps web check-objects
+   ```
+
+5. **A background job:** `sweep_unreferenced_objects` and `study_day_rollover`
+   run at startup. Jobs since `T` can only be this stack's. At least one must be
+   `completed`, and none `discarded`:
+
+   ```bash
+   docker exec mouseion-restore-db psql -U mouseion -d mouseion -c \
+     "SELECT kind, state, count(*) FROM river_job
+      WHERE attempted_at > '$T' GROUP BY kind, state ORDER BY kind, state"
+   ```
+
+**7. Remove everything,** whether or not the test passed. Remove the stack before
+its bucket and database:
+
+```bash
+restore_compose down --volumes
+docker rm --force --volumes mouseion-restore-db
+docker network rm mouseion-restore
+git -C "$MOUSEION_DIR" worktree remove --force "$RESTORE_DIR/mouseion"
+rm -rf -- "${RESTORE_DIR:?}"
+ssh justin@192.168.0.15 "sudo pg_dropcluster --stop 19 scratch"
+ssh justin@192.168.0.16 \
+  "sudo /usr/local/sbin/alexandria-object-restore remove-scratch --app mouseion"
+```
+
+Confirm that nothing is left. The first two commands print nothing, and the third
+lists only `main`:
+
+```bash
+docker ps -a --filter name=mouseion-restore --format '{{.Names}}'
+docker volume ls --filter name=mouseion-restore --format '{{.Name}}'
+ssh justin@192.168.0.15 "pg_lsclusters"
+```
+
+Expected observation: `restore_check` prints `true`; `check-objects` passes before
+`web` starts and again after the upload; all five tests in step 6 pass; and live
+Mouseion runs throughout, with its containers not restarted.
+
+Rollback: step 7 is safe at any point. Live Mouseion, its database, and its bucket
+are never written to.
+
+Retained evidence: record `T`, the snapshot IDs, the Mouseion commit, both
+`check-objects` summaries, each test's result, the time each step took, and the
+removal under `docs/evidence/`. Never include the scratch key, either password, or
+`restore.env`.
+
+### Real recovery
+
+This applies once live Mouseion keeps its files on `obj01`. Run the `docker
+compose` commands in the live Mouseion directory on dev01, with its own settings.
+
+1. Stop Mouseion, and keep `web` stopped until step 5:
+
+   ```bash
+   docker compose stop web
+   ```
+
+2. Choose one `T` for both halves, as in step 1 of the
+   [test restore](#test-restore). To lose the least, use the newest snapshot from
+   before the damage that both K4 and B4 accept. If a server is lost, rebuild it
+   first.
+3. Restore the database to `T` by
+   [B4's](../postgresql/backup-and-recovery.md#b4-restore) matching path: one app
+   lost data, or the whole server is lost. Include its `database.yml` run, but do
+   not start Mouseion.
+4. Restore the files to the same `T` on `obj01`. Check the scratch bucket as
+   [K4](#k4-restore) describes before running `live`:
+
+   ```bash
+   sudo /usr/local/sbin/alexandria-object-restore scratch --app mouseion --at <T>
+   sudo /usr/local/sbin/alexandria-object-restore live --app mouseion --at <T>
+   sudo /usr/local/sbin/alexandria-object-restore remove-scratch --app mouseion
+   ```
+
+   `live` adds only missing files. Files written after `T` stay in the bucket,
+   and Mouseion's cleanup removes them later.
+5. Check the pair, and start `web` only if it passes:
+
+   ```bash
+   docker compose run --rm --no-deps web check-objects && docker compose up -d web
+   ```
+
+6. Test sign-in, a book, a cover, an upload, and a background job. Then confirm
+   that both health checks are green and that a new snapshot of the bucket has
+   succeeded.
+
+Hard stop: `check-objects` reports a missing or damaged file. Leave `web` stopped
+and keep the output. Its startup jobs would run against a pair that does not
+match.
+
+Retained evidence: record `T`, the snapshot IDs, the B4 path used, the
+`check-objects` summary, and the measured loss and duration under
+`docs/evidence/`.
