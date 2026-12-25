@@ -87,15 +87,21 @@ Run everything from the trusted control machine.
    ```
 
 6. Remove every temporary local login created for this session. If no temporary
-   account was created, these checks must print only the confirmation lines. If
-   one was created, remove its configuration and password hash, and log out any
-   `argocd` CLI session:
+   account was created, skip the two patch commands and run only the checks
+   below; they must print nothing for `accounts.*`. If one was created, first
+   remove its configuration and password hash:
 
    ```bash
    kubectl --context k3s-ansible -n argocd patch configmap argocd-cm --type=merge \
      -p '{"data":{"accounts.<temp-account>":null}}'
    kubectl --context k3s-ansible -n argocd patch secret argocd-secret --type=merge \
      -p '{"data":{"accounts.<temp-account>.passwordHash":null,"accounts.<temp-account>.passwordMtime":null}}'
+   ```
+
+   Then run the confirmation checks, log out any `argocd` CLI session, and
+   delete any temporary Secret you created (never `argocd-initial-admin-secret`):
+
+   ```bash
    kubectl --context k3s-ansible -n argocd get configmap argocd-cm -o json \
      | jq -r '.data | keys[] | select(startswith("accounts."))'
    kubectl --context k3s-ansible -n argocd get secret argocd-secret -o json \
@@ -103,12 +109,11 @@ Run everything from the trusted control machine.
    kubectl --context k3s-ansible -n argocd get secrets
    ```
 
-   The two `jq` checks print nothing for `accounts.*` keys. Delete any
-   temporary Secret you created; do not delete `argocd-initial-admin-secret`.
-   If an `argocd` CLI login was used, run `argocd logout 127.0.0.1:8080` (when
-   installed) and remove any transient CLI config or token file you created.
-   If `argocd-cm` was patched for a temporary account, restore the Ansible-owned
-   configuration from `ansible/`:
+   The two `jq` checks print nothing for `accounts.*` keys. If an `argocd` CLI
+   login was used, run `argocd logout 127.0.0.1:8080` (when installed) and
+   remove any transient CLI config or token file you created. If `argocd-cm`
+   was patched for a temporary account, restore the Ansible-owned configuration
+   from `ansible/`:
 
    ```bash
    ansible-playbook -i inventory.yml --ask-vault-pass playbooks/bootstrap-argocd.yml

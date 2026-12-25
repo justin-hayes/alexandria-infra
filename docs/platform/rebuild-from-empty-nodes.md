@@ -125,12 +125,15 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    ```
 
 7. If rebuild diagnosis changed the Ansible Vault or OpenTofu state as an
-   accepted change, create and verify a new bundle as in
+   accepted change, create and verify a new bundle from the same checkout used
+   for this rebuild (the canonical trusted checkout below; substitute its path
+   with the checkout root if you used another clean checkout) as in
    [docs/platform/recovery-bundle.md](recovery-bundle.md):
 
    ```bash
    export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
-   python3 scripts/recovery_bundle.py create --source-root /home/justin/Code/alexandria-infra
+   cd /home/justin/Code/alexandria-infra
+   python3 scripts/recovery_bundle.py create --source-root "$(pwd)"
    python3 scripts/recovery_bundle.py verify
    ```
 

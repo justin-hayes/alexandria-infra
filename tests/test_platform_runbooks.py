@@ -30,6 +30,35 @@ REQUIRED_SECTIONS = (
     "## Retained evidence",
 )
 REQUIREMENTS = ("BOOT-07", "BOOT-08", "ACCESS-06", "LIFE-05", "LIFE-06", "LIFE-11")
+RUNBOOK_REQUIREMENTS = {
+    "rollback-or-rebuild.md": (
+        "BOOT-07",
+        "BOOT-08",
+        "LIFE-05",
+        "LIFE-06",
+        "LIFE-11",
+    ),
+    "rebuild-from-empty-nodes.md": (
+        "BOOT-07",
+        "BOOT-08",
+        "LIFE-05",
+        "LIFE-06",
+        "LIFE-11",
+    ),
+    "break-glass-argocd-port-forward.md": ("ACCESS-06", "LIFE-11"),
+    "rotate-bootstrap-credentials.md": (
+        "ACCESS-09",
+        "SECRET-07",
+        "LIFE-08",
+        "LIFE-11",
+    ),
+    "return-to-git.md": (
+        "BOOT-08",
+        "LIFE-05",
+        "LIFE-06",
+        "LIFE-11",
+    ),
+}
 EXPECTED_REFERENCES = {
     "scripts/recovery_bundle.py",
     "scripts/verify_platform.py",
@@ -84,6 +113,13 @@ class PlatformRunbookTests(unittest.TestCase):
             )
 
     def test_every_requirement_is_traced(self) -> None:
+        for name, requirements in RUNBOOK_REQUIREMENTS.items():
+            for requirement in requirements:
+                self.assertIn(
+                    requirement,
+                    self.runbook_texts[name],
+                    f"{requirement} must appear in docs/platform/{name}",
+                )
         for requirement in REQUIREMENTS:
             self.assertIn(
                 requirement,
