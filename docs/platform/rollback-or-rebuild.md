@@ -1,0 +1,167 @@
+# Rollback or rebuild
+
+This runbook decides whether a failed change to the Bootstrap substrate or the
+Reconciled platform is rolled back source-first or followed by a rebuild. It
+covers `BOOT-07`, `BOOT-08`, `LIFE-05`, `LIFE-06`, and `LIFE-11`, and reflects
+ADR 0008 §1 (Cilium Gateway is the only cluster edge), §3 (Ansible owns all Argo
+CD configuration), and §4 (one readiness command decides readiness).
+
+Run everything from the trusted control machine.
+
+## Prerequisites
+
+- A checkout of `alexandria-infra` and access to the private
+  `alexandria-platform` repository.
+- The admin kubeconfig at `~/.kube/config` with context `k3s-ansible`, plus
+  `kubectl`, `python3`, and `ansible-playbook` with the collections pinned in
+  `ansible/requirements.yml`.
+- The Ansible Vault passphrase in a protected file or prompt when a Bootstrap
+  playbook will run; never on a command line or in logs.
+- The recent sanitized platform reports under `docs/evidence/platform/` and the
+  source revision or pull request of the change being evaluated.
+- A UTC start time. After a hard-gate failure, `LIFE-05` allows one source-level
+  corrective attempt or 60 minutes of diagnosis, whichever comes first.
+
+## Authoritative inputs
+
+- The current readiness result from `scripts/verify_platform.py` and the hard
+  gate that failed. `docs/validation/readiness-allowlist.json` is empty for
+  `BootstrapReady`; an allowlisted failure does not grant a verdict.
+- Source declarations: `alexandria-infra` history, `ansible/inventory.yml`,
+  `ansible/group_vars/all/vars.yml`, and the Bootstrap playbooks; the protected
+  `main` branch of `alexandria-platform` (`GITOPS-01`), rooted at
+  `clusters/homelab/bootstrap` and `clusters/homelab`.
+- The ownership boundary in `docs/validation/ownership.json` and ADR 0008 §3:
+  Ansible owns the substrate and Argo CD configuration; Argo CD owns only
+  resources declared on `alexandria-platform` `main`.
+- The newest verified recovery bundle on the Synology NFS export
+  `/srv/alexandria-recovery` (`docs/platform/recovery-bundle.md`) when Vault or
+  OpenTofu state must be restored.
+- Read-only Kubernetes API answers only for the live state; do not infer state
+  from a closed ticket.
+
+## Commands
+
+Record the start time and read the hard gates:
+
+```bash
+date -u +%FT%TZ
+python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+python3 scripts/verify_platform.py \
+  --gate cilium-healthy \
+  --gate argocd-healthy \
+  --gate legacy-datapath-absent \
+  --gate ownership-disjoint \
+  --context k3s-ansible
+```
+
+If a gate result is unclear, inspect only with read-only queries:
+
+```bash
+kubectl --context k3s-ansible get nodes
+kubectl --context k3s-ansible -n kube-system get daemonset,deployment
+kubectl --context k3s-ansible -n argocd get applications
+```
+
+Choose the action from these observations:
+
+| Observation | Action |
+| --- | --- |
+| A Reconciled platform sync failed, while `cilium-healthy` and `argocd-healthy` still pass | Roll back the platform change in `alexandria-platform`; leave immediate networking and Argo CD in place (`BOOT-07`). |
+| One Bootstrap substrate declaration changed, the prior declaration is known, ownership is disjoint, and the datapath and datastore state is clear | Roll back source-first in `alexandria-infra`, restore the prior declaration, and rerun local and end-to-end gates (`BOOT-08`, `LIFE-05`). |
+| A forbidden legacy datapath resource (Traefik, ServiceLB, Flannel, or kube-proxy) is present, the datapath or datastore state is ambiguous, ownership overlaps, or the prior declaration cannot reproduce its previous verdict | Rebuild from empty Nodes; do not repair the live datapath in place (`BOOT-07`, `LIFE-06`, ADR 0008 §1). |
+| Git, DNS, or sign-in is unavailable and access to Argo CD is needed to diagnose or make an emergency change | Use [break-glass access](break-glass-argocd-port-forward.md) (`ACCESS-06`), then return to Git. |
+
+Roll back a Reconciled platform change in `alexandria-platform` by opening a
+pull request against `main` that reverts the offending commit, running the
+platform repository's own credential-free `python3 scripts/validate_repository.py all`,
+waiting for the protected-branch check, and merging it. Let the root Application
+reconcile the reverted declaration; do not touch the Bootstrap substrate for an
+application-only failure.
+
+Roll back a Bootstrap change source-first in `alexandria-infra`: revert the
+commit on a branch, open a reviewed pull request against `main`, run
+`python3 scripts/validate_repository.py all`, merge it, then apply the prior
+declaration from the canonical trusted checkout:
+
+```bash
+cd ansible
+ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml \
+  --limit k3s_cluster,localhost --forks=1
+```
+
+`--limit k3s_cluster,localhost` avoids changes to the Standalone VMs. If the
+failed change was made live rather than in source, treat it as an emergency
+change and follow [return to Git](return-to-git.md); never keep the live value
+as the new declaration without a reviewed source change.
+
+Rerun the local and end-to-end gates after the rollback:
+
+```bash
+python3 scripts/validate_repository.py all
+python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible \
+  --report docs/evidence/platform/
+```
+
+If the hard gate persists after one source-level corrective attempt or 60
+minutes of diagnosis, restore the previous declaration and rerun both gates.
+If the prior declaration still cannot reproduce the previous verdict, stop
+rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
+
+## Expected results
+
+- The chosen action matches the observed hard gates and ownership boundary.
+- A Reconciled platform rollback leaves `cilium-healthy` and `argocd-healthy`
+  passing while the application returns to its prior declared state.
+- A Bootstrap rollback leaves the cluster matching the merged source revision;
+  the `site.yml` run reports `failed=0`, and no persistent change remains on a
+  second run.
+- The report under `docs/evidence/platform/` shows `BootstrapReady: granted`
+  with an empty allowlist, and `python3 scripts/validate_repository.py all`
+  exits 0.
+- No live-only change, temporary local login, or secret appears in Git or in
+  the retained report.
+
+## Hard stops
+
+- Never repair an ambiguous datapath or datastore, a mixed CNI datapath, or an
+  ownership overlap in place; rebuild instead (`BOOT-07`, `LIFE-06`).
+- Never delete or modify a cluster resource by hand to make a gate pass, and
+  never remove Argo CD tracking metadata to hide an ownership claim.
+- Never roll back by editing live resources without a matching source change;
+  Bootstrap changes are source-first and change one pin at a time unless the
+  transition is inseparable (`BOOT-08`).
+- Never run `site.yml` without `--limit k3s_cluster,localhost`; `db01` and
+  `obj01` are out of scope.
+- Never delete `argocd-initial-admin-secret`; it remains until #197 updates the
+  break-glass runbook after SSO validation.
+- Never pass the Vault passphrase on a command line, print a secret, or leave a
+  temporary local account or port-forward behind.
+- Never delete or overwrite the newest good recovery bundle while restoring
+  Vault or OpenTofu state.
+
+## Rollback or rebuild
+
+- If a rollback cannot restore the previous verdict, or live state is ambiguous
+  or overlapping, stop rolling back and follow
+  [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
+- If Git, DNS, or sign-in prevents access to Argo CD, use
+  [break-glass access](break-glass-argocd-port-forward.md) and then
+  [return to Git](return-to-git.md).
+- If the Ansible Vault or OpenTofu state is damaged, restore the newest
+  verified bundle as described in
+  [docs/platform/recovery-bundle.md](recovery-bundle.md); never delete the
+  newest good bundle or pass its passphrase on a command line.
+- If a forbidden legacy datapath resource is present, treat the network state
+  as ambiguous and rebuild with `playbooks/reset.yml` followed by
+  `playbooks/site.yml`.
+
+## Retained evidence
+
+Record under `docs/evidence/platform/` the UTC start and end times, failed hard
+gates, source revisions evaluated, whether rollback or rebuild was chosen and
+why, commands run, the resulting `verify_platform.py` report path, and the final
+verdict. Record rollback results and any second-run summary. Never record secret
+values, tokens, private keys, the Vault passphrase, the recovery bundle
+passphrase, kubeconfig contents, or raw Secret data.
