@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import io
 import os
 import shutil
@@ -207,6 +208,115 @@ class ValidationRunnerTests(unittest.TestCase):
                     f"shard work directory was not cleaned: {work_dir}",
                 )
             self.assertNotIn("timed out", summary)
+
+    def outcome_shard(
+        self, coord: Path, name: str, exit_code: int
+    ) -> validation_runner.Shard:
+        return validation_runner.Shard(
+            name=name,
+            env={},
+            command=(
+                sys.executable,
+                "-c",
+                OUTCOME_SHARD_SCRIPT,
+                str(coord),
+                name,
+                str(exit_code),
+            ),
+        )
+
+    def test_default_work_dirs_live_outside_repo_and_are_removed(self) -> None:
+        self.assertEqual(validation_runner.LOG_ROOT, ROOT / ".validation-logs")
+        self.assertEqual(validation_runner.WORK_ROOT, Path("/var/tmp"))
+        with tempfile.TemporaryDirectory() as temp_text:
+            base = Path(temp_text).resolve()
+            coord = base / "coord"
+            coord.mkdir()
+            log_root = base / "logs"
+            work_root = base / "var-tmp"
+            work_root.mkdir()
+            names = ("database-1-of-4", "object-store-2-of-4")
+            shards = [
+                self.outcome_shard(coord, names[0], 0),
+                self.outcome_shard(coord, names[1], 3),
+            ]
+            output = io.StringIO()
+            with (
+                mock.patch.object(validation_runner, "LOG_ROOT", log_root),
+                mock.patch.object(validation_runner, "WORK_ROOT", work_root),
+                mock.patch.object(
+                    validation_runner, "default_shards", return_value=shards
+                ),
+                contextlib.redirect_stdout(output),
+            ):
+                code = validation_runner.main()
+
+            self.assertEqual(code, 1, output.getvalue())
+            self.assertNotIn("cleanup error", output.getvalue())
+            (log_dir,) = log_root.iterdir()
+            work_dirs = [
+                Path((coord / f"{name}.started").read_text(encoding="utf-8"))
+                for name in names
+            ]
+            self.assertEqual(len(set(work_dirs)), len(names))
+            for work_dir in work_dirs:
+                self.assertEqual(
+                    work_dir.parent, work_root / f"alexandria-validation-{log_dir.name}"
+                )
+            self.assertEqual(list(work_root.iterdir()), [])
+            self.assertEqual(
+                {path.name for path in log_dir.iterdir()},
+                {f"{name}.log" for name in names},
+            )
+            self.assertIn(
+                f"failure context from {names[1]}",
+                (log_dir / f"{names[1]}.log").read_text(encoding="utf-8"),
+            )
+
+    def test_default_work_parent_never_reuses_an_existing_directory(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_text:
+            work_root = Path(temp_text)
+            with mock.patch.object(validation_runner, "WORK_ROOT", work_root):
+                first = validation_runner._create_work_parent("20261224T200000Z")
+                second = validation_runner._create_work_parent("20261224T200000Z")
+
+            self.assertEqual(first.name, "alexandria-validation-20261224T200000Z")
+            self.assertNotEqual(first, second)
+            for path in (first, second):
+                self.assertEqual(path.parent, work_root)
+                self.assertEqual(path.stat().st_mode & 0o777, 0o700)
+
+    def test_default_work_parent_cleanup_failures_are_reported_once(self) -> None:
+        name = "database-1-of-4"
+        for target, message in (
+            ("shutil.rmtree", "could not remove work directory for"),
+            ("Path.rmdir", "could not remove work directory parent"),
+        ):
+            with self.subTest(target=target), tempfile.TemporaryDirectory() as temp_text:
+                base = Path(temp_text)
+                coord = base / "coord"
+                coord.mkdir()
+                work_root = base / "var-tmp"
+                work_root.mkdir()
+                output = io.StringIO()
+                with (
+                    mock.patch.object(validation_runner, "WORK_ROOT", work_root),
+                    mock.patch(
+                        f"run_validation.{target}",
+                        side_effect=OSError("simulated cleanup failure"),
+                    ),
+                ):
+                    code = validation_runner.run_validation(
+                        [self.outcome_shard(coord, name, 0)],
+                        log_dir=base / "logs",
+                        output=output,
+                    )
+
+                summary = output.getvalue()
+                self.assertEqual(code, 1, summary)
+                self.assertIn("1 cleanup error(s):", summary)
+                self.assertIn(message, summary)
+                self.assertTrue((base / "logs" / f"{name}.log").is_file())
 
     def test_failing_shard_exits_nonzero_names_shard_and_log_and_cleans_up(self) -> None:
         with tempfile.TemporaryDirectory() as temp_text:

@@ -17,6 +17,9 @@ from typing import Sequence, TextIO
 
 ROOT = Path(__file__).resolve().parents[1]
 LOG_ROOT = ROOT / ".validation-logs"
+# Disk-backed, unlike a tmpfs /tmp, and outside the repository, where
+# issue-postgresql-certificate.sh refuses to write the tests' keys.
+WORK_ROOT = Path("/var/tmp")
 SHARD_COUNT = 4
 
 
@@ -90,6 +93,16 @@ def create_log_dir(now: datetime | None = None) -> Path:
     return candidate
 
 
+def _create_work_parent(run_name: str) -> Path:
+    """Create a private work directory for this run, never reusing an existing one."""
+    candidate = WORK_ROOT / f"alexandria-validation-{run_name}"
+    try:
+        candidate.mkdir(mode=0o700)
+    except FileExistsError:
+        candidate = Path(tempfile.mkdtemp(prefix=f"{candidate.name}-", dir=WORK_ROOT))
+    return candidate
+
+
 def _display_path(path: Path) -> str:
     try:
         return str(path.resolve().relative_to(ROOT))
@@ -116,10 +129,18 @@ def run_validation(
     cwd: Path = ROOT,
     output: TextIO | None = None,
 ) -> int:
-    """Run ``shards`` concurrently, write per-shard logs, and summarize results."""
+    """Run ``shards`` concurrently, write per-shard logs, and summarize results.
+
+    Shard work directories hold multi-gigabyte loop-disk images, so by default
+    they live in a per-run directory under ``WORK_ROOT``, named after ``log_dir``.
+    That default parent is removed with them.
+    """
     output = output or sys.stdout
     log_dir.mkdir(parents=True, exist_ok=True)
-    if work_parent is not None:
+    owns_work_parent = work_parent is None
+    if work_parent is None:
+        work_parent = _create_work_parent(log_dir.name)
+    else:
         work_parent.mkdir(parents=True, exist_ok=True)
     states: list[_ShardState] = []
     cleanup_errors: list[str] = []
@@ -132,7 +153,7 @@ def run_validation(
                 state.work_dir = Path(
                     tempfile.mkdtemp(
                         prefix=f"ai-validation-{shard.name}-",
-                        dir=str(work_parent) if work_parent is not None else None,
+                        dir=str(work_parent),
                     )
                 )
             except OSError as exc:
@@ -191,15 +212,25 @@ def run_validation(
                     f"could not close log for {state.shard.name} "
                     f"{_display_path(state.log_path)}: {exc}"
                 )
+        work_dir_left = False
         for state in states:
             if state.work_dir is None:
                 continue
             try:
                 shutil.rmtree(state.work_dir)
             except OSError as exc:
+                work_dir_left = True
                 cleanup_errors.append(
                     f"could not remove work directory for {state.shard.name} "
                     f"{_display_path(state.work_dir)}: {exc}"
+                )
+        if owns_work_parent and not work_dir_left:
+            try:
+                work_parent.rmdir()
+            except OSError as exc:
+                cleanup_errors.append(
+                    f"could not remove work directory parent "
+                    f"{_display_path(work_parent)}: {exc}"
                 )
 
     results = [

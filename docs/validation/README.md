@@ -75,11 +75,14 @@ python3 scripts/run_validation.py
 Each shard runs in its own process with its own `TMPDIR` work directory and
 writes a verbose (`-v --durations 0`) log under
 `.validation-logs/<UTC timestamp>/`, named after the shard (for example
-`database-1-of-4.log` and `object-store-1-of-4.log`). The runner waits for every
-shard, prints a concise pass/fail summary, removes each shard's temporary work
-directory even after a failure, and exits non-zero naming every failing shard
-and its log path when any shard fails. Logs are kept for diagnosis, and the
-runner relies on the test harness cleanup to remove containers, networks,
+`database-1-of-4.log` and `object-store-1-of-4.log`). Work directories live on
+disk under `/var/tmp/alexandria-validation-<UTC timestamp>/`, not in `/tmp`,
+where the shards' loop-disk images would fill a tmpfs, and not in the repository,
+where the certificate script refuses to write keys. The runner waits for every
+shard, prints a concise pass/fail summary, removes each shard's work directory
+and then the run's `/var/tmp` directory even after a failure, and exits non-zero
+naming every failing shard and its log path when any shard fails. Logs are kept
+for diagnosis, and the runner relies on the test harness cleanup to remove containers, networks,
 volumes, and loop devices. CI keeps its own four-shard matrices and does not use
 this local runner.
 
