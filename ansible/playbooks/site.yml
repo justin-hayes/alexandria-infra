@@ -118,3 +118,6 @@
 
 - name: Install and verify the Cilium bootstrap datapath
   ansible.builtin.import_playbook: bootstrap-network.yml
+
+- name: Install the pinned Argo CD bootstrap controllers
+  ansible.builtin.import_playbook: bootstrap-argocd.yml

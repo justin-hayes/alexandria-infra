@@ -1,0 +1,150 @@
+---
+- name: Install the pinned Argo CD bootstrap controllers
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    kubeconfig_path: "{{ lookup('env', 'HOME') }}/.kube/config"
+    argocd_values:
+      configs:
+        cm:
+          resource.customizations.health.argoproj.io_Application: |
+            hs = {}
+            if obj.status ~= nil and obj.status.health ~= nil then
+              hs.status = obj.status.health.status
+              hs.message = obj.status.health.message
+            else
+              hs.status = "Progressing"
+              hs.message = "Application has not reported health yet"
+            end
+            return hs
+          application.resourceTrackingMethod: annotation
+        params:
+          server.insecure: "true"
+      server:
+        ingress:
+          enabled: false
+        service:
+          type: ClusterIP
+
+  tasks:
+    - name: Require the trusted control-machine tools
+      ansible.builtin.command: "{{ item.command }}"
+      loop:
+        - { name: kubectl, command: "kubectl version --client" }
+        - { name: helm, command: "helm version" }
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Register the Argo Helm repository
+      kubernetes.core.helm_repository:
+        name: argo
+        repo_url: https://argoproj.github.io/argo-helm
+
+    - name: Install the pinned Argo CD release
+      kubernetes.core.helm:
+        name: argocd
+        chart_ref: argo/argo-cd
+        chart_version: "{{ argocd_chart_version }}"
+        release_namespace: "{{ argocd_namespace }}"
+        release_state: present
+        create_namespace: true
+        wait: true
+        wait_timeout: 15m
+        values: "{{ argocd_values }}"
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+
+    - name: Read the Argo CD server Deployment
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: apps/v1
+        kind: Deployment
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-server
+      register: argocd_server_deployment
+
+    - name: Restore the pinned Argo CD release when its server Deployment is missing
+      kubernetes.core.helm:
+        name: argocd
+        chart_ref: argo/argo-cd
+        chart_version: "{{ argocd_chart_version }}"
+        release_namespace: "{{ argocd_namespace }}"
+        release_state: present
+        create_namespace: true
+        wait: true
+        wait_timeout: 15m
+        force: true
+        values: "{{ argocd_values }}"
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+      when: argocd_server_deployment.resources | length == 0
+
+    - name: Wait for the Argo CD controllers
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --context {{ kube_context }} -n {{ argocd_namespace }}
+          rollout status {{ item }} --timeout=10m
+      loop:
+        - deployment/argocd-server
+        - deployment/argocd-repo-server
+        - statefulset/argocd-application-controller
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Read the Argo CD configuration ConfigMaps
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: ConfigMap
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ item }}"
+      register: argocd_configmaps
+      loop:
+        - argocd-cm
+        - argocd-cmd-params-cm
+        - argocd-rbac-cm
+
+    - name: Confirm Argo CD owns its configuration with the declared values
+      ansible.builtin.assert:
+        that:
+          - argocd_configmaps.results[0].resources | length == 1
+          - argocd_configmaps.results[0].resources[0].data['resource.customizations.health.argoproj.io_Application'] is defined
+          - argocd_configmaps.results[0].resources[0].data['resource.customizations.health.argoproj.io_Application.lua'] is not defined
+          - argocd_configmaps.results[0].resources[0].data['application.resourceTrackingMethod'] == 'annotation'
+          - argocd_configmaps.results[1].resources | length == 1
+          - argocd_configmaps.results[1].resources[0].data['server.insecure'] == 'true'
+          - argocd_configmaps.results[2].resources | length == 1
+        fail_msg: Argo CD is running with configuration different from the declared pins.
+
+    - name: Read the Argo CD server Service
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Service
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-server
+      register: argocd_server_service
+
+    - name: Read Argo CD Ingress resources
+      ansible.builtin.command:
+        cmd: kubectl --context {{ kube_context }} -n {{ argocd_namespace }} get ingress --ignore-not-found -o name
+      register: argocd_ingresses
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Confirm Argo CD is exposed only in-cluster
+      ansible.builtin.assert:
+        that:
+          - argocd_server_service.resources | length == 1
+          - argocd_server_service.resources[0].spec.type == 'ClusterIP'
+          - argocd_ingresses.stdout | trim == ''
+        fail_msg: Argo CD must have no Ingress and a ClusterIP server Service; TLS ends at the Gateway.

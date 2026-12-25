@@ -21,6 +21,12 @@ gateway_api_crds:
   - referencegrants
   - tlsroutes
 
+# Argo CD bootstrap pins. These values are consumed by the localhost Argo CD
+# play after the Cilium datapath has passed.
+argocd_chart_version: 10.20.14
+argocd_version: v3.6.7
+argocd_namespace: argocd
+
 # GitHub App that lets Argo CD read justin-hayes/alexandria-platform.
 argocd_repository_app_id: "6392746"
 argocd_repository_app_installation_id: "197377577"
