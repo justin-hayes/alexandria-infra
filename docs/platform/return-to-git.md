@@ -25,6 +25,10 @@ Run everything from the trusted control machine.
   that no temporary local login or port-forward remains.
 - If credentials were rotated during the incident, the procedure in
   [rotate Bootstrap credentials](rotate-bootstrap-credentials.md) is complete.
+- If a recovery bundle must be created or restored, the Synology recovery share
+  at `/srv/alexandria-recovery` has its Synology snapshot requirement for
+  `LIFE-08` checked and recorded as required in
+  [docs/platform/recovery-bundle.md](recovery-bundle.md).
 
 ## Authoritative inputs
 
@@ -80,6 +84,7 @@ Run everything from the trusted control machine.
      cd ansible
      ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml \
        --limit k3s_cluster,localhost --forks=1
+     cd ..
      ```
 
      If the emergency change was a live patch, the playbook restores the
@@ -147,6 +152,7 @@ Run everything from the trusted control machine.
 
    ```bash
    export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
+   cd /home/justin/Code/alexandria-infra
    python3 scripts/recovery_bundle.py create --source-root /home/justin/Code/alexandria-infra
    python3 scripts/recovery_bundle.py verify
    ```

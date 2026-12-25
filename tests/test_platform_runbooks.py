@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import posixpath
 import re
 import subprocess
 import sys
@@ -89,6 +90,10 @@ class PlatformRunbookTests(unittest.TestCase):
             name: (DOCS / name).read_text(encoding="utf-8")
             for name in REQUIRED_RUNBOOKS
         }
+        cls.document_texts = {
+            name: (DOCS / name).read_text(encoding="utf-8")
+            for name in (*REQUIRED_RUNBOOKS, *EXISTING_DOCUMENTS)
+        }
         cls.text = "\n".join(cls.runbook_texts.values())
         cls.specification = SPECIFICATION.read_text(encoding="utf-8")
 
@@ -167,6 +172,86 @@ class PlatformRunbookTests(unittest.TestCase):
             "BootstrapReady",
         ):
             self.assertIn(expected, rebuild)
+
+    def test_rebuild_restores_state_before_conditional_opentofu(self) -> None:
+        rebuild = self.runbook_texts["rebuild-from-empty-nodes.md"]
+        self.assertNotIn("with OpenTofu as in `docs/spec/build-spec.md` first", rebuild)
+        self.assertLess(
+            rebuild.index("scripts/recovery_bundle.py restore --to"),
+            rebuild.index("tofu plan -out=recovery-node-plan"),
+        )
+        for expected in (
+            'module.vm["node01"]',
+            'module.vm["node02"]',
+            'module.vm["node03"]',
+            'module.standalone_vm["db01"]',
+            'module.standalone_vm["obj01"]',
+            "excludes the Standalone VMs",
+        ):
+            self.assertIn(expected, rebuild)
+
+    def test_synology_snapshot_requirement_is_documented(self) -> None:
+        recovery = self.document_texts["recovery-bundle.md"]
+        for expected in (
+            "Snapshot Replication",
+            "LIFE-08",
+            "ten transaction",
+            "twelve monthly",
+            "does not satisfy",
+            "docs/evidence/platform/",
+        ):
+            self.assertIn(expected, recovery)
+        for name in (
+            "rebuild-from-empty-nodes.md",
+            "rollback-or-rebuild.md",
+            "rotate-bootstrap-credentials.md",
+            "return-to-git.md",
+        ):
+            self.assertIn("recovery-bundle.md", self.runbook_texts[name])
+            self.assertIn("LIFE-08", self.runbook_texts[name])
+
+    def test_script_commands_run_from_the_repository_root(self) -> None:
+        fence = re.compile(r"```bash\n(.*?)```", re.DOTALL)
+        canonical_root = "/home/justin/Code/alexandria-infra"
+        for name, text in self.document_texts.items():
+            cwd = canonical_root
+            for block in fence.findall(text):
+                for line in block.splitlines():
+                    command = line.strip()
+                    if command.startswith("cd "):
+                        target = command[3:].strip()
+                        cwd = posixpath.normpath(
+                            target if target.startswith("/") else posixpath.join(cwd, target)
+                        )
+                    elif "python3 scripts/" in command:
+                        self.assertEqual(
+                            cwd,
+                            canonical_root,
+                            f"docs/platform/{name} runs {command!r} from {cwd}, not the repository root",
+                        )
+
+    def test_rotate_bundles_before_revoking_old_credentials(self) -> None:
+        rotate = self.runbook_texts["rotate-bootstrap-credentials.md"]
+        github = rotate[
+            rotate.index("### Rotate the GitHub App private key") :
+            rotate.index("### Rotate both Bitwarden machine-account tokens")
+        ]
+        bitwarden = rotate[
+            rotate.index("### Rotate both Bitwarden machine-account tokens") :
+            rotate.index("### Validate after any accepted Vault mutation")
+        ]
+        github = re.sub(r"\s+", " ", github)
+        bitwarden = re.sub(r"\s+", " ", bitwarden)
+        self.assertLess(
+            github.index("recovery_bundle.py create"),
+            github.index("delete the old private key"),
+        )
+        self.assertLess(
+            bitwarden.index("recovery_bundle.py create"),
+            bitwarden.index("revoke the old tokens"),
+        )
+        self.assertIn("create and verify a new recovery bundle", github)
+        self.assertIn("create and verify a new recovery bundle", bitwarden)
 
     def test_break_glass_runbook_uses_port_forward_and_removes_local_logins(self) -> None:
         break_glass = self.runbook_texts["break-glass-argocd-port-forward.md"]

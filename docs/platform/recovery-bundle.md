@@ -21,6 +21,17 @@ machine. The destination is the Synology NFS export
   The output must show `/srv/alexandria-recovery` mounted from
   `192.168.0.189:/volume1/alexandria-recovery` as `nfs`/`nfs4`. Stop if it does
   not.
+- The `alexandria-recovery` shared folder must have Synology snapshots enabled
+  and scheduled (Snapshot Replication, or DSM **Control Panel > Shared Folder >
+  Snapshots & Replication**), with a schedule and retention policy that keeps
+  every one of the ten retained transaction bundles and twelve retained monthly
+  bundles recoverable from snapshot history (`LIFE-08`). The live NFS directory
+  retention of ten transaction and twelve monthly files in
+  `RECOVERY_BUNDLE_DIR` does not satisfy `LIFE-08` by itself: it keeps only the
+  live share's current copies and cannot recover a damaged or deleted bundle.
+  No snapshot check is recorded in this repository yet; perform the verification
+  below and record its result under `docs/evidence/platform/` before relying on
+  this share for recovery.
 - `RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery`.
 - The canonical local trusted files in `/home/justin/Code/alexandria-infra`:
   - `ansible/group_vars/all/vault.yml`
@@ -51,7 +62,26 @@ above.
 
 ## Commands
 
-Set the destination to the mounted Synology recovery share:
+1. Verify the Synology snapshot requirement before writing or relying on a
+   bundle. In DSM as an administrator on `192.168.0.189`, open **Snapshot
+   Replication > Snapshots** for `alexandria-recovery` (or **Control Panel >
+   Shared Folder > `alexandria-recovery` > Edit > Snapshots & Replication**) and
+   confirm:
+
+   - snapshots are enabled and scheduled for `alexandria-recovery`;
+   - the retention policy keeps snapshots covering the ten newest transaction
+     bundles and twelve newest monthly bundles (`LIFE-08`);
+   - the snapshot list shows the retained snapshots, their count, and the
+     oldest and newest snapshot times.
+
+   Record in `docs/evidence/platform/` the checked UTC date, shared folder,
+   schedule, retention policy, snapshot count, oldest and newest snapshot
+   times, and confirmation that the ten transaction and twelve monthly bundle
+   versions are covered. If snapshots are disabled, unscheduled, or their
+   retention is shorter, stop and configure them in Snapshot Replication before
+   relying on this share for recovery.
+
+2. Set the destination to the mounted Synology recovery share:
 
 ```bash
 export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
@@ -86,9 +116,10 @@ and parses it, checks its manifest and checksums, then atomically renames it to:
 
 Any failure leaves the newest good bundle untouched. Decrypted working files
 live only in a private mode `0700` temporary directory removed on every exit,
-including errors and signals. Retention keeps the ten newest transaction
-bundles and twelve newest monthly bundles, pruning only names matching those
-patterns.
+including errors and signals. Directory retention keeps the ten newest
+transaction bundles and twelve newest monthly bundles, pruning only names
+matching those patterns. That directory retention is not a substitute for the
+Synology snapshots required above (`LIFE-08`).
 
 Verify the newest bundle in `RECOVERY_BUNDLE_DIR` without modifying anything:
 
@@ -128,6 +159,10 @@ symlinks, and never overwrites a path outside or inside the target directory.
   temporary directory after the command exits.
 - Running `create` again succeeds with a new transaction timestamp; a failed
   `create` reports an error and leaves the previous newest good bundle intact.
+- The Synology snapshot check is recorded under `docs/evidence/platform/`
+  before the share is relied on for recovery, showing snapshots enabled and
+  scheduled with retention covering the ten transaction and twelve monthly
+  versions (`LIFE-08`).
 
 ## Hard stops
 
@@ -146,6 +181,9 @@ symlinks, and never overwrites a path outside or inside the target directory.
   rename, or an interrupted `create`.
 - A restore path that is absolute, contains `..`, is a symlink, or already
   exists under the target directory.
+- A Synology share without enabled, scheduled snapshots whose retention covers
+  the ten transaction and twelve monthly bundle versions (`LIFE-08`), or a
+  snapshot check with no result recorded under `docs/evidence/platform/`.
 - Never delete or overwrite the newest good bundle to continue, never pass a
   passphrase on the command line, and never put Bitwarden runtime values,
   certificates, or application data in the bundle.
@@ -165,10 +203,13 @@ copy is left untouched; #192 creates the first bundle under this command.
 
 ## Retained evidence
 
-Record the command run, UTC timestamp, bundle paths, file count, `verify`
-result, retention state (kept and pruned bundle names), and any failure in the
-platform evidence record under `docs/evidence/`. Never record bundle contents,
-passphrases, Vault values, or OpenTofu state.
+Record the Synology snapshot check (checked UTC date, schedule, retention
+policy, snapshot count, oldest and newest snapshot times, and confirmation that
+the ten transaction and twelve monthly bundle versions are covered), the command
+run, UTC timestamp, bundle paths, file count, `verify` result, retention state
+(kept and pruned bundle names), and any failure in the platform evidence record
+under `docs/evidence/`. Never record bundle contents, passphrases, Vault values,
+or OpenTofu state.
 
 Relevant procedure checks:
 
