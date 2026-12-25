@@ -417,8 +417,8 @@ ssh justin@192.168.0.15 "sudo pg_ctlcluster 19 scratch start"
 ```
 
 Validate it. The first command must print `f`; repeat it while recovery is still
-running. The second must print a time no later than `T`, and the third must
-report no error:
+running, and do not run the others until it does. The second must print a time no
+later than `T`, and the third must report no error:
 
 ```bash
 ssh justin@192.168.0.15 "sudo -u postgres psql -p 5543 -d mouseion -Atqc \
@@ -486,7 +486,8 @@ docker exec mouseion-restore-db psql -U mouseion -d mouseion -c 'ANALYZE'
 **5. Prepare a separate Mouseion stack.** Use a new worktree, so the live
 stack's `.env` is never read. By default this tests what live Mouseion runs: its
 images, and the commit its checkout is on. To test another build, set
-`RESTORE_COMMIT` and the three images to that build instead:
+`RESTORE_COMMIT` and the three images to that build instead. Build images from a
+clean worktree: Python caches left in a checkout end up in the `web` image.
 
 ```bash
 MOUSEION_DIR=$HOME/Code/mouseion
@@ -614,7 +615,8 @@ starts:
 restore_check && restore_compose run --rm --no-deps web check-objects
 ```
 
-It must exit zero and end with `0 missing, 0 damaged`. If it does not, do not
+It must exit zero and end with `0 missing, 0 damaged`. `DEBUG` lines saying
+`Response has no supported checksum` are expected. If it fails, do not
 start `web`: the exercise has failed. Keep its output as evidence and go to
 step 7.
 
@@ -687,13 +689,14 @@ ssh justin@192.168.0.16 \
   "sudo /usr/local/sbin/alexandria-object-restore remove-scratch --app mouseion"
 ```
 
-Confirm that nothing is left. The first two commands print nothing, and the third
-lists only `main`:
+Confirm that nothing is left. The first two commands print nothing, the third
+lists only `main`, and the fourth lists no `mouseion-restore`:
 
 ```bash
 docker ps -a --filter name=mouseion-restore --format '{{.Names}}'
 docker volume ls --filter name=mouseion-restore --format '{{.Name}}'
 ssh justin@192.168.0.15 "pg_lsclusters"
+ssh justin@192.168.0.16 "sudo garage bucket list"
 ```
 
 Expected observation: `restore_check` prints `true`; `check-objects` passes before
