@@ -144,6 +144,30 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("ERROR", output)
 
+    def test_api_server_error_cannot_be_evaluated_exits_two(self) -> None:
+        answers = passing_answers()
+        answers["requests"][
+            "GET /apis/apps/v1/namespaces/kube-system/deployments/coredns"
+        ]["status"] = 500
+        code, output, _ = self.run_command(
+            ["--gate", "coredns-healthy"], answers=answers
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR coredns-healthy", output)
+
+    def test_unreadable_ownership_precondition_exits_two(self) -> None:
+        root = self.tmp / "bad-ownership-root"
+        ownership = root / "docs/validation/ownership.json"
+        ownership.parent.mkdir(parents=True)
+        ownership.write_text("{not json", encoding="utf-8")
+        code, output, _ = self.run_command(
+            ["--gate", "ownership-disjoint"],
+            answers=passing_answers(),
+            root=root,
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR ownership-disjoint", output)
+
     def test_allowlisted_failure_withholds_verdict_and_prints_ticket(self) -> None:
         answers = passing_answers()
         deployment = answers["requests"][

@@ -255,6 +255,12 @@ def _get_json(context: Evaluation, path: str, what: str | None = None) -> dict[s
     response = context.get(path)
     if response.status == 404:
         return None
+    if response.status in (401, 403):
+        raise ClusterUnreachable(
+            f"{label} returned HTTP {response.status} (authorization)"
+        )
+    if response.status >= 500:
+        raise ClusterUnreachable(f"{label} returned HTTP {response.status}")
     if response.status != 200:
         raise GateFailed(f"{label} returned HTTP {response.status}")
     if not isinstance(response.body, dict):
@@ -842,7 +848,7 @@ def gate_root_handoff(context: Evaluation) -> tuple[bool, str]:
 def _ownership_items(document: dict[str, Any], key: str, label: str) -> list[str]:
     value = document.get(key, [])
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise GateFailed(f"ownership.json {label} must be a list of strings")
+        raise ClusterUnreachable(f"ownership.json {label} must be a list of strings")
     return value
 
 
@@ -851,14 +857,16 @@ def gate_ownership_disjoint(context: Evaluation) -> tuple[bool, str]:
     try:
         document = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
-        return False, f"ownership.json is not readable JSON: {type(error).__name__}"
+        raise ClusterUnreachable(
+            f"ownership.json is not readable JSON: {type(error).__name__}"
+        ) from error
     if not isinstance(document, dict):
-        return False, "ownership.json must be a JSON object"
+        raise ClusterUnreachable("ownership.json must be a JSON object")
     bootstrap = set(_ownership_items(document, "bootstrap", "bootstrap"))
     reconciled = set(_ownership_items(document, "reconciled", "reconciled"))
     resource_claims = document.get("resource_claims", {})
     if not isinstance(resource_claims, dict):
-        return False, "ownership.json resource_claims must be a JSON object"
+        raise ClusterUnreachable("ownership.json resource_claims must be a JSON object")
     bootstrap_claims = set(
         _ownership_items(resource_claims, "bootstrap", "resource_claims.bootstrap")
     )
@@ -885,8 +893,9 @@ def gate_ownership_disjoint(context: Evaluation) -> tuple[bool, str]:
         try:
             request_path = _identity_to_path(identity)
         except ValueError as error:
-            problems.append(f"malformed claim {identity!r}: {error}")
-            continue
+            raise ClusterUnreachable(
+                f"malformed bootstrap resource claim {identity!r}: {error}"
+            ) from error
         resource = _get_json(context, request_path, f"bootstrap claim {identity}")
         if resource is None:
             problems.append(f"bootstrap claim {identity} is missing")
@@ -987,8 +996,8 @@ def _source_revision(root: Path) -> str:
             check=True,
         )
     except Exception:
-        return "unknown"
-    return result.stdout.strip() or "unknown"
+        return "unavailable (git rev-parse HEAD failed)"
+    return result.stdout.strip() or "unavailable (git rev-parse HEAD failed)"
 
 
 def _component_pins(root: Path) -> dict[str, str]:
