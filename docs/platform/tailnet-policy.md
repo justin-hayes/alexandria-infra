@@ -128,7 +128,8 @@ Devices tagged `tag:alexandria-platform` get automatic approval for the route
    Select no other scope and no other tag. Tailscale shows the secret once.
    Paste the ID and the secret directly into the Bitwarden web vault, project
    `alexandria-platform`, under the two names in
-   [Authoritative inputs](#authoritative-inputs).
+   [Authoritative inputs](#authoritative-inputs). Check that each name exists
+   once: Bitwarden accepts two secrets with the same name.
 
 7. Prove the stored client works and is limited. Read both values from Bitwarden
    without echo; the last request must be refused:
@@ -195,8 +196,9 @@ sharing, also remove the share in the admin console.
   enabled.
 - `split-dns` returns `{}`. Only #61 changes that.
 - SSH to dev01 and Mouseion work from a phone and a computer.
-- With the Operator's client, `devices` and `services` return 200, and `acl`
-  returns 403.
+- With the Operator's client, `devices` and `services` return 200. `acl` returns
+  404, which is how Tailscale refuses it: the same request with the
+  administration token returns 200.
 
 ## Hard stops
 
