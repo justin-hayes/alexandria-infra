@@ -1,8 +1,8 @@
 # Platform readiness report
 
-- Date: 2026-12-25T16:04:50Z
+- Date: 2026-12-25T16:05:22Z
 - Duration: 0.23 s
-- Source revisions: alexandria-infra a3bd8ed177021ac59846ae0498ba407139a57ffe
+- Source revisions: alexandria-infra ed136bffe21464f063382d6889c6c54b3a36de5e
 - Component pin K3s: v1.36.8+k3s1
 - Component pin Cilium: 1.20.6
 - Component pin Gateway API: v1.6.3
@@ -25,7 +25,7 @@
 | argocd-healthy | PASS |  | Argo CD CRDs, controllers and argocd-cm are present and ready |
 | repository-scope | FAIL | https://github.com/justin-hayes/alexandria-infra/issues/193 | expected exactly one repository Secret, found 0 |
 | root-handoff | FAIL | https://github.com/justin-hayes/alexandria-infra/issues/59 | expected exactly one Application in the default project, found 0; AppProject platform missing; AppProject mouseion missing |
-| ownership-disjoint | PASS |  | 3 bootstrap resource claims exist without Argo CD tracking metadata |
+| ownership-disjoint | PASS |  | 6 bootstrap resource claims exist without Argo CD tracking metadata |
 
 ## Final verdict
 
