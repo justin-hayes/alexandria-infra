@@ -65,7 +65,7 @@ jobs:
         working-directory: tests
         run: |
           # The database and object-store jobs run their playbook suites.
-          python -m unittest -v $(ls test_*.py | grep -v '^test_database_playbook\.py$' | grep -v '^test_object_store_playbook\.py$')
+          python -m unittest -v --durations 0 $(ls test_*.py | grep -v '^test_database_playbook\.py$' | grep -v '^test_object_store_playbook\.py$')
 
       - name: Set up OpenTofu
         uses: opentofu/setup-opentofu@9d84900f3238fab8cd84ce47d658d25dd008be2f # v1
@@ -104,12 +104,16 @@ jobs:
       - name: Run database playbook tests
         env:
           DATABASE_TEST_SHARD: ${{ matrix.shard }}
-        run: python -m unittest discover -s tests -p test_database_playbook.py -v
+        run: python -m unittest discover -s tests -p test_database_playbook.py -v --durations 0
 
   object-store:
     needs: changes
     if: needs.changes.outputs.object-store == 'true'
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ["1/4", "2/4", "3/4", "4/4"]
     steps:
       - name: Check out repository
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -124,5 +128,7 @@ jobs:
           python -m pip install --disable-pip-version-check kubernetes==32.0.1 ansible-core==2.19.2
           ansible-galaxy collection install --requirements-file ansible/requirements.yml
 
-      - name: Run object store playbook tests
-        run: python -m unittest discover -s tests -p test_object_store_playbook.py -v
+      - name: Run object store playbook tests (shard ${{ matrix.shard }})
+        env:
+          OBJECT_STORE_TEST_SHARD: ${{ matrix.shard }}
+        run: python -m unittest discover -s tests -p test_object_store_playbook.py -v --durations 0

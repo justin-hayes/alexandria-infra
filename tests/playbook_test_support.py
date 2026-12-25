@@ -9,6 +9,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import unittest
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -17,6 +18,17 @@ if TYPE_CHECKING:
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def assert_secret_not_in_output(
+    test_case: unittest.TestCase,
+    forbidden: str,
+    output: str,
+    context: str = "secret material must not appear in output",
+) -> None:
+    """Fail without printing either the forbidden value or the inspected output."""
+    if forbidden in output:
+        test_case.fail(f"{context}: secret material leaked into output")
 
 CERT_NAME = "postgres.infra.justinhayes.me"
 MOUSEION_DB = "mouseion"
@@ -80,6 +92,14 @@ class PlaybookTestSupport:
 
     def _assert_zero_changes(self, result, server: str, *, context: str) -> None:
         self._assert_server_ok(result, server, context=context, changed=0)
+
+    def _assert_secret_not_in_output(
+        self,
+        forbidden: str,
+        output: str,
+        context: str = "secret material must not appear in output",
+    ) -> None:
+        assert_secret_not_in_output(self, forbidden, output, context)
 
     def _issue_server_cert(
         self, address: str, *, label: str, name: str | None = None
@@ -242,6 +262,14 @@ class PlaybookTestSupport:
         )
 
     def _install_s3_client_tools(self, harness: DockerHarness, container: str) -> None:
+        probe = harness.exec_in(
+            container,
+            ["python3", "-c", "import boto3, botocore"],
+            check=False,
+            timeout=60,
+        )
+        if probe.returncode == 0:
+            return
         harness.exec_in(
             container,
             [
