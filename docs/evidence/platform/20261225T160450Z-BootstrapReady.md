@@ -1,8 +1,8 @@
 # Platform readiness report
 
-- Date: 2026-12-25T15:59:48Z
+- Date: 2026-12-25T16:04:50Z
 - Duration: 0.23 s
-- Source revisions: alexandria-infra 4f954d5916d0450cc2aa20ca38630a5a89fba012
+- Source revisions: alexandria-infra a3bd8ed177021ac59846ae0498ba407139a57ffe
 - Component pin K3s: v1.36.8+k3s1
 - Component pin Cilium: 1.20.6
 - Component pin Gateway API: v1.6.3
