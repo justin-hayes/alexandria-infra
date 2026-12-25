@@ -61,9 +61,9 @@ to the stable requirement IDs defined here.
 
 | Repository or authority | Owns | Must not own |
 | --- | --- | --- |
-| `alexandria-infra` | OpenTofu infrastructure, Node and Standalone VM configuration, K3s, Gateway API CRDs, Cilium/Hubble, Argo CD controllers, the root Application, pre-ESO credentials, recovery bundle, Bootstrap verification, PostgreSQL procedures | Reconciled platform resources or Mouseion application releases |
-| `alexandria-platform` | Argo CD configuration below the root Application, platform child Applications, projects, cert-manager, ESO, Tailscale Operator resources, private DNS, Gateway and routes, Workload boundaries, live verifier | K3s, Cilium/Hubble, Gateway API CRDs, Argo CD controllers, root Application, pre-ESO credentials |
-| `mouseion` | Application source, two runtime images, versioned OCI Helm chart, release metadata, runtime health behavior | Homelab-specific values, namespace guardrails, platform credentials, PostgreSQL deployment |
+| `alexandria-infra` | OpenTofu infrastructure, Node and Standalone VM configuration, K3s, Gateway API CRDs, Cilium/Hubble, Argo CD controllers and configuration (including `argocd-cm`, `argocd-cmd-params-cm`, and `argocd-rbac-cm`), the root Application, pre-ESO credentials, recovery bundle, the readiness command (the live verifier for all three verdicts), PostgreSQL procedures | Reconciled platform resources or Mouseion application releases |
+| `alexandria-platform` | Projects, platform child Applications, Argo CD's route, cert-manager, ESO, Tailscale Operator resources, private DNS, Gateway and routes, Workload boundaries | K3s, Cilium/Hubble, Gateway API CRDs, Argo CD controllers or configuration, root Application, pre-ESO credentials |
+| `mouseion` | Application source, two runtime images, versioned OCI Helm chart, separately versioned dictionary index image, release metadata, runtime health behavior | Homelab-specific values, namespace guardrails, platform credentials, PostgreSQL deployment |
 | Bitwarden Secrets Manager | Runtime platform and Mouseion secret values | Bootstrap-only credentials or a second recovery export |
 | Synology | Encrypted infrastructure recovery bundles, the PostgreSQL backup repository, and the object storage backup repository | Live PostgreSQL data or a second runtime-secret authority |
 
@@ -73,25 +73,29 @@ to the stable requirement IDs defined here.
 
 - **BOOT-01:** Ansible exclusively owns Node prerequisites, host networking,
   K3s installation and membership, the K3s join token, Gateway API CRDs,
-  Cilium/Hubble, Argo CD namespaces/CRDs/controllers, one root `Application`,
-  and every credential required before ESO is healthy.
+  Cilium/Hubble, Argo CD namespaces/CRDs/controllers, all Argo CD configuration
+  including `argocd-cm`, `argocd-cmd-params-cm`, and `argocd-rbac-cm`, one root
+  `Application`, and every credential required before ESO is healthy
+  ([ADR 0008](../adr/0008-cilium-gateway-and-readiness-command.md) §3).
 - **BOOT-02:** Bootstrap is operator-invoked from the trusted control machine,
   reconciles complete pinned state on every run, and leaves Argo-owned resources
   untouched.
-- **BOOT-03:** K3s is pinned to `v1.36.4+k3s1`, uses IPv4 Pod CIDR
+- **BOOT-03:** K3s is pinned to `v1.36.8+k3s1`, uses IPv4 Pod CIDR
   `10.42.0.0/16` and Service CIDR `10.43.0.0/16`, and disables Flannel, the
   bundled network-policy controller, kube-proxy, Traefik, and ServiceLB while
   retaining CoreDNS.
-- **BOOT-04:** Ansible installs standard Gateway API `v1.6.1` CRDs for
+- **BOOT-04:** Ansible installs standard Gateway API `v1.6.3` CRDs for
   `GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`,
   `BackendTLSPolicy`, and `ReferenceGrant`; it installs no experimental CRDs,
   `TCPRoute`, `UDPRoute`, or `ListenerSet` without a later concrete need.
-- **BOOT-05:** Ansible installs pinned Cilium `1.20.2` and validates it before
-  installing pinned Argo CD `v3.5.3`.
+- **BOOT-05:** Ansible installs pinned Cilium `1.20.6` and validates it before
+  installing pinned Argo CD `v3.6.7` from the `argo-cd` chart `10.20.14`.
 - **BOOT-06:** The root Application first targets
-  `clusters/homelab/bootstrap`, waits for Argo configuration and projects to be
-  active, and then advances to the complete `clusters/homelab` catalog. The
-  root remains the only Application permitted to use Argo CD's default project.
+  `clusters/homelab/bootstrap`, waits for the projects to be active, and then
+  advances to the complete `clusters/homelab` catalog. The complete catalog
+  lists only Applications that have been built, so it starts with only the
+  projects (ADR 0008 §6). The root remains the only Application permitted to use
+  Argo CD's default project.
 - **BOOT-07:** A failed Reconciled platform sync leaves healthy networking and
   Argo CD in place. Ambiguous Kubernetes datastore or datapath state triggers a
   rebuild rather than an improvised mixed datapath.
@@ -103,7 +107,8 @@ to the stable requirement IDs defined here.
 
 - **NET-01:** Cilium is the sole Kubernetes service, network-policy, and
   north-south datapath owner, with kube-proxy replacement and L7 proxying
-  enabled.
+  enabled. `socketLB.hostNamespaceOnly` is true, which keeps socket load
+  balancing out of Pods (ADR 0008 §2).
 - **NET-02:** Cilium uses IPv4 cluster-pool IPAM and VXLAN encapsulation. UDP
   8472 is permitted only among Nodes, and Pod routes are not advertised to the
   LAN.
@@ -142,7 +147,10 @@ to the stable requirement IDs defined here.
   may propose but never merge changes automatically.
 - **GITOPS-05:** Mouseion publishes one SemVer release containing a public OCI
   Helm chart and public `web` and `nlp` images. The chart uses an exact version;
-  both images use OCI digests; release metadata records all three artifacts.
+  both images use OCI digests; release metadata records all three artifacts. The
+  dictionary index is a separate public OCI image with its own version,
+  `<index format>-<dump date>`, and holds only sources that Mouseion's licence
+  review has cleared for republication (ADR 0008 §5).
 - **GITOPS-06:** Mouseion artifacts are published only by a GitHub-hosted job
   whose `GITHUB_TOKEN` grants `contents: read` and `packages: write`. Publishing
   is immutable and refuses an existing version.
@@ -176,9 +184,9 @@ to the stable requirement IDs defined here.
   `ClusterSecretStore` resources use explicit namespace allowlists. PushSecret
   reconcilers and broad or regular-expression grants are disabled.
 - **SECRET-05:** Every `ExternalSecret` uses explicit `spec.data`, remote names
-  of `<namespace>.<target-secret>.<key>`, `Periodic` refresh at one hour,
-  `creationPolicy: Owner`, and `deletionPolicy: Retain`. `dataFrom.find` is
-  forbidden.
+  of `<scope>.<target-secret>.<key>`, `Periodic` refresh at one hour,
+  `creationPolicy: Owner`, and `deletionPolicy: Retain`. The scope is `platform`
+  or `mouseion`, matching the Bitwarden project. `dataFrom.find` is forbidden.
 - **SECRET-06:** One harmless canary per project continuously proves store
   access. Store and canary failures are visible in Argo CD health.
 - **SECRET-07:** Machine tokens rotate every 90 days; runtime values use their
@@ -286,14 +294,18 @@ to the stable requirement IDs defined here.
   `ReadWriteOnce` cache PVCs: 10 GiB for Stanza and 5 GiB for Hugging Face.
   They are disposable reproducible caches, receive no backup promise, and are
   not created or resized by Mouseion. The dictionary index is an immutable
-  release artifact, not mutable storage.
+  published public image with its own version, mounted read-only, not mutable
+  storage (ADR 0008 §5).
 - **WORKLOAD-08:** `platform-smoke` is subject to the same boundary with zero
   PVCs, at most 3 Pods and 2 Services, aggregate requests of `250m` CPU and
   `256Mi` memory, and aggregate limits of `500m` CPU and `512Mi` memory.
 - **WORKLOAD-09:** Workload policy grants only reviewed bilateral paths.
   Mouseion paths are Gateway-to-web TCP 8080, web-to-NLP TCP 50051, DNS,
-  web-to-`192.168.0.15:5432`, exact model-download and OPDS endpoints, and an
-  exact optional OpenAI-compatible endpoint. Everything else remains denied.
+  web-to-`192.168.0.15:5432`, and web-to-`192.168.0.16:443`. Internet egress is
+  limited to the exact model-download endpoints, OPDS endpoints, and optional
+  OpenAI-compatible endpoint recorded in Mouseion's cluster contract
+  ([justin-hayes/mouseion#1131](https://github.com/justin-hayes/mouseion/issues/1131)).
+  Everything else remains denied.
 - **WORKLOAD-10:** Mouseion uses a platform-owned ServiceAccount with token
   automount disabled and receives no Kubernetes API permission, cluster-scoped
   resource, registry credential, raw Secret, RBAC, policy, Namespace, quota,
@@ -426,9 +438,9 @@ live in [`docs/garage/`](../garage/README.md).
   replacement, cross-Node connectivity, and Hubble Relay; available Argo CD
   CRDs/controllers; exact repository access; successful staged root handoff;
   and zero Ansible/Argo ownership overlap.
-- **READY-02:** `PlatformReady` requires every root and child Application to be
-  Synced and Healthy through all dependency gates; healthy Bitwarden stores and
-  canaries; only the Gateway `/32` advertised; healthy private DNS, split DNS,
+- **READY-02:** `PlatformReady` requires every gate that the readiness command
+  holds for it to pass (ADR 0008 §4). Those gates cover healthy Bitwarden stores
+  and canaries; only the Gateway `/32` advertised; healthy private DNS, split DNS,
   Connector, and ProxyGroup; and an Accepted, Programmed, ResolvedRefs Gateway
   holding only `192.168.0.240`.
 - **READY-03:** `platform-smoke` proves authorized tailnet DNS, public TLS,
@@ -453,53 +465,17 @@ live in [`docs/garage/`](../garage/README.md).
 
 ## Dependency graph
 
-The approved implementation graph uses one reviewable, independently verifiable
-outcome per ticket. A ticket normally changes one repository and closes with
-positive and negative checks, sanitized evidence, and rollback or rebuild
-conditions.
+The remaining work is split into these specs:
 
-1. Protect Infra changes with credential-free validation.
-2. Create the Desired-state repository and bootstrap catalog.
-3. Establish the Bitwarden runtime secret authority.
-4. Establish GitHub identities for Argo CD.
-5. Provision the DNS-01 authority and delegation after 3.
-6. Establish the tailnet policy and Operator identity after 3.
-7. Rebuild the cluster onto the Cilium datapath.
-8. Bootstrap Argo CD and pre-ESO credentials after 2, 3, 4, and 7.
-9. Complete the staged root handoff and prove BootstrapReady after 8.
-10. Align Mouseion with the production platform contract.
-11. Harden Mouseion runtimes for Workload admission.
-12. Package Mouseion for Workload admission after 10 and 11.
-13. Publish an immutable public Mouseion release after 12.
-14. Document the deferred PostgreSQL deployment and recovery contract.
-15. Build the encrypted substrate recovery bundle and runbooks after 3, 4, 5,
-    6, and 9.
-16. Reconcile the certificate foundation after 9.
-17. Reconcile External Secrets and Bitwarden stores after 3 and 16.
-18. Reconcile the Tailscale Operator after 6 and 17.
-19. Serve private application DNS and route the Gateway VIP after 18 and
-    27.
-20. Finalize tailnet split DNS after 19.
-21. Prove the shared Gateway path with platform-smoke after 20.
-22. Establish Argo CD SSO and platform operator authorization after 4, 17, and
-    21.
-23. Issue and verify the read-only Kubernetes operator credential after 22.
-24. Admit the Mouseion Workload boundary without deployment after 13, 14, and
-    21.
-25. Implement the safe platform readiness verifier after 22, 23, and 24.
-26. Commission the platform and prove clean rebuild recovery after 15 and 25.
-27. Issue the public wildcard certificate after 5 and 17.
+- [#185: Rebuild the cluster on Cilium and hand it to Argo CD](https://github.com/justin-hayes/alexandria-infra/issues/185)
+- [#186: Serve cluster apps over private HTTPS](https://github.com/justin-hayes/alexandria-infra/issues/186)
+- [#187: Give the operator safe access to Argo CD and the cluster](https://github.com/justin-hayes/alexandria-infra/issues/187)
+- [justin-hayes/mouseion#4422: Publish Mouseion as versioned images and a chart](https://github.com/justin-hayes/mouseion/issues/4422)
+- [#188: Prepare the cluster to receive Mouseion](https://github.com/justin-hayes/alexandria-infra/issues/188)
 
-Tickets 3 through 6 and 26 require a human because they mutate external account
-or recovery authorities. All other tickets are agent-ready. The first
-`alexandria-platform` ticket creates that repository and publishes tickets 16
-through 19, 21, 22, 24, and 25 there; until then this document is their complete
-handoff. Ticket 27 was split from ticket 16 later, because its DNS token arrives
-through ESO, so its number does not reflect its order.
-
-The tickets are now published in the private repository's [cross-repository
-index](../platform-repository.md). Their native dependency edges are recorded
-there and their bodies retain blockers that belong to Infra or Mouseion.
+GitHub's native parent and blocking links are authoritative for order and
+status. This document does not repeat them. The [platform repository
+index](../platform-repository.md) lists the tickets in `alexandria-platform`.
 
 ## Ticket acceptance contract
 
@@ -513,9 +489,9 @@ Every implementation ticket contains:
 - Hard stop conditions and the rollback or rebuild response.
 - No unresolved product or architecture choice.
 
-Component tickets also deliver their local recovery procedure. The final
-verifier and commissioning tickets compose those procedures; they do not defer
-all verification or documentation until the end.
+Component tickets also deliver their local recovery procedure, and add or
+un-allowlist the readiness gates they make pass (ADR 0008 §4). Verification and
+documentation are not deferred until the end.
 
 ## Decision traceability
 
@@ -533,6 +509,7 @@ all verification or documentation until the end.
 | Argo CD access and Git authentication | [Choose Argo CD access and repository authentication](https://github.com/justin-hayes/alexandria-infra/issues/47) |
 | Workload namespace and tenancy | [Define workload namespace and tenancy policy](https://github.com/justin-hayes/alexandria-infra/issues/48) |
 | Mouseion artifact publication | [Choose Mouseion artifact visibility and registry authentication](https://github.com/justin-hayes/alexandria-infra/issues/49) |
+| Cluster edge, socket load balancing, Argo CD configuration, readiness command, dictionary image, and catalog contents | [ADR 0008](../adr/0008-cilium-gateway-and-readiness-command.md), which revises the decisions above where they differ |
 | Specification and handoff shape | [Define the implementation specification and handoff](https://github.com/justin-hayes/alexandria-infra/issues/50) |
 
 No bulk ADR conversion is required. A later ADR is appropriate only when
