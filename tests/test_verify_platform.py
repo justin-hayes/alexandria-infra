@@ -1151,6 +1151,30 @@ class VerifyPlatformTests(unittest.TestCase):
                     "deployment/tailscale/operator is not available", output
                 )
 
+    def test_tailscale_operator_kubernetes_error_exits_two(self) -> None:
+        for path in (
+            "GET /apis/apps/v1/namespaces/tailscale/deployments/operator",
+            "GET /api/v1/namespaces/tailscale/secrets/operator-oauth",
+        ):
+            with self.subTest(path=path):
+                answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+                answers["requests"][path]["status"] = 500
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"], answers=answers
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR tailscale-operator", output)
+                self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, output)
+        with self.subTest(unreachable=True):
+            answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+            answers["unreachable"] = True
+            code, output, _ = self.run_command(
+                ["--gate", "tailscale-operator"], answers=answers
+            )
+            self.assertEqual(code, 2)
+            self.assertIn("ERROR tailscale-operator", output)
+            self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, output)
+
     def test_tailscale_operator_fails_when_oauth_secret_missing(self) -> None:
         answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
         answers["requests"][
