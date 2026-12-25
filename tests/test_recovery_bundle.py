@@ -1,6 +1,9 @@
 from __future__ import annotations
 
+import contextlib
+import errno
 import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -12,10 +15,12 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 
 ROOT = Path(__file__).parents[1]
@@ -56,6 +61,25 @@ MONTHLY_RE = re.compile(r"^alexandria-recovery-monthly-\d{6}\.tar\.gz\.gpg$")
 MANIFEST_NAME = "manifest.sha256"
 NON_SECRET_INPUTS_PATH = "recovery/non-secret-inputs.json"
 VAULT_RELATIVE = "ansible/group_vars/all/vault.yml"
+FIXED_NOW = datetime(2026, 12, 25, 12, 34, 56, tzinfo=timezone.utc)
+
+
+class FixedDateTime(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        if tz is None:
+            return FIXED_NOW.replace(tzinfo=None)
+        return FIXED_NOW.astimezone(tz)
+
+
+def load_recovery_module():
+    spec = importlib.util.spec_from_file_location(
+        "recovery_bundle_under_test", SCRIPT
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 def source_contents() -> dict[str, str]:
@@ -178,6 +202,32 @@ class RecoveryBundleTestCase(unittest.TestCase):
                 )
             finally:
                 os.close(fd)
+
+    def run_module_main(
+        self,
+        module: object,
+        arguments: list[str],
+        env: dict[str, str],
+        *,
+        passphrase: str = PASSPHRASE,
+    ) -> tuple[int, str]:
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        old_umask = os.umask(0)
+        os.umask(old_umask)
+        try:
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(
+                    module, "_read_passphrase", return_value=passphrase
+                ),
+                contextlib.redirect_stdout(stdout),
+                contextlib.redirect_stderr(stderr),
+            ):
+                code = module.main(arguments)
+        finally:
+            os.umask(old_umask)
+        return code, stdout.getvalue() + stderr.getvalue()
 
     def make_environment(self, work: Path) -> tuple[Path, Path, Path, dict[str, str]]:
         source = make_source(work / "source")
@@ -894,6 +944,277 @@ class RecoveryBundleTestCase(unittest.TestCase):
             self.assertEqual(monthly.read_bytes(), existing)
             self.assertEqual(len(self.transaction_bundles(destination)), 1)
             self.assert_clean_temp(tmp)
+
+
+    def test_same_second_create_does_not_overwrite_existing_transaction(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            source, destination, tmp, env = self.make_environment(work)
+            module = load_recovery_module()
+            target = destination / (
+                f"alexandria-recovery-{FIXED_NOW.strftime('%Y%m%dT%H%M%SZ')}"
+                ".tar.gz.gpg"
+            )
+            original = b"existing-good-transaction\n"
+            target.write_bytes(original)
+            target.chmod(0o600)
+            before = self.snapshot_destination(destination)
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(module, "datetime", FixedDateTime),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                with self.assertRaises(module.RecoveryBundleError) as caught:
+                    module.create_bundle(source, PASSPHRASE)
+            self.assertIn("already exists", str(caught.exception))
+            for forbidden in (*ALL_MARKERS, PASSPHRASE):
+                assert_secret_not_in_output(
+                    self, forbidden, stdout.getvalue() + stderr.getvalue()
+                )
+            self.assertEqual(target.read_bytes(), original)
+            self.assert_destination_unchanged(destination, before)
+            self.assert_clean_temp(tmp)
+            self.assert_no_plaintext([destination, tmp])
+            self.assert_repo_has_no_plaintext()
+
+    def test_concurrent_same_second_creates_publish_one_transaction(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            source, destination, tmp, env = self.make_environment(work)
+            module = load_recovery_module()
+            barrier = threading.Barrier(2)
+            created: list[str] = []
+            errors: list[str] = []
+            lock = threading.Lock()
+
+            def worker() -> None:
+                try:
+                    barrier.wait(timeout=10)
+                    module.create_bundle(source, PASSPHRASE)
+                except module.RecoveryBundleError as error:
+                    with lock:
+                        errors.append(str(error))
+                except BaseException as error:
+                    with lock:
+                        errors.append(f"unexpected {type(error).__name__}: {error}")
+                else:
+                    with lock:
+                        created.append("created")
+
+            threads = [threading.Thread(target=worker) for _ in range(2)]
+            with (
+                mock.patch.dict(os.environ, env),
+                mock.patch.object(module, "datetime", FixedDateTime),
+                contextlib.redirect_stdout(io.StringIO()) as stdout,
+                contextlib.redirect_stderr(io.StringIO()) as stderr,
+            ):
+                for thread in threads:
+                    thread.start()
+                for thread in threads:
+                    thread.join(timeout=60)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertEqual(created, ["created"], errors)
+            self.assertEqual(len(errors), 1, errors)
+            self.assertIn("already exists", errors[0])
+            transactions = self.transaction_bundles(destination)
+            monthlies = self.monthly_bundles(destination)
+            self.assertEqual(len(transactions), 1)
+            self.assertEqual(len(monthlies), 1)
+            self.assertEqual(monthlies[0].read_bytes(), transactions[0].read_bytes())
+            for forbidden in (*ALL_MARKERS, PASSPHRASE):
+                assert_secret_not_in_output(
+                    self, forbidden, stdout.getvalue() + stderr.getvalue()
+                )
+            self.assert_clean_temp(tmp)
+            self.assert_no_plaintext([destination, tmp])
+            self.assert_repo_has_no_plaintext()
+
+    def test_concurrent_monthly_copy_install_is_exclusive(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            module = load_recovery_module()
+            destination = work / "bundles"
+            destination.mkdir(mode=0o700)
+            monthly = destination / "alexandria-recovery-monthly-202612.tar.gz.gpg"
+            transactions = []
+            for index in range(2):
+                path = destination / f"transaction-{index}"
+                path.write_bytes(f"transaction-{index}\n".encode("utf-8"))
+                path.chmod(0o600)
+                transactions.append(path)
+            barrier = threading.Barrier(2)
+            outcomes: list[bool] = []
+            errors: list[str] = []
+            lock = threading.Lock()
+
+            def worker(transaction: Path) -> None:
+                try:
+                    barrier.wait(timeout=10)
+                    outcome = module._install_monthly_copy(transaction, monthly)
+                except BaseException as error:
+                    with lock:
+                        errors.append(f"{type(error).__name__}: {error}")
+                else:
+                    with lock:
+                        outcomes.append(outcome)
+
+            threads = [
+                threading.Thread(target=worker, args=(transaction,))
+                for transaction in transactions
+            ]
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                thread.join(timeout=30)
+            self.assertFalse(any(thread.is_alive() for thread in threads))
+            self.assertEqual(errors, [])
+            self.assertEqual(sorted(outcomes), [False, True])
+            self.assertIn(
+                monthly.read_bytes(),
+                [transaction.read_bytes() for transaction in transactions],
+            )
+            self.assertEqual(
+                [
+                    path.name
+                    for path in destination.iterdir()
+                    if path.name.startswith(".alexandria-recovery-monthly-")
+                ],
+                [],
+            )
+
+    def test_workspace_cleanup_failure_is_surfaced(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            source, destination, tmp, env = self.make_environment(work)
+            create = self.run_script("create", "--source-root", source, env_extra=env)
+            self.assertEqual(create.returncode, 0, create.stderr)
+            before = self.snapshot_destination(destination)
+            module = load_recovery_module()
+            original_rmtree = module.shutil.rmtree
+            attempted: list[Path] = []
+            leftover_had_plaintext = False
+
+            def failing_rmtree(path, *args, **kwargs):
+                attempted.append(Path(path))
+                raise OSError(errno.EACCES, "injected cleanup failure")
+
+            try:
+                with mock.patch.object(module.shutil, "rmtree", failing_rmtree):
+                    code, output = self.run_module_main(module, ["verify"], env)
+            finally:
+                for path in attempted:
+                    if path.exists():
+                        if any(
+                            marker.encode() in item.read_bytes()
+                            for item in path.rglob("*")
+                            if item.is_file()
+                            for marker in ALL_MARKERS
+                        ):
+                            leftover_had_plaintext = True
+                        original_rmtree(path)
+            self.assertNotEqual(code, 0)
+            self.assertIn("temporary recovery workspace", output)
+            self.assertIn("plaintext may remain", output)
+            for forbidden in (*ALL_MARKERS, PASSPHRASE):
+                assert_secret_not_in_output(self, forbidden, output)
+            self.assertTrue(attempted)
+            self.assertTrue(leftover_had_plaintext)
+            self.assert_destination_unchanged(destination, before)
+            self.assert_clean_temp(tmp)
+            self.assert_no_plaintext([destination, tmp])
+
+    def test_failed_restore_staging_failure_leaves_no_target(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            source, destination, tmp, env = self.make_environment(work)
+            create = self.run_script("create", "--source-root", source, env_extra=env)
+            self.assertEqual(create.returncode, 0, create.stderr)
+            before = self.snapshot_destination(destination)
+            module = load_recovery_module()
+            real_populate = module._populate_staging
+
+            def failing_populate(contents_dir, files, staging):
+                real_populate(contents_dir, files[:1], staging)
+                raise module.RecoveryBundleError("injected staging failure")
+
+            target = work / "restore-staging-failure"
+            with mock.patch.object(module, "_populate_staging", failing_populate):
+                code, output = self.run_module_main(
+                    module, ["restore", "--to", str(target)], env
+                )
+            self.assertNotEqual(code, 0)
+            self.assertIn("injected staging failure", output)
+            for forbidden in (*ALL_MARKERS, PASSPHRASE):
+                assert_secret_not_in_output(self, forbidden, output)
+            self.assertFalse(target.exists())
+            self.assertEqual(
+                [
+                    path.name
+                    for path in work.iterdir()
+                    if path.name.startswith(".alexandria-recovery-restore-")
+                ],
+                [],
+            )
+            self.assert_destination_unchanged(destination, before)
+            self.assert_clean_temp(tmp)
+            self.assert_no_plaintext([destination, tmp])
+            self.assert_repo_has_no_plaintext()
+
+    def test_failed_and_interrupted_restore_roll_back_partial_files(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            source, destination, tmp, env = self.make_environment(work)
+            create = self.run_script("create", "--source-root", source, env_extra=env)
+            self.assertEqual(create.returncode, 0, create.stderr)
+            before = self.snapshot_destination(destination)
+            module = load_recovery_module()
+            real_publish = module._publish_staged_file
+
+            for label, expected_code in (("failed", 1), ("interrupted", 130)):
+                with self.subTest(case=label):
+                    target = work / f"restore-{label}"
+                    target.mkdir(mode=0o700)
+                    calls: list[str] = []
+
+                    def flaky_publish(
+                        staged,
+                        target_file,
+                        relative,
+                        _calls=calls,
+                        _label=label,
+                    ):
+                        _calls.append(relative)
+                        if len(_calls) == 2:
+                            if _label == "interrupted":
+                                raise module.Interrupted(signal.SIGINT)
+                            raise module.RecoveryBundleError(
+                                "injected restore failure"
+                            )
+                        return real_publish(staged, target_file, relative)
+
+                    with mock.patch.object(
+                        module, "_publish_staged_file", side_effect=flaky_publish
+                    ):
+                        code, output = self.run_module_main(
+                            module, ["restore", "--to", str(target)], env
+                        )
+                    self.assertEqual(code, expected_code, output)
+                    for forbidden in (*ALL_MARKERS, PASSPHRASE):
+                        assert_secret_not_in_output(self, forbidden, output)
+                    self.assertEqual(list(target.iterdir()), [])
+                    self.assertEqual(
+                        [
+                            path.name
+                            for path in work.iterdir()
+                            if path.name.startswith(".alexandria-recovery-restore-")
+                        ],
+                        [],
+                    )
+                    self.assert_destination_unchanged(destination, before)
+                    self.assert_clean_temp(tmp)
+                    self.assert_no_plaintext([target, destination, tmp])
+            self.assert_repo_has_no_plaintext()
 
 
 if __name__ == "__main__":

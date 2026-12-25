@@ -17,6 +17,10 @@ Run everything from the trusted control machine.
   `ansible/requirements.yml`.
 - The Ansible Vault passphrase in a protected file or prompt when a Bootstrap
   playbook will run; never on a command line or in logs.
+- The Synology recovery share at `/srv/alexandria-recovery`, with the Synology
+  snapshot requirement for `LIFE-08` checked and recorded as required in
+  [docs/platform/recovery-bundle.md](recovery-bundle.md), when Vault or OpenTofu
+  state must be restored.
 - The recent sanitized platform reports under `docs/evidence/platform/` and the
   source revision or pull request of the change being evaluated.
 - A UTC start time. After a hard-gate failure, `LIFE-05` allows one source-level
@@ -88,6 +92,7 @@ declaration from the canonical trusted checkout:
 cd ansible
 ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml \
   --limit k3s_cluster,localhost --forks=1
+cd ..
 ```
 
 `--limit k3s_cluster,localhost` avoids changes to the Standalone VMs. If the
@@ -139,7 +144,9 @@ rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
 - Never pass the Vault passphrase on a command line, print a secret, or leave a
   temporary local account or port-forward behind.
 - Never delete or overwrite the newest good recovery bundle while restoring
-  Vault or OpenTofu state.
+  Vault or OpenTofu state, and never treat NFS directory retention alone as the
+  `LIFE-08` Synology snapshot retention required by
+  [docs/platform/recovery-bundle.md](recovery-bundle.md).
 
 ## Rollback or rebuild
 
@@ -149,10 +156,10 @@ rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
 - If Git, DNS, or sign-in prevents access to Argo CD, use
   [break-glass access](break-glass-argocd-port-forward.md) and then
   [return to Git](return-to-git.md).
-- If the Ansible Vault or OpenTofu state is damaged, restore the newest
-  verified bundle as described in
-  [docs/platform/recovery-bundle.md](recovery-bundle.md); never delete the
-  newest good bundle or pass its passphrase on a command line.
+- If the Ansible Vault or OpenTofu state is damaged, confirm the Synology
+  snapshot check required by [docs/platform/recovery-bundle.md](recovery-bundle.md)
+  is recorded and restore the newest verified bundle as described there; never
+  delete the newest good bundle or pass its passphrase on a command line.
 - If a forbidden legacy datapath resource is present, treat the network state
   as ambiguous and rebuild with `playbooks/reset.yml` followed by
   `playbooks/site.yml`.

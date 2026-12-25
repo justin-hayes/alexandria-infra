@@ -195,13 +195,25 @@ class VerifyPlatformTests(unittest.TestCase):
 
     def test_passing_gate_still_allowlisted_is_a_failure(self) -> None:
         allowlist = {"BootstrapReady": {"api-reachable": ISSUE_URL}}
+        report_dir = self.tmp / "stale-reports"
         code, output, _ = self.run_command(
-            ["--verdict", "BootstrapReady"], allowlist=allowlist
+            ["--verdict", "BootstrapReady"],
+            allowlist=allowlist,
+            report=report_dir,
         )
         self.assertEqual(code, 1)
         self.assertIn("still allowlisted", output)
+        self.assertIn("FAIL api-reachable", output)
         self.assertIn(ISSUE_URL, output)
         self.assertIn("BootstrapReady: withheld", output)
+        reports = list(report_dir.glob("*-BootstrapReady.md"))
+        self.assertEqual(len(reports), 1)
+        report_text = reports[0].read_text(encoding="utf-8")
+        self.assertIn(
+            "| api-reachable | FAIL | " + ISSUE_URL + " |", report_text
+        )
+        self.assertNotIn("| api-reachable | PASS |", report_text)
+        self.assertIn("BootstrapReady: withheld", report_text)
 
     def test_real_allowlist_names_existing_gates_and_issue_urls(self) -> None:
         document = load_json(ALLOWLIST)
@@ -245,6 +257,7 @@ class VerifyPlatformTests(unittest.TestCase):
             "- Date: 2026-12-25T12:34:56Z",
             "- Duration:",
             "- Source revisions: alexandria-infra ",
+            "; alexandria-platform 93ea104cd3d0822211ce684bd0d913f62076842b",
             "- Component pin K3s:",
             "- Component pin Cilium:",
             "- Component pin Gateway API:",
@@ -276,6 +289,54 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertNotIn(token, redacted)
         self.assertNotIn("test-sentinel-value-123456", redacted)
         self.assertIn("[redacted", redacted)
+
+    def test_report_without_observed_platform_revision_says_unavailable(self) -> None:
+        answers = passing_answers()
+        answers["requests"][
+            "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root"
+        ]["body"]["status"]["sync"].pop("revision")
+        report_dir = self.tmp / "unavailable-revision-reports"
+        code, output, _ = self.run_command(
+            ["--verdict", "BootstrapReady"],
+            answers=answers,
+            report=report_dir,
+        )
+        self.assertEqual(code, 0, output)
+        report_text = next(report_dir.glob("*-BootstrapReady.md")).read_text(
+            encoding="utf-8"
+        )
+        self.assertIn(
+            "alexandria-platform unavailable (reconciled Desired-state revision not observed)",
+            report_text,
+        )
+
+    def test_report_does_not_render_unsanitized_marker_versions_or_stale_allowlist(self) -> None:
+        answers = passing_answers()
+        marker = answers["requests"][
+            "GET /api/v1/namespaces/kube-system/configmaps/alexandria-bootstrap-verified"
+        ]["body"]["data"]
+        marker["cilium-version"] = "ghp_" + "1234567890abcdef" + "-test-sentinel-version"
+        marker["verified-at"] = "-----BEGIN CERTIFICATE-----test-sentinel-cert-0005-----END CERTIFICATE-----"
+        report_dir = self.tmp / "marker-report"
+        code, output, _ = self.run_command(
+            ["--gate", "cross-node-connectivity"],
+            answers=answers,
+            report=report_dir,
+        )
+        self.assertEqual(code, 1)
+        reports = list(report_dir.glob("*-gates.md"))
+        self.assertEqual(len(reports), 1)
+        report_text = reports[0].read_text(encoding="utf-8")
+        for sentinel in (
+            "ghp_" + "1234567890abcdef",
+            "test-sentinel-version",
+            "test-sentinel-cert-0005",
+            "-----BEGIN CERTIFICATE-----",
+        ):
+            self.assertNotIn(sentinel, output)
+            self.assertNotIn(sentinel, report_text)
+        self.assertIn("FAIL cross-node-connectivity", output)
+        self.assertIn("| cross-node-connectivity | FAIL |", report_text)
 
     def test_repository_scope_requires_argocd_signing_secret(self) -> None:
         answers = passing_answers()
@@ -333,6 +394,60 @@ class VerifyPlatformTests(unittest.TestCase):
             "GET /api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories?forceRefresh=true"
         ]["body"]["items"][0]["connectionState"]["status"] = "Failed"
         cases.append(("connection not successful", failed_connection, "not Successful"))
+
+        for forbidden_field in ("project", "username", "password", "sshPrivateKey"):
+            extra = passing_answers()
+            extra["requests"][path]["body"]["items"][0]["data"][forbidden_field] = (
+                base64.b64encode(b"forbidden").decode()
+            )
+            cases.append(
+                (
+                    f"forbidden credential field {forbidden_field}",
+                    extra,
+                    "outside the declared GitHub App keys",
+                )
+            )
+
+        wrong_app_id = passing_answers()
+        wrong_app_id["requests"][path]["body"]["items"][0]["data"][
+            "githubAppID"
+        ] = base64.b64encode(b"9999999").decode()
+        cases.append(
+            ("wrong App ID", wrong_app_id, "GitHub App ID does not match")
+        )
+
+        wrong_installation_id = passing_answers()
+        wrong_installation_id["requests"][path]["body"]["items"][0]["data"][
+            "githubAppInstallationID"
+        ] = base64.b64encode(b"9999999").decode()
+        cases.append(
+            (
+                "wrong installation ID",
+                wrong_installation_id,
+                "installation ID does not match",
+            )
+        )
+
+        credential_template = passing_answers()
+        credential_template["requests"][path]["body"]["items"].append(
+            {
+                "metadata": {
+                    "name": "template",
+                    "namespace": "argocd",
+                    "labels": {
+                        "argocd.argoproj.io/secret-type": "credential-template"
+                    },
+                },
+                "data": {},
+            }
+        )
+        cases.append(
+            (
+                "credential template present",
+                credential_template,
+                "credential-template",
+            )
+        )
 
         for label, answers, expected in cases:
             with self.subTest(case=label):
@@ -394,6 +509,116 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertIn("resource claims overlap", output)
+
+        malformed_root = self.tmp / "ownership-malformed-root"
+        malformed_ownership = malformed_root / "docs/validation/ownership.json"
+        malformed_ownership.parent.mkdir(parents=True)
+        malformed_ownership.write_text(
+            json.dumps(
+                {
+                    "bootstrap": ["cilium"],
+                    "reconciled": ["platform-catalog"],
+                    "resource_claims": {
+                        "bootstrap": ["v1/ConfigMap/argocd/argocd-cm", 42],
+                        "reconciled": [],
+                    },
+                }
+            ),
+            encoding="utf-8",
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "ownership-disjoint"],
+            answers=passing_answers(),
+            root=malformed_root,
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR ownership-disjoint", output)
+        self.assertIn("must be a list of strings", output)
+
+        tracking_answers = load_json(
+            FIXTURE_DIR / "ownership-claim-tracking-answers.json"
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "ownership-disjoint"], answers=tracking_answers
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("v1/Service/argocd/argocd-server", output)
+        self.assertIn("tracking-id annotation", output)
+
+    def test_cilium_healthy_requires_socket_lb_hostns_only(self) -> None:
+        answers = passing_answers()
+        data = answers["requests"][
+            "GET /api/v1/namespaces/kube-system/configmaps/cilium-config"
+        ]["body"]["data"]
+        del data["bpf-lb-sock-hostns-only"]
+        code, output, _ = self.run_command(
+            ["--gate", "cilium-healthy"], answers=answers
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL cilium-healthy", output)
+        self.assertIn("bpf-lb-sock-hostns-only", output)
+
+        false_value = passing_answers()
+        false_value["requests"][
+            "GET /api/v1/namespaces/kube-system/configmaps/cilium-config"
+        ]["body"]["data"]["bpf-lb-sock-hostns-only"] = "false"
+        code, output, _ = self.run_command(
+            ["--gate", "cilium-healthy"], answers=false_value
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("bpf-lb-sock-hostns-only", output)
+
+    def test_malformed_list_fixture_cannot_pass_or_look_empty(self) -> None:
+        answers = load_json(FIXTURE_DIR / "malformed-list-answers.json")
+        code, output, _ = self.run_command(
+            ["--gate", "legacy-datapath-absent"], answers=answers
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR legacy-datapath-absent", output)
+        self.assertIn("missing items", output)
+
+    def test_cross_node_connectivity_requires_current_observation(self) -> None:
+        not_ready_pod = passing_answers()
+        not_ready_pod["requests"]["GET /api/v1/namespaces/kube-system/pods"][
+            "body"
+        ]["items"][0]["status"]["conditions"][0]["status"] = "False"
+        code, output, _ = self.run_command(
+            ["--gate", "cross-node-connectivity"],
+            answers=not_ready_pod,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("Cilium agent Pods are not all Running and Ready", output)
+
+        endpoint_not_ready = passing_answers()
+        endpoint_not_ready["requests"][
+            "GET /apis/cilium.io/v2/ciliumendpoints"
+        ]["body"]["items"][0]["status"]["state"] = "not-ready"
+        code, output, _ = self.run_command(
+            ["--gate", "cross-node-connectivity"],
+            answers=endpoint_not_ready,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("CiliumEndpoint(s) are not ready", output)
+
+        malformed_endpoints = passing_answers()
+        malformed_endpoints["requests"][
+            "GET /apis/cilium.io/v2/ciliumendpoints"
+        ] = {"status": 200, "body": {"kind": "CiliumEndpointList"}}
+        code, output, _ = self.run_command(
+            ["--gate", "cross-node-connectivity"],
+            answers=malformed_endpoints,
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR cross-node-connectivity", output)
+
+        missing_pods = passing_answers()
+        missing_pods["requests"].pop("GET /api/v1/namespaces/kube-system/pods")
+        code, output, _ = self.run_command(
+            ["--gate", "cross-node-connectivity"],
+            answers=missing_pods,
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR cross-node-connectivity", output)
 
     def test_other_gate_negative_cases(self) -> None:
         crd_path = "GET /apis/apiextensions.k8s.io/v1/customresourcedefinitions"
@@ -467,6 +692,63 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertIn("clusters/homelab", output)
+
+        stale_status = passing_answers()
+        stale_status["requests"]["GET /apis/argoproj.io/v1alpha1/applications"]["body"][
+            "items"
+        ][0]["status"]["sync"]["comparedTo"]["source"][
+            "path"
+        ] = "clusters/homelab/bootstrap"
+        code, output, _ = self.run_command(
+            ["--gate", "root-handoff"], answers=stale_status
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("observed sync path is not clusters/homelab", output)
+
+        invalid_settings = []
+        revision = passing_answers()
+        revision["requests"]["GET /apis/argoproj.io/v1alpha1/applications"]["body"][
+            "items"
+        ][0]["spec"]["source"]["targetRevision"] = "feature"
+        invalid_settings.append(("targetRevision is not main", revision))
+
+        destination = passing_answers()
+        destination["requests"]["GET /apis/argoproj.io/v1alpha1/applications"][
+            "body"
+        ]["items"][0]["spec"]["destination"]["server"] = "https://example.invalid"
+        invalid_settings.append(("destination server is not in-cluster", destination))
+
+        allow_empty = passing_answers()
+        allow_empty["requests"]["GET /apis/argoproj.io/v1alpha1/applications"][
+            "body"
+        ]["items"][0]["spec"]["syncPolicy"]["automated"]["allowEmpty"] = True
+        invalid_settings.append(("allowEmpty is not false", allow_empty))
+
+        prune = passing_answers()
+        prune["requests"]["GET /apis/argoproj.io/v1alpha1/applications"]["body"][
+            "items"
+        ][0]["spec"]["syncPolicy"]["automated"]["prune"] = False
+        invalid_settings.append(("prune is not true", prune))
+
+        self_heal = passing_answers()
+        self_heal["requests"]["GET /apis/argoproj.io/v1alpha1/applications"][
+            "body"
+        ]["items"][0]["spec"]["syncPolicy"]["automated"]["selfHeal"] = False
+        invalid_settings.append(("selfHeal is not true", self_heal))
+
+        sync_options = passing_answers()
+        sync_options["requests"]["GET /apis/argoproj.io/v1alpha1/applications"][
+            "body"
+        ]["items"][0]["spec"]["syncPolicy"]["syncOptions"] = []
+        invalid_settings.append(("syncOptions is missing Prune=confirm", sync_options))
+
+        for expected, answers in invalid_settings:
+            with self.subTest(expected=expected):
+                code, output, _ = self.run_command(
+                    ["--gate", "root-handoff"], answers=answers
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(expected, output)
 
     def test_other_verdicts_are_accepted_but_withheld(self) -> None:
         for verdict in ("PlatformReady", "MouseionOnboardingReady"):

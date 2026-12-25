@@ -116,7 +116,9 @@ Run everything from the trusted control machine.
    from `ansible/`:
 
    ```bash
+   cd ansible
    ansible-playbook -i inventory.yml --ask-vault-pass playbooks/bootstrap-argocd.yml
+   cd ..
    ```
 
 7. Confirm the built-in administrator Secret is still present and do not read
@@ -177,6 +179,7 @@ Run everything from the trusted control machine.
   ```bash
   cd ansible
   ansible-playbook -i inventory.yml --ask-vault-pass playbooks/bootstrap-argocd.yml
+  cd ..
   ```
 
 - If a temporary local account or login cannot be removed, repeat its cleanup

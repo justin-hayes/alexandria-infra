@@ -25,6 +25,9 @@ ADVANCE_TASK = "Advance the Argo CD root Application to the complete catalog"
 READ_TASK = "Read the Argo CD root Application"
 DECIDE_TASK = "Determine whether the Argo CD root Application needs bootstrap handoff"
 REJECT_TASK = "Require the existing Argo CD root Application to use a declared catalog path"
+VALIDATE_TASK = (
+    "Require the existing Argo CD root Application to match the declared source and sync policy"
+)
 PROJECTS_TASK = "Read the Argo CD AppProjects during root handoff"
 BOOTSTRAP_HEALTH_TASK = (
     "Wait for the Argo CD root Application to become Healthy at the bootstrap catalog"
@@ -138,6 +141,7 @@ def root_application_errors(play: dict, variables: dict) -> list[str]:
             READ_TASK,
             DECIDE_TASK,
             REJECT_TASK,
+            VALIDATE_TASK,
             PROJECTS_TASK,
             BOOTSTRAP_HEALTH_TASK,
             COMPLETE_HEALTH_TASK,
@@ -202,6 +206,35 @@ def root_application_errors(play: dict, variables: dict) -> list[str]:
         if not assertion.get("fail_msg"):
             errors.append("an unexpected root Application path must fail loudly")
 
+    validate = named_tasks[VALIDATE_TASK]
+    if validate is not None:
+        assertion = validate.get("ansible.builtin.assert", {})
+        condition = " ".join(str(item) for item in assertion.get("that", []))
+        for required in (
+            "spec.project",
+            "spec.source.repoURL",
+            "spec.source.targetRevision",
+            "spec.destination.server",
+            "spec.destination.namespace",
+            "allowEmpty",
+            "prune",
+            "selfHeal",
+            "syncOptions",
+            "Prune=confirm",
+            "argocd.argoproj.io/sync-options",
+        ):
+            if required not in condition:
+                errors.append(
+                    "existing root Application validation must check its declared "
+                    f"source and sync policy ({required})"
+                )
+        if not assertion.get("fail_msg"):
+            errors.append("an invalid existing root Application must fail loudly")
+        if "resources | length == 1" not in str(validate.get("when", "")):
+            errors.append(
+                "existing root Application validation must run only when the root exists"
+            )
+
     projects = named_tasks[PROJECTS_TASK]
     if projects is not None:
         until = str(projects.get("until", ""))
@@ -209,12 +242,28 @@ def root_application_errors(play: dict, variables: dict) -> list[str]:
             errors.append("root handoff must wait for both platform and mouseion AppProjects")
         if "argocd_root_handoff_needed" not in str(projects.get("when", "")):
             errors.append("project wait must run only during bootstrap handoff")
-    for label, task in (("bootstrap", named_tasks[BOOTSTRAP_HEALTH_TASK]), ("complete", named_tasks[COMPLETE_HEALTH_TASK])):
+    for label, task, expected_path in (
+        ("bootstrap", named_tasks[BOOTSTRAP_HEALTH_TASK], "argocd_root_bootstrap_path"),
+        ("complete", named_tasks[COMPLETE_HEALTH_TASK], "argocd_root_complete_path"),
+    ):
         if task is None:
             continue
         until = str(task.get("until", ""))
         if "Healthy" not in until:
             errors.append(f"{label} root Application wait must require Healthy status")
+        for required in (
+            "Synced",
+            "comparedTo.source.path",
+            "comparedTo.source.repoURL",
+            "comparedTo.source.targetRevision",
+            "comparedTo.destination.server",
+            "comparedTo.destination.namespace",
+            expected_path,
+        ):
+            if required not in until:
+                errors.append(
+                    f"{label} root Application wait must require the observed sync to match ({required})"
+                )
         if "argocd_root_handoff_needed" not in str(task.get("when", "")):
             errors.append(f"{label} root Application wait must run only during handoff")
 
@@ -224,6 +273,7 @@ def root_application_errors(play: dict, variables: dict) -> list[str]:
         order = (
             READ_TASK,
             REJECT_TASK,
+            VALIDATE_TASK,
             DECIDE_TASK,
             CREATE_TASK,
             PROJECTS_TASK,
@@ -238,6 +288,12 @@ def root_application_errors(play: dict, variables: dict) -> list[str]:
             )
 
     text = PLAYBOOK.read_text(encoding="utf-8")
+    for field in ("syncPolicy:", "allowEmpty: false", "prune: true", "selfHeal: true"):
+        if text.count(field) != 1:
+            errors.append(
+                "root Application bootstrap and complete stages must share one definition "
+                f"({field})"
+            )
     if "ApplicationSet" in text or "directory:" in text:
         errors.append("root handoff must not use an ApplicationSet or directory generator")
     return errors
@@ -287,6 +343,42 @@ class BootstrapRootApplicationTests(unittest.TestCase):
         ] = "{{ argocd_root_bootstrap_path }}"
         errors = root_application_errors(play, load_variables())
         self.assertIn(f"root Application path must be {COMPLETE_PATH}", errors)
+
+    def test_missing_existing_root_validation_is_rejected(self) -> None:
+        play = copy.deepcopy(load_playbook())
+        play["tasks"] = [
+            task for task in play["tasks"] if task.get("name") != VALIDATE_TASK
+        ]
+        errors = root_application_errors(play, load_variables())
+        self.assertIn(f"missing task: {VALIDATE_TASK}", errors)
+
+    def test_weak_existing_root_validation_is_rejected(self) -> None:
+        play = copy.deepcopy(load_playbook())
+        validation = task_by_name(play, VALIDATE_TASK)
+        validation["ansible.builtin.assert"]["that"] = [
+            condition
+            for condition in validation["ansible.builtin.assert"]["that"]
+            if "spec.source.repoURL" not in str(condition)
+        ]
+        errors = root_application_errors(play, load_variables())
+        self.assertIn(
+            "existing root Application validation must check its declared source and sync policy (spec.source.repoURL)",
+            errors,
+        )
+
+    def test_stale_sync_status_without_compared_to_is_rejected(self) -> None:
+        play = copy.deepcopy(load_playbook())
+        wait = task_by_name(play, BOOTSTRAP_HEALTH_TASK)
+        wait["until"] = "\n".join(
+            line
+            for line in str(wait["until"]).splitlines()
+            if "comparedTo.source.path" not in line
+        )
+        errors = root_application_errors(play, load_variables())
+        self.assertIn(
+            "bootstrap root Application wait must require the observed sync to match (comparedTo.source.path)",
+            errors,
+        )
 
     def test_root_claim_is_bootstrap_owned(self) -> None:
         document = json.loads(OWNERSHIP.read_text(encoding="utf-8"))

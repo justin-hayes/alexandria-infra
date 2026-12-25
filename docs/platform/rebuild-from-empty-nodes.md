@@ -13,13 +13,20 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
 
 - Three empty Nodes `node01` (`192.168.0.10`, Master), `node02`
   (`192.168.0.11`, Worker), and `node03` (`192.168.0.12`, Worker) reachable by
-  SSH as configured in `ansible/inventory.yml`. If the VMs were removed, create
-  them with OpenTofu as in `docs/spec/build-spec.md` first.
+  SSH as configured in `ansible/inventory.yml`. If a cluster Node VM was
+  removed, do not run OpenTofu yet: restore and verify the recovery bundle and
+  install its OpenTofu state and variables first (steps 3 and 4), then use only
+  a saved plan that changes the three cluster Nodes and nothing on the
+  Standalone VMs `db01` or `obj01` (step 5).
 - `python3`, `kubectl`, `helm` 3.x, `ansible-playbook`, and the Ansible
   collections from `ansible/requirements.yml` on the trusted control machine.
+- If a cluster Node VM is missing, the `tofu` CLI and the Proxmox API token
+  environment variables from `docs/spec/build-spec.md`, used only in step 5
+  after the recovered OpenTofu state and variables are installed.
 - The Synology NFS export `192.168.0.189:/volume1/alexandria-recovery`
-  mounted at `/srv/alexandria-recovery` (from `docs/platform/recovery-bundle.md`)
-  and writable only for this rebuild.
+  mounted at `/srv/alexandria-recovery` (from `docs/platform/recovery-bundle.md`),
+  with the share's Synology snapshot requirement for `LIFE-08` checked and
+  recorded as required in that runbook, and writable only for this rebuild.
 - A clean checkout of this repository, the recovery bundle passphrase, and the
   Ansible Vault passphrase outside the repository. Never put either passphrase
   on a command line or in a log.
@@ -99,22 +106,58 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    `git status --short` must be clean apart from your known checkout changes;
    the restored vault, state, and variable files stay untracked and git-ignored.
 
-5. From `ansible/`, run the destructive reset once and the full pinned site
-   playbook twice with the same limit. The limit keeps changes off the
-   Standalone VMs `db01` and `obj01`:
+5. Only if a cluster Node VM (`node01`, `node02`, or `node03`) is missing and
+   must be recreated, run OpenTofu now, after the recovered OpenTofu state and
+   variables are installed. From the repository root, initialize with the
+   homelab Proxmox endpoint, token, and TLS settings (never record the token
+   value) and create a saved plan:
+
+   ```bash
+   cd tofu
+   export PROXMOX_VE_ENDPOINT=... PROXMOX_VE_API_TOKEN=...
+   export PROXMOX_VE_INSECURE=true
+   tofu init
+   tofu plan -out=recovery-node-plan
+   tofu show -json recovery-node-plan | jq -r '
+     .resource_changes[]?
+     | select(.change.actions != ["no-op"])
+     | "\(.change.actions | join(",")) \(.address)"'
+   ```
+
+   Every non-no-op address in the output must start with one of the three
+   cluster Node addresses `module.vm["node01"]`, `module.vm["node02"]`, or
+   `module.vm["node03"]`. Stop without applying if the plan shows any change to
+   `module.standalone_vm["db01"]`, `module.standalone_vm["obj01"]`, or any
+   resource outside the three cluster Nodes. Only after confirming the plan
+   excludes the Standalone VMs, apply the saved plan and return to the
+   repository root:
+
+   ```bash
+   tofu apply recovery-node-plan
+   rm -f recovery-node-plan
+   cd ..
+   ```
+
+   The plan must not attempt to recreate existing infrastructure; use only the
+   recovered state installed in step 4.
+
+6. From `ansible/`, run the destructive reset once and the full pinned site
+   playbook twice with the same limit, then return to the repository root. The
+   limit keeps changes off the Standalone VMs `db01` and `obj01`:
 
    ```bash
    cd ansible
    ansible-playbook -i inventory.yml playbooks/reset.yml
    ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit k3s_cluster,localhost --forks=1
    ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit k3s_cluster,localhost --forks=1
+   cd ..
    ```
 
    `site.yml` imports `bootstrap-network.yml` (Gateway API CRDs and Cilium),
    then `bootstrap-argocd.yml` (pinned Argo CD, repository Secret, staged root
    handoff), then `bootstrap-credentials.yml` (the two Bitwarden token Secrets).
 
-6. From the repository root, run the credential-free and end-to-end gates:
+7. From the repository root, run the credential-free and end-to-end gates:
 
    ```bash
    python3 scripts/validate_repository.py all
@@ -124,7 +167,7 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    kubectl --context k3s-ansible -n argocd get applications
    ```
 
-7. If rebuild diagnosis changed the Ansible Vault or OpenTofu state as an
+8. If rebuild diagnosis changed the Ansible Vault or OpenTofu state as an
    accepted change, create and verify a new bundle from the same checkout used
    for this rebuild (the canonical trusted checkout below; substitute its path
    with the checkout root if you used another clean checkout) as in
@@ -139,10 +182,16 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
 
 ## Expected results
 
+- The Synology snapshot check in `docs/platform/recovery-bundle.md` is recorded
+  under `docs/evidence/platform/` and shows snapshots enabled and scheduled with
+  `LIFE-08` retention covering ten transaction and twelve monthly versions.
 - `recovery_bundle.py verify` exits 0 and reports the newest bundle path and
   file count; `restore` exits 0 and the temporary directory is removed.
 - `git check-ignore` matches all restored vault and OpenTofu files; nothing
   secret is committed.
+- If OpenTofu ran, the saved plan listed only cluster Node addresses under
+  `module.vm["node01"]`, `module.vm["node02"]`, and `module.vm["node03"]`, with
+  no change to `module.standalone_vm["db01"]` or `module.standalone_vm["obj01"]`.
 - `reset.yml` exits 0 with `failed=0`, removes the previous cluster state, and
   reboots all three Nodes. The first `site.yml` run installs the pinned
   substrate; the second run exits 0 with `failed=0` and leaves the same
@@ -160,9 +209,11 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
 
 ## Hard stops
 
-- A missing or wrong Synology share, a bundle that fails `verify`, a wrong
-  passphrase, a damaged or tampered bundle, a failed restore, or an existing
-  restore target path. Stop; never delete or overwrite the newest good bundle.
+- A missing or wrong Synology share, missing Synology snapshots or retention not
+  covering the ten transaction and twelve monthly bundle versions (`LIFE-08`), a
+  bundle that fails `verify`, a wrong passphrase, a damaged or tampered bundle, a
+  failed restore, or an existing restore target path. Stop; never delete or
+  overwrite the newest good bundle.
 - Any application, Ingress, PVC, or PV outside `kube-system` on a cluster that
   still answers; a missing Ansible Vault or OpenTofu state file; or a missing
   requirement in `docs/bitwarden/runtime-authority.md`.
@@ -173,6 +224,10 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   corrective attempt or 60 minutes of diagnosis (`LIFE-05`); restore the prior
   declaration and follow
   [rollback or rebuild](rollback-or-rebuild.md) rather than improvising.
+- Never run OpenTofu before restoring the newest verified bundle and installing
+  its OpenTofu state and variables; never apply a plan that changes `db01`,
+  `obj01`, or any resource outside the three cluster Nodes. Stop on any such
+  plan.
 - Never run `playbooks/site.yml` without `--limit k3s_cluster,localhost`; never
   run `playbooks/reset.yml` when `db01` or `obj01` would be targeted.
 - Never leave `$RESTORE_DIR` or decrypted bundle files behind, never print
@@ -202,9 +257,11 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
 ## Retained evidence
 
 Record under `docs/evidence/platform/` the UTC start and end times, the
-repository revision and component pins, the bundle path and `verify` result, the
-`reset.yml` and both `site.yml` run summaries, the `git check-ignore` and
-`git status` results, and the `verify_platform.py` report path with the final
-`BootstrapReady` verdict. Record any failure and the rollback or rebuild action.
-Never record bundle contents, passphrases, Vault values, OpenTofu state, secret
-values, tokens, private keys, kubeconfig contents, or raw Secret data.
+Synology snapshot check result (`LIFE-08`), the repository revision and
+component pins, the bundle path and `verify` result, any OpenTofu plan address
+list and apply result, the `reset.yml` and both `site.yml` run summaries, the
+`git check-ignore` and `git status` results, and the `verify_platform.py` report
+path with the final `BootstrapReady` verdict. Record any failure and the
+rollback or rebuild action. Never record bundle contents, passphrases, Vault
+values, OpenTofu state, secret values, tokens, private keys, kubeconfig
+contents, or raw Secret data.
