@@ -1,0 +1,51 @@
+{
+  "requests": {
+    "GET /apis/apps/v1/namespaces/tailscale/deployments/operator": {
+      "status": 200,
+      "body": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "operator",
+          "namespace": "tailscale"
+        },
+        "spec": {
+          "replicas": 1
+        },
+        "status": {
+          "readyReplicas": 1,
+          "availableReplicas": 1,
+          "conditions": [
+            {
+              "type": "Available",
+              "status": "True",
+              "reason": "MinimumReplicasAvailable",
+              "message": "Deployment has minimum availability."
+            }
+          ]
+        }
+      }
+    }
+  },
+  "probe": {
+    "tailnet_status": {
+      "BackendState": "Running",
+      "Self": {
+        "HostName": "dev01",
+        "DNSName": "dev01.taildc9a7d.ts.net.",
+        "TailscaleIPs": ["100.77.140.13", "fd7a:115c:a1e0::6f34:8c10"],
+        "AllowedIPs": ["100.77.140.13/32", "fd7a:115c:a1e0::6f34:8c10/128"]
+      },
+      "Peer": {
+        "operator-node-key": {
+          "HostName": "tailscale-operator",
+          "DNSName": "tailscale-operator.taildc9a7d.ts.net.",
+          "Tags": ["tag:k8s-operator"],
+          "TailscaleIPs": ["100.64.10.5", "fd7a:115c:a1e0::a:5"],
+          "AllowedIPs": ["100.64.10.5/32", "fd7a:115c:a1e0::a:5/128"],
+          "PrimaryRoutes": []
+        }
+      }
+    }
+  }
+}
