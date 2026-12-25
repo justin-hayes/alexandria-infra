@@ -112,9 +112,12 @@ holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `certificates-internal` passes when the cert-manager controller, cainjector, and
 webhook deployments are available and the
 `external-secrets/bitwarden-tls-certs` Certificate reports `Ready`;
-`store-platform` passes when the `bitwarden-platform` `ClusterSecretStore`
-reports `Ready` and the `external-secrets/platform-canary` `ExternalSecret`
-reports `Ready` with a successful `refreshTime` within the last two hours. The
+`store-platform` passes when the `external-secrets/bitwarden-sdk-server`
+Deployment reports the `Available` condition with ready and available replicas
+meeting `spec.replicas` (at least one), the `bitwarden-platform`
+`ClusterSecretStore` reports `Ready`, and the
+`external-secrets/platform-canary` `ExternalSecret` reports `Ready` with a
+successful `refreshTime` within the last two hours. The
 other nine platform gates fail with the owning ticket URL and are allowlisted
 under `PlatformReady`, so `PlatformReady` stays withheld until those tickets
 replace their stubs and remove their allowlist entries.

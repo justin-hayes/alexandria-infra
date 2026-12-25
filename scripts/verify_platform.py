@@ -1186,6 +1186,30 @@ def _parse_rfc3339(value: Any) -> datetime | None:
 
 def gate_store_platform(context: Evaluation) -> tuple[bool, str]:
     problems: list[str] = []
+    sdk_server = _get_json(
+        context,
+        "/apis/apps/v1/namespaces/external-secrets/deployments/bitwarden-sdk-server",
+        "Deployment bitwarden-sdk-server",
+    )
+    if sdk_server is None:
+        problems.append(
+            "deployment/external-secrets/bitwarden-sdk-server missing"
+        )
+    elif not _replicas_ready(sdk_server) or not _has_condition(
+        sdk_server, "Available"
+    ):
+        sdk_status = _status(sdk_server)
+        desired = _spec(sdk_server).get("replicas", 1)
+        ready = sdk_status.get("readyReplicas", 0)
+        available = sdk_status.get("availableReplicas", ready)
+        available_condition = (
+            "True" if _has_condition(sdk_server, "Available") else "not True"
+        )
+        problems.append(
+            "deployment/external-secrets/bitwarden-sdk-server is not available "
+            f"(desired replicas {desired}, ready {ready}, available {available}, "
+            f"Available condition {available_condition})"
+        )
     store = _get_json(
         context,
         "/apis/external-secrets.io/v1/clustersecretstores/bitwarden-platform",
@@ -1224,7 +1248,7 @@ def gate_store_platform(context: Evaluation) -> tuple[bool, str]:
         return False, "; ".join(problems)
     return (
         True,
-        "ClusterSecretStore bitwarden-platform is Ready and ExternalSecret external-secrets/platform-canary synced within the last two hours",
+        "deployment/external-secrets/bitwarden-sdk-server is available; ClusterSecretStore bitwarden-platform is Ready and ExternalSecret external-secrets/platform-canary synced within the last two hours",
     )
 
 
