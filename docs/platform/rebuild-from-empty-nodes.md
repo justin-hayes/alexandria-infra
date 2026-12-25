@@ -38,8 +38,8 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
 - The newest verified bundle in `RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery`.
   Its contents are defined in
   [docs/platform/recovery-bundle.md](recovery-bundle.md): both Ansible Vault
-  files, every OpenTofu state and variable file, the manifest, and
-  `recovery/non-secret-inputs.json`.
+  files, every OpenTofu state and variable file from both `tofu/` and
+  `tofu/external/`, the manifest, and `recovery/non-secret-inputs.json`.
 - `ansible/inventory.yml` and `ansible/group_vars/all/vars.yml`: the pinned
   substrate values (K3s `v1.36.8+k3s1`, Cilium `1.20.6`, Gateway API `v1.6.3`,
   Argo CD chart `10.20.14` and `v3.6.7`, context `k3s-ansible`).
@@ -88,7 +88,7 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    temporary restore directory:
 
    ```bash
-   install -d -m 0700 ansible/group_vars/all tofu
+   install -d -m 0700 ansible/group_vars/all tofu tofu/external
    install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/vault.yml" \
      ansible/group_vars/all/vault.yml
    install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/bitwarden-vault.yml" \
@@ -96,10 +96,14 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    find "$RESTORE_DIR/tofu" -maxdepth 1 -type f \
      \( -name '*.tfstate' -o -name '*.tfstate.backup' -o -name '*.tfvars' \) \
      -exec install -m 0600 {} tofu/ \;
+   find "$RESTORE_DIR/tofu/external" -maxdepth 1 -type f \
+     \( -name '*.tfstate' -o -name '*.tfstate.backup' -o -name '*.tfvars' \) \
+     -exec install -m 0600 {} tofu/external/ \;
    rm -rf "$RESTORE_DIR"
    git check-ignore ansible/group_vars/all/vault.yml \
      ansible/group_vars/all/bitwarden-vault.yml tofu/terraform.tfstate \
-     tofu/terraform.tfvars
+     tofu/terraform.tfvars tofu/external/terraform.tfstate \
+     tofu/external/terraform.tfvars
    git status --short
    ```
 
@@ -215,8 +219,9 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   failed restore, or an existing restore target path. Stop; never delete or
   overwrite the newest good bundle.
 - Any application, Ingress, PVC, or PV outside `kube-system` on a cluster that
-  still answers; a missing Ansible Vault or OpenTofu state file; or a missing
-  requirement in `docs/bitwarden/runtime-authority.md`.
+  still answers; a missing Ansible Vault or OpenTofu state file in either
+  `tofu/` or `tofu/external/`; or a missing requirement in
+  `docs/bitwarden/runtime-authority.md`.
 - Any forbidden legacy datapath resource after the rebuild: Traefik, ServiceLB,
   Flannel, or kube-proxy. This is ambiguous datapath state (`BOOT-07`); reset
   and rebuild again rather than editing the live datapath.

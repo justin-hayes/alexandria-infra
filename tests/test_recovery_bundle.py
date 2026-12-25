@@ -37,6 +37,11 @@ STATE_MARKER = "-".join(("recovery", "state", "sentinel", "57"))
 STATE_BACKUP_MARKER = "-".join(("recovery", "backup", "sentinel", "57"))
 OTHER_STATE_MARKER = "-".join(("recovery", "other", "sentinel", "57"))
 TFVARS_MARKER = "-".join(("recovery", "tfvars", "sentinel", "57"))
+EXTERNAL_STATE_MARKER = "-".join(("recovery", "external", "state", "sentinel", "57"))
+EXTERNAL_STATE_BACKUP_MARKER = "-".join(
+    ("recovery", "external", "backup", "sentinel", "57")
+)
+EXTERNAL_TFVARS_MARKER = "-".join(("recovery", "external", "tfvars", "sentinel", "57"))
 PASSPHRASE = "-".join(("recovery", "passphrase", "57"))
 WRONG_PASSPHRASE = "-".join(("wrong", "passphrase", "57"))
 ALL_MARKERS = (
@@ -46,6 +51,9 @@ ALL_MARKERS = (
     STATE_BACKUP_MARKER,
     OTHER_STATE_MARKER,
     TFVARS_MARKER,
+    EXTERNAL_STATE_MARKER,
+    EXTERNAL_STATE_BACKUP_MARKER,
+    EXTERNAL_TFVARS_MARKER,
 )
 EXPECTED_INPUTS = {
     "region": "EU",
@@ -102,6 +110,19 @@ def source_contents() -> dict[str, str]:
             '{"version": 4, "serial": 2, "marker": "' + OTHER_STATE_MARKER + '"}\n'
         ),
         "tofu/terraform.tfvars": f'region = "{TFVARS_MARKER}"\n',
+        "tofu/external/terraform.tfstate": (
+            '{"version": 4, "serial": 1, "marker": "'
+            + EXTERNAL_STATE_MARKER
+            + '"}\n'
+        ),
+        "tofu/external/terraform.tfstate.backup": (
+            '{"version": 4, "serial": 0, "marker": "'
+            + EXTERNAL_STATE_BACKUP_MARKER
+            + '"}\n'
+        ),
+        "tofu/external/terraform.tfvars": (
+            f'desec_token_id = "{EXTERNAL_TFVARS_MARKER}"\n'
+        ),
     }
 
 
@@ -114,6 +135,20 @@ def make_source(root: Path, *, contents: dict[str, str] | None = None) -> Path:
         path.write_text(text, encoding="utf-8")
     (root / "tofu/terraform.tfvars.example").write_text(
         'region = "example-value"\n', encoding="utf-8"
+    )
+    (root / "tofu/external/terraform.tfvars.example").write_text(
+        'desec_token_id = "example-token-id"\n', encoding="utf-8"
+    )
+    for root_name in ("tofu", "tofu/external"):
+        terraform_dir = root / root_name / ".terraform"
+        terraform_dir.mkdir(parents=True, exist_ok=True)
+        (terraform_dir / "terraform.tfstate").write_text(
+            '{"version": 4, "marker": "ignored"}\n', encoding="utf-8"
+        )
+    nested = root / "tofu/external/nested"
+    nested.mkdir(parents=True, exist_ok=True)
+    (nested / "rogue.tfstate").write_text(
+        '{"version": 4, "marker": "ignored"}\n', encoding="utf-8"
     )
     doc = root / "docs/bitwarden/runtime-authority.md"
     doc.parent.mkdir(parents=True, exist_ok=True)
@@ -487,6 +522,15 @@ class RecoveryBundleTestCase(unittest.TestCase):
                 if text is not None:
                     self.assertEqual(path.read_text(encoding="utf-8"), text)
             self.assertFalse((restore_dir / "tofu/terraform.tfvars.example").exists())
+            self.assertFalse(
+                (restore_dir / "tofu/external/terraform.tfvars.example").exists()
+            )
+            for excluded in (
+                "tofu/.terraform/terraform.tfstate",
+                "tofu/external/.terraform/terraform.tfstate",
+                "tofu/external/nested/rogue.tfstate",
+            ):
+                self.assertFalse((restore_dir / excluded).exists(), excluded)
             self.assertEqual(
                 json.loads(
                     (restore_dir / "recovery/non-secret-inputs.json").read_text(
@@ -543,10 +587,14 @@ class RecoveryBundleTestCase(unittest.TestCase):
             missing_state = make_source(work / "missing-state")
             for path in (missing_state / "tofu").glob("*.tfstate"):
                 path.unlink()
+            missing_external_state = make_source(work / "missing-external-state")
+            for path in (missing_external_state / "tofu/external").glob("*.tfstate"):
+                path.unlink()
             cases = (
                 (missing_vault, "ansible/group_vars/all/vault.yml"),
                 (missing_bitwarden, "ansible/group_vars/all/bitwarden-vault.yml"),
                 (missing_state, "tofu state"),
+                (missing_external_state, "tofu/external state"),
             )
             for source_root, expected in cases:
                 with self.subTest(missing=expected):
@@ -560,6 +608,120 @@ class RecoveryBundleTestCase(unittest.TestCase):
                     self.assert_clean_temp(tmp)
                     self.assert_no_plaintext([destination, tmp])
             self.assert_repo_has_no_plaintext()
+
+    def test_bundle_requires_state_in_each_tofu_root(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            _, destination, tmp, env = self.make_environment(work)
+            target = work / "restore-missing-root-state"
+            cases = (
+                (
+                    "tofu",
+                    ("tofu/terraform.tfstate", "tofu/other.tfstate"),
+                    "tofu state file",
+                ),
+                (
+                    "tofu/external",
+                    ("tofu/external/terraform.tfstate",),
+                    "tofu/external state file",
+                ),
+            )
+            for label, removed, expected in cases:
+                with self.subTest(root=label):
+                    members = archive_members()
+                    for relative in removed:
+                        members.pop(relative)
+                    members[MANIFEST_NAME] = manifest_bytes(members)
+                    bundle = work / f"missing-{label.replace('/', '-')}.tar.gz.gpg"
+                    self.encrypt_archive(bundle, members)
+
+                    verify = self.run_script(
+                        "verify", "--bundle", bundle, env_extra=env
+                    )
+                    self.assertNotEqual(verify.returncode, 0)
+                    self.assertIn(expected, verify.stderr)
+                    self.assert_output_has_no_secrets(verify)
+
+                    restore = self.run_script(
+                        "restore",
+                        "--bundle",
+                        bundle,
+                        "--to",
+                        target,
+                        env_extra=env,
+                    )
+                    self.assertNotEqual(restore.returncode, 0)
+                    self.assertIn(expected, restore.stderr)
+                    self.assertFalse(target.exists())
+                    self.assert_clean_temp(tmp)
+                    self.assert_no_plaintext([destination, tmp])
+
+    def test_bundle_rejects_disallowed_and_nested_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            _, destination, tmp, env = self.make_environment(work)
+            target = work / "restore-disallowed"
+            cases = (
+                (
+                    "top-level terraform directory",
+                    "tofu/.terraform/terraform.tfstate",
+                    b"{}\n",
+                    "unexpected file",
+                ),
+                (
+                    "external terraform directory",
+                    "tofu/external/.terraform/terraform.tfstate",
+                    b"{}\n",
+                    "unexpected file",
+                ),
+                (
+                    "nested path under external root",
+                    "tofu/external/nested/terraform.tfstate",
+                    b"{}\n",
+                    "unexpected file",
+                ),
+                (
+                    "example variables file",
+                    "tofu/external/terraform.tfvars.example",
+                    b"desec_token_id = \"example\"\n",
+                    "unexpected file",
+                ),
+                (
+                    "nested traversal",
+                    "tofu/external/../escape.tfstate",
+                    b"{}\n",
+                    "unsafe path",
+                ),
+            )
+            for label, relative, data, expected in cases:
+                with self.subTest(case=label):
+                    members = archive_members()
+                    members[relative] = data
+                    members[MANIFEST_NAME] = manifest_bytes(members)
+                    bundle = work / f"bad-{label.replace(' ', '-')}.tar.gz.gpg"
+                    self.encrypt_archive(bundle, members)
+
+                    verify = self.run_script(
+                        "verify", "--bundle", bundle, env_extra=env
+                    )
+                    self.assertNotEqual(verify.returncode, 0)
+                    self.assertIn(expected, verify.stderr)
+                    self.assert_output_has_no_secrets(verify)
+
+                    restore = self.run_script(
+                        "restore",
+                        "--bundle",
+                        bundle,
+                        "--to",
+                        target,
+                        env_extra=env,
+                    )
+                    self.assertNotEqual(restore.returncode, 0)
+                    self.assertIn(expected, restore.stderr)
+                    self.assertFalse(target.exists())
+                    self.assertFalse((work / "escape.tfstate").exists())
+                    self.assert_clean_temp(tmp)
+                    self.assert_no_plaintext([destination, tmp])
 
     def test_wrong_passphrase_fails_without_corruption(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

@@ -19,6 +19,7 @@ REQUIRED_RUNBOOKS = (
     "break-glass-argocd-port-forward.md",
     "rotate-bootstrap-credentials.md",
     "return-to-git.md",
+    "desec-token.md",
 )
 EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md")
 REQUIRED_SECTIONS = (
@@ -57,6 +58,12 @@ RUNBOOK_REQUIREMENTS = {
         "BOOT-08",
         "LIFE-05",
         "LIFE-06",
+        "LIFE-11",
+    ),
+    "desec-token.md": (
+        "EDGE-07",
+        "EDGE-08",
+        "EDGE-09",
         "LIFE-11",
     ),
 }

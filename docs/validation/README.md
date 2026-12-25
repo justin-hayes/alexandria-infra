@@ -7,7 +7,7 @@ credentials, or deployment authorities.
 
 The gate performs these checks:
 
-- exact OpenTofu formatting, backend-free initialization, and configuration validation;
+- exact OpenTofu formatting, backend-free initialization, and configuration validation for both the `tofu` and `tofu/external` roots;
 - installation of the pinned Ansible collections and syntax checks for the site, reset, database, and object-store playbooks;
 - repository policy checks for committed secrets, mutable component references, and ownership overlap;
 - the Python test suite except the database and object-store playbook suites, including negative policy fixtures and the harness diagnostics, pre-baked image build, reuse, and cleanup tests in `tests/test_standalone_vm.py` (the validate job runs on every pull request, including docs-only changes).
@@ -32,7 +32,12 @@ ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/datab
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/object-store.yml
 python3 -m unittest -v --durations 0 $(ls tests/test_*.py | grep -v '^tests/test_database_playbook\.py$' | grep -v '^tests/test_object_store_playbook\.py$')
 (cd tofu && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
+(cd tofu/external && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
 ```
+
+Both OpenTofu checks are credential-free: `tofu/external` initializes and
+validates without `DESEC_API_TOKEN` because provider authentication is only
+read from the environment at plan or apply time.
 
 The two playbook suites are excluded from that fast gate check; run them with
 the shard or parallel commands below.

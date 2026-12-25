@@ -1,0 +1,283 @@
+# deSEC certificate token and policies
+
+This runbook creates and operates the limited deSEC API token
+`alexandria-cert-manager`, stores its secret only in Bitwarden, and manages only
+its token policies from the `tofu/external` OpenTofu root. It covers `EDGE-07`,
+`EDGE-08`, `EDGE-09`, and `LIFE-11`.
+
+Run everything from the trusted control machine and the repository root unless
+a step names another place. The canonical trusted checkout is
+`/home/justin/Code/alexandria-infra`. Never print, paste into a log, or commit
+the deSEC administration credential or the limited token secret.
+
+## Prerequisites
+
+- deSEC account administration access for `justinhayes.me` to create the token
+  `alexandria-cert-manager` and to inspect or restore the zone's records. The
+  administration credential is supplied only through the environment
+  (`DESEC_API_TOKEN`); it is never stored in HCL, variables, state, or Git.
+- Bitwarden Secrets Manager write access to the `alexandria-platform` project
+  to store the limited token secret as `platform-gateway.desec.token`. Use the
+  component scope permitted by the parent spec; do not create a new project.
+- The limited token's non-secret ID, supplied through `TF_VAR_desec_token_id`
+  or a git-ignored `tofu/external/terraform.tfvars`; the variable has no
+  default in Git.
+- `tofu` 1.12.6, `curl`, `jq`, and a DNS resolver tool such as `dig`.
+- The Synology recovery share mounted at `/srv/alexandria-recovery` and the
+  recovery bundle passphrase when a new bundle is required, as documented in
+  [docs/platform/recovery-bundle.md](recovery-bundle.md).
+- The operator's change window for the live deSEC record write/delete probes;
+  serialize those mutations with other external/Tofu mutations.
+
+Manual registrar and nameserver check (`EDGE-09`): Hover remains the registrar
+for `justinhayes.me` and must keep the domain delegated to deSEC's nameservers
+`ns1.desec.io` and `ns2.desec.org`. Hover must not host the DNS records themselves.
+
+## Authoritative inputs
+
+- The limited deSEC token `alexandria-cert-manager`, created outside OpenTofu
+  without domain-management or token-management permission. Its secret exists
+  only in Bitwarden Secrets Manager under project `alexandria-platform`, key
+  `platform-gateway.desec.token`.
+- The token's non-secret ID as `var.desec_token_id` in `tofu/external`.
+- `tofu/external/versions.tf` and `tofu/external/main.tf`: `Valodim/desec`
+  pinned to `= 0.6.1`; one default `desec_token_policy` with
+  `perm_write = false`, and one write policy for domain `justinhayes.me`,
+  subname `_acme-challenge.apps`, type `TXT`, depending on the default policy.
+  The root declares no zone, domain, or site/mail record and must never import
+  them.
+- The environment-only deSEC administration credential `DESEC_API_TOKEN` used
+  by `tofu/external` to manage token policies. It is removed from the shell
+  after the commands.
+- The Hover registrar delegation to `ns1.desec.io` and `ns2.desec.org`.
+- The current public baseline for comparison: apex A records
+  `185.199.108.153` through `185.199.111.153`, four `mxext*.mailbox.org` MX
+  records at preference 10, apex TXT SPF `v=spf1 include:mailbox.org ~all`,
+  NS `ns1.desec.io` and `ns2.desec.org`, and no public `apps.justinhayes.me`
+  application records.
+
+## Commands
+
+1. Confirm the manual registrar delegation. In Hover's domain settings for
+   `justinhayes.me`, confirm that nameservers are `ns1.desec.io` and
+   `ns2.desec.org` (Hover remains registrar; no DNS records are managed at
+   Hover). From the trusted machine confirm the public delegation:
+
+   ```bash
+   dig +short NS justinhayes.me @1.1.1.1
+   ```
+
+   If the nameservers are not deSEC's two nameservers, stop and fix the
+   delegation in Hover before continuing (`EDGE-09`).
+
+2. In deSEC, create the token named `alexandria-cert-manager` for the account.
+   Give it no domain-management permission and no token-management permission.
+   Do not create or edit the token policy rules in the deSEC console; OpenTofu
+   owns only the two policies for this token ID.
+
+3. Store the limited token secret in Bitwarden Secrets Manager in project
+   `alexandria-platform` as key `platform-gateway.desec.token`, using the
+   Bitwarden web vault or `bws`. Supply the value from protected input and
+   never pass it on the command line, in a file in this repository, or in
+   shell history. Confirm only that the key exists, never print its value.
+
+4. Provide the non-secret token ID and administration credential in the
+   current shell. The administration credential is read without echo and is
+   never written to any file:
+
+   ```bash
+   read -rsp "deSEC administration token: " DESEC_API_TOKEN
+   export DESEC_API_TOKEN
+   export TF_VAR_desec_token_id="<alexandria-cert-manager token ID>"
+   ```
+
+   Alternatively put `desec_token_id = "<alexandria-cert-manager token ID>"` in
+   the git-ignored `tofu/external/terraform.tfvars`. Never put
+   `DESEC_API_TOKEN` or its value in a `.tf` or `.tfvars` file.
+
+5. Plan and apply the token policies from the repository root. Review that
+   the plan creates only the two `desec_token_policy` resources and changes no
+   domain, zone, or site/mail record:
+
+   ```bash
+   tofu -chdir=tofu/external init -backend=false -input=false
+   tofu -chdir=tofu/external plan -out=external-token-policies.plan
+   tofu -chdir=tofu/external apply external-token-policies.plan
+   rm -f tofu/external/external-token-policies.plan
+   tofu -chdir=tofu/external plan
+   tofu -chdir=tofu/external state list
+   unset DESEC_API_TOKEN
+   ```
+
+   `tofu -chdir=tofu/external state list` must list only the two
+   `desec_token_policy` addresses, so a destroy cannot remove the zone.
+
+6. Verify the limited token's allowed and refused actions. Retrieve the limited
+   token secret from Bitwarden into the shell environment without printing it,
+   for example by reading it from the web vault into `DESEC_LIMITED_TOKEN`
+   without echo. Then use the limited token, never the administration token:
+
+   ```bash
+   deSEC=https://desec.io/api/v1
+   domain=justinhayes.me
+
+   # Allowed: write and delete a TXT record at _acme-challenge.apps.
+   curl -sS -o /dev/null -w '%{http_code}\n' \
+     -X POST "${deSEC}/domains/${domain}/rrsets/" \
+     -H "Authorization: Token ${DESEC_LIMITED_TOKEN}" \
+     -H "Content-Type: application/json" \
+     --data '{"subname":"_acme-challenge.apps","type":"TXT","ttl":3600,"records":["\"alexandria-token-probe\""]}'
+   curl -sS -o /dev/null -w '%{http_code}\n' \
+     -X DELETE "${deSEC}/domains/${domain}/rrsets/_acme-challenge.apps/TXT/" \
+     -H "Authorization: Token ${DESEC_LIMITED_TOKEN}"
+
+   # Refused: TXT at _acme-challenge and A at _acme-challenge.apps.
+   curl -sS -o /dev/null -w '%{http_code}\n' \
+     -X POST "${deSEC}/domains/${domain}/rrsets/" \
+     -H "Authorization: Token ${DESEC_LIMITED_TOKEN}" \
+     -H "Content-Type: application/json" \
+     --data '{"subname":"_acme-challenge","type":"TXT","ttl":3600,"records":["\"alexandria-token-probe\""]}'
+   curl -sS -o /dev/null -w '%{http_code}\n' \
+     -X POST "${deSEC}/domains/${domain}/rrsets/" \
+     -H "Authorization: Token ${DESEC_LIMITED_TOKEN}" \
+     -H "Content-Type: application/json" \
+     --data '{"subname":"_acme-challenge.apps","type":"A","ttl":3600,"records":["192.0.2.1"]}'
+
+   # Refused: listing tokens (no token-management permission).
+   curl -sS -o /dev/null -w '%{http_code}\n' \
+     "${deSEC}/auth/tokens/" \
+     -H "Authorization: Token ${DESEC_LIMITED_TOKEN}"
+
+   # Public resolvers still return the same site and mail records.
+   dig +short NS justinhayes.me @1.1.1.1
+   dig +short A justinhayes.me @1.1.1.1
+   dig +short MX justinhayes.me @1.1.1.1
+   dig +short TXT justinhayes.me @1.1.1.1
+   dig +short A apps.justinhayes.me @1.1.1.1
+   ```
+
+   The allowed write and delete return 2xx (or 204 on delete); the two writes
+   outside the policy, the token listing, and the `A` write are refused with
+   HTTP 403. The apex NS, A, MX, and TXT answers match the baseline above and
+   no public `apps.justinhayes.me` A record appears.
+
+7. After the accepted `tofu/external` state change, create and verify a new
+   recovery bundle from the canonical trusted checkout (`LIFE-08`). The bundle
+   includes both `tofu/` and `tofu/external/` state, backup, and tfvars files;
+   it never includes `.terraform/`, `*.example`, or any Bitwarden secret:
+
+   ```bash
+   export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
+   python3 scripts/recovery_bundle.py create \
+     --source-root /home/justin/Code/alexandria-infra
+   python3 scripts/recovery_bundle.py verify
+   ```
+
+   Restore with `python3 scripts/recovery_bundle.py restore --to <new-empty-directory>`
+   as documented in [docs/platform/recovery-bundle.md](recovery-bundle.md) and
+   [docs/platform/rebuild-from-empty-nodes.md](rebuild-from-empty-nodes.md).
+   The recovery bundle restores the token-policy state and non-secret token ID,
+   never the token secret; re-create or read the secret from Bitwarden on a
+   clean rebuild.
+
+8. To rotate the token: create a replacement limited token `alexandria-cert-manager`
+   in deSEC with the same no-domain/no-token-management permissions; update
+   `TF_VAR_desec_token_id` (or the git-ignored tfvars) to its ID; run
+   `tofu -chdir=tofu/external plan` and `apply` so only the two policies move to
+   the replacement token; store the replacement secret in Bitwarden as
+   `platform-gateway.desec.token`; refresh the ExternalSecret consumer in the
+   platform repository; verify the limited-token write/delete and refusals in
+   step 6 with the replacement token; only then delete the old token in deSEC.
+   Create and verify a new recovery bundle after the accepted state change.
+
+9. To remove the token and its policies: `tofu -chdir=tofu/external destroy`
+   removes only the token policies; confirm the zone and site/mail records are
+   still present, delete the token in deSEC, remove the Bitwarden key
+   `platform-gateway.desec.token`, and reconcile or remove the platform
+   ExternalSecret and certificate resources that referenced it. Create and
+   verify a recovery bundle after the state change.
+
+10. To restore deleted or altered zone records if a mistake occurs, use deSEC
+    zone administration (outside OpenTofu, with the administration credential)
+    to restore the apex A, MX, TXT, and nameserver baseline listed under
+    Authoritative inputs. Never add the zone to OpenTofu or import it into
+    `tofu/external` to restore records; a `tofu` destroy must remain unable to
+    remove the zone.
+
+## Expected results
+
+- The deSEC token `alexandria-cert-manager` exists with no domain-management or
+  token-management permission.
+- The secret is stored only in Bitwarden as `platform-gateway.desec.token` in
+  project `alexandria-platform`; no secret is in HCL, tfvars, state, Git, output,
+  or the recovery bundle.
+- The first `tofu -chdir=tofu/external apply` creates only the two token
+  policies (default `perm_write = false`, and `justinhayes.me` /
+  `_acme-challenge.apps` / `TXT` with `perm_write = true`), and a following
+  `plan` reports no changes.
+- `tofu -chdir=tofu/external state list` lists only `desec_token_policy`
+  resources; the zone and its site/mail records are not managed by OpenTofu.
+- With the limited token, writing and deleting a TXT record at
+  `_acme-challenge.apps` succeeds; writing `_acme-challenge` TXT, writing
+  `_acme-challenge.apps` A, and listing tokens fail.
+- Public resolvers return the same NS, A, MX, TXT, and application-record
+  answers as before.
+- The recovery bundle includes `tofu/external` state/backup/tfvars, validates
+  with one state per root, and contains no `.terraform/`, `*.example`, or secret
+  material.
+
+## Hard stops
+
+- Missing deSEC administration access, missing `DESEC_API_TOKEN`,
+  missing token ID, or Bitwarden write access unavailable. Report the missing
+  input and stop; never invent a token ID or credential.
+- Hover is not the registrar or `justinhayes.me` is not delegated to
+  `ns1.desec.io` and `ns2.desec.org`; fix the delegation manually in Hover first
+  (`EDGE-09`).
+- The limited token has, or is asked to have, domain-management or
+  token-management permission, or any write access outside the
+  `_acme-challenge.apps` TXT RRset. Never widen the token; stop and recreate it
+  with only the intended scope.
+- `tofu -chdir=tofu/external plan` proposes managing a zone, domain, or
+  site/mail record, or `state list` shows anything other than the two token
+  policies; stop and do not apply or import the zone.
+- Any secret, administration token, limited token secret, Authorization header,
+  state content, or tfvars content appears in output, logs, Git, or the recovery
+  bundle.
+- The limited token can write outside `_acme-challenge.apps` TXT, list tokens,
+  or manage domains; stop, do not issue certificates, and remove or recreate the
+  token.
+- A recovery bundle fails `verify`, lacks a state file in either OpenTofu root,
+  or contains `.terraform/`, `*.example`, or an unexpected path; stop and keep
+  the previous verified bundle.
+
+## Rollback or rebuild
+
+- If a plan touches anything other than the two token policies, do not apply it;
+  correct `tofu/external` and rerun `plan`.
+- To roll back the policy change, remove the two `desec_token_policy` resources
+  with `tofu -chdir=tofu/external destroy` (or restore the previous variable/state
+  from the newest verified bundle) and confirm the zone and site/mail records are
+  unchanged. Removing policies cannot remove the zone because OpenTofu never
+  owns it.
+- If a token secret or administration credential was exposed, remove or rotate
+  the token in deSEC, update Bitwarden, reconcile the platform ExternalSecret,
+  and create a new recovery bundle; never widen the replacement token.
+- If DNS records were changed by mistake, restore them manually in deSEC from
+  the recorded baseline and verify with public resolvers.
+- If the trusted machine or cluster is rebuilt, restore the newest verified
+  recovery bundle, then read or recreate the limited token secret in Bitwarden
+  and reapply `tofu/external` policies with the administration credential as
+  part of [docs/platform/rebuild-from-empty-nodes.md](rebuild-from-empty-nodes.md).
+
+## Retained evidence
+
+Record in a sanitized file under `docs/evidence/platform/<UTC timestamp>-desec-token.md`
+only after the live steps are actually run: the UTC date, deSEC token name and
+non-secret ID/policy addresses, the `tofu plan`/`apply`/`state list` summaries,
+the public DNS query results before and after, the HTTP status codes for the
+allowed TXT write/delete and the refused writes and token listing, the Hover
+registrar/nameserver check result, the recovery bundle path and `verify` result,
+and any failure or rollback action. Never record secret values, administration
+or limited token secrets, Authorization headers, OpenTofu state contents,
+tfvars contents, or recovery bundle contents.
