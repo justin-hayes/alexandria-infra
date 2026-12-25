@@ -20,6 +20,7 @@ ROOT = Path(__file__).parents[1]
 SCRIPT = ROOT / "scripts/verify_platform.py"
 FIXTURE_DIR = ROOT / "tests/fixtures/readiness"
 PASSING_FIXTURE = FIXTURE_DIR / "bootstrap-ready-answers.json"
+CERTIFICATES_FIXTURE = FIXTURE_DIR / "certificates-internal-answers.json"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -750,20 +751,116 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 1)
                 self.assertIn(expected, output)
 
-    def test_other_verdicts_are_accepted_but_withheld(self) -> None:
-        for verdict in ("PlatformReady", "MouseionOnboardingReady"):
-            with self.subTest(verdict=verdict):
-                report_dir = self.tmp / f"reports-{verdict}"
-                code, output, _ = self.run_command(
-                    ["--verdict", verdict], report=report_dir
-                )
-                self.assertEqual(code, 1)
-                self.assertIn(f"{verdict}: withheld", output)
-                reports = list(report_dir.glob(f"*-{verdict}.md"))
-                self.assertEqual(len(reports), 1)
-                report_text = reports[0].read_text(encoding="utf-8")
-                self.assertIn(f"{verdict}: withheld", report_text)
-                self.assertIn("No gates are defined", report_text)
+    def test_certificates_internal_passes(self) -> None:
+        code, output, _ = self.run_command(
+            ["--gate", "certificates-internal"],
+            answers=load_json(CERTIFICATES_FIXTURE),
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS certificates-internal", output)
+
+    def test_certificates_internal_fails_when_certificate_not_ready(self) -> None:
+        answers = load_json(CERTIFICATES_FIXTURE)
+        certificate = answers["requests"][
+            "GET /apis/cert-manager.io/v1/namespaces/external-secrets/certificates/bitwarden-tls-certs"
+        ]["body"]
+        certificate["status"]["conditions"][0]["status"] = "False"
+        code, output, _ = self.run_command(
+            ["--gate", "certificates-internal"], answers=answers
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL certificates-internal", output)
+        self.assertIn("bitwarden-tls-certs is not Ready", output)
+
+    def test_certificates_internal_fails_when_cert_manager_unavailable(self) -> None:
+        answers = load_json(CERTIFICATES_FIXTURE)
+        deployment = answers["requests"][
+            "GET /apis/apps/v1/namespaces/cert-manager/deployments/cert-manager"
+        ]["body"]
+        deployment["status"]["readyReplicas"] = 0
+        deployment["status"]["availableReplicas"] = 0
+        deployment["status"]["conditions"] = []
+        code, output, _ = self.run_command(
+            ["--gate", "certificates-internal"], answers=answers
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL certificates-internal", output)
+        self.assertIn("deployment/cert-manager/cert-manager is not available", output)
+
+        missing = load_json(CERTIFICATES_FIXTURE)
+        missing["requests"][
+            "GET /apis/apps/v1/namespaces/cert-manager/deployments/cert-manager-webhook"
+        ] = {"status": 404, "body": {}}
+        code, output, _ = self.run_command(
+            ["--gate", "certificates-internal"], answers=missing
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("deployment/cert-manager/cert-manager-webhook missing", output)
+
+    def test_certificates_internal_error_answer_exits_two(self) -> None:
+        answers = load_json(CERTIFICATES_FIXTURE)
+        answers["requests"].pop(
+            "GET /apis/apps/v1/namespaces/cert-manager/deployments/cert-manager"
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "certificates-internal"], answers=answers
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR certificates-internal", output)
+
+    def test_platform_ready_gates_are_registered_and_stubs_withhold(self) -> None:
+        expected_stub_gates = (
+            "store-platform",
+            "store-mouseion",
+            "wildcard-certificate",
+            "tailscale-operator",
+            "private-dns",
+            "gateway",
+            "gateway-route",
+            "split-dns",
+            "smoke-path",
+            "smoke-denials",
+        )
+        self.assertEqual(
+            self.verify.VERDICT_GATES["PlatformReady"],
+            ("certificates-internal",) + expected_stub_gates,
+        )
+        allowlist = load_json(ALLOWLIST)
+        self.assertEqual(
+            set(allowlist["PlatformReady"]), set(expected_stub_gates)
+        )
+        self.assertNotIn("certificates-internal", allowlist["PlatformReady"])
+        for gate in expected_stub_gates:
+            self.assertEqual(
+                allowlist["PlatformReady"][gate],
+                self.verify.PLATFORM_GATE_TICKETS[gate],
+            )
+        code, output, _ = self.run_command(
+            ["--verdict", "PlatformReady"],
+            answers=load_json(CERTIFICATES_FIXTURE),
+            allowlist=allowlist,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("PASS certificates-internal", output)
+        self.assertIn("PlatformReady: withheld", output)
+        for gate in expected_stub_gates:
+            self.assertIn(f"FAIL {gate}", output)
+            self.assertIn("not implemented; delivered by", output)
+            self.assertIn(self.verify.PLATFORM_GATE_TICKETS[gate], output)
+
+    def test_mouseion_onboarding_verdict_is_withheld_without_gates(self) -> None:
+        verdict = "MouseionOnboardingReady"
+        report_dir = self.tmp / f"reports-{verdict}"
+        code, output, _ = self.run_command(
+            ["--verdict", verdict], report=report_dir
+        )
+        self.assertEqual(code, 1)
+        self.assertIn(f"{verdict}: withheld", output)
+        reports = list(report_dir.glob(f"*-{verdict}.md"))
+        self.assertEqual(len(reports), 1)
+        report_text = reports[0].read_text(encoding="utf-8")
+        self.assertIn(f"{verdict}: withheld", report_text)
+        self.assertIn("No gates are defined", report_text)
 
     def test_cli_requires_one_verdict_or_gate_selection(self) -> None:
         for arguments in (

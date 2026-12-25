@@ -29,8 +29,8 @@ Run everything from the trusted control machine.
 - The namespace's existing Secrets, including
   `argocd-initial-admin-secret`, and the repository Secret
   `argocd-repository-alexandria-platform`.
-- `docs/validation/readiness-allowlist.json`, which must be empty (`{}`) for
-  `BootstrapReady`, and `scripts/verify_platform.py` at the current revision.
+- `docs/validation/readiness-allowlist.json`, whose `BootstrapReady` section
+  must be empty (`{}`), and `scripts/verify_platform.py` at the current revision.
 - Policy for this path: the built-in Argo administrator exists until #197; this
   runbook must not delete `argocd-initial-admin-secret`. #197 updates this
   runbook after exact-subject SSO validation and removes the built-in

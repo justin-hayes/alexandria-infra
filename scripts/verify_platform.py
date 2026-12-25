@@ -50,8 +50,34 @@ BOOTSTRAP_GATES = (
 )
 VERDICT_GATES: dict[str, tuple[str, ...]] = {
     "BootstrapReady": BOOTSTRAP_GATES,
-    "PlatformReady": (),
+    "PlatformReady": (
+        "certificates-internal",
+        "store-platform",
+        "store-mouseion",
+        "wildcard-certificate",
+        "tailscale-operator",
+        "private-dns",
+        "gateway",
+        "gateway-route",
+        "split-dns",
+        "smoke-path",
+        "smoke-denials",
+    ),
     "MouseionOnboardingReady": (),
+}
+PLATFORM_ISSUE_URL = "https://github.com/justin-hayes/alexandria-platform/issues/"
+INFRA_ISSUE_URL = "https://github.com/justin-hayes/alexandria-infra/issues/"
+PLATFORM_GATE_TICKETS = {
+    "store-platform": f"{PLATFORM_ISSUE_URL}2",
+    "store-mouseion": f"{PLATFORM_ISSUE_URL}11",
+    "wildcard-certificate": f"{PLATFORM_ISSUE_URL}10",
+    "tailscale-operator": f"{PLATFORM_ISSUE_URL}3",
+    "private-dns": f"{PLATFORM_ISSUE_URL}4",
+    "gateway": f"{PLATFORM_ISSUE_URL}12",
+    "gateway-route": f"{PLATFORM_ISSUE_URL}13",
+    "split-dns": f"{INFRA_ISSUE_URL}61",
+    "smoke-path": f"{PLATFORM_ISSUE_URL}5",
+    "smoke-denials": f"{PLATFORM_ISSUE_URL}5",
 }
 
 EXPECTED_REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
@@ -1111,6 +1137,45 @@ def gate_ownership_disjoint(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def gate_certificates_internal(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    for name in ("cert-manager", "cert-manager-cainjector", "cert-manager-webhook"):
+        deployment = _get_json(
+            context,
+            f"/apis/apps/v1/namespaces/cert-manager/deployments/{name}",
+        )
+        if deployment is None:
+            problems.append(f"deployment/cert-manager/{name} missing")
+        elif not _replicas_ready(deployment) or not _has_condition(
+            deployment, "Available"
+        ):
+            problems.append(f"deployment/cert-manager/{name} is not available")
+    certificate = _get_json(
+        context,
+        "/apis/cert-manager.io/v1/namespaces/external-secrets/certificates/bitwarden-tls-certs",
+    )
+    if certificate is None:
+        problems.append("certificate/external-secrets/bitwarden-tls-certs missing")
+    elif not _has_condition(certificate, "Ready"):
+        problems.append("certificate/external-secrets/bitwarden-tls-certs is not Ready")
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "cert-manager is available and certificate external-secrets/bitwarden-tls-certs is Ready",
+    )
+
+
+def _stub_platform_gate(gate: str) -> Callable[[Evaluation], tuple[bool, str]]:
+    issue_url = PLATFORM_GATE_TICKETS[gate]
+
+    def evaluator(context: Evaluation) -> tuple[bool, str]:
+        del context
+        return False, f"not implemented; delivered by {issue_url}"
+
+    return evaluator
+
+
 EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "api-reachable": gate_api_reachable,
     "nodes-ready": gate_nodes_ready,
@@ -1125,6 +1190,10 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "repository-scope": gate_repository_scope,
     "root-handoff": gate_root_handoff,
     "ownership-disjoint": gate_ownership_disjoint,
+    "certificates-internal": gate_certificates_internal,
+    **{
+        gate: _stub_platform_gate(gate) for gate in PLATFORM_GATE_TICKETS
+    },
 }
 
 

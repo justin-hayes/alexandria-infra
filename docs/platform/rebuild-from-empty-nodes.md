@@ -50,8 +50,8 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   `ansible/playbooks/bootstrap-argocd.yml`, and
   `ansible/playbooks/bootstrap-credentials.yml` at the checkout's merged
   revision.
-- `docs/validation/readiness-allowlist.json`, which must be empty for
-  `BootstrapReady` to be granted, and `docs/validation/ownership.json`.
+- `docs/validation/readiness-allowlist.json`, whose `BootstrapReady` section
+  must be empty, and `docs/validation/ownership.json`.
 - The non-secret Bitwarden recovery inputs in `docs/bitwarden/runtime-authority.md`.
 
 ## Commands
