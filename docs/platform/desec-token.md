@@ -98,6 +98,10 @@ token exists.
    the git-ignored `tofu/external/terraform.tfvars`. Never put
    `DESEC_API_TOKEN` or its value in a `.tf` or `.tfvars` file.
 
+   The same root holds the tailnet policy, so every plan here also needs
+   `TAILSCALE_API_KEY` and the `tailnet_*` variables. Set them as in
+   [docs/platform/tailnet-policy.md](tailnet-policy.md).
+
 5. Plan and apply the token policies from the repository root. Review that
    the plan creates only the two `desec_token_policy` resources and changes no
    domain, zone, or site/mail record:
@@ -113,7 +117,8 @@ token exists.
    ```
 
    `tofu -chdir=tofu/external state list` must list only the two
-   `desec_token_policy` addresses, so a destroy cannot remove the zone.
+   `desec_token_policy` addresses and `tailscale_acl.tailnet`, so a destroy
+   cannot remove the zone.
 
 6. Verify the limited token's allowed and refused actions. Retrieve the limited
    token secret from Bitwarden into the shell environment without printing it,
@@ -268,8 +273,8 @@ table when you change a site or mail record.
   policies (default `perm_write = false`, and `justinhayes.me` /
   `_acme-challenge.apps` / `TXT` with `perm_write = true`), and a following
   `plan` reports no changes.
-- `tofu -chdir=tofu/external state list` lists only `desec_token_policy`
-  resources; the zone and its site/mail records are not managed by OpenTofu.
+- `tofu -chdir=tofu/external state list` lists only the two
+  `desec_token_policy` resources and `tailscale_acl.tailnet`; the zone and its site/mail records are not managed by OpenTofu.
 - With the limited token, writing and deleting a TXT record at
   `_acme-challenge.apps` succeeds; writing `_acme-challenge` TXT, writing
   `_acme-challenge.apps` A, and listing tokens fail.
@@ -295,7 +300,7 @@ table when you change a site or mail record.
   leaves the token unrestricted; follow step 8 or 9.
 - `tofu -chdir=tofu/external plan` proposes managing a zone, domain, or
   site/mail record, or `state list` shows anything other than the two token
-  policies; stop and do not apply or import the zone.
+  policies and `tailscale_acl.tailnet`; stop and do not apply or import the zone.
 - Any secret, administration token, limited token secret, Authorization header,
   state content, or tfvars content appears in output, logs, Git, or the recovery
   bundle.
@@ -308,7 +313,7 @@ table when you change a site or mail record.
 
 ## Rollback or rebuild
 
-- If a plan touches anything other than the two token policies, do not apply it;
+- If a plan for the token touches anything but its two policies, do not apply it;
   correct `tofu/external` and rerun `plan`.
 - To roll back, delete the token in deSEC as in step 9. Do not destroy the
   policies of a token that still exists: that leaves it unrestricted.
