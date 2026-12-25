@@ -277,6 +277,28 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertNotIn("test-sentinel-value-123456", redacted)
         self.assertIn("[redacted", redacted)
 
+    def test_repository_scope_requires_argocd_signing_secret(self) -> None:
+        answers = passing_answers()
+        answers["requests"].pop(
+            "GET /api/v1/namespaces/argocd/secrets/argocd-secret"
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "repository-scope"], answers=answers
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR repository-scope", output)
+
+    def test_repository_scope_requires_argocd_signing_key(self) -> None:
+        answers = passing_answers()
+        answers["requests"][
+            "GET /api/v1/namespaces/argocd/secrets/argocd-secret"
+        ]["body"]["data"] = {}
+        code, output, _ = self.run_command(
+            ["--gate", "repository-scope"], answers=answers
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("Argo CD server signing key is missing", output)
+
     def test_repository_scope_negative_cases(self) -> None:
         path = "GET /api/v1/namespaces/argocd/secrets"
         cases = []
@@ -308,7 +330,7 @@ class VerifyPlatformTests(unittest.TestCase):
 
         failed_connection = passing_answers()
         failed_connection["requests"][
-            "GET /api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories"
+            "GET /api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories?forceRefresh=true"
         ]["body"]["items"][0]["connectionState"]["status"] = "Failed"
         cases.append(("connection not successful", failed_connection, "not Successful"))
 
