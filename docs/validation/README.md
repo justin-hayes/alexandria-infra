@@ -86,6 +86,62 @@ for diagnosis, and the runner relies on the test harness cleanup to remove conta
 volumes, and loop devices. CI keeps its own four-shard matrices and does not use
 this local runner.
 
+## Platform readiness command
+
+`scripts/verify_platform.py` holds the readiness gates for the platform
+verdicts (`docs/adr/0008-cilium-gateway-and-readiness-command.md` §4). It runs
+on the trusted control machine against the operator's current admin kubeconfig
+context (`~/.kube/config` by default, or `--kubeconfig`/`--context`). It only
+reads the cluster with `GET` requests and never changes it.
+
+```bash
+python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
+python3 scripts/verify_platform.py --gate cilium-healthy
+```
+
+Use exactly one of `--verdict BootstrapReady|PlatformReady|MouseionOnboardingReady`
+or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
+`api-reachable`, `nodes-ready`, `gateway-crds`, `coredns-healthy`,
+`cilium-healthy`, `kube-proxy-replaced`, `hubble-relay`,
+`legacy-datapath-absent`, `cross-node-connectivity`, `argocd-healthy`,
+`repository-scope`, `root-handoff`, and `ownership-disjoint`. `PlatformReady`
+and `MouseionOnboardingReady` are accepted but have no gates yet, so they stay
+withheld until their tickets add gates.
+
+The command exits `0` when everything requested passes, `1` when a gate fails,
+a passing gate is still allowlisted, or a verdict is withheld, and `2` when a
+gate cannot be evaluated (including unreachable API, authorization failure, or
+a malformed recorded answer). Error precedence is `2`, then `1`, then `0`.
+
+Known failures live in `docs/validation/readiness-allowlist.json` as
+`{"BootstrapReady": {"<gate-id>": "<GitHub issue URL>"}}`. Every entry must name
+an existing gate and an issue URL. An allowlisted failure prints its ticket and
+still withholds the verdict; a passing gate that is still allowlisted is itself
+a failure in the console, report and exit status, so un-allowlist gates when
+their tickets land.
+
+With `--report <directory>` the command writes a sanitized Markdown report
+named `<UTC compact timestamp>-<verdict or gates>.md` containing the date,
+duration, source revisions, component pins read from the repository, each gate,
+and the final verdicts. Source revisions include the Infra commit and the
+reconciled `alexandria-platform` revision observed from the root Application
+when available; otherwise the report says it was not observed. Reports never
+contain Secret data, tokens, certificates, kubeconfig, or raw API objects.
+
+Ownership declarations are parsed by the shared `scripts/ownership.py` helper
+in both `scripts/validate_repository.py` and the live `ownership-disjoint`
+gate, so claim element types, claim formats and overlap detection agree. The
+Infra CI check validates the Infra declaration only; `alexandria-platform`
+validates its own declaration, and the live gate checks that every declared
+Infra bootstrap claim exists without Argo CD tracking metadata.
+
+Without a cluster, the unit tests replay recorded Kubernetes answers from
+`tests/fixtures/readiness/`:
+
+```bash
+python3 -m unittest discover -s tests -p test_verify_platform.py -v --durations 0
+```
+
 ## Slow-test optimization (#176)
 
 `tests/test_object_store_playbook.py` builds the Standalone VM baseline once

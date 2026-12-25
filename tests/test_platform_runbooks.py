@@ -1,0 +1,299 @@
+from __future__ import annotations
+
+import posixpath
+import re
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).parents[1]
+DOCS = ROOT / "docs/platform"
+SPECIFICATION = ROOT / "docs/spec/k3s-platform.md"
+VALIDATOR = ROOT / "scripts/validate_repository.py"
+
+REQUIRED_RUNBOOKS = (
+    "rollback-or-rebuild.md",
+    "rebuild-from-empty-nodes.md",
+    "break-glass-argocd-port-forward.md",
+    "rotate-bootstrap-credentials.md",
+    "return-to-git.md",
+)
+EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md")
+REQUIRED_SECTIONS = (
+    "## Prerequisites",
+    "## Authoritative inputs",
+    "## Commands",
+    "## Expected results",
+    "## Hard stops",
+    "## Rollback or rebuild",
+    "## Retained evidence",
+)
+REQUIREMENTS = ("BOOT-07", "BOOT-08", "ACCESS-06", "LIFE-05", "LIFE-06", "LIFE-11")
+RUNBOOK_REQUIREMENTS = {
+    "rollback-or-rebuild.md": (
+        "BOOT-07",
+        "BOOT-08",
+        "LIFE-05",
+        "LIFE-06",
+        "LIFE-11",
+    ),
+    "rebuild-from-empty-nodes.md": (
+        "BOOT-07",
+        "BOOT-08",
+        "LIFE-05",
+        "LIFE-06",
+        "LIFE-11",
+    ),
+    "break-glass-argocd-port-forward.md": ("ACCESS-06", "LIFE-11"),
+    "rotate-bootstrap-credentials.md": (
+        "ACCESS-09",
+        "SECRET-07",
+        "LIFE-08",
+        "LIFE-11",
+    ),
+    "return-to-git.md": (
+        "BOOT-08",
+        "LIFE-05",
+        "LIFE-06",
+        "LIFE-11",
+    ),
+}
+EXPECTED_REFERENCES = {
+    "scripts/recovery_bundle.py",
+    "scripts/verify_platform.py",
+    "scripts/validate_repository.py",
+    "scripts/setup-bitwarden-authority.sh",
+    "ansible/playbooks/reset.yml",
+    "ansible/playbooks/site.yml",
+    "ansible/playbooks/bootstrap-network.yml",
+    "ansible/playbooks/bootstrap-argocd.yml",
+    "ansible/playbooks/bootstrap-credentials.yml",
+}
+REFERENCE_PATTERN = re.compile(
+    r"(?:ansible/)?playbooks/[A-Za-z0-9_./-]+\.yml"
+    r"|scripts/[A-Za-z0-9_.-]+\.(?:py|sh)"
+)
+
+
+def normalize_reference(reference: str) -> str:
+    if reference.startswith("playbooks/"):
+        return f"ansible/{reference}"
+    return reference
+
+
+class PlatformRunbookTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.runbook_texts = {
+            name: (DOCS / name).read_text(encoding="utf-8")
+            for name in REQUIRED_RUNBOOKS
+        }
+        cls.document_texts = {
+            name: (DOCS / name).read_text(encoding="utf-8")
+            for name in (*REQUIRED_RUNBOOKS, *EXISTING_DOCUMENTS)
+        }
+        cls.text = "\n".join(cls.runbook_texts.values())
+        cls.specification = SPECIFICATION.read_text(encoding="utf-8")
+
+    def test_required_runbooks_and_existing_documents_exist(self) -> None:
+        for name in (*REQUIRED_RUNBOOKS, *EXISTING_DOCUMENTS):
+            self.assertTrue((DOCS / name).is_file(), f"docs/platform/{name} is missing")
+
+    def test_each_runbook_has_the_life_11_sections_in_order(self) -> None:
+        for name, text in self.runbook_texts.items():
+            positions = []
+            for section in REQUIRED_SECTIONS:
+                self.assertEqual(
+                    text.count(section),
+                    1,
+                    f"docs/platform/{name} must contain exactly one {section!r} heading",
+                )
+                positions.append(text.index(section))
+            self.assertEqual(
+                positions,
+                sorted(positions),
+                f"docs/platform/{name} sections are out of order",
+            )
+
+    def test_every_requirement_is_traced(self) -> None:
+        for name, requirements in RUNBOOK_REQUIREMENTS.items():
+            for requirement in requirements:
+                self.assertIn(
+                    requirement,
+                    self.runbook_texts[name],
+                    f"{requirement} must appear in docs/platform/{name}",
+                )
+        for requirement in REQUIREMENTS:
+            self.assertIn(
+                requirement,
+                self.text,
+                f"{requirement} must appear in a platform runbook",
+            )
+
+    def test_every_requirement_is_in_the_specification(self) -> None:
+        for requirement in REQUIREMENTS:
+            self.assertIn(
+                requirement,
+                self.specification,
+                f"{requirement} must appear in docs/spec/k3s-platform.md",
+            )
+
+    def test_every_named_script_and_playbook_exists(self) -> None:
+        found = {
+            normalize_reference(match.group(0))
+            for match in REFERENCE_PATTERN.finditer(self.text)
+        }
+        self.assertTrue(EXPECTED_REFERENCES.issubset(found), EXPECTED_REFERENCES - found)
+        for reference in sorted(found):
+            self.assertTrue(
+                (ROOT / reference).is_file(),
+                f"runbook names {reference}, which does not exist",
+            )
+
+    def test_runbooks_link_existing_platform_documents(self) -> None:
+        self.assertIn("docs/platform/recovery-bundle.md", self.text)
+        self.assertIn("docs/platform/github-app.md", self.text)
+        rotate = self.runbook_texts["rotate-bootstrap-credentials.md"]
+        self.assertIn("docs/platform/recovery-bundle.md", rotate)
+        self.assertIn("docs/platform/github-app.md", rotate)
+
+    def test_rebuild_runbook_names_the_restore_and_rebuild_commands(self) -> None:
+        rebuild = self.runbook_texts["rebuild-from-empty-nodes.md"]
+        for expected in (
+            "scripts/recovery_bundle.py restore --to",
+            "/srv/alexandria-recovery",
+            "playbooks/reset.yml",
+            "playbooks/site.yml",
+            "--limit k3s_cluster,localhost",
+            "--forks=1",
+            "verify_platform.py --verdict BootstrapReady --context k3s-ansible",
+            "BootstrapReady",
+        ):
+            self.assertIn(expected, rebuild)
+
+    def test_rebuild_restores_state_before_conditional_opentofu(self) -> None:
+        rebuild = self.runbook_texts["rebuild-from-empty-nodes.md"]
+        self.assertNotIn("with OpenTofu as in `docs/spec/build-spec.md` first", rebuild)
+        self.assertLess(
+            rebuild.index("scripts/recovery_bundle.py restore --to"),
+            rebuild.index("tofu plan -out=recovery-node-plan"),
+        )
+        for expected in (
+            'module.vm["node01"]',
+            'module.vm["node02"]',
+            'module.vm["node03"]',
+            'module.standalone_vm["db01"]',
+            'module.standalone_vm["obj01"]',
+            "excludes the Standalone VMs",
+        ):
+            self.assertIn(expected, rebuild)
+
+    def test_synology_snapshot_requirement_is_documented(self) -> None:
+        recovery = self.document_texts["recovery-bundle.md"]
+        for expected in (
+            "Snapshot Replication",
+            "LIFE-08",
+            "ten transaction",
+            "twelve monthly",
+            "does not satisfy",
+            "docs/evidence/platform/",
+        ):
+            self.assertIn(expected, recovery)
+        for name in (
+            "rebuild-from-empty-nodes.md",
+            "rollback-or-rebuild.md",
+            "rotate-bootstrap-credentials.md",
+            "return-to-git.md",
+        ):
+            self.assertIn("recovery-bundle.md", self.runbook_texts[name])
+            self.assertIn("LIFE-08", self.runbook_texts[name])
+
+    def test_script_commands_run_from_the_repository_root(self) -> None:
+        fence = re.compile(r"```bash\n(.*?)```", re.DOTALL)
+        canonical_root = "/home/justin/Code/alexandria-infra"
+        for name, text in self.document_texts.items():
+            cwd = canonical_root
+            for block in fence.findall(text):
+                for line in block.splitlines():
+                    command = line.strip()
+                    if command.startswith("cd "):
+                        target = command[3:].strip()
+                        cwd = posixpath.normpath(
+                            target if target.startswith("/") else posixpath.join(cwd, target)
+                        )
+                    elif "python3 scripts/" in command:
+                        self.assertEqual(
+                            cwd,
+                            canonical_root,
+                            f"docs/platform/{name} runs {command!r} from {cwd}, not the repository root",
+                        )
+
+    def test_rotate_bundles_before_revoking_old_credentials(self) -> None:
+        rotate = self.runbook_texts["rotate-bootstrap-credentials.md"]
+        github = rotate[
+            rotate.index("### Rotate the GitHub App private key") :
+            rotate.index("### Rotate both Bitwarden machine-account tokens")
+        ]
+        bitwarden = rotate[
+            rotate.index("### Rotate both Bitwarden machine-account tokens") :
+            rotate.index("### Validate after any accepted Vault mutation")
+        ]
+        github = re.sub(r"\s+", " ", github)
+        bitwarden = re.sub(r"\s+", " ", bitwarden)
+        self.assertLess(
+            github.index("recovery_bundle.py create"),
+            github.index("delete the old private key"),
+        )
+        self.assertLess(
+            bitwarden.index("recovery_bundle.py create"),
+            bitwarden.index("revoke the old tokens"),
+        )
+        self.assertIn("create and verify a new recovery bundle", github)
+        self.assertIn("create and verify a new recovery bundle", bitwarden)
+
+    def test_break_glass_runbook_uses_port_forward_and_removes_local_logins(self) -> None:
+        break_glass = self.runbook_texts["break-glass-argocd-port-forward.md"]
+        self.assertIn(
+            "kubectl --context k3s-ansible -n argocd port-forward svc/argocd-server 8080:80",
+            break_glass,
+        )
+        self.assertIn(
+            "verify_platform.py --verdict BootstrapReady --context k3s-ansible",
+            break_glass,
+        )
+        self.assertIn("argocd-initial-admin-secret", break_glass)
+        self.assertIn("#197", break_glass)
+        self.assertIn("Never delete `argocd-initial-admin-secret`", break_glass)
+        self.assertNotRegex(
+            break_glass,
+            re.compile(r"delete\s+secret\s+argocd-initial-admin-secret", re.IGNORECASE),
+        )
+        self.assertIn("temporary local login", break_glass)
+
+    def test_rotate_runbook_names_both_credential_procedures(self) -> None:
+        rotate = self.runbook_texts["rotate-bootstrap-credentials.md"]
+        self.assertIn(
+            "ansible-playbook -i inventory.yml --ask-vault-pass "
+            "playbooks/bootstrap-credentials.yml",
+            rotate,
+        )
+        self.assertIn("vault_argocd_repository_app_private_key", rotate)
+        self.assertIn("vault_bitwarden_platform_machine_account_token", rotate)
+        self.assertIn("vault_bitwarden_mouseion_machine_account_token", rotate)
+        self.assertIn("repository-scope", rotate)
+
+    def test_runbooks_expose_no_secret_material(self) -> None:
+        result = subprocess.run(
+            [sys.executable, str(VALIDATOR), "secrets", str(DOCS)],
+            cwd=ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+
+if __name__ == "__main__":
+    unittest.main()

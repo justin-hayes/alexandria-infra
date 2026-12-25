@@ -1,0 +1,581 @@
+---
+- name: Install the pinned Argo CD bootstrap controllers
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    kubeconfig_path: "{{ lookup('env', 'HOME') }}/.kube/config"
+    argocd_repository_secret_name: argocd-repository-alexandria-platform
+    argocd_repository_url: https://github.com/justin-hayes/alexandria-platform.git
+    argocd_root_application_name: root
+    argocd_root_target_branch: main
+    argocd_root_bootstrap_path: clusters/homelab/bootstrap
+    argocd_root_complete_path: clusters/homelab
+    argocd_root_destination_server: https://kubernetes.default.svc
+    # Shared root Application fragments keep the bootstrap and complete stages
+    # on the same metadata, destination, prune, and sync settings.
+    argocd_root_application_metadata: &argocd_root_application_metadata
+      name: "{{ argocd_root_application_name }}"
+      namespace: "{{ argocd_namespace }}"
+      annotations:
+        argocd.argoproj.io/sync-options: Prune=confirm
+    argocd_root_application_common: &argocd_root_application_common
+      project: default
+      destination:
+        server: "{{ argocd_root_destination_server }}"
+        namespace: "{{ argocd_namespace }}"
+      syncPolicy:
+        automated:
+          allowEmpty: false
+          prune: true
+          selfHeal: true
+        syncOptions:
+          - Prune=confirm
+    argocd_root_application_source: &argocd_root_application_source
+      repoURL: "{{ argocd_repository_url }}"
+      targetRevision: "{{ argocd_root_target_branch }}"
+    argocd_values:
+      configs:
+        cm:
+          resource.customizations.health.argoproj.io_Application: |
+            hs = {}
+            if obj.status ~= nil and obj.status.health ~= nil then
+              hs.status = obj.status.health.status
+              hs.message = obj.status.health.message
+            else
+              hs.status = "Progressing"
+              hs.message = "Application has not reported health yet"
+            end
+            return hs
+          application.resourceTrackingMethod: annotation
+        params:
+          server.insecure: "true"
+      server:
+        ingress:
+          enabled: false
+        service:
+          type: ClusterIP
+
+  pre_tasks:
+    - name: Initialize missing Argo CD repository variable facts
+      ansible.builtin.set_fact:
+        argocd_repository_missing_variables: []
+      no_log: true
+
+    - name: Find missing Argo CD repository GitHub App variables
+      ansible.builtin.set_fact:
+        argocd_repository_missing_variables: >-
+          {{ argocd_repository_missing_variables + [item] }}
+      loop:
+        - vault_argocd_repository_app_private_key
+        - argocd_repository_app_id
+        - argocd_repository_app_installation_id
+      when: >-
+        item not in vars or
+        vars[item] is none or
+        (vars[item] | string | trim | length) == 0
+      no_log: true
+
+    - name: Require the Argo CD repository GitHub App variables
+      ansible.builtin.fail:
+        msg: >-
+          Missing required Ansible Vault or GitHub App variable(s):
+          {{ argocd_repository_missing_variables | unique | join(', ') }}
+      when: argocd_repository_missing_variables | length > 0
+
+  tasks:
+    - name: Require the trusted control-machine tools
+      ansible.builtin.command: "{{ item.command }}"
+      loop:
+        - { name: kubectl, command: "kubectl version --client" }
+        - { name: helm, command: "helm version" }
+      loop_control:
+        label: "{{ item.name }}"
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Register the Argo Helm repository
+      kubernetes.core.helm_repository:
+        name: argo
+        repo_url: https://argoproj.github.io/argo-helm
+
+    - name: Install the pinned Argo CD release
+      kubernetes.core.helm:
+        name: argocd
+        chart_ref: argo/argo-cd
+        chart_version: "{{ argocd_chart_version }}"
+        release_namespace: "{{ argocd_namespace }}"
+        release_state: present
+        create_namespace: true
+        wait: true
+        wait_timeout: 15m
+        values: "{{ argocd_values }}"
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+
+    - name: Read the live Argo CD configuration ConfigMaps
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: ConfigMap
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ item }}"
+      register: argocd_live_configmaps
+      loop:
+        - argocd-cm
+        - argocd-cmd-params-cm
+        - argocd-rbac-cm
+
+    - name: Read the pinned Argo CD release manifest
+      ansible.builtin.command:
+        argv:
+          - helm
+          - get
+          - manifest
+          - argocd
+          - --namespace
+          - "{{ argocd_namespace }}"
+          - --kube-context
+          - "{{ kube_context }}"
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      register: argocd_release_manifest
+      changed_when: false
+      no_log: true
+
+    - name: Collect the declared Argo CD ConfigMaps from the pinned release
+      ansible.builtin.set_fact:
+        argocd_declared_configmaps: >-
+          {{ argocd_release_manifest.stdout | from_yaml_all
+             | select('mapping')
+             | selectattr('kind', 'defined')
+             | selectattr('kind', 'equalto', 'ConfigMap')
+             | selectattr('metadata', 'defined')
+             | selectattr('metadata.namespace', 'defined')
+             | selectattr('metadata.namespace', 'equalto', argocd_namespace)
+             | list }}
+
+    - name: Initialize the declared Argo CD ConfigMap data
+      ansible.builtin.set_fact:
+        argocd_declared_configmap_data: {}
+
+    - name: Map the declared Argo CD ConfigMap data by name
+      ansible.builtin.set_fact:
+        argocd_declared_configmap_data: >-
+          {{ argocd_declared_configmap_data | combine({
+               item.metadata.name: item.data | default({})
+             }) }}
+      loop: "{{ argocd_declared_configmaps }}"
+      loop_control:
+        label: "{{ item.metadata.name }}"
+
+    - name: Initialize the drifted Argo CD ConfigMap names
+      ansible.builtin.set_fact:
+        argocd_drifted_configmaps: []
+
+    - name: Find Argo CD ConfigMaps that differ from the pinned release
+      ansible.builtin.set_fact:
+        argocd_drifted_configmaps: >-
+          {{ argocd_drifted_configmaps + [item.item]
+             if (item.resources | length != 1 or
+                 (item.resources[0].data | default({})) !=
+                 (argocd_declared_configmap_data[item.item] | default({})))
+             else argocd_drifted_configmaps }}
+      loop: "{{ argocd_live_configmaps.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+
+    - name: Remove drifted Argo CD ConfigMaps so the pinned release recreates them
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: absent
+        api_version: v1
+        kind: ConfigMap
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ item }}"
+      loop: "{{ argocd_drifted_configmaps }}"
+
+    - name: Compare the live Argo CD release with the pinned manifest
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --context
+          - "{{ kube_context }}"
+          - diff
+          - --server-side
+          - --force-conflicts
+          - -f
+          - "-"
+        stdin: "{{ argocd_release_manifest.stdout }}"
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      register: argocd_live_diff
+      changed_when: false
+      failed_when: argocd_live_diff.rc not in [0, 1]
+      no_log: true
+
+    - name: Reconcile live Argo CD drift with the pinned release
+      ansible.builtin.command:
+        argv:
+          - helm
+          - upgrade
+          - argocd
+          - argo/argo-cd
+          - --version
+          - "{{ argocd_chart_version }}"
+          - --namespace
+          - "{{ argocd_namespace }}"
+          - --kube-context
+          - "{{ kube_context }}"
+          - --reuse-values
+          - --wait
+          - --timeout
+          - 15m
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      when: argocd_live_diff.rc == 1
+
+    - name: Wait for the Argo CD controllers
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --context {{ kube_context }} -n {{ argocd_namespace }}
+          rollout status {{ item }} --timeout=10m
+      loop:
+        - deployment/argocd-server
+        - deployment/argocd-repo-server
+        - statefulset/argocd-application-controller
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Read the Argo CD repository Secret
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Secret
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ argocd_repository_secret_name }}"
+      register: argocd_repository_secret_info
+      no_log: true
+
+    - name: Check whether the Argo CD repository Secret differs from the declared GitHub App
+      ansible.builtin.set_fact:
+        argocd_repository_secret_drifted: >-
+          {{ (argocd_repository_secret_info.resources | length != 0) and (
+               (argocd_repository_secret_info.resources | length != 1) or
+               ((argocd_repository_secret_info.resources[0].type | default('Opaque')) != 'Opaque') or
+               ((argocd_repository_secret_info.resources[0].metadata.labels | default({})) != {
+                 'argocd.argoproj.io/secret-type': 'repository'
+               }) or
+               ((argocd_repository_secret_info.resources[0].data | default({})) != {
+                 'type': 'git' | b64encode,
+                 'url': argocd_repository_url | b64encode,
+                 'githubAppID': argocd_repository_app_id | string | b64encode,
+                 'githubAppInstallationID': argocd_repository_app_installation_id | string | b64encode,
+                 'githubAppPrivateKey': vars['vault_argocd_repository_app_private_key'] | string | b64encode
+               })
+             ) }}
+      no_log: true
+
+    - name: Remove the drifted Argo CD repository Secret before recreating it exactly
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: absent
+        api_version: v1
+        kind: Secret
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ argocd_repository_secret_name }}"
+      when: argocd_repository_secret_drifted | bool
+      no_log: true
+
+    - name: Create the Argo CD repository Secret with only the declared GitHub App fields
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: "{{ argocd_repository_secret_name }}"
+            namespace: "{{ argocd_namespace }}"
+            labels:
+              argocd.argoproj.io/secret-type: repository
+          type: Opaque
+          data:
+            type: "{{ 'git' | b64encode }}"
+            url: "{{ argocd_repository_url | b64encode }}"
+            githubAppID: "{{ argocd_repository_app_id | string | b64encode }}"
+            githubAppInstallationID: "{{ argocd_repository_app_installation_id | string | b64encode }}"
+            githubAppPrivateKey: "{{ vars['vault_argocd_repository_app_private_key'] | string | b64encode }}"
+      when: >-
+        (argocd_repository_secret_info.resources | length == 0) or
+        (argocd_repository_secret_drifted | bool)
+      no_log: true
+
+    - name: Read the reconciled Argo CD repository Secret
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Secret
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ argocd_repository_secret_name }}"
+      register: argocd_repository_secret_reconciled
+      no_log: true
+
+    - name: Check the reconciled Argo CD repository Secret matches the declared GitHub App exactly
+      ansible.builtin.set_fact:
+        argocd_repository_secret_matches: >-
+          {{ (argocd_repository_secret_reconciled.resources | length == 1) and
+             ((argocd_repository_secret_reconciled.resources[0].metadata.labels | default({})) == {
+               'argocd.argoproj.io/secret-type': 'repository'
+             }) and
+             (((argocd_repository_secret_reconciled.resources[0].data | default({})).keys() | sort) ==
+              ['githubAppID', 'githubAppInstallationID', 'githubAppPrivateKey', 'type', 'url']) and
+             ((argocd_repository_secret_reconciled.resources[0].data | default({})).get('type') == ('git' | b64encode)) and
+             ((argocd_repository_secret_reconciled.resources[0].data | default({})).get('url') == (argocd_repository_url | b64encode)) and
+             ((argocd_repository_secret_reconciled.resources[0].data | default({})).get('githubAppID') == (argocd_repository_app_id | string | b64encode)) and
+             ((argocd_repository_secret_reconciled.resources[0].data | default({})).get('githubAppInstallationID') == (argocd_repository_app_installation_id | string | b64encode)) and
+             ((argocd_repository_secret_reconciled.resources[0].data | default({})).get('githubAppPrivateKey') == (vars['vault_argocd_repository_app_private_key'] | string | b64encode))
+           }}
+      no_log: true
+
+    - name: Confirm the Argo CD repository Secret matches the declared GitHub App exactly
+      ansible.builtin.assert:
+        that:
+          - argocd_repository_secret_matches | bool
+        fail_msg: >-
+          The Argo CD repository Secret does not contain exactly the declared
+          GitHub App URL, type, App ID, installation ID, and private key.
+
+    - name: Read the running Argo CD server Deployment
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: apps/v1
+        kind: Deployment
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-server
+      register: argocd_server_running
+
+    - name: Confirm the running Argo CD server matches the declared version
+      ansible.builtin.assert:
+        that:
+          - argocd_server_running.resources | length == 1
+          - argocd_version in argocd_server_running.resources[0].spec.template.spec.containers[0].image
+        fail_msg: argocd-server is not running the declared Argo CD version.
+
+    - name: Read the Argo CD configuration ConfigMaps
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: ConfigMap
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ item }}"
+      register: argocd_configmaps
+      loop:
+        - argocd-cm
+        - argocd-cmd-params-cm
+        - argocd-rbac-cm
+
+    - name: Confirm Argo CD owns its configuration with the declared values
+      ansible.builtin.assert:
+        that:
+          - argocd_configmaps.results[0].resources | length == 1
+          - argocd_configmaps.results[0].resources[0].data is mapping
+          - argocd_configmaps.results[0].resources[0].data['resource.customizations.health.argoproj.io_Application'] is defined
+          - (argocd_configmaps.results[0].resources[0].data['resource.customizations.health.argoproj.io_Application'] | trim | length) > 0
+          - argocd_configmaps.results[0].resources[0].data['resource.customizations.health.argoproj.io_Application.lua'] is not defined
+          - argocd_configmaps.results[0].resources[0].data['application.resourceTrackingMethod'] == 'annotation'
+          - argocd_configmaps.results[0].resources[0].data['admin.enabled'] == 'true'
+          - argocd_configmaps.results[0].resources[0].data == argocd_declared_configmap_data['argocd-cm']
+          - argocd_configmaps.results[1].resources | length == 1
+          - argocd_configmaps.results[1].resources[0].data is mapping
+          - argocd_configmaps.results[1].resources[0].data['server.insecure'] == 'true'
+          - argocd_configmaps.results[1].resources[0].data['repo.server'] == 'argocd-repo-server:8081'
+          - argocd_configmaps.results[1].resources[0].data == argocd_declared_configmap_data['argocd-cmd-params-cm']
+          - argocd_configmaps.results[2].resources | length == 1
+          - argocd_configmaps.results[2].resources[0].data is mapping
+          - argocd_configmaps.results[2].resources[0].data['policy.csv'] == ''
+          - argocd_configmaps.results[2].resources[0].data['policy.default'] == ''
+          - argocd_configmaps.results[2].resources[0].data['policy.matchMode'] == 'glob'
+          - argocd_configmaps.results[2].resources[0].data['scopes'] == '[groups]'
+          - argocd_configmaps.results[2].resources[0].data == argocd_declared_configmap_data['argocd-rbac-cm']
+        fail_msg: Argo CD is running with configuration different from the declared pins.
+
+    - name: Read the Argo CD server Service
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Service
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-server
+      register: argocd_server_service
+
+    - name: Read Argo CD Ingress resources
+      ansible.builtin.command:
+        cmd: kubectl --context {{ kube_context }} -n {{ argocd_namespace }} get ingress --ignore-not-found -o name
+      register: argocd_ingresses
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Confirm Argo CD is exposed only in-cluster
+      ansible.builtin.assert:
+        that:
+          - argocd_server_service.resources | length == 1
+          - argocd_server_service.resources[0].spec.type == 'ClusterIP'
+          - argocd_ingresses.stdout | trim == ''
+        fail_msg: Argo CD must have no Ingress and a ClusterIP server Service; TLS ends at the Gateway.
+
+    - name: Read the Argo CD root Application
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: argoproj.io/v1alpha1
+        kind: Application
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ argocd_root_application_name }}"
+      register: argocd_root_application
+
+    - name: Require the existing Argo CD root Application to use a declared catalog path
+      ansible.builtin.assert:
+        that:
+          - >-
+            argocd_root_application.resources | length == 0 or
+            (argocd_root_application.resources[0].spec.source.path | default(''))
+              in [argocd_root_bootstrap_path, argocd_root_complete_path]
+        fail_msg: >-
+          The Argo CD root Application targets an unexpected source path;
+          expected {{ argocd_root_bootstrap_path }} or {{ argocd_root_complete_path }},
+          and this playbook will not overwrite it.
+
+    - name: Require the existing Argo CD root Application to match the declared source and sync policy
+      ansible.builtin.assert:
+        that:
+          - argocd_root_application.resources[0].spec.project == 'default'
+          - argocd_root_application.resources[0].spec.source.repoURL == argocd_repository_url
+          - argocd_root_application.resources[0].spec.source.targetRevision == argocd_root_target_branch
+          - argocd_root_application.resources[0].spec.destination.server == argocd_root_destination_server
+          - argocd_root_application.resources[0].spec.destination.namespace == argocd_namespace
+          - argocd_root_application.resources[0].spec.syncPolicy.automated.allowEmpty is sameas false
+          - argocd_root_application.resources[0].spec.syncPolicy.automated.prune is sameas true
+          - argocd_root_application.resources[0].spec.syncPolicy.automated.selfHeal is sameas true
+          - >-
+            'Prune=confirm' in
+            (argocd_root_application.resources[0].spec.syncPolicy.syncOptions | default([]))
+          - >-
+            (argocd_root_application.resources[0].metadata.annotations | default({})).get('argocd.argoproj.io/sync-options') == 'Prune=confirm'
+        fail_msg: >-
+          The existing Argo CD root Application does not match the declared project,
+          source, destination, or sync policy; refusing to accept or move it silently.
+      when: argocd_root_application.resources | length == 1
+
+    - name: Determine whether the Argo CD root Application needs bootstrap handoff
+      ansible.builtin.set_fact:
+        argocd_root_handoff_needed: >-
+          {{ (argocd_root_application.resources | length == 0) or
+             ((argocd_root_application.resources[0].spec.source.path | default(''))
+                == argocd_root_bootstrap_path) }}
+
+    - name: Create the Argo CD root Application at the bootstrap catalog
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        definition:
+          apiVersion: argoproj.io/v1alpha1
+          kind: Application
+          metadata: *argocd_root_application_metadata
+          spec:
+            <<: *argocd_root_application_common
+            source:
+              <<: *argocd_root_application_source
+              path: "{{ argocd_root_bootstrap_path }}"
+      when: argocd_root_application.resources | length == 0
+
+    - name: Read the Argo CD AppProjects during root handoff
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: argoproj.io/v1alpha1
+        kind: AppProject
+        namespace: "{{ argocd_namespace }}"
+      register: argocd_root_appprojects
+      until: >-
+        ['platform', 'mouseion'] | difference(
+          argocd_root_appprojects.resources | map(attribute='metadata.name') | list
+        ) | length == 0
+      retries: 60
+      delay: 5
+      when: argocd_root_handoff_needed | bool
+
+    - name: Wait for the Argo CD root Application to become Healthy at the bootstrap catalog
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: argoproj.io/v1alpha1
+        kind: Application
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ argocd_root_application_name }}"
+      register: argocd_root_bootstrap_status
+      until: >-
+        (argocd_root_bootstrap_status.resources | length == 1) and
+        (argocd_root_bootstrap_status.resources[0].spec.source.path | default('')) == argocd_root_bootstrap_path and
+        (argocd_root_bootstrap_status.resources[0].status.sync.status | default('')) == 'Synced' and
+        (argocd_root_bootstrap_status.resources[0].status.health.status | default('')) == 'Healthy' and
+        (argocd_root_bootstrap_status.resources[0].status.sync.comparedTo.source.path | default('')) == argocd_root_bootstrap_path and
+        (argocd_root_bootstrap_status.resources[0].status.sync.comparedTo.source.repoURL | default('')) == argocd_repository_url and
+        (argocd_root_bootstrap_status.resources[0].status.sync.comparedTo.source.targetRevision | default('')) == argocd_root_target_branch and
+        (argocd_root_bootstrap_status.resources[0].status.sync.comparedTo.destination.server | default('')) == argocd_root_destination_server and
+        (argocd_root_bootstrap_status.resources[0].status.sync.comparedTo.destination.namespace | default('')) == argocd_namespace
+      retries: 60
+      delay: 5
+      when: argocd_root_handoff_needed | bool
+
+    - name: Advance the Argo CD root Application to the complete catalog
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        definition:
+          apiVersion: argoproj.io/v1alpha1
+          kind: Application
+          metadata: *argocd_root_application_metadata
+          spec:
+            <<: *argocd_root_application_common
+            source:
+              <<: *argocd_root_application_source
+              path: "{{ argocd_root_complete_path }}"
+      when: argocd_root_handoff_needed | bool
+
+    - name: Wait for the Argo CD root Application to become Healthy at the complete catalog
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: argoproj.io/v1alpha1
+        kind: Application
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ argocd_root_application_name }}"
+      register: argocd_root_complete_status
+      until: >-
+        (argocd_root_complete_status.resources | length == 1) and
+        (argocd_root_complete_status.resources[0].spec.source.path | default('')) == argocd_root_complete_path and
+        (argocd_root_complete_status.resources[0].status.sync.status | default('')) == 'Synced' and
+        (argocd_root_complete_status.resources[0].status.health.status | default('')) == 'Healthy' and
+        (argocd_root_complete_status.resources[0].status.sync.comparedTo.source.path | default('')) == argocd_root_complete_path and
+        (argocd_root_complete_status.resources[0].status.sync.comparedTo.source.repoURL | default('')) == argocd_repository_url and
+        (argocd_root_complete_status.resources[0].status.sync.comparedTo.source.targetRevision | default('')) == argocd_root_target_branch and
+        (argocd_root_complete_status.resources[0].status.sync.comparedTo.destination.server | default('')) == argocd_root_destination_server and
+        (argocd_root_complete_status.resources[0].status.sync.comparedTo.destination.namespace | default('')) == argocd_namespace
+      retries: 60
+      delay: 5
+      when: argocd_root_handoff_needed | bool

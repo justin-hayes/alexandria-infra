@@ -8,5 +8,19 @@
   "reconciled": [
     "platform-catalog",
     "workload-boundaries"
-  ]
+  ],
+  "resource_claims": {
+    "bootstrap": [
+      "v1/ConfigMap/argocd/argocd-cm",
+      "v1/ConfigMap/argocd/argocd-cmd-params-cm",
+      "v1/ConfigMap/argocd/argocd-rbac-cm",
+      "v1/Namespace//external-secrets",
+      "v1/Secret/external-secrets/bitwarden-platform-token",
+      "v1/Secret/external-secrets/bitwarden-mouseion-token",
+      "v1/Secret/argocd/argocd-repository-alexandria-platform",
+      "v1/Service/argocd/argocd-server",
+      "argoproj.io/v1alpha1/Application/argocd/root"
+    ],
+    "reconciled": []
+  }
 }

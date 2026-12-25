@@ -104,17 +104,29 @@
     - name: Node prereqs (sysctl forwarding, etc.)
       ansible.builtin.include_role:
         name: k3s.orchestration.prereq
+        apply:
+          no_log: true
 
   tasks:
     - name: Install k3s server on master
       ansible.builtin.include_role:
         name: k3s.orchestration.k3s_server
+        apply:
+          no_log: true
       when: inventory_hostname in groups['server']
 
     - name: Install k3s agent on workers
       ansible.builtin.include_role:
         name: k3s.orchestration.k3s_agent
+        apply:
+          no_log: true
       when: inventory_hostname in groups['agent']
 
 - name: Install and verify the Cilium bootstrap datapath
   ansible.builtin.import_playbook: bootstrap-network.yml
+
+- name: Install the pinned Argo CD bootstrap controllers
+  ansible.builtin.import_playbook: bootstrap-argocd.yml
+
+- name: Deliver the Bitwarden machine-account tokens to the cluster
+  ansible.builtin.import_playbook: bootstrap-credentials.yml
