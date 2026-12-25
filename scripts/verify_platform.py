@@ -20,6 +20,11 @@ from typing import Any, Callable
 
 import yaml
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from ownership import OwnershipError, ownership_overlaps, parse_ownership_document
+
 
 ROOT = Path(__file__).resolve().parents[1]
 ALLOWLIST_RELATIVE = Path("docs/validation/readiness-allowlist.json")
@@ -56,15 +61,10 @@ GITHUB_ISSUE_URL = re.compile(
 RFC3339 = re.compile(
     r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$"
 )
-
-CLAIM_KIND_PLURALS = {
-    "ConfigMap": "configmaps",
-    "Secret": "secrets",
-    "Namespace": "namespaces",
-    "Service": "services",
-    "Application": "applications",
-    "AppProject": "appprojects",
-}
+VERSION_TAG = re.compile(r"^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.]+)?$")
+PLATFORM_REVISION = re.compile(r"^[0-9a-f]{40}$")
+ROOT_PATH = "clusters/homelab"
+ROOT_DESTINATION_SERVER = "https://kubernetes.default.svc"
 
 PEM_BLOCK = re.compile(
     r"-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----", re.DOTALL
@@ -287,7 +287,9 @@ def _list_items(
     document = _get_json(context, path, what)
     if document is None:
         raise GateFailed(f"{what} not found")
-    items = document.get("items", [])
+    if "items" not in document:
+        raise ClusterUnreachable(f"malformed {what} list: missing items")
+    items = document["items"]
     if not isinstance(items, list):
         raise ClusterUnreachable(f"malformed {what} list")
     if not all(isinstance(item, dict) for item in items):
@@ -356,29 +358,6 @@ def _is_rfc3339(value: Any) -> bool:
     except ValueError:
         return False
     return parsed.tzinfo is not None
-
-
-def _identity_to_path(identity: Any) -> str:
-    if not isinstance(identity, str):
-        raise ValueError("resource claim must be a string")
-    parts = identity.split("/")
-    if len(parts) < 4:
-        raise ValueError("claim must be <apiVersion>/<Kind>/<namespace>/<name>")
-    api_version = "/".join(parts[:-3])
-    kind, namespace, name = parts[-3:]
-    if not api_version or not kind or not name:
-        raise ValueError("claim must include apiVersion, kind, namespace and name")
-    plural = CLAIM_KIND_PLURALS.get(kind)
-    if plural is None:
-        raise ValueError(f"unsupported resource claim kind {kind}")
-    if kind == "Namespace":
-        if namespace:
-            raise ValueError("Namespace resource claims use an empty namespace")
-        return f"/api/v1/namespaces/{name}"
-    if not namespace:
-        raise ValueError(f"{kind} resource claims must name a namespace")
-    base = "/api/v1" if api_version == "v1" else f"/apis/{api_version}"
-    return f"{base}/namespaces/{namespace}/{plural}/{name}"
 
 
 def gate_api_reachable(context: Evaluation) -> tuple[bool, str]:
@@ -503,6 +482,7 @@ def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
         "tunnel-protocol": "vxlan",
         "ipam": "cluster-pool",
         "enable-l7-proxy": "true",
+        "bpf-lb-sock-hostns-only": "true",
     }
     if configmap is None:
         problems.append("configmap/kube-system/cilium-config missing")
@@ -616,6 +596,51 @@ def gate_legacy_datapath_absent(context: Evaluation) -> tuple[bool, str]:
     return True, "no Traefik, ServiceLB, Flannel or kube-proxy resources"
 
 
+def _current_cilium_connectivity_problems(context: Evaluation) -> list[str]:
+    problems: list[str] = []
+    pods = _list_items(
+        context,
+        "/api/v1/namespaces/kube-system/pods",
+        "Cilium agent Pods",
+    )
+    agents = [
+        pod for pod in pods if _labels(pod).get("k8s-app") == "cilium"
+    ]
+    if len(agents) != 3:
+        problems.append(f"expected 3 Cilium agent Pods, found {len(agents)}")
+    else:
+        if not all(
+            _status(pod).get("phase") == "Running" and _has_condition(pod, "Ready")
+            for pod in agents
+        ):
+            problems.append("Cilium agent Pods are not all Running and Ready")
+        nodes = [_spec(pod).get("nodeName") for pod in agents]
+        if (
+            not all(isinstance(node, str) and node for node in nodes)
+            or len(set(nodes)) != 3
+        ):
+            problems.append("Cilium agent Pods do not cover 3 distinct Nodes")
+    endpoints = _list_items(
+        context,
+        "/apis/cilium.io/v2/ciliumendpoints",
+        "CiliumEndpoints",
+    )
+    if not endpoints:
+        problems.append("no CiliumEndpoints observed")
+    else:
+        not_ready = 0
+        for endpoint in endpoints:
+            endpoint_status = _status(endpoint)
+            state = endpoint_status.get("state")
+            if not isinstance(state, str) or not state:
+                raise ClusterUnreachable("malformed CiliumEndpoint status.state")
+            if state != "ready":
+                not_ready += 1
+        if not_ready:
+            problems.append(f"{not_ready} CiliumEndpoint(s) are not ready")
+    return problems
+
+
 def gate_cross_node_connectivity(context: Evaluation) -> tuple[bool, str]:
     configmap = _get_json(
         context,
@@ -630,6 +655,8 @@ def gate_cross_node_connectivity(context: Evaluation) -> tuple[bool, str]:
     verified_at = data.get("verified-at")
     if not isinstance(recorded_version, str) or not recorded_version:
         return False, "alexandria-bootstrap-verified has no cilium-version"
+    if not VERSION_TAG.fullmatch(recorded_version):
+        return False, "alexandria-bootstrap-verified cilium-version is not a valid version"
     if not _is_rfc3339(verified_at):
         return False, "alexandria-bootstrap-verified verified-at is not RFC3339"
     daemonset = _get_json(
@@ -658,14 +685,19 @@ def gate_cross_node_connectivity(context: Evaluation) -> tuple[bool, str]:
     if ":" not in last_segment:
         return False, "cilium-agent image has no version tag"
     running_version = last_segment.split(":", 1)[1]
+    if not VERSION_TAG.fullmatch(running_version):
+        return False, "cilium-agent image tag is not a valid version"
     if _strip_v(recorded_version) != _strip_v(running_version):
         return (
             False,
             f"alexandria-bootstrap-verified reports Cilium {recorded_version}, running {running_version}",
         )
+    current_problems = _current_cilium_connectivity_problems(context)
+    if current_problems:
+        return False, "; ".join(current_problems)
     return (
         True,
-        f"cross-Node connectivity verified with Cilium {_strip_v(running_version)} at {verified_at}",
+        f"cross-Node connectivity verified with Cilium {_strip_v(running_version)} at {verified_at}; current Cilium agent health and endpoints are ready",
     )
 
 
@@ -791,20 +823,37 @@ def _argocd_auth_headers(context: Evaluation) -> dict[str, str]:
     return {"Cookie": f"argocd.token={header}.{claims}.{signature}"}
 
 
+def _declared_github_app_identifier(context: Evaluation, key: str) -> str:
+    value = context.variables().get(key)
+    if isinstance(value, bool) or not isinstance(value, (str, int)):
+        raise ClusterUnreachable(
+            f"declared GitHub App variable {key} is missing from vars.yml"
+        )
+    text = str(value).strip()
+    if not text:
+        raise ClusterUnreachable(
+            f"declared GitHub App variable {key} is empty in vars.yml"
+        )
+    return text
+
+
 def gate_repository_scope(context: Evaluation) -> tuple[bool, str]:
     secrets = _list_items(
         context, "/api/v1/namespaces/argocd/secrets", "argocd Secrets"
     )
-    repo_creds = []
+    credential_templates = []
     repositories = []
     for secret in secrets:
         secret_type = _labels(secret).get("argocd.argoproj.io/secret-type")
-        if secret_type == "repo-creds":
-            repo_creds.append(secret)
+        if secret_type in ("repo-creds", "credential-template"):
+            credential_templates.append(secret)
         elif secret_type == "repository":
             repositories.append(secret)
-    if repo_creds:
-        return False, f"{len(repo_creds)} repo-creds Secret(s) present"
+    if credential_templates:
+        return (
+            False,
+            f"{len(credential_templates)} repo-creds or credential-template Secret(s) present",
+        )
     if len(repositories) != 1:
         return (
             False,
@@ -821,6 +870,13 @@ def gate_repository_scope(context: Evaluation) -> tuple[bool, str]:
         "githubAppInstallationID",
         "githubAppPrivateKey",
     )
+    allowed_keys = set(required_keys)
+    extra_keys = sorted(set(data) - allowed_keys)
+    if extra_keys:
+        return (
+            False,
+            "repository Secret contains fields outside the declared GitHub App keys",
+        )
     missing_keys = [
         key
         for key in required_keys
@@ -834,6 +890,23 @@ def gate_repository_scope(context: Evaluation) -> tuple[bool, str]:
     secret_git_type = _decode_secret_field(data, "type")
     if secret_git_type != "git":
         return False, "repository Secret type is not git"
+    expected_app_id = _declared_github_app_identifier(
+        context, "argocd_repository_app_id"
+    )
+    expected_installation_id = _declared_github_app_identifier(
+        context, "argocd_repository_app_installation_id"
+    )
+    recorded_app_id = _decode_secret_field(data, "githubAppID")
+    if recorded_app_id != expected_app_id:
+        return False, "repository Secret GitHub App ID does not match the declared App ID"
+    recorded_installation_id = _decode_secret_field(
+        data, "githubAppInstallationID"
+    )
+    if recorded_installation_id != expected_installation_id:
+        return (
+            False,
+            "repository Secret GitHub App installation ID does not match the declared installation ID",
+        )
     repositories_document = _get_json(
         context,
         "/api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories?forceRefresh=true",
@@ -842,7 +915,11 @@ def gate_repository_scope(context: Evaluation) -> tuple[bool, str]:
     )
     if repositories_document is None:
         return False, "Argo CD repositories API not found"
-    items = repositories_document.get("items", [])
+    if "items" not in repositories_document:
+        raise ClusterUnreachable(
+            "malformed Argo CD repositories response: missing items"
+        )
+    items = repositories_document["items"]
     if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
         raise ClusterUnreachable("malformed Argo CD repositories response")
     if len(items) != 1:
@@ -857,7 +934,10 @@ def gate_repository_scope(context: Evaluation) -> tuple[bool, str]:
     connection = repository.get("connectionState")
     if not isinstance(connection, dict) or connection.get("status") != "Successful":
         return False, "Argo CD repository connection state is not Successful"
-    return True, "one repository Secret with GitHub App keys; connection state Successful"
+    return (
+        True,
+        "one repository Secret with only the declared GitHub App keys and IDs; connection state Successful",
+    )
 
 
 def gate_root_handoff(context: Evaluation) -> tuple[bool, str]:
@@ -880,7 +960,10 @@ def gate_root_handoff(context: Evaluation) -> tuple[bool, str]:
         root = default_applications[0]
         if _name(root) != "root" or _namespace(root) != "argocd":
             problems.append("default-project Application is not argocd/root")
-        source = _spec(root).get("source", {})
+        spec = _spec(root)
+        if spec.get("project") != "default":
+            problems.append("root Application project is not default")
+        source = spec.get("source", {})
         if not isinstance(source, dict):
             problems.append("root Application source is malformed")
         else:
@@ -888,8 +971,38 @@ def gate_root_handoff(context: Evaluation) -> tuple[bool, str]:
                 problems.append("root Application repoURL does not match alexandria-platform.git")
             if source.get("targetRevision") != "main":
                 problems.append("root Application targetRevision is not main")
-            if source.get("path") != "clusters/homelab":
+            if source.get("path") != ROOT_PATH:
                 problems.append("root Application path is not clusters/homelab")
+        destination = spec.get("destination", {})
+        if not isinstance(destination, dict):
+            problems.append("root Application destination is malformed")
+        else:
+            if destination.get("server") != ROOT_DESTINATION_SERVER:
+                problems.append("root Application destination server is not in-cluster")
+            if destination.get("namespace") != "argocd":
+                problems.append("root Application destination namespace is not argocd")
+        sync_policy = spec.get("syncPolicy", {})
+        if not isinstance(sync_policy, dict):
+            problems.append("root Application syncPolicy is malformed")
+        else:
+            automated = sync_policy.get("automated", {})
+            if not isinstance(automated, dict):
+                problems.append("root Application automated sync policy is malformed")
+            else:
+                if automated.get("allowEmpty") is not False:
+                    problems.append("root Application automated allowEmpty is not false")
+                if automated.get("prune") is not True:
+                    problems.append("root Application automated prune is not true")
+                if automated.get("selfHeal") is not True:
+                    problems.append("root Application automated selfHeal is not true")
+            sync_options = sync_policy.get("syncOptions", [])
+            if not isinstance(sync_options, list) or "Prune=confirm" not in sync_options:
+                problems.append("root Application syncOptions is missing Prune=confirm")
+            annotations = _annotations(root)
+            if annotations.get("argocd.argoproj.io/sync-options") != "Prune=confirm":
+                problems.append(
+                    "root Application sync-options annotation is not Prune=confirm"
+                )
         status = _status(root)
         sync = status.get("sync", {})
         health = status.get("health", {})
@@ -897,6 +1010,43 @@ def gate_root_handoff(context: Evaluation) -> tuple[bool, str]:
             problems.append("root Application is not Synced")
         if not isinstance(health, dict) or health.get("status") != "Healthy":
             problems.append("root Application is not Healthy")
+        if isinstance(sync, dict):
+            compared_to = sync.get("comparedTo", {})
+            if not isinstance(compared_to, dict):
+                problems.append("root Application status.sync.comparedTo is malformed")
+            else:
+                compared_source = compared_to.get("source", {})
+                if not isinstance(compared_source, dict):
+                    problems.append(
+                        "root Application status.sync.comparedTo.source is malformed"
+                    )
+                else:
+                    if compared_source.get("repoURL") != EXPECTED_REPOSITORY_URL:
+                        problems.append(
+                            "root Application observed sync repoURL does not match alexandria-platform.git"
+                        )
+                    if compared_source.get("targetRevision") != "main":
+                        problems.append(
+                            "root Application observed sync targetRevision is not main"
+                        )
+                    if compared_source.get("path") != ROOT_PATH:
+                        problems.append(
+                            "root Application observed sync path is not clusters/homelab"
+                        )
+                compared_destination = compared_to.get("destination", {})
+                if not isinstance(compared_destination, dict):
+                    problems.append(
+                        "root Application status.sync.comparedTo.destination is malformed"
+                    )
+                else:
+                    if compared_destination.get("server") != ROOT_DESTINATION_SERVER:
+                        problems.append(
+                            "root Application observed sync destination server is not in-cluster"
+                        )
+                    if compared_destination.get("namespace") != "argocd":
+                        problems.append(
+                            "root Application observed sync destination namespace is not argocd"
+                        )
     projects = _list_items(
         context,
         "/apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects",
@@ -908,14 +1058,10 @@ def gate_root_handoff(context: Evaluation) -> tuple[bool, str]:
             problems.append(f"AppProject {project} missing")
     if problems:
         return False, "; ".join(problems)
-    return True, "root Application Synced and Healthy at clusters/homelab; platform and mouseion projects exist"
-
-
-def _ownership_items(document: dict[str, Any], key: str, label: str) -> list[str]:
-    value = document.get(key, [])
-    if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
-        raise ClusterUnreachable(f"ownership.json {label} must be a list of strings")
-    return value
+    return (
+        True,
+        "root Application declared and observed sync match clusters/homelab on main; Synced and Healthy; platform and mouseion projects exist",
+    )
 
 
 def gate_ownership_disjoint(context: Evaluation) -> tuple[bool, str]:
@@ -926,42 +1072,25 @@ def gate_ownership_disjoint(context: Evaluation) -> tuple[bool, str]:
         raise ClusterUnreachable(
             f"ownership.json is not readable JSON: {type(error).__name__}"
         ) from error
-    if not isinstance(document, dict):
-        raise ClusterUnreachable("ownership.json must be a JSON object")
-    bootstrap = set(_ownership_items(document, "bootstrap", "bootstrap"))
-    reconciled = set(_ownership_items(document, "reconciled", "reconciled"))
-    resource_claims = document.get("resource_claims", {})
-    if not isinstance(resource_claims, dict):
-        raise ClusterUnreachable("ownership.json resource_claims must be a JSON object")
-    bootstrap_claims = set(
-        _ownership_items(resource_claims, "bootstrap", "resource_claims.bootstrap")
-    )
-    reconciled_claims = set(
-        _ownership_items(
-            resource_claims, "reconciled", "resource_claims.reconciled"
-        )
-    )
+    try:
+        ownership = parse_ownership_document(document)
+    except OwnershipError as error:
+        raise ClusterUnreachable(str(error)) from error
+    overlaps = ownership_overlaps(ownership)
     static_problems: list[str] = []
-    capability_overlap = sorted(bootstrap & reconciled)
-    if capability_overlap:
+    if overlaps["capabilities"]:
         static_problems.append(
-            "capabilities overlap: " + _summarize(capability_overlap)
+            "capabilities overlap: " + _summarize(overlaps["capabilities"])
         )
-    claim_overlap = sorted(bootstrap_claims & reconciled_claims)
-    if claim_overlap:
+    if overlaps["resource_claims"]:
         static_problems.append(
-            "resource claims overlap: " + _summarize(claim_overlap)
+            "resource claims overlap: " + _summarize(overlaps["resource_claims"])
         )
     if static_problems:
         return False, "; ".join(static_problems)
     problems: list[str] = []
-    for identity in sorted(bootstrap_claims):
-        try:
-            request_path = _identity_to_path(identity)
-        except ValueError as error:
-            raise ClusterUnreachable(
-                f"malformed bootstrap resource claim {identity!r}: {error}"
-            ) from error
+    for identity in sorted(ownership.bootstrap_claims):
+        request_path = ownership.bootstrap_claim_paths[identity]
         resource = _get_json(context, request_path, f"bootstrap claim {identity}")
         if resource is None:
             problems.append(f"bootstrap claim {identity} is missing")
@@ -978,7 +1107,7 @@ def gate_ownership_disjoint(context: Evaluation) -> tuple[bool, str]:
         return False, "; ".join(problems)
     return (
         True,
-        f"{len(bootstrap_claims)} bootstrap resource claims exist without Argo CD tracking metadata",
+        f"{len(ownership.bootstrap_claims)} bootstrap resource claims exist without Argo CD tracking metadata",
     )
 
 
@@ -1031,6 +1160,7 @@ class GateResult:
     result: str
     detail: str
     ticket: str | None = None
+    stale: bool = False
 
 
 def _ticket_for_gate(
@@ -1064,6 +1194,26 @@ def _source_revision(root: Path) -> str:
     except Exception:
         return "unavailable (git rev-parse HEAD failed)"
     return result.stdout.strip() or "unavailable (git rev-parse HEAD failed)"
+
+
+def _observed_platform_revision(context: Evaluation) -> str | None:
+    try:
+        application = _get_json(
+            context,
+            "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root",
+            "root Application",
+        )
+    except (ClusterUnreachable, GateFailed):
+        return None
+    if application is None:
+        return None
+    sync = _status(application).get("sync", {})
+    if not isinstance(sync, dict):
+        return None
+    revision = sync.get("revision")
+    if not isinstance(revision, str) or not PLATFORM_REVISION.fullmatch(revision):
+        return None
+    return revision
 
 
 def _component_pins(root: Path) -> dict[str, str]:
@@ -1116,13 +1266,20 @@ def build_report(
     results: list[GateResult],
     verdict: str | None,
     verdict_state: str | None,
+    platform_revision: str | None = None,
 ) -> str:
+    if not isinstance(platform_revision, str) or not PLATFORM_REVISION.fullmatch(
+        platform_revision
+    ):
+        platform_revision = (
+            "unavailable (reconciled Desired-state revision not observed)"
+        )
     lines = [
         "# Platform readiness report",
         "",
         f"- Date: {timestamp.isoformat(timespec='seconds').replace('+00:00', 'Z')}",
         f"- Duration: {duration_seconds:.2f} s",
-        f"- Source revisions: alexandria-infra {_source_revision(root)}",
+        f"- Source revisions: alexandria-infra {_source_revision(root)}; alexandria-platform {platform_revision}",
     ]
     pins = _component_pins(root)
     for name in ("K3s", "Cilium", "Gateway API", "Argo CD chart", "Argo CD"):
@@ -1224,6 +1381,7 @@ def run(
     timestamp = timestamp.astimezone(timezone.utc)
 
     results: list[GateResult] = []
+    evaluation: Evaluation | None = None
     if requested_gates:
         cluster_error: str | None = None
         if cluster is None:
@@ -1257,9 +1415,10 @@ def run(
                         results.append(
                             GateResult(
                                 gate,
-                                "PASS",
+                                "FAIL",
                                 f"passing gate is still allowlisted; {detail}",
                                 ticket,
+                                True,
                             )
                         )
                     else:
@@ -1269,11 +1428,7 @@ def run(
 
     has_error = any(result.result == "ERROR" for result in results)
     failures = [result for result in results if result.result == "FAIL"]
-    stale = [
-        result
-        for result in results
-        if result.result == "PASS" and result.ticket is not None
-    ]
+    stale = [result for result in results if result.stale]
     no_verdict_gates = args.verdict is not None and not requested_gates
     withheld = bool(has_error or failures or stale or no_verdict_gates)
 
@@ -1293,7 +1448,7 @@ def run(
     for result in results:
         if result.result == "ERROR":
             print(f"ERROR {result.gate}: {result.detail}")
-        elif result.result == "PASS" and result.ticket is not None:
+        elif result.stale:
             print(
                 f"FAIL {result.gate}: passing gate is still allowlisted "
                 f"({result.ticket}): {result.detail}"
@@ -1316,6 +1471,11 @@ def run(
     if args.report is not None:
         duration_seconds = time.monotonic() - started
         label = args.verdict or "gates"
+        platform_revision = (
+            _observed_platform_revision(evaluation)
+            if evaluation is not None
+            else None
+        )
         report_text = build_report(
             label=label,
             timestamp=timestamp,
@@ -1324,6 +1484,7 @@ def run(
             results=results,
             verdict=args.verdict,
             verdict_state=verdict_state,
+            platform_revision=platform_revision,
         )
         report_name = f"{timestamp.strftime('%Y%m%dT%H%M%SZ')}-{label}.md"
         report_path = args.report / report_name

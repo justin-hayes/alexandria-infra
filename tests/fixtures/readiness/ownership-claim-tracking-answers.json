@@ -1,0 +1,46 @@
+{
+  "requests": {
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-cm": {
+      "status": 200,
+      "body": {"metadata": {"name": "argocd-cm", "namespace": "argocd"}}
+    },
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-cmd-params-cm": {
+      "status": 200,
+      "body": {"metadata": {"name": "argocd-cmd-params-cm", "namespace": "argocd"}}
+    },
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-rbac-cm": {
+      "status": 200,
+      "body": {"metadata": {"name": "argocd-rbac-cm", "namespace": "argocd"}}
+    },
+    "GET /api/v1/namespaces/external-secrets": {
+      "status": 200,
+      "body": {"metadata": {"name": "external-secrets"}}
+    },
+    "GET /api/v1/namespaces/external-secrets/secrets/bitwarden-platform-token": {
+      "status": 200,
+      "body": {"metadata": {"name": "bitwarden-platform-token", "namespace": "external-secrets"}}
+    },
+    "GET /api/v1/namespaces/external-secrets/secrets/bitwarden-mouseion-token": {
+      "status": 200,
+      "body": {"metadata": {"name": "bitwarden-mouseion-token", "namespace": "external-secrets"}}
+    },
+    "GET /api/v1/namespaces/argocd/secrets/argocd-repository-alexandria-platform": {
+      "status": 200,
+      "body": {"metadata": {"name": "argocd-repository-alexandria-platform", "namespace": "argocd"}}
+    },
+    "GET /api/v1/namespaces/argocd/services/argocd-server": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "argocd-server",
+          "namespace": "argocd",
+          "annotations": {"argocd.argoproj.io/tracking-id": "argocd/apps:Service:argocd/argocd-server"}
+        }
+      }
+    },
+    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root": {
+      "status": 200,
+      "body": {"metadata": {"name": "root", "namespace": "argocd"}}
+    }
+  }
+}

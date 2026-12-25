@@ -11,6 +11,11 @@ import sys
 from pathlib import Path
 from typing import Iterable
 
+SCRIPT_DIR = Path(__file__).resolve().parent
+if str(SCRIPT_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPT_DIR))
+from ownership import OwnershipError, ownership_overlaps, parse_ownership_document
+
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCAN_ROOTS = (ROOT / "ansible", ROOT / "tofu", ROOT / ".github")
@@ -123,17 +128,15 @@ def check_ownership(paths: Iterable[Path]) -> list[str]:
         except json.JSONDecodeError as error:
             failures.append(report(path, f"ownership document is not valid JSON: {error.msg}"))
             continue
-        bootstrap = set(document.get("bootstrap", []))
-        reconciled = set(document.get("reconciled", []))
-        for resource in sorted(bootstrap & reconciled):
-            failures.append(report(path, f"{resource!r} is owned by both bootstrap and reconciled"))
-        claims = document.get("resource_claims", {})
-        if not isinstance(claims, dict):
-            failures.append(report(path, "resource_claims must be a JSON object"))
+        try:
+            ownership = parse_ownership_document(document)
+        except OwnershipError as error:
+            failures.append(report(path, str(error)))
             continue
-        bootstrap_claims = set(claims.get("bootstrap", []))
-        reconciled_claims = set(claims.get("reconciled", []))
-        for resource in sorted(bootstrap_claims & reconciled_claims):
+        overlaps = ownership_overlaps(ownership)
+        for resource in overlaps["capabilities"]:
+            failures.append(report(path, f"{resource!r} is owned by both bootstrap and reconciled"))
+        for resource in overlaps["resource_claims"]:
             failures.append(
                 report(
                     path,

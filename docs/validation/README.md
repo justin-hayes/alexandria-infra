@@ -117,13 +117,23 @@ Known failures live in `docs/validation/readiness-allowlist.json` as
 `{"BootstrapReady": {"<gate-id>": "<GitHub issue URL>"}}`. Every entry must name
 an existing gate and an issue URL. An allowlisted failure prints its ticket and
 still withholds the verdict; a passing gate that is still allowlisted is itself
-a failure, so un-allowlist gates when their tickets land.
+a failure in the console, report and exit status, so un-allowlist gates when
+their tickets land.
 
 With `--report <directory>` the command writes a sanitized Markdown report
 named `<UTC compact timestamp>-<verdict or gates>.md` containing the date,
-duration, source revision, component pins read from the repository, each gate,
-and the final verdicts. Reports never contain Secret data, tokens,
-certificates, kubeconfig, or raw API objects.
+duration, source revisions, component pins read from the repository, each gate,
+and the final verdicts. Source revisions include the Infra commit and the
+reconciled `alexandria-platform` revision observed from the root Application
+when available; otherwise the report says it was not observed. Reports never
+contain Secret data, tokens, certificates, kubeconfig, or raw API objects.
+
+Ownership declarations are parsed by the shared `scripts/ownership.py` helper
+in both `scripts/validate_repository.py` and the live `ownership-disjoint`
+gate, so claim element types, claim formats and overlap detection agree. The
+Infra CI check validates the Infra declaration only; `alexandria-platform`
+validates its own declaration, and the live gate checks that every declared
+Infra bootstrap claim exists without Argo CD tracking metadata.
 
 Without a cluster, the unit tests replay recorded Kubernetes answers from
 `tests/fixtures/readiness/`:
