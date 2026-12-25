@@ -23,7 +23,7 @@ all:
             192.168.0.12:   # node03 (worker)
       vars:
         ansible_user: justin
-        k3s_version: v1.36.4+k3s1
+        k3s_version: v1.36.8+k3s1
         api_endpoint: "{{ kube_api_endpoint }}"
         extra_server_args: >-
           --flannel-backend=none
