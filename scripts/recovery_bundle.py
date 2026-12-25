@@ -82,14 +82,39 @@ def _signal_as_exception() -> Iterator[None]:
                 continue
 
 
+def _remove_directory(path: Path, error_message: str) -> None:
+    try:
+        shutil.rmtree(path)
+    except OSError:
+        raise RecoveryBundleError(error_message) from None
+
+
 @contextmanager
 def _workspace() -> Iterator[Path]:
-    path = Path(tempfile.mkdtemp(prefix="alexandria-recovery-"))
+    try:
+        path = Path(tempfile.mkdtemp(prefix="alexandria-recovery-"))
+    except OSError:
+        raise RecoveryBundleError(
+            "could not create the temporary recovery workspace"
+        ) from None
     try:
         os.chmod(path, 0o700)
+    except OSError:
+        _remove_directory(
+            path,
+            "could not secure or remove the temporary recovery workspace",
+        )
+        raise RecoveryBundleError(
+            "could not secure the temporary recovery workspace"
+        ) from None
+    try:
         yield path
     finally:
-        shutil.rmtree(path, ignore_errors=True)
+        _remove_directory(
+            path,
+            "could not remove the temporary recovery workspace; "
+            "plaintext may remain",
+        )
 
 
 @contextmanager
@@ -106,6 +131,45 @@ def _temp_path_in(directory: Path, prefix: str) -> Iterator[Path]:
                 path.unlink()
         except OSError:
             pass
+
+
+def _publish_new_file(temporary: Path, target: Path) -> bool:
+    """Publish temporary at target without replacing an existing file."""
+    try:
+        os.link(temporary, target)
+        return True
+    except FileExistsError:
+        return False
+    except OSError as error:
+        if error.errno not in (
+            errno.EPERM,
+            errno.EACCES,
+            errno.EOPNOTSUPP,
+            errno.ENOSYS,
+        ):
+            raise
+    try:
+        descriptor = os.open(
+            target,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+    except FileExistsError:
+        return False
+    try:
+        with os.fdopen(descriptor, "wb") as output, temporary.open("rb") as source:
+            shutil.copyfileobj(source, output)
+            output.flush()
+            os.fsync(output.fileno())
+    except BaseException as error:
+        try:
+            target.unlink()
+        except OSError:
+            raise RecoveryBundleError(
+                f"could not remove partial published file: {target}"
+            ) from error
+        raise
+    return True
 
 
 def _read_passphrase(passphrase_fd: int | None) -> str:
@@ -591,7 +655,7 @@ def _prune_bundles(directory: Path) -> list[Path]:
 
 
 def _install_monthly_copy(transaction: Path, monthly: Path) -> bool:
-    if monthly.exists():
+    if monthly.exists() or monthly.is_symlink():
         return False
     try:
         with _temp_path_in(monthly.parent, ".alexandria-recovery-monthly-") as temporary:
@@ -599,21 +663,9 @@ def _install_monthly_copy(transaction: Path, monthly: Path) -> bool:
                 shutil.copyfileobj(source, target)
                 target.flush()
                 os.fsync(target.fileno())
-            try:
-                os.link(temporary, monthly)
-            except FileExistsError:
+            if not _publish_new_file(temporary, monthly):
                 return False
-            except OSError as error:
-                if error.errno not in (
-                    errno.EPERM,
-                    errno.EACCES,
-                    errno.EOPNOTSUPP,
-                    errno.ENOSYS,
-                ):
-                    raise
-                if monthly.exists():
-                    return False
-                os.replace(temporary, monthly)
+            os.chmod(monthly, 0o600)
             return True
     except OSError:
         raise RecoveryBundleError(
@@ -642,9 +694,16 @@ def create_bundle(source_root: Path, passphrase: str) -> list[Path]:
         with _temp_path_in(destination, ".alexandria-recovery-") as temporary:
             _encrypt_file(workspace, tar_path, temporary, passphrase)
             _load_and_validate(temporary, passphrase, workspace)
-            if target.exists():
+            if target.exists() or target.is_symlink():
                 raise RecoveryBundleError(f"recovery bundle already exists: {target}")
-            os.replace(temporary, target)
+            try:
+                published = _publish_new_file(temporary, target)
+            except OSError:
+                raise RecoveryBundleError(
+                    "could not publish the recovery bundle"
+                ) from None
+            if not published:
+                raise RecoveryBundleError(f"recovery bundle already exists: {target}")
             os.chmod(target, 0o600)
         try:
             installed_monthly = _install_monthly_copy(target, monthly)
@@ -670,22 +729,21 @@ def verify_bundle(bundle: Path, passphrase: str) -> None:
         print(f"Verified: {bundle} ({len(files)} files)")
 
 
-def _copy_restored_files(
-    contents_dir: Path, files: list[str], target_directory: Path
-) -> None:
+def _validate_restore_target(target_directory: Path) -> bool:
     if target_directory.is_symlink():
         raise RecoveryBundleError("restore target must not be a symlink")
-    if target_directory.exists() and not target_directory.is_dir():
-        raise RecoveryBundleError(
-            f"restore target exists and is not a directory: {target_directory}"
-        )
-    if not target_directory.exists():
-        target_directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(target_directory, 0o700)
-    planned: list[tuple[str, Path, Path]] = []
+    if target_directory.exists():
+        if not target_directory.is_dir():
+            raise RecoveryBundleError(
+                f"restore target exists and is not a directory: {target_directory}"
+            )
+        return True
+    return False
+
+
+def _validate_restore_conflicts(target_directory: Path, files: list[str]) -> None:
     for relative in files:
         relative_path = _safe_relative_path(relative)
-        source = contents_dir / relative_path
         target = target_directory / relative_path
         current = target_directory
         for part in relative_path.parts[:-1]:
@@ -702,10 +760,16 @@ def _copy_restored_files(
             raise RecoveryBundleError(
                 f"restore target already contains: {relative}"
             )
-        planned.append((relative, source, target))
-    for _, _, target in planned:
+
+
+def _populate_staging(
+    contents_dir: Path, files: list[str], staging: Path
+) -> None:
+    for relative in files:
+        relative_path = _safe_relative_path(relative)
+        source = contents_dir / relative_path
+        target = staging / relative_path
         target.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-    for _, source, target in planned:
         descriptor = os.open(
             target,
             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
@@ -713,7 +777,158 @@ def _copy_restored_files(
         )
         with os.fdopen(descriptor, "wb") as output, source.open("rb") as input_file:
             shutil.copyfileobj(input_file, output)
+            output.flush()
+            os.fsync(output.fileno())
         os.chmod(target, 0o600)
+
+
+def _publish_staged_file(staged: Path, target: Path, relative: str) -> None:
+    try:
+        os.link(staged, target)
+        return
+    except FileExistsError:
+        raise RecoveryBundleError(
+            f"restore target already contains: {relative}"
+        ) from None
+    except OSError as error:
+        if error.errno not in (
+            errno.EPERM,
+            errno.EACCES,
+            errno.EOPNOTSUPP,
+            errno.ENOSYS,
+        ):
+            raise
+    try:
+        descriptor = os.open(
+            target,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+            0o600,
+        )
+    except FileExistsError:
+        raise RecoveryBundleError(
+            f"restore target already contains: {relative}"
+        ) from None
+    try:
+        with os.fdopen(descriptor, "wb") as output, staged.open("rb") as input_file:
+            shutil.copyfileobj(input_file, output)
+            output.flush()
+            os.fsync(output.fileno())
+    except BaseException as error:
+        try:
+            target.unlink()
+        except OSError:
+            raise RecoveryBundleError(
+                f"could not remove partial restored file: {relative}"
+            ) from error
+        raise
+    os.chmod(target, 0o600)
+
+
+def _install_staged_files(
+    staging: Path, files: list[str], target_directory: Path
+) -> None:
+    installed: list[Path] = []
+    created_directories: list[Path] = []
+    try:
+        for relative in files:
+            relative_path = _safe_relative_path(relative)
+            staged = staging / relative_path
+            target = target_directory / relative_path
+            current = target_directory
+            for part in relative_path.parts[:-1]:
+                current = current / part
+                if current.is_symlink():
+                    raise RecoveryBundleError(
+                        f"restore target contains a symlink: {current}"
+                    )
+                if current.exists():
+                    if not current.is_dir():
+                        raise RecoveryBundleError(
+                            f"restore target path is not a directory: {current}"
+                        )
+                else:
+                    try:
+                        os.mkdir(current, 0o700)
+                    except FileExistsError:
+                        if not current.is_dir() or current.is_symlink():
+                            raise RecoveryBundleError(
+                                f"restore target path is not a directory: {current}"
+                            ) from None
+                    else:
+                        created_directories.append(current)
+            _publish_staged_file(staged, target, relative)
+            installed.append(target)
+    except BaseException as error:
+        rollback_failed = False
+        for path in reversed(installed):
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                rollback_failed = True
+        for directory in reversed(created_directories):
+            try:
+                directory.rmdir()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                rollback_failed = True
+        if rollback_failed:
+            raise RecoveryBundleError(
+                "could not roll back the partial restore; remove partial files"
+            ) from error
+        raise
+
+
+def _copy_restored_files(
+    contents_dir: Path, files: list[str], target_directory: Path
+) -> None:
+    target_exists = _validate_restore_target(target_directory)
+    if target_exists:
+        _validate_restore_conflicts(target_directory, files)
+    parent = target_directory.parent
+    try:
+        parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    except OSError:
+        raise RecoveryBundleError(
+            f"could not create restore target parent: {parent}"
+        ) from None
+    try:
+        staging = Path(
+            tempfile.mkdtemp(prefix=".alexandria-recovery-restore-", dir=parent)
+        )
+    except OSError:
+        raise RecoveryBundleError(
+            "could not create the temporary restore staging directory"
+        ) from None
+    staging_to_remove: Path | None = staging
+    try:
+        try:
+            os.chmod(staging, 0o700)
+            _populate_staging(contents_dir, files, staging)
+            if target_exists:
+                _install_staged_files(staging, files, target_directory)
+            else:
+                if target_directory.is_symlink() or target_directory.exists():
+                    raise RecoveryBundleError(
+                        f"restore target appeared during restore: {target_directory}"
+                    )
+                os.rename(staging, target_directory)
+                staging_to_remove = None
+        except OSError:
+            raise RecoveryBundleError(
+                "could not restore recovery bundle files"
+            ) from None
+    finally:
+        if staging_to_remove is not None and (
+            staging_to_remove.exists() or staging_to_remove.is_symlink()
+        ):
+            _remove_directory(
+                staging_to_remove,
+                "could not remove the temporary restore staging directory; "
+                "plaintext may remain",
+            )
 
 
 def restore_bundle(bundle: Path, target_directory: Path, passphrase: str) -> None:
