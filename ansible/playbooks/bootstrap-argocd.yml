@@ -97,6 +97,23 @@
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
 
+    - name: Read the running Argo CD server Deployment
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: apps/v1
+        kind: Deployment
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-server
+      register: argocd_server_running
+
+    - name: Confirm the running Argo CD server matches the declared version
+      ansible.builtin.assert:
+        that:
+          - argocd_server_running.resources | length == 1
+          - argocd_version in argocd_server_running.resources[0].spec.template.spec.containers[0].image
+        fail_msg: argocd-server is not running the declared Argo CD version.
+
     - name: Read the Argo CD configuration ConfigMaps
       kubernetes.core.k8s_info:
         kubeconfig: "{{ kubeconfig_path }}"
