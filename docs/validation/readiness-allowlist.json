@@ -1,5 +1,3 @@
 {
-  "BootstrapReady": {
-    "root-handoff": "https://github.com/justin-hayes/alexandria-infra/issues/59"
-  }
+  "BootstrapReady": {}
 }

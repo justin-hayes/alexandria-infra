@@ -263,6 +263,21 @@
         ]
       }
     },
+    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root": {
+      "status": 200,
+      "body": {
+        "metadata": {"name": "root", "namespace": "argocd"},
+        "spec": {
+          "project": "default",
+          "source": {
+            "repoURL": "https://github.com/justin-hayes/alexandria-platform.git",
+            "targetRevision": "main",
+            "path": "clusters/homelab"
+          }
+        },
+        "status": {"sync": {"status": "Synced"}, "health": {"status": "Healthy"}}
+      }
+    },
     "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects": {
       "status": 200,
       "body": {

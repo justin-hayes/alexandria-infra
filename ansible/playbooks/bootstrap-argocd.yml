@@ -7,6 +7,10 @@
     kubeconfig_path: "{{ lookup('env', 'HOME') }}/.kube/config"
     argocd_repository_secret_name: argocd-repository-alexandria-platform
     argocd_repository_url: https://github.com/justin-hayes/alexandria-platform.git
+    argocd_root_application_name: root
+    argocd_root_target_branch: main
+    argocd_root_bootstrap_path: clusters/homelab/bootstrap
+    argocd_root_complete_path: clusters/homelab
     argocd_values:
       configs:
         cm:
@@ -242,3 +246,144 @@
           - argocd_server_service.resources[0].spec.type == 'ClusterIP'
           - argocd_ingresses.stdout | trim == ''
         fail_msg: Argo CD must have no Ingress and a ClusterIP server Service; TLS ends at the Gateway.
+
+    - name: Read the Argo CD root Application
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: argoproj.io/v1alpha1
+        kind: Application
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ argocd_root_application_name }}"
+      register: argocd_root_application
+
+    - name: Require the existing Argo CD root Application to use a declared catalog path
+      ansible.builtin.assert:
+        that:
+          - >-
+            argocd_root_application.resources | length == 0 or
+            (argocd_root_application.resources[0].spec.source.path | default(''))
+              in [argocd_root_bootstrap_path, argocd_root_complete_path]
+        fail_msg: >-
+          The Argo CD root Application targets an unexpected source path;
+          expected {{ argocd_root_bootstrap_path }} or {{ argocd_root_complete_path }},
+          and this playbook will not overwrite it.
+
+    - name: Determine whether the Argo CD root Application needs bootstrap handoff
+      ansible.builtin.set_fact:
+        argocd_root_handoff_needed: >-
+          {{ (argocd_root_application.resources | length == 0) or
+             ((argocd_root_application.resources[0].spec.source.path | default(''))
+                == argocd_root_bootstrap_path) }}
+
+    - name: Create the Argo CD root Application at the bootstrap catalog
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        definition:
+          apiVersion: argoproj.io/v1alpha1
+          kind: Application
+          metadata:
+            name: "{{ argocd_root_application_name }}"
+            namespace: "{{ argocd_namespace }}"
+            annotations:
+              argocd.argoproj.io/sync-options: Prune=confirm
+          spec:
+            project: default
+            source:
+              repoURL: "{{ argocd_repository_url }}"
+              targetRevision: "{{ argocd_root_target_branch }}"
+              path: "{{ argocd_root_bootstrap_path }}"
+            destination:
+              server: https://kubernetes.default.svc
+              namespace: "{{ argocd_namespace }}"
+            syncPolicy:
+              automated:
+                allowEmpty: false
+                prune: true
+                selfHeal: true
+              syncOptions:
+                - Prune=confirm
+      when: argocd_root_application.resources | length == 0
+
+    - name: Read the Argo CD AppProjects during root handoff
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: argoproj.io/v1alpha1
+        kind: AppProject
+        namespace: "{{ argocd_namespace }}"
+      register: argocd_root_appprojects
+      until: >-
+        ['platform', 'mouseion'] | difference(
+          argocd_root_appprojects.resources | map(attribute='metadata.name') | list
+        ) | length == 0
+      retries: 60
+      delay: 5
+      when: argocd_root_handoff_needed | bool
+
+    - name: Wait for the Argo CD root Application to become Healthy at the bootstrap catalog
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: argoproj.io/v1alpha1
+        kind: Application
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ argocd_root_application_name }}"
+      register: argocd_root_bootstrap_status
+      until: >-
+        (argocd_root_bootstrap_status.resources | length == 1) and
+        (argocd_root_bootstrap_status.resources[0].status.sync.status | default('')) == 'Synced' and
+        (argocd_root_bootstrap_status.resources[0].status.health.status | default('')) == 'Healthy'
+      retries: 60
+      delay: 5
+      when: argocd_root_handoff_needed | bool
+
+    - name: Advance the Argo CD root Application to the complete catalog
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        definition:
+          apiVersion: argoproj.io/v1alpha1
+          kind: Application
+          metadata:
+            name: "{{ argocd_root_application_name }}"
+            namespace: "{{ argocd_namespace }}"
+            annotations:
+              argocd.argoproj.io/sync-options: Prune=confirm
+          spec:
+            project: default
+            source:
+              repoURL: "{{ argocd_repository_url }}"
+              targetRevision: "{{ argocd_root_target_branch }}"
+              path: "{{ argocd_root_complete_path }}"
+            destination:
+              server: https://kubernetes.default.svc
+              namespace: "{{ argocd_namespace }}"
+            syncPolicy:
+              automated:
+                allowEmpty: false
+                prune: true
+                selfHeal: true
+              syncOptions:
+                - Prune=confirm
+      when: argocd_root_handoff_needed | bool
+
+    - name: Wait for the Argo CD root Application to become Healthy at the complete catalog
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: argoproj.io/v1alpha1
+        kind: Application
+        namespace: "{{ argocd_namespace }}"
+        name: "{{ argocd_root_application_name }}"
+      register: argocd_root_complete_status
+      until: >-
+        (argocd_root_complete_status.resources | length == 1) and
+        (argocd_root_complete_status.resources[0].status.sync.status | default('')) == 'Synced' and
+        (argocd_root_complete_status.resources[0].status.health.status | default('')) == 'Healthy'
+      retries: 60
+      delay: 5
+      when: argocd_root_handoff_needed | bool
