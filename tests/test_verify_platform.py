@@ -22,6 +22,7 @@ FIXTURE_DIR = ROOT / "tests/fixtures/readiness"
 PASSING_FIXTURE = FIXTURE_DIR / "bootstrap-ready-answers.json"
 CERTIFICATES_FIXTURE = FIXTURE_DIR / "certificates-internal-answers.json"
 STORE_PLATFORM_FIXTURE = FIXTURE_DIR / "store-platform-answers.json"
+STORE_MOUSEION_FIXTURE = FIXTURE_DIR / "store-mouseion-answers.json"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -945,9 +946,153 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("ERROR store-platform", output)
 
+    def test_store_mouseion_passes(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        code, output, _ = self.run_command(
+            ["--gate", "store-mouseion"],
+            answers=load_json(STORE_MOUSEION_FIXTURE),
+            now=now,
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS store-mouseion", output)
+
+    def test_store_mouseion_fails_when_sdk_server_missing(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        answers = load_json(STORE_MOUSEION_FIXTURE)
+        answers["requests"][
+            "GET /apis/apps/v1/namespaces/external-secrets/deployments/bitwarden-sdk-server"
+        ] = {"status": 404, "body": {}}
+        code, output, _ = self.run_command(
+            ["--gate", "store-mouseion"], answers=answers, now=now
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL store-mouseion", output)
+        self.assertIn(
+            "deployment/external-secrets/bitwarden-sdk-server missing", output
+        )
+
+    def test_store_mouseion_fails_when_sdk_server_scaled_to_zero(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        answers = load_json(STORE_MOUSEION_FIXTURE)
+        deployment = answers["requests"][
+            "GET /apis/apps/v1/namespaces/external-secrets/deployments/bitwarden-sdk-server"
+        ]["body"]
+        deployment["spec"]["replicas"] = 0
+        deployment["status"]["readyReplicas"] = 0
+        deployment["status"]["availableReplicas"] = 0
+        code, output, _ = self.run_command(
+            ["--gate", "store-mouseion"], answers=answers, now=now
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL store-mouseion", output)
+        self.assertIn(
+            "deployment/external-secrets/bitwarden-sdk-server is not available",
+            output,
+        )
+
+    def test_store_mouseion_fails_when_sdk_server_not_available(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        for scenario in (
+            "condition-false",
+            "no-ready-replicas",
+            "available-replicas-short",
+        ):
+            with self.subTest(scenario=scenario):
+                answers = load_json(STORE_MOUSEION_FIXTURE)
+                deployment = answers["requests"][
+                    "GET /apis/apps/v1/namespaces/external-secrets/deployments/bitwarden-sdk-server"
+                ]["body"]
+                if scenario == "condition-false":
+                    deployment["status"]["conditions"][0]["status"] = "False"
+                elif scenario == "available-replicas-short":
+                    deployment["status"]["availableReplicas"] = 0
+                else:
+                    deployment["status"]["readyReplicas"] = 0
+                    deployment["status"]["availableReplicas"] = 0
+                code, output, _ = self.run_command(
+                    ["--gate", "store-mouseion"], answers=answers, now=now
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL store-mouseion", output)
+                self.assertIn(
+                    "deployment/external-secrets/bitwarden-sdk-server is not available",
+                    output,
+                )
+
+    def test_store_mouseion_fails_when_store_not_ready(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        answers = load_json(STORE_MOUSEION_FIXTURE)
+        store = answers["requests"][
+            "GET /apis/external-secrets.io/v1/clustersecretstores/bitwarden-mouseion"
+        ]["body"]
+        store["status"]["conditions"][0]["status"] = "False"
+        code, output, _ = self.run_command(
+            ["--gate", "store-mouseion"], answers=answers, now=now
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL store-mouseion", output)
+        self.assertIn("bitwarden-mouseion is not Ready", output)
+
+    def test_store_mouseion_fails_when_canary_not_ready(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        answers = load_json(STORE_MOUSEION_FIXTURE)
+        canary = answers["requests"][
+            "GET /apis/external-secrets.io/v1/namespaces/external-secrets/externalsecrets/mouseion-canary"
+        ]["body"]
+        canary["status"]["conditions"][0]["status"] = "False"
+        code, output, _ = self.run_command(
+            ["--gate", "store-mouseion"], answers=answers, now=now
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL store-mouseion", output)
+        self.assertIn("mouseion-canary is not Ready", output)
+
+    def test_store_mouseion_fails_when_canary_is_stale(self) -> None:
+        now = datetime(2026, 12, 25, 15, 30, tzinfo=timezone.utc)
+        code, output, _ = self.run_command(
+            ["--gate", "store-mouseion"],
+            answers=load_json(STORE_MOUSEION_FIXTURE),
+            now=now,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL store-mouseion", output)
+        self.assertIn("last synced more than 2 hours ago", output)
+
+    def test_store_mouseion_fails_when_objects_missing(self) -> None:
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
+        for path, expected in (
+            (
+                "GET /apis/external-secrets.io/v1/namespaces/external-secrets/externalsecrets/mouseion-canary",
+                "mouseion-canary missing",
+            ),
+            (
+                "GET /apis/external-secrets.io/v1/clustersecretstores/bitwarden-mouseion",
+                "ClusterSecretStore bitwarden-mouseion missing",
+            ),
+        ):
+            with self.subTest(path=path):
+                answers = load_json(STORE_MOUSEION_FIXTURE)
+                answers["requests"][path] = {"status": 404, "body": {}}
+                code, output, _ = self.run_command(
+                    ["--gate", "store-mouseion"], answers=answers, now=now
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL store-mouseion", output)
+                self.assertIn(expected, output)
+
+    def test_store_mouseion_error_answer_exits_two(self) -> None:
+        answers = load_json(STORE_MOUSEION_FIXTURE)
+        answers["requests"].pop(
+            "GET /apis/external-secrets.io/v1/clustersecretstores/bitwarden-mouseion"
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "store-mouseion"], answers=answers
+        )
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR store-mouseion", output)
+
     def test_platform_ready_gates_are_registered_and_stubs_withhold(self) -> None:
         expected_stub_gates = (
-            "store-mouseion",
             "wildcard-certificate",
             "tailscale-operator",
             "private-dns",
@@ -959,7 +1104,8 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(
             self.verify.VERDICT_GATES["PlatformReady"],
-            ("certificates-internal", "store-platform") + expected_stub_gates,
+            ("certificates-internal", "store-platform", "store-mouseion")
+            + expected_stub_gates,
         )
         allowlist = load_json(ALLOWLIST)
         self.assertEqual(
@@ -967,6 +1113,7 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertNotIn("certificates-internal", allowlist["PlatformReady"])
         self.assertNotIn("store-platform", allowlist["PlatformReady"])
+        self.assertNotIn("store-mouseion", allowlist["PlatformReady"])
         for gate in expected_stub_gates:
             self.assertEqual(
                 allowlist["PlatformReady"][gate],
@@ -974,6 +1121,7 @@ class VerifyPlatformTests(unittest.TestCase):
             )
         answers = load_json(CERTIFICATES_FIXTURE)
         answers["requests"].update(load_json(STORE_PLATFORM_FIXTURE)["requests"])
+        answers["requests"].update(load_json(STORE_MOUSEION_FIXTURE)["requests"])
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
@@ -983,6 +1131,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("PASS certificates-internal", output)
         self.assertIn("PASS store-platform", output)
+        self.assertIn("PASS store-mouseion", output)
         self.assertIn("PlatformReady: withheld", output)
         for gate in expected_stub_gates:
             self.assertIn(f"FAIL {gate}", output)

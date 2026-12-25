@@ -68,7 +68,6 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
 PLATFORM_ISSUE_URL = "https://github.com/justin-hayes/alexandria-platform/issues/"
 INFRA_ISSUE_URL = "https://github.com/justin-hayes/alexandria-infra/issues/"
 PLATFORM_GATE_TICKETS = {
-    "store-mouseion": f"{PLATFORM_ISSUE_URL}11",
     "wildcard-certificate": f"{PLATFORM_ISSUE_URL}10",
     "tailscale-operator": f"{PLATFORM_ISSUE_URL}3",
     "private-dns": f"{PLATFORM_ISSUE_URL}4",
@@ -1184,8 +1183,7 @@ def _parse_rfc3339(value: Any) -> datetime | None:
     return parsed.astimezone(timezone.utc)
 
 
-def gate_store_platform(context: Evaluation) -> tuple[bool, str]:
-    problems: list[str] = []
+def _check_sdk_server(context: Evaluation, problems: list[str]) -> None:
     sdk_server = _get_json(
         context,
         "/apis/apps/v1/namespaces/external-secrets/deployments/bitwarden-sdk-server",
@@ -1210,45 +1208,84 @@ def gate_store_platform(context: Evaluation) -> tuple[bool, str]:
             f"(desired replicas {desired}, ready {ready}, available {available}, "
             f"Available condition {available_condition})"
         )
+
+
+def _check_store_and_canary(
+    context: Evaluation,
+    problems: list[str],
+    *,
+    store_name: str,
+    canary_name: str,
+) -> None:
     store = _get_json(
         context,
-        "/apis/external-secrets.io/v1/clustersecretstores/bitwarden-platform",
-        "ClusterSecretStore bitwarden-platform",
+        f"/apis/external-secrets.io/v1/clustersecretstores/{store_name}",
+        f"ClusterSecretStore {store_name}",
     )
     if store is None:
-        problems.append("ClusterSecretStore bitwarden-platform missing")
+        problems.append(f"ClusterSecretStore {store_name} missing")
     elif not _has_condition(store, "Ready"):
-        problems.append("ClusterSecretStore bitwarden-platform is not Ready")
+        problems.append(f"ClusterSecretStore {store_name} is not Ready")
     canary = _get_json(
         context,
-        "/apis/external-secrets.io/v1/namespaces/external-secrets/externalsecrets/platform-canary",
-        "ExternalSecret external-secrets/platform-canary",
+        f"/apis/external-secrets.io/v1/namespaces/external-secrets/externalsecrets/{canary_name}",
+        f"ExternalSecret external-secrets/{canary_name}",
     )
     if canary is None:
-        problems.append("ExternalSecret external-secrets/platform-canary missing")
+        problems.append(f"ExternalSecret external-secrets/{canary_name} missing")
     else:
         if not _has_condition(canary, "Ready"):
-            problems.append("ExternalSecret external-secrets/platform-canary is not Ready")
+            problems.append(
+                f"ExternalSecret external-secrets/{canary_name} is not Ready"
+            )
         refresh_time = _parse_rfc3339(_status(canary).get("refreshTime"))
         if refresh_time is None:
             problems.append(
-                "ExternalSecret external-secrets/platform-canary has no valid refreshTime"
+                f"ExternalSecret external-secrets/{canary_name} has no valid refreshTime"
             )
         else:
             age = context.now() - refresh_time
             if age < timedelta(0):
                 problems.append(
-                    "ExternalSecret external-secrets/platform-canary refreshTime is in the future"
+                    f"ExternalSecret external-secrets/{canary_name} refreshTime is in the future"
                 )
             elif age > timedelta(hours=2):
                 problems.append(
-                    "ExternalSecret external-secrets/platform-canary last synced more than 2 hours ago"
+                    f"ExternalSecret external-secrets/{canary_name} last synced more than 2 hours ago"
                 )
+
+
+def gate_store_platform(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    _check_sdk_server(context, problems)
+    _check_store_and_canary(
+        context,
+        problems,
+        store_name="bitwarden-platform",
+        canary_name="platform-canary",
+    )
     if problems:
         return False, "; ".join(problems)
     return (
         True,
         "deployment/external-secrets/bitwarden-sdk-server is available; ClusterSecretStore bitwarden-platform is Ready and ExternalSecret external-secrets/platform-canary synced within the last two hours",
+    )
+
+
+def gate_store_mouseion(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    _check_sdk_server(context, problems)
+    _check_store_and_canary(
+        context,
+        problems,
+        store_name="bitwarden-mouseion",
+        canary_name="mouseion-canary",
+    )
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "deployment/external-secrets/bitwarden-sdk-server is available; ClusterSecretStore bitwarden-mouseion is Ready and ExternalSecret external-secrets/mouseion-canary synced within the last two hours",
     )
 
 
@@ -1278,6 +1315,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "ownership-disjoint": gate_ownership_disjoint,
     "certificates-internal": gate_certificates_internal,
     "store-platform": gate_store_platform,
+    "store-mouseion": gate_store_mouseion,
     **{
         gate: _stub_platform_gate(gate) for gate in PLATFORM_GATE_TICKETS
     },
