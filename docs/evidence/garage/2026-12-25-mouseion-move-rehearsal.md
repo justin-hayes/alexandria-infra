@@ -74,9 +74,9 @@ the settings, and reading each result come on top and were not timed. **Plan for
 - K6 appeared twice in `backup-and-recovery.md`: a truncated earlier draft came
   before the full text. The draft is removed.
 - The previous live image came from the same commit, but was built in a checkout
-  holding Python caches. They were embedded in the Calibre plugin that Mouseion
-  serves, so the image differed from a clean build. K6 now says to build from a
-  clean worktree.
+  holding Python caches. They were embedded in the server binary, so the image
+  differed from a clean build. The Calibre plugin download leaves them out, so
+  users were not affected. K6 now says to build from a clean worktree.
 - `check-objects` over TLS prints an SDK `DEBUG` line about checksums for each
   object. They are harmless, and K6 now says so.
 - The `mouseion` bucket on `obj01` keeps the copy. The cutover syncs it again.
