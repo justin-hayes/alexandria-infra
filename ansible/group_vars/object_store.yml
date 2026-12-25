@@ -49,5 +49,5 @@ object_store_cert_path: /etc/ssl/alexandria/object-store.crt
 object_store_key_path: /etc/ssl/alexandria/object-store.key
 object_store_check_success_file: /var/lib/alexandria/object-store-check-success
 object_store_backup_lock: /run/lock/alexandria-object-backup.lock
-object_store_backup_share_server: ""
-object_store_backup_share_path: ""
+object_store_backup_share_server: 192.168.0.189
+object_store_backup_share_path: /volume1/obj01-backup

@@ -416,6 +416,7 @@
           - locale
           - -a
       register: postgresql_available_locales
+      check_mode: false
       changed_when: false
 
     - name: Generate the en_US.UTF-8 locale
@@ -482,6 +483,7 @@
           - "{{ postgresql_repo_state_script }}"
           - /srv/pgbackrest/pgbackrest
       register: postgresql_repo_state_result
+      check_mode: false
       changed_when: false
 
     - name: Record the pgBackRest repository state
@@ -749,6 +751,7 @@
       ansible.builtin.command:
         argv:
           - /usr/local/sbin/alexandria-backup-share-ready
+      check_mode: false
       changed_when: false
 
     - name: Create the pgBackRest stanza
@@ -802,6 +805,7 @@
       ansible.builtin.command:
         argv:
           - /usr/local/sbin/alexandria-backup-share-ready
+      check_mode: false
       changed_when: false
 
     - name: Ensure the logical dump directory exists on the backup share
@@ -1548,6 +1552,7 @@
             rolconnlimit FROM pg_roles WHERE rolname = '{{ role_spec.login }}'
       become_user: postgres
       register: postgresql_role_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_app_role_specs }}"
       loop_control:
@@ -1636,6 +1641,7 @@
             ) THEN 'needs_revoke' ELSE 'ok' END
       become_user: postgres
       register: postgresql_role_membership_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_app_role_specs }}"
       loop_control:
@@ -1697,6 +1703,7 @@
             WHERE datname = '{{ app.database }}'
       become_user: postgres
       register: postgresql_database_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_apps }}"
       loop_control:
@@ -1764,6 +1771,7 @@
             {% endif %}
       become_user: postgres
       register: postgresql_role_stray_database_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_app_role_specs }}"
       loop_control:
@@ -1821,6 +1829,7 @@
             FROM pg_database d WHERE d.datname = '{{ app.database }}'
       become_user: postgres
       register: postgresql_database_public_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_apps }}"
       loop_control:
@@ -1870,6 +1879,7 @@
               )
       become_user: postgres
       register: postgresql_database_unexpected_grant_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_apps }}"
       loop_control:
@@ -1955,6 +1965,7 @@
             THEN 'needs_reconcile' ELSE 'ok' END
       become_user: postgres
       register: postgresql_database_readonly_state
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_apps }}"
       loop_control:
@@ -2001,6 +2012,7 @@
             ) THEN 'ok' ELSE 'needs_grant' END
       become_user: postgres
       register: postgresql_readonly_membership_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_apps }}"
       loop_control:
@@ -2043,6 +2055,7 @@
             FROM pg_roles WHERE rolname = '{{ app.read_only.login }}'
       become_user: postgres
       register: postgresql_readonly_setting_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_apps }}"
       loop_control:
@@ -2084,6 +2097,7 @@
             WHERE nspname = 'public'
       become_user: postgres
       register: postgresql_schema_owner_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_apps }}"
       loop_control:
@@ -2138,6 +2152,7 @@
             WHERE r.rolname = '{{ app.read_only.login }}'
       become_user: postgres
       register: postgresql_database_readonly_owned_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_apps }}"
       loop_control:
@@ -2269,6 +2284,7 @@
             THEN 'needs_reconcile' ELSE 'ok' END
       become_user: postgres
       register: postgresql_database_schema_acl_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_apps }}"
       loop_control:
@@ -2329,6 +2345,7 @@
             ) THEN 'needs_reconcile' ELSE 'ok' END
       become_user: postgres
       register: postgresql_database_readonly_table_acl_states
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_apps }}"
       loop_control:
@@ -2372,6 +2389,7 @@
             WHERE rolname = '{{ role_spec.login }}'
       become_user: postgres
       register: postgresql_role_password_hashes
+      check_mode: false
       changed_when: false
       loop: "{{ postgresql_app_role_specs }}"
       loop_control:
@@ -2391,6 +2409,7 @@
             'verifier': password_state.stdout | trim
           } | to_json }}
       register: postgresql_role_password_checks
+      check_mode: false
       changed_when: false
       failed_when: false
       loop: "{{ postgresql_role_password_hashes.results }}"
@@ -2442,6 +2461,7 @@
           - show
           - added
       register: postgresql_ufw_rules
+      check_mode: false
       changed_when: false
 
     - name: Find stale PostgreSQL client firewall rules
@@ -2477,6 +2497,7 @@
           - "{{ postgresql_firewall_rules | to_json }}"
         stdin: "{{ postgresql_ufw_rules.stdout }}"
       register: postgresql_stale_ufw_result
+      check_mode: false
       changed_when: false
 
     - name: Record stale PostgreSQL client firewall rules

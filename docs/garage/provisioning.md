@@ -67,8 +67,8 @@ Prerequisites and authoritative inputs:
   `vault_object_store_server_key`, and the committed public CA at
   `ansible/files/postgresql-ca.crt`.
 - The Synology backup share and its server and export path in
-  `object_store_backup_share_server` and `object_store_backup_share_path`
-  (currently empty placeholders in `ansible/group_vars/object_store.yml`), and
+  `object_store_backup_share_server` and `object_store_backup_share_path` in
+  `ansible/group_vars/object_store.yml`, and
   `vault_object_store_restic_password` in Ansible Vault and the recovery
   bundle, as in [K1](backup-and-recovery.md#k1-backups).
 - The Healthchecks.io ping URL in `vault_object_store_healthchecks_url`, as in

@@ -32,6 +32,7 @@
       - -f
       - "{{ guarded_disk_device }}"
   register: guarded_disk_device_resolved
+  check_mode: false
   changed_when: false
 
 - name: Check whether the data device is a partition
@@ -53,6 +54,7 @@
       - --getsize64
       - "{{ guarded_disk_device_resolved.stdout }}"
   register: guarded_disk_device_size
+  check_mode: false
   changed_when: false
 
 - name: Refuse an unreadable data device size
@@ -76,6 +78,7 @@
       - TYPE,LABEL
       - "{{ guarded_disk_device_resolved.stdout }}"
   register: guarded_disk_wipefs
+  check_mode: false
   changed_when: false
 
 - name: Classify the data device signatures
@@ -138,6 +141,7 @@
                   targets.append(unescape(fields[4]))
       print("\n".join(targets))
   register: guarded_disk_mounts
+  check_mode: false
   changed_when: false
 
 - name: Record the data device mount targets

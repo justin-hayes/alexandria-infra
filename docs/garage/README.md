@@ -1,8 +1,11 @@
 # Garage object storage and recovery contract
 
-Status: `obj01` does not exist yet. The decisions are in
-[ADR 0007](../adr/0007-garage-on-obj01.md). These procedures will satisfy
-`OBJ-01` through `OBJ-12` of the
+Status: `obj01` was commissioned on 2026-12-24
+([evidence](../evidence/garage/2026-12-24-obj01-commissioning.md)). Recovery is
+not proven yet, so no app uses it.
+
+The decisions are in [ADR 0007](../adr/0007-garage-on-obj01.md). These
+procedures will satisfy `OBJ-01` through `OBJ-12` of the
 [k3s platform specification](../spec/k3s-platform.md).
 
 ## Contents
