@@ -98,8 +98,9 @@ this local runner.
 `scripts/verify_platform.py` holds the readiness gates for the platform
 verdicts (`docs/adr/0008-cilium-gateway-and-readiness-command.md` §4). It runs
 on the trusted control machine against the operator's current admin kubeconfig
-context (`~/.kube/config` by default, or `--kubeconfig`/`--context`). It only
-reads the cluster with `GET` requests and never changes it.
+context (`~/.kube/config` by default, or `--kubeconfig`/`--context`). It reads
+the cluster with `GET` requests and the tailnet device list with read-only
+`tailscale status --json`; it never changes either.
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
@@ -115,10 +116,10 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. Only
-`certificates-internal`, `store-platform`, and `store-mouseion` are
-implemented: `certificates-internal` passes when the cert-manager controller,
-cainjector, and webhook deployments are available and the
-`external-secrets/bitwarden-tls-certs` Certificate reports `Ready`;
+`certificates-internal`, `store-platform`, `store-mouseion`, and
+`tailscale-operator` are implemented: `certificates-internal` passes when the
+cert-manager controller, cainjector, and webhook deployments are available and
+the `external-secrets/bitwarden-tls-certs` Certificate reports `Ready`;
 `store-platform` passes when the `external-secrets/bitwarden-sdk-server`
 Deployment reports the `Available` condition with ready and available replicas
 meeting `spec.replicas` (at least one), the `bitwarden-platform`
@@ -126,8 +127,12 @@ meeting `spec.replicas` (at least one), the `bitwarden-platform`
 `external-secrets/platform-canary` `ExternalSecret` reports `Ready` with a
 successful `refreshTime` within the last two hours; `store-mouseion` passes
 under the same SDK-server, store, and canary checks for `bitwarden-mouseion` and
-`external-secrets/mouseion-canary`. The other eight platform gates fail with
-the owning ticket URL and are allowlisted under `PlatformReady`, so
+`external-secrets/mouseion-canary`; `tailscale-operator` passes when the
+`tailscale/operator` Deployment reports the `Available` condition with ready and
+available replicas meeting `spec.replicas`, the `tailscale-operator` device in
+the read-only tailnet status carries only `tag:k8s-operator`, and no
+cluster-tagged device advertises routes. The other seven platform gates fail
+with the owning ticket URL and are allowlisted under `PlatformReady`, so
 `PlatformReady` stays withheld until those tickets replace their stubs and
 remove their allowlist entries. `MouseionOnboardingReady` has no gates yet, so
 it stays withheld.
@@ -159,8 +164,8 @@ Infra CI check validates the Infra declaration only; `alexandria-platform`
 validates its own declaration, and the live gate checks that every declared
 Infra bootstrap claim exists without Argo CD tracking metadata.
 
-Without a cluster, the unit tests replay recorded Kubernetes answers from
-`tests/fixtures/readiness/`:
+Without a cluster or tailnet access, the unit tests replay recorded Kubernetes
+and read-only tailnet probe answers from `tests/fixtures/readiness/`:
 
 ```bash
 python3 -m unittest discover -s tests -p test_verify_platform.py -v --durations 0

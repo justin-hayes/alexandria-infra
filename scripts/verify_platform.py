@@ -7,6 +7,7 @@ import argparse
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
 import re
 import subprocess
@@ -69,7 +70,6 @@ PLATFORM_ISSUE_URL = "https://github.com/justin-hayes/alexandria-platform/issues
 INFRA_ISSUE_URL = "https://github.com/justin-hayes/alexandria-infra/issues/"
 PLATFORM_GATE_TICKETS = {
     "wildcard-certificate": f"{PLATFORM_ISSUE_URL}10",
-    "tailscale-operator": f"{PLATFORM_ISSUE_URL}3",
     "private-dns": f"{PLATFORM_ISSUE_URL}4",
     "gateway": f"{PLATFORM_ISSUE_URL}12",
     "gateway-route": f"{PLATFORM_ISSUE_URL}13",
@@ -89,6 +89,9 @@ VERSION_TAG = re.compile(r"^v?[0-9]+\.[0-9]+\.[0-9]+(?:[-+][A-Za-z0-9.]+)?$")
 PLATFORM_REVISION = re.compile(r"^[0-9a-f]{40}$")
 ROOT_PATH = "clusters/homelab"
 ROOT_DESTINATION_SERVER = "https://kubernetes.default.svc"
+TAILSCALE_OPERATOR_DEVICE = "tailscale-operator"
+TAILSCALE_OPERATOR_TAG = "tag:k8s-operator"
+TAILSCALE_PROXY_TAG = "tag:alexandria-platform"
 
 PEM_BLOCK = re.compile(
     r"-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----", re.DOTALL
@@ -195,13 +198,72 @@ class RecordedCluster:
         return Response(status, entry["body"])
 
 
+class LocalProbe:
+    """Read-only control-machine probes; never changes the cluster or tailnet."""
+
+    def tailnet_status(self) -> dict[str, Any]:
+        try:
+            result = subprocess.run(
+                ["tailscale", "status", "--json"],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as error:
+            raise ClusterUnreachable(
+                f"tailnet probe failed: {type(error).__name__}"
+            ) from error
+        if result.returncode != 0:
+            raise ClusterUnreachable(
+                f"tailnet probe tailscale status exited with status {result.returncode}"
+            )
+        try:
+            document = json.loads(result.stdout)
+        except json.JSONDecodeError as error:
+            raise ClusterUnreachable(
+                "tailnet probe tailscale status returned invalid JSON"
+            ) from error
+        if not isinstance(document, dict):
+            raise ClusterUnreachable(
+                "tailnet probe tailscale status did not return a JSON object"
+            )
+        return document
+
+
+class RecordedProbe:
+    """Replays recorded tailnet probe answers without running commands."""
+
+    def __init__(self, answers: Any):
+        self._answers = answers
+
+    def tailnet_status(self) -> dict[str, Any]:
+        if not isinstance(self._answers, dict):
+            raise ClusterUnreachable("recorded probe answers must be a JSON object")
+        if self._answers.get("unreachable") is True:
+            raise ClusterUnreachable("recorded tailnet probe is unreachable")
+        status = self._answers.get("tailnet_status")
+        if not isinstance(status, dict):
+            raise ClusterUnreachable(
+                "recorded probe answers must contain a tailnet_status object"
+            )
+        return status
+
+
 class Evaluation:
-    def __init__(self, cluster: Any, root: Path, now: datetime | None = None):
+    def __init__(
+        self,
+        cluster: Any,
+        root: Path,
+        now: datetime | None = None,
+        probe: Any = None,
+    ):
         self.cluster = cluster
         self.root = Path(root)
         self._cache: dict[Any, Response] = {}
         self._vars: dict[str, Any] | None = None
         self._now = now
+        self._probe = probe
 
     def now(self) -> datetime:
         current = self._now if self._now is not None else datetime.now(timezone.utc)
@@ -230,6 +292,11 @@ class Evaluation:
                 raise ClusterUnreachable("ansible/group_vars/all/vars.yml is not a mapping")
             self._vars = document
         return self._vars
+
+    def tailnet_status(self) -> dict[str, Any]:
+        if self._probe is None:
+            self._probe = LocalProbe()
+        return self._probe.tailnet_status()
 
 
 def sanitize_text(text: str) -> str:
@@ -1289,6 +1356,199 @@ def gate_store_mouseion(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def _device_label(device: dict[str, Any]) -> str:
+    hostname = device.get("HostName")
+    if isinstance(hostname, str) and hostname:
+        return hostname
+    dns_name = device.get("DNSName")
+    if isinstance(dns_name, str) and dns_name:
+        return dns_name.rstrip(".")
+    return "unknown"
+
+
+def _tailnet_devices(status: dict[str, Any]) -> list[dict[str, Any]]:
+    devices: list[dict[str, Any]] = []
+    self_device = status.get("Self")
+    if isinstance(self_device, dict):
+        devices.append(self_device)
+    peers = status.get("Peer")
+    if peers is not None:
+        if not isinstance(peers, dict):
+            raise ClusterUnreachable("malformed tailscale status Peer map")
+        for peer in peers.values():
+            if not isinstance(peer, dict):
+                raise ClusterUnreachable("malformed tailscale status Peer entry")
+            devices.append(peer)
+    return devices
+
+
+def _device_tags(device: dict[str, Any]) -> set[str]:
+    raw = device.get("Tags")
+    if raw is None:
+        return set()
+    if not isinstance(raw, list) or not all(
+        isinstance(tag, str) and tag for tag in raw
+    ):
+        raise ClusterUnreachable(
+            f"malformed tags for tailnet device {_device_label(device)}"
+        )
+    return set(raw)
+
+
+def _operator_device_names(device: dict[str, Any]) -> set[str]:
+    names: set[str] = set()
+    hostname = device.get("HostName")
+    if isinstance(hostname, str) and hostname:
+        names.add(hostname.lower())
+    dns_name = device.get("DNSName")
+    if isinstance(dns_name, str) and dns_name:
+        names.add(dns_name.rstrip(".").split(".", 1)[0].lower())
+    return names
+
+
+def _advertised_routes(device: dict[str, Any]) -> list[str]:
+    label = _device_label(device)
+    routes: set[str] = set()
+    own_prefixes: set[
+        ipaddress.IPv4Network | ipaddress.IPv6Network
+    ] = set()
+    tailscale_ips = device.get("TailscaleIPs")
+    if tailscale_ips is not None:
+        if not isinstance(tailscale_ips, list) or not all(
+            isinstance(address, str) for address in tailscale_ips
+        ):
+            raise ClusterUnreachable(
+                f"malformed TailscaleIPs for tailnet device {label}"
+            )
+        for address in tailscale_ips:
+            try:
+                own_prefixes.add(ipaddress.ip_network(address, strict=False))
+            except ValueError as error:
+                raise ClusterUnreachable(
+                    f"malformed TailscaleIPs for tailnet device {label}"
+                ) from error
+    allowed = device.get("AllowedIPs")
+    if allowed is not None:
+        if not isinstance(allowed, list) or not all(
+            isinstance(prefix, str) for prefix in allowed
+        ):
+            raise ClusterUnreachable(
+                f"malformed AllowedIPs for tailnet device {label}"
+            )
+        for prefix in allowed:
+            try:
+                network = ipaddress.ip_network(prefix, strict=False)
+            except ValueError as error:
+                raise ClusterUnreachable(
+                    f"malformed AllowedIPs for tailnet device {label}"
+                ) from error
+            if network not in own_prefixes:
+                routes.add(str(network))
+    for field in ("PrimaryRoutes", "AdvertisedRoutes"):
+        value = device.get(field)
+        if value is None:
+            continue
+        if isinstance(value, list):
+            routes.update(
+                item for item in value if isinstance(item, str) and item
+            )
+        elif isinstance(value, dict):
+            routes.update(
+                item for item in value.values() if isinstance(item, str) and item
+            )
+    if device.get("ExitNodeOption") is True:
+        routes.add("exit-node")
+    return sorted(routes)
+
+
+def gate_tailscale_operator(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    deployment = _get_json(
+        context,
+        "/apis/apps/v1/namespaces/tailscale/deployments/operator",
+        "Deployment tailscale/operator",
+    )
+    if deployment is None:
+        problems.append("deployment/tailscale/operator missing")
+    elif not _replicas_ready(deployment) or not _has_condition(
+        deployment, "Available"
+    ):
+        status = _status(deployment)
+        desired = _spec(deployment).get("replicas", 1)
+        ready = status.get("readyReplicas", 0)
+        available = status.get("availableReplicas", ready)
+        available_condition = (
+            "True" if _has_condition(deployment, "Available") else "not True"
+        )
+        problems.append(
+            "deployment/tailscale/operator is not available "
+            f"(desired replicas {desired}, ready {ready}, available {available}, "
+            f"Available condition {available_condition})"
+        )
+    status = context.tailnet_status()
+    backend = status.get("BackendState")
+    if backend != "Running":
+        raise ClusterUnreachable(
+            f"tailnet probe reports BackendState {backend!r}, not Running"
+        )
+    devices = _tailnet_devices(status)
+    operator_devices = [
+        device
+        for device in devices
+        if TAILSCALE_OPERATOR_DEVICE in _operator_device_names(device)
+    ]
+    if not operator_devices:
+        problems.append(
+            f"tailnet device {TAILSCALE_OPERATOR_DEVICE} missing"
+        )
+    elif len(operator_devices) > 1:
+        problems.append(
+            f"tailnet has multiple devices named {TAILSCALE_OPERATOR_DEVICE}"
+        )
+    for device in operator_devices:
+        tags = _device_tags(device)
+        missing = sorted({TAILSCALE_OPERATOR_TAG} - tags)
+        extra = sorted(
+            tag
+            for tag in tags
+            if tag != TAILSCALE_OPERATOR_TAG
+        )
+        if missing:
+            problems.append(
+                "operator device is missing " + ", ".join(missing)
+            )
+        if extra:
+            problems.append(
+                "operator device has unexpected tags: " + ", ".join(extra)
+            )
+    checked_devices: set[int] = set()
+    for device in operator_devices:
+        checked_devices.add(id(device))
+        routes = _advertised_routes(device)
+        if routes:
+            problems.append(
+                f"operator device advertises routes: {', '.join(routes)}"
+            )
+    for device in devices:
+        if id(device) in checked_devices:
+            continue
+        tags = _device_tags(device)
+        if not tags & {TAILSCALE_OPERATOR_TAG, TAILSCALE_PROXY_TAG}:
+            continue
+        routes = _advertised_routes(device)
+        if routes:
+            problems.append(
+                f"cluster device {_device_label(device)} advertises routes: "
+                + ", ".join(routes)
+            )
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "deployment/tailscale/operator is available; tailnet device tailscale-operator joined with only tag:k8s-operator and no advertised routes",
+    )
+
+
 def _stub_platform_gate(gate: str) -> Callable[[Evaluation], tuple[bool, str]]:
     issue_url = PLATFORM_GATE_TICKETS[gate]
 
@@ -1316,6 +1576,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "certificates-internal": gate_certificates_internal,
     "store-platform": gate_store_platform,
     "store-mouseion": gate_store_mouseion,
+    "tailscale-operator": gate_tailscale_operator,
     **{
         gate: _stub_platform_gate(gate) for gate in PLATFORM_GATE_TICKETS
     },
@@ -1510,6 +1771,7 @@ def run(
     root: Path | None = None,
     allowlist_path: Path | None = None,
     now: datetime | None = None,
+    probe: Any = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     repository_root = Path(root) if root is not None else ROOT
@@ -1591,7 +1853,9 @@ def run(
                     GateResult(gate, "ERROR", sanitize_detail(cluster_error))
                 )
         else:
-            evaluation = Evaluation(cluster, repository_root, now=timestamp)
+            evaluation = Evaluation(
+                cluster, repository_root, now=timestamp, probe=probe
+            )
             for gate in requested_gates:
                 try:
                     passed, detail = EVALUATORS[gate](evaluation)

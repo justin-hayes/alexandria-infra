@@ -2,7 +2,6 @@
   "BootstrapReady": {},
   "PlatformReady": {
     "wildcard-certificate": "https://github.com/justin-hayes/alexandria-platform/issues/10",
-    "tailscale-operator": "https://github.com/justin-hayes/alexandria-platform/issues/3",
     "private-dns": "https://github.com/justin-hayes/alexandria-platform/issues/4",
     "gateway": "https://github.com/justin-hayes/alexandria-platform/issues/12",
     "gateway-route": "https://github.com/justin-hayes/alexandria-platform/issues/13",

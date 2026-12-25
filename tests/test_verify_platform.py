@@ -23,6 +23,7 @@ PASSING_FIXTURE = FIXTURE_DIR / "bootstrap-ready-answers.json"
 CERTIFICATES_FIXTURE = FIXTURE_DIR / "certificates-internal-answers.json"
 STORE_PLATFORM_FIXTURE = FIXTURE_DIR / "store-platform-answers.json"
 STORE_MOUSEION_FIXTURE = FIXTURE_DIR / "store-mouseion-answers.json"
+TAILSCALE_OPERATOR_FIXTURE = FIXTURE_DIR / "tailscale-operator-answers.json"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -99,6 +100,9 @@ class VerifyPlatformTests(unittest.TestCase):
         if answers is None:
             answers = passing_answers()
         cluster = self.verify.RecordedCluster(answers)
+        probe = self.verify.RecordedProbe(
+            answers.get("probe", {}) if isinstance(answers, dict) else {}
+        )
         argv = list(arguments)
         if report is not None:
             argv.extend(["--report", str(report)])
@@ -111,6 +115,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 root=root,
                 allowlist_path=allowlist_path,
                 now=now,
+                probe=probe,
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -1091,10 +1096,136 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("ERROR store-mouseion", output)
 
+    def test_tailscale_operator_passes(self) -> None:
+        code, output, _ = self.run_command(
+            ["--gate", "tailscale-operator"],
+            answers=load_json(TAILSCALE_OPERATOR_FIXTURE),
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS tailscale-operator", output)
+        self.assertIn("only tag:k8s-operator", output)
+
+    def test_tailscale_operator_fails_when_deployment_missing(self) -> None:
+        answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+        answers["requests"][
+            "GET /apis/apps/v1/namespaces/tailscale/deployments/operator"
+        ] = {"status": 404, "body": {}}
+        code, output, _ = self.run_command(
+            ["--gate", "tailscale-operator"], answers=answers
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL tailscale-operator", output)
+        self.assertIn("deployment/tailscale/operator missing", output)
+
+    def test_tailscale_operator_fails_when_deployment_not_available(self) -> None:
+        for scenario in ("condition-false", "no-ready-replicas"):
+            with self.subTest(scenario=scenario):
+                answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+                deployment = answers["requests"][
+                    "GET /apis/apps/v1/namespaces/tailscale/deployments/operator"
+                ]["body"]
+                if scenario == "condition-false":
+                    deployment["status"]["conditions"][0]["status"] = "False"
+                else:
+                    deployment["status"]["readyReplicas"] = 0
+                    deployment["status"]["availableReplicas"] = 0
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"], answers=answers
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL tailscale-operator", output)
+                self.assertIn(
+                    "deployment/tailscale/operator is not available", output
+                )
+
+    def test_tailscale_operator_fails_when_device_missing(self) -> None:
+        answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+        answers["probe"]["tailnet_status"]["Peer"] = {}
+        code, output, _ = self.run_command(
+            ["--gate", "tailscale-operator"], answers=answers
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL tailscale-operator", output)
+        self.assertIn("tailnet device tailscale-operator missing", output)
+
+    def test_tailscale_operator_fails_with_wrong_or_additional_tags(self) -> None:
+        cases = (
+            (["tag:k8s-operator", "tag:alexandria-platform"], "unexpected tags: tag:alexandria-platform"),
+            (["tag:other"], "missing tag:k8s-operator"),
+            ([], "missing tag:k8s-operator"),
+        )
+        for tags, expected in cases:
+            with self.subTest(tags=tags):
+                answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+                device = answers["probe"]["tailnet_status"]["Peer"][
+                    "operator-node-key"
+                ]
+                device["Tags"] = tags
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"], answers=answers
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL tailscale-operator", output)
+                self.assertIn(expected, output)
+
+    def test_tailscale_operator_fails_when_operator_advertises_routes(self) -> None:
+        cases = (
+            ("AllowedIPs", "192.168.0.240/32"),
+            ("PrimaryRoutes", "192.168.1.0/24"),
+            ("ExitNodeOption", True),
+        )
+        for field, value in cases:
+            with self.subTest(field=field):
+                answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+                device = answers["probe"]["tailnet_status"]["Peer"][
+                    "operator-node-key"
+                ]
+                if field == "AllowedIPs":
+                    device[field].append(value)
+                elif field == "PrimaryRoutes":
+                    device[field].append(value)
+                else:
+                    device[field] = value
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"], answers=answers
+                )
+                self.assertEqual(code, 1)
+                self.assertIn("FAIL tailscale-operator", output)
+                self.assertIn("operator device advertises routes", output)
+                if isinstance(value, str):
+                    self.assertIn(value, output)
+
+    def test_tailscale_operator_fails_on_cluster_device_routes(self) -> None:
+        answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+        answers["probe"]["tailnet_status"]["Peer"]["proxy-node-key"] = {
+            "HostName": "alexandria-proxy",
+            "DNSName": "alexandria-proxy.taildc9a7d.ts.net.",
+            "Tags": ["tag:alexandria-platform"],
+            "TailscaleIPs": ["100.64.10.6"],
+            "AllowedIPs": ["100.64.10.6/32", "192.168.0.240/32"],
+        }
+        code, output, _ = self.run_command(
+            ["--gate", "tailscale-operator"], answers=answers
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL tailscale-operator", output)
+        self.assertIn("cluster device alexandria-proxy advertises routes", output)
+        self.assertIn("192.168.0.240/32", output)
+
+    def test_tailscale_operator_probe_error_exits_two(self) -> None:
+        for probe in ({"unreachable": True}, {}, {"tailnet_status": "bad"}):
+            with self.subTest(probe=probe):
+                answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+                answers["probe"] = probe
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"], answers=answers
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR tailscale-operator", output)
+
     def test_platform_ready_gates_are_registered_and_stubs_withhold(self) -> None:
         expected_stub_gates = (
             "wildcard-certificate",
-            "tailscale-operator",
             "private-dns",
             "gateway",
             "gateway-route",
@@ -1104,8 +1235,19 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(
             self.verify.VERDICT_GATES["PlatformReady"],
-            ("certificates-internal", "store-platform", "store-mouseion")
-            + expected_stub_gates,
+            (
+                "certificates-internal",
+                "store-platform",
+                "store-mouseion",
+                "wildcard-certificate",
+                "tailscale-operator",
+                "private-dns",
+                "gateway",
+                "gateway-route",
+                "split-dns",
+                "smoke-path",
+                "smoke-denials",
+            ),
         )
         allowlist = load_json(ALLOWLIST)
         self.assertEqual(
@@ -1114,6 +1256,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertNotIn("certificates-internal", allowlist["PlatformReady"])
         self.assertNotIn("store-platform", allowlist["PlatformReady"])
         self.assertNotIn("store-mouseion", allowlist["PlatformReady"])
+        self.assertNotIn("tailscale-operator", allowlist["PlatformReady"])
         for gate in expected_stub_gates:
             self.assertEqual(
                 allowlist["PlatformReady"][gate],
@@ -1122,6 +1265,9 @@ class VerifyPlatformTests(unittest.TestCase):
         answers = load_json(CERTIFICATES_FIXTURE)
         answers["requests"].update(load_json(STORE_PLATFORM_FIXTURE)["requests"])
         answers["requests"].update(load_json(STORE_MOUSEION_FIXTURE)["requests"])
+        tailscale_answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+        answers["requests"].update(tailscale_answers["requests"])
+        answers["probe"] = tailscale_answers["probe"]
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
@@ -1132,6 +1278,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("PASS certificates-internal", output)
         self.assertIn("PASS store-platform", output)
         self.assertIn("PASS store-mouseion", output)
+        self.assertIn("PASS tailscale-operator", output)
         self.assertIn("PlatformReady: withheld", output)
         for gate in expected_stub_gates:
             self.assertIn(f"FAIL {gate}", output)
