@@ -177,7 +177,9 @@ missing. The check verifies TLS with the committed public CA installed at
 `/usr/local/share/ca-certificates/alexandria-ca.crt`. The mount signal requires
 `/srv/garage` on the ext4 data device and `/srv/garage-backup` on the configured
 NFS server and path. An app bucket that was never used passes when its recent
-snapshot exists. Failure details go only to the journal, without secrets, and
+snapshot exists. A newly added app fails the backup signal until its first
+backup, so run `alexandria-object-backup.service` after adding one. Failure
+details go only to the journal, without secrets, and
 pings carry no detail. Every signal, including S3 calls and their retries, is
 bounded by one shared 45-second deadline and the ping is sent before 60 seconds
 pass, so the check reports failure within 60 seconds while the Synology is
@@ -287,6 +289,8 @@ Then choose the path that fits:
   retained, then for each app run `scratch --app <app>`, check the scratch
   bucket through S3, run `live --app <app>`, verify its objects, run
   `remove-scratch --app <app>`, and take the next backup.
+  The playbook starts the backup timer, so backups fail and take no snapshot of
+  each empty bucket until it is restored. Never use `--allow-empty` here.
 - **Files and database together:** choose a time `T` no later than the start of
   the newest snapshot. Restore the objects before starting the app on the
   restored database. Never point a test copy of an app at the live bucket:
