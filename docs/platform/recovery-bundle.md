@@ -219,10 +219,14 @@ symlinks, and never overwrites a path outside or inside the target directory.
 
 A failed `create` or `restore` leaves the newest good bundle untouched; fix the
 reported input or error and run the command again. If `verify` fails, preserve
-the damaged bundle for diagnosis and restore the previous verified bundle.
-Restore `ansible/group_vars/all/{vault.yml,bitwarden-vault.yml}` and the
-`tofu/` and `tofu/external/` state and variable files from the newest verified
-bundle before investigating. If no verified bundle exists, stop and rebuild the
+the damaged bundle for diagnosis and restore the previous verified bundle that
+covers both OpenTofu roots. A bundle created before `tofu/external/` was added
+does not verify under the two-root rule; until a bundle covering both roots
+exists, stop and rebuild the missing root's authority inputs by hand rather
+than indexing on an unverifiable bundle. Restore
+`ansible/group_vars/all/{vault.yml,bitwarden-vault.yml}` and the `tofu/` and
+`tofu/external/` state and variable files from the newest verified bundle
+before investigating. If no verified bundle exists, stop and rebuild the
 Ansible Vault and OpenTofu authority inputs by hand before running `create`
 again.
 

@@ -122,6 +122,8 @@ for `justinhayes.me` and must keep the domain delegated to deSEC's nameservers
    domain=justinhayes.me
 
    # Allowed: write and delete a TXT record at _acme-challenge.apps.
+   # Run only while no _acme-challenge.apps TXT RRset exists; otherwise deSEC
+   # rejects the POST as an existing RRset (patch it instead).
    curl -sS -o /dev/null -w '%{http_code}\n' \
      -X POST "${deSEC}/domains/${domain}/rrsets/" \
      -H "Authorization: Token ${DESEC_LIMITED_TOKEN}" \
