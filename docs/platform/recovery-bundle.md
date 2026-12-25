@@ -121,6 +121,25 @@ transaction bundles and twelve newest monthly bundles, pruning only names
 matching those patterns. That directory retention is not a substitute for the
 Synology snapshots required above (`LIFE-08`).
 
+### Synology snapshots
+
+`recovery_bundle.py` enforces the ten and twelve bundle counts. Synology
+snapshots protect those files from deletion, overwriting, or a pruning error
+made through the read-write NFS mount. They do not protect against loss of the
+NAS or its volume.
+
+In DSM, the Snapshot Replication package holds these settings for the
+`alexandria-recovery` shared folder:
+
+| Setting | Value |
+| --- | --- |
+| Schedule | Daily at 03:00 (NAS local time) |
+| Retention | All snapshots for 30 days |
+| Immutable | 7 days |
+
+Snapshots are not visible over NFS, so check them in the Snapshot Replication
+snapshot list: the newest scheduled snapshot must be less than 25 hours old.
+
 Verify the newest bundle in `RECOVERY_BUNDLE_DIR` without modifying anything:
 
 ```bash
