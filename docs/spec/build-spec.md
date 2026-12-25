@@ -99,13 +99,13 @@ also prove cross-Node routing and service translation before they are removed.
 
 ## Pinned parameters (decided)
 
-- k3s version: `v1.36.4+k3s1`; k3s-ansible collection pinned to `1.2.2` in `requirements.yml`.
+- k3s version: `v1.36.8+k3s1`; k3s-ansible collection pinned to `1.2.2` in `requirements.yml`.
 - Cluster token: **auto-generated** by the first server, propagated by k3s-ansible, recoverable at `/var/lib/rancher/k3s/server/token` on the master.
 - Networking: static IPs via cloud-init; api_endpoint = raw master IP `192.168.0.10`; router config stays out of this repo.
 - Sizing: 4 cores / 8 GB RAM / 32 GB disk, identical on all three nodes.
-- Gateway API: standard CRDs `v1.6.1`, only `GatewayClass`, `Gateway`, `HTTPRoute`,
+- Gateway API: standard CRDs `v1.6.3`, only `GatewayClass`, `Gateway`, `HTTPRoute`,
   `GRPCRoute`, `BackendTLSPolicy`, `ReferenceGrant`, and `TLSRoute`.
-- Cilium: `1.20.2`, kube-proxy replacement, VXLAN, cluster-pool IPAM, one
+- Cilium: `1.20.6`, kube-proxy replacement, VXLAN, cluster-pool IPAM, one
   standalone Envoy per Node, one operator, and one Hubble Relay.
 - LB-IPAM: `192.168.0.240` through `192.168.0.247`, selected only by the
   `platform-gateway` namespace and generated `shared` Gateway identity; BGP and

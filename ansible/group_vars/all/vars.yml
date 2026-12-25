@@ -9,8 +9,8 @@ node_ingress_ports:
   - { port: 10250, proto: tcp }
   - { port: 4240, proto: tcp }
   - { port: 8472, proto: udp }
-cilium_version: 1.20.2
-gateway_api_version: v1.6.1
+cilium_version: 1.20.6
+gateway_api_version: v1.6.3
 gateway_api_base_url: "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/{{ gateway_api_version }}/config/crd/standard"
 gateway_api_crds:
   - gatewayclasses
