@@ -444,9 +444,10 @@ live in [`docs/garage/`](../garage/README.md).
   path.
 - **READY-06:** `MouseionOnboardingReady` requires `PlatformReady`, the admitted
   Mouseion boundary, exact release metadata, values and secret references,
-  PostgreSQL endpoint and public trust binding, declared policy and exposure,
-  and implementation-ready PostgreSQL procedures. It requires no Mouseion
-  Application on the cluster.
+  PostgreSQL endpoint and public trust binding, object store endpoint, public
+  trust binding, and key references, declared policy and exposure, and
+  implementation-ready PostgreSQL and object storage procedures. It requires no
+  Mouseion Application on the cluster.
 - **READY-07:** Every hard gate is pass/fail. Warning-only exceptions cannot
   produce a readiness verdict.
 

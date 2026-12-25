@@ -109,7 +109,9 @@ Validate before using the result:
 3. Row counts per table match expectations for the target time. Unlogged tables
    are always empty after a restore; Mouseion's `river_leader` is one.
 4. Before any app uses the restored data, that app's own check passes. For
-   Mouseion, that is a sign-in, opening a book, and a completed background job.
+   Mouseion, that is `check-objects`, a sign-in, opening a book, and a completed
+   background job. Mouseion's files must be restored to the same time: follow
+   [K6](../garage/backup-and-recovery.md#k6-restore-mouseions-files-and-database-together).
 
 Then choose the path that fits:
 
@@ -211,3 +213,8 @@ validation step fails.
 Both must also show no more than 15 minutes between the last commit and the
 restored state (`DATA-02`). Record the date, backup used, target time, measured
 loss and duration, and verdict under `docs/evidence/`.
+
+[K6's](../garage/backup-and-recovery.md#k6-restore-mouseions-files-and-database-together)
+test restore meets both quarterly exercises, this one and
+[K5's](../garage/backup-and-recovery.md#k5-recovery-exercises), when files and
+database are restored together. It passes only if `check-objects` does.
