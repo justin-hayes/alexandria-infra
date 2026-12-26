@@ -1,0 +1,36 @@
+# Platform readiness report
+
+- Date: 2026-12-26T12:19:25Z
+- Duration: 31.83 s
+- Source revisions: alexandria-infra 39ebc5aff02c45b4fc1ce6cde3c9076bb14c3611; alexandria-platform daec5af7ab6266d2e2a862cfea4dfac04dc87617
+- Component pin K3s: v1.36.8+k3s1
+- Component pin Cilium: 1.20.6
+- Component pin Gateway API: v1.6.3
+- Component pin Argo CD chart: 10.20.14
+- Component pin Argo CD: v3.6.7
+- Component pin cert-manager chart: v1.22.0
+- Component pin External Secrets chart: 3.0.0
+- Component pin cert-manager-desec-webhook chart: 2.0.2
+- Component pin Tailscale Operator chart: 1.106.6
+- Component pin CoreDNS image: registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26
+- Component pin agnhost image: registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85
+
+## Gates
+
+| Gate | Result | Ticket | Detail |
+| --- | --- | --- | --- |
+| certificates-internal | PASS |  | cert-manager is available and certificate external-secrets/bitwarden-tls-certs is Ready |
+| store-platform | PASS |  | deployment/external-secrets/bitwarden-sdk-server is available; ClusterSecretStore bitwarden-platform is Ready and ExternalSecret external-secrets/platform-canary synced within the last two hours |
+| store-mouseion | PASS |  | deployment/external-secrets/bitwarden-sdk-server is available; ClusterSecretStore bitwarden-mouseion is Ready and ExternalSecret external-secrets/mouseion-canary synced within the last two hours |
+| wildcard-certificate | PASS |  | Certificate platform-gateway/wildcard-apps is Ready, covers *.apps.justinhayes.me, has at least 21 days remaining, and uses production Issuer letsencrypt-production |
+| tailscale-operator | PASS |  | deployment/tailscale/operator is available; tailnet device tailscale-operator joined with only tag:k8s-operator and no advertised or enabled routes |
+| private-dns | PASS |  | platform-dns/private-dns answers x.apps.justinhayes.me A 192.168.0.240 TTL 300 authoritative over UDP and TCP; AAAA NODATA; example.com REFUSED |
+| gateway | PASS |  | Gateway platform-gateway/shared is Accepted and Programmed for the current generation; every current listener has ResolvedRefs; only address 192.168.0.240 |
+| gateway-route | PASS |  | HTTPS x.apps.justinhayes.me via 192.168.0.240:443 returned 404 with a verified certificate; port 80 does not accept connections; route uses tailscale0; cluster advertises and enables only 192.168.0.240/32 |
+| split-dns | PASS |  | configured private DNS address matches live Service address and the effective Tailscale split DNS mapping for apps.justinhayes.me; system resolver returns 192.168.0.240 for x.apps.justinhayes.me; justinhayes.me and example.com resolve to... |
+| smoke-path | PASS |  | system resolver smoke.apps.justinhayes.me returned 192.168.0.240; HTTPS with a verified certificate reached back Pod back-8554c498b-t6jjc on Node node02 from front Pod front-5cdb4bbbb-jm9t8 on Node node03 |
+| smoke-denials | PASS |  | system resolver smoke.apps.justinhayes.me returned 192.168.0.240; allowed /dial reached back Pod back-8554c498b-t6jjc; denials to 1.1.1.1:443 and back port 8081 failed at network layer; port 80 on 192.168.0.240 does not accept connections |
+
+## Final verdict
+
+- PlatformReady: granted
