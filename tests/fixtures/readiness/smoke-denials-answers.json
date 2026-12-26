@@ -14,11 +14,18 @@
                 "app.kubernetes.io/component": "front"
               }
             },
-            "spec": {"nodeName": "node02"},
+            "spec": {
+              "nodeName": "node02"
+            },
             "status": {
               "phase": "Running",
               "podIP": "10.42.0.11",
-              "conditions": [{"type": "Ready", "status": "True"}]
+              "conditions": [
+                {
+                  "type": "Ready",
+                  "status": "True"
+                }
+              ]
             }
           },
           {
@@ -30,11 +37,18 @@
                 "app.kubernetes.io/component": "back"
               }
             },
-            "spec": {"nodeName": "node03"},
+            "spec": {
+              "nodeName": "node03"
+            },
             "status": {
               "phase": "Running",
               "podIP": "10.42.0.12",
-              "conditions": [{"type": "Ready", "status": "True"}]
+              "conditions": [
+                {
+                  "type": "Ready",
+                  "status": "True"
+                }
+              ]
             }
           }
         ]
@@ -66,6 +80,10 @@
         "https://smoke.apps.justinhayes.me:443/dial?host=10.42.0.12&port=8081&protocol=udp&request=hostname": {
           "status": 200,
           "body": "{\"errors\":[\"reading from udp connection failed. err:'read udp 10.42.0.11:42531->10.42.0.12:8081: i/o timeout'\"]}"
+        },
+        "https://smoke.apps.justinhayes.me:443/dial?host=back&port=8080&request=hostname": {
+          "status": 200,
+          "body": "{\"responses\":[\"back-6c4b7d8e5f-bbbbb\"]}"
         }
       },
       "port_80": {

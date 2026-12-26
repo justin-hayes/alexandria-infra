@@ -7,7 +7,8 @@
         "kind": "Gateway",
         "metadata": {
           "name": "shared",
-          "namespace": "platform-gateway"
+          "namespace": "platform-gateway",
+          "generation": 1
         },
         "spec": {
           "gatewayClassName": "cilium",

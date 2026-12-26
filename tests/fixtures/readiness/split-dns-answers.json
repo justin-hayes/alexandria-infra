@@ -109,6 +109,13 @@
           ]
         }
       }
+    },
+    "split_dns": {
+      "mapping": {
+        "apps.justinhayes.me": [
+          "100.64.0.207"
+        ]
+      }
     }
   }
 }

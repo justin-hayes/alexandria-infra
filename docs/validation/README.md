@@ -128,13 +128,16 @@ context (`~/.kube/config` by default, or `--kubeconfig`/`--context`). It reads
 the cluster with `GET` requests, queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
 `tailscale/operator-oauth` Secret, sends read-only UDP and TCP DNS queries
-to the private DNS Tailscale Service address recorded in its Kubernetes
-`Service` status, queries the control machine's normal system resolver for
-the split DNS hosts, runs read-only HTTPS/TLS and TCP connection probes
-against the Gateway address `192.168.0.240` including the smoke
-`/dial` requests, and never changes the cluster, the tailnet, either service,
-or port state; OAuth credentials and tokens are never printed or written to
-reports.
+with recursion desired (`RD=1`) to the private DNS Tailscale Service address
+recorded in its Kubernetes `Service` status, queries the control machine's
+normal system resolver for the split DNS hosts, reads the control machine's
+effective Tailscale split DNS mapping with the read-only
+`tailscale dns status` command, checks that the local route to the Gateway
+address uses a `tailscale` interface, runs read-only HTTPS/TLS and TCP
+connection probes against the Gateway address `192.168.0.240` including the
+smoke `/dial` requests, and never changes the cluster, the tailnet, either
+service, or port state; OAuth credentials and tokens are never printed or
+written to reports.
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
@@ -176,35 +179,49 @@ tagged `tag:k8s-operator` or `tag:alexandria-platform` advertises or has enabled
 routes other than the Gateway route `192.168.0.240/32` (which only a
 `tag:alexandria-platform` device may carry); `private-dns` reads the
 Tailscale address from the `platform-dns/private-dns` Service status and queries
-it over both UDP and TCP: `x.apps.justinhayes.me` A must answer authoritatively
+it over both UDP and TCP with `RD=1`: each response must echo the query
+question with `IN` class, come from the queried server address, and use `IN`
+class answers. `x.apps.justinhayes.me` A must answer authoritatively
 `192.168.0.240` with TTL 300 and no recursion, AAAA must return NODATA, and
 `example.com` must be `REFUSED`; `gateway` reads the
 `platform-gateway/shared` Gateway and passes when its Gateway-level `Accepted`
-and `Programmed` conditions are `True`, every listener in `status.listeners`
-reports `ResolvedRefs` `True` (a present Gateway-level `ResolvedRefs` must also
-be `True`), and `192.168.0.240` is its only address in both the requested spec
-and the controller-reported status;
-`gateway-route` sends an HTTPS GET for `https://x.apps.justinhayes.me/` to
-`192.168.0.240` (equivalent to
+and `Programmed` conditions are `True` with `observedGeneration` matching
+`metadata.generation`, every current listener reports `ResolvedRefs` `True`
+and current-generation conditions, the spec has the single `https` HTTPS 443
+listener for `*.apps.justinhayes.me`, `status.listeners` matches the spec
+listener count/names (and any reported ports), any present Gateway-level
+`ResolvedRefs` is `True` and current, and `192.168.0.240` is its only address
+in both the requested spec and the controller-reported status;
+`gateway-route` requires the local route to `192.168.0.240` to use a
+`tailscale` interface, sends an HTTPS GET for
+`https://x.apps.justinhayes.me/` to `192.168.0.240` (equivalent to
 `curl --resolve x.apps.justinhayes.me:443:192.168.0.240`), validates the
 certificate chain and hostname, requires HTTP 404, requires that port 80 on
 `192.168.0.240` does not accept connections (a refused, timed-out,
 host-unreachable, or network-unreachable connection attempt passes; an
 established connection fails), and then uses the Tailscale API to require at
-least one `gateway-route` Connector device (tagged
-`tag:alexandria-platform` with hostname prefix `gateway-route-`) to advertise
-exactly `192.168.0.240/32` and no cluster device to advertise or enable any
+least one authorized `gateway-route` Connector device (tagged
+`tag:alexandria-platform` with hostname prefix `gateway-route-`) whose
+`advertisedRoutes` are exactly `192.168.0.240/32` and whose `enabledRoutes`
+contain it, with one replica allowed to be absent while any remaining
+Connector device stays valid and no cluster device advertises or enables any
 other route; certificate verification failure, a wrong status, an accepted
-port 80 connection, missing routes, extra or wrong routes, or a missing OAuth
-Secret are failures, while HTTPS probe errors, unexpected TCP probe errors,
-and Tailscale API errors are evaluation errors; `split-dns` reads the configured `private_dns_address` from the git-ignored
+port 80 connection, a non-tailnet route, missing routes, extra or wrong
+routes, disabled/unauthorized/stale devices, or a missing OAuth Secret are
+failures, while HTTPS probe errors, unexpected TCP probe errors, route lookup
+errors, and Tailscale API errors are evaluation errors; `split-dns` reads the
+configured `private_dns_address` from the git-ignored
 `tofu/external/terraform.tfvars` on the trusted control machine (ignoring
-comments and requiring exactly one IPv4 assignment), compares it with
-the live `platform-dns/private-dns` Service address, and queries the control
-machine's normal system resolver: `x.apps.justinhayes.me` A must return
-`192.168.0.240`, while `justinhayes.me` and `example.com` must return their
-recorded public addresses unchanged (a missing or malformed configured address
-is an evaluation error, and an address mismatch or wrong answer is a failure).
+comments and requiring exactly one IPv4 assignment), compares it with the live
+`platform-dns/private-dns` Service address and the effective live Tailscale
+split DNS mapping from `tailscale dns status` (the `apps.justinhayes.me`
+mapping must map only to the configured/live address), and queries the
+control machine's normal system resolver: `x.apps.justinhayes.me` A must
+return `192.168.0.240`, while `justinhayes.me` and `example.com` must resolve
+to public non-app addresses (their exact public address sets are not pinned,
+so unrelated public DNS changes do not fail; a missing or malformed
+configured address or split DNS probe is an evaluation error, and an address
+or mapping mismatch or wrong answer is a failure).
 `smoke-path` resolves `smoke.apps.justinhayes.me` through the control machine's
 normal system resolver to `192.168.0.240`; reads the `platform-smoke` Pods to
 require one Running and Ready `front` Pod and one Running and Ready `back` Pod
@@ -213,12 +230,16 @@ on different Nodes; and sends an HTTPS GET to
 via `192.168.0.240` with certificate verification, requiring HTTP 200 and an
 agnhost JSON `responses` array containing exactly the back Pod's hostname.
 `smoke-denials` resolves the same name to `192.168.0.240`, reads the back Pod's
-IP, sends verified-certificate HTTPS `/dial` requests through the front Pod to
-`1.1.1.1:443` and to the back Pod's undeclared UDP port `8081`, requires both
-to return agnhost `errors` with no `responses` (an HTTP error status from the
-route is a failure, not a denial), and requires port 80 on `192.168.0.240` not
-to accept connections (refused, timed-out, host-unreachable, or
-network-unreachable connection attempts pass; an established connection fails).
+IP, requires the same allowed front-to-back `/dial` positive control to
+succeed, then sends verified-certificate HTTPS `/dial` requests through the
+front Pod to `1.1.1.1:443` and to the back Pod's undeclared UDP port `8081`;
+both denials must return no `responses` and an agnhost `errors` entry whose
+semantics show a network-layer policy denial (timeout, refused, or unreachable),
+not an unsupported protocol or HTTP/TLS protocol error, and an HTTP error
+status from the route is a failure, not a denial. It also requires port 80 on
+`192.168.0.240` not to accept connections (refused, timed-out,
+host-unreachable, or network-unreachable connection attempts pass; an
+established connection fails).
 `PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
 gates yet, so it stays withheld.
 
@@ -237,11 +258,18 @@ their tickets land.
 
 With `--report <directory>` the command writes a sanitized Markdown report
 named `<UTC compact timestamp>-<verdict or gates>.md` containing the date,
-duration, source revisions, component pins read from the repository, each gate,
-and the final verdicts. Source revisions include the Infra commit and the
-reconciled `alexandria-platform` revision observed from the root Application
-when available; otherwise the report says it was not observed. Reports never
-contain Secret data, tokens, certificates, kubeconfig, or raw API objects.
+duration, source revisions, component pins, each gate, and the final verdicts.
+Source revisions include the Infra commit and the reconciled
+`alexandria-platform` revision observed from the root Application when
+available; otherwise the report says it was not observed. Component pins
+include the substrate versions read from the repository plus literal platform
+pins observed read-only from Argo CD Applications (cert-manager, External
+Secrets, cert-manager-desec-webhook, and Tailscale Operator chart
+targetRevisions) and Deployments (CoreDNS and agnhost image digests); any pin
+not observed is reported as `not observed`. Reports never contain Secret
+data, tokens, certificates, kubeconfig, tailnet addresses or names, raw
+backend response text, or raw API objects; passing and failing reports redact
+private identifiers by construction.
 
 Ownership declarations are parsed by the shared `scripts/ownership.py` helper
 in both `scripts/validate_repository.py` and the live `ownership-disjoint`

@@ -94,6 +94,7 @@ PRIVATE_DNS_SERVICE_PATH = (
     f"/api/v1/namespaces/{PRIVATE_DNS_NAMESPACE}/services/{PRIVATE_DNS_SERVICE_NAME}"
 )
 PRIVATE_DNS_APP_HOST = "x.apps.justinhayes.me"
+SPLIT_DNS_DOMAIN = "apps.justinhayes.me"
 PRIVATE_DNS_APP_ADDRESS = "192.168.0.240"
 PRIVATE_DNS_APP_TTL = 300
 PRIVATE_DNS_OTHER_HOST = "example.com"
@@ -102,16 +103,7 @@ SPLIT_DNS_TFVARS_PATTERN = re.compile(
     r'(?m)^[ \t]*private_dns_address[ \t]*=[ \t]*"([^"]*)"[ \t]*$'
 )
 SPLIT_DNS_APEX_HOST = "justinhayes.me"
-SPLIT_DNS_APEX_ADDRESSES = frozenset(
-    {
-        "185.199.108.153",
-        "185.199.109.153",
-        "185.199.110.153",
-        "185.199.111.153",
-    }
-)
 SPLIT_DNS_OTHER_HOST = PRIVATE_DNS_OTHER_HOST
-SPLIT_DNS_OTHER_ADDRESSES = frozenset({"104.20.23.154", "172.66.147.243"})
 WILDCARD_CERTIFICATE_NAMESPACE = "platform-gateway"
 WILDCARD_CERTIFICATE_NAME = "wildcard-apps"
 WILDCARD_CERTIFICATE_PATH = (
@@ -141,6 +133,27 @@ GATEWAY_ROUTE_EXPECTED_STATUS = 404
 GATEWAY_ROUTE_ADVERTISED = f"{GATEWAY_ADDRESS}/32"
 GATEWAY_ROUTE_DEVICE_PREFIX = "gateway-route-"
 GATEWAY_CONDITIONS = ("Accepted", "Programmed")
+GATEWAY_LISTENER_NAME = "https"
+GATEWAY_LISTENER_PORT = 443
+GATEWAY_LISTENER_PROTOCOL = "HTTPS"
+PLATFORM_PIN_APPLICATIONS = (
+    ("cert-manager", "cert-manager", "cert-manager chart"),
+    ("external-secrets", "external-secrets", "External Secrets chart"),
+    (
+        "cert-manager-desec-webhook",
+        "cert-manager-desec-webhook",
+        "cert-manager-desec-webhook chart",
+    ),
+    (
+        "tailscale-operator",
+        "tailscale-operator",
+        "Tailscale Operator chart",
+    ),
+)
+PLATFORM_PIN_LABELS = tuple(label for _, _, label in PLATFORM_PIN_APPLICATIONS) + (
+    "CoreDNS image",
+    "agnhost image",
+)
 SMOKE_NAMESPACE = "platform-smoke"
 SMOKE_HOST = "smoke.apps.justinhayes.me"
 SMOKE_PATH = "/dial"
@@ -173,6 +186,37 @@ TOKEN_LIKE = re.compile(r"\b(?:gh[pousr]_|github_pat_|AKIA)[A-Za-z0-9_\-]{12,}\b
 INLINE_SECRET = re.compile(
     r"(?i)\b(?:password|secret|token|private[_-]?key|api[_-]?key|access[_-]?key)\b"
     r"\s*[:=]\s*[\"']?[^\s\"',|}]{8,}[\"']?"
+)
+TAILNET_IPV4_NETWORK = ipaddress.ip_network("100.64.0.0/10")
+TAILNET_IPV6_NETWORK = ipaddress.ip_network(
+    (ipaddress.IPv6Address("fd7a:115c:a1e0::1"), 48), strict=False
+)
+IPV4_CANDIDATE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+IPV6_CANDIDATE = re.compile(
+    r"(?i)(?<![0-9a-f:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![0-9a-f:])"
+)
+TAILNET_NAME_CANDIDATE = re.compile(
+    r"(?i)(?<![a-z0-9.-])(?:[a-z0-9-]+\.)+ts\.net\.?"
+)
+DIAL_NETWORK_FAILURE_MARKERS = (
+    "context deadline exceeded",
+    "i/o timeout",
+    "connection timed out",
+    "connection refused",
+    "network is unreachable",
+    "host is unreachable",
+    "no route to host",
+)
+DIAL_PROTOCOL_FAILURE_MARKERS = (
+    "unsupported protocol",
+    "bad request",
+    "invalid port",
+    "request parameter",
+    "tries parameter",
+    "malformed http",
+    "tls:",
+    "eof",
+    "server gave http response",
 )
 
 
@@ -552,7 +596,7 @@ class RecordedHttpProbeClient:
             )
         error = section.get("error")
         if error is not None:
-            raise ClusterUnreachable(f"recorded HTTP probe failed: {error}")
+            raise ClusterUnreachable("recorded HTTP probe failed")
         return section
 
     def https_get(
@@ -586,7 +630,7 @@ class RecordedHttpProbeClient:
         if error == "certificate":
             raise TlsCertificateError("recorded certificate verification failed")
         if error is not None:
-            raise ClusterUnreachable(f"recorded HTTPS probe failed: {error}")
+            raise ClusterUnreachable("recorded HTTPS probe failed")
         status = entry.get("status")
         if not isinstance(status, int) or isinstance(status, bool):
             raise ClusterUnreachable("recorded HTTPS status is malformed")
@@ -614,10 +658,10 @@ class RecordedHttpProbeClient:
                 "network-unreachable",
             ):
                 return False
-            raise ClusterUnreachable(f"recorded port 80 probe failed: {outcome}")
+            raise ClusterUnreachable("recorded port 80 probe failed")
         error = entry.get("error")
         if error is not None:
-            raise ClusterUnreachable(f"recorded port 80 probe failed: {error}")
+            raise ClusterUnreachable("recorded port 80 probe failed")
         connected = entry.get("connected")
         if not isinstance(connected, bool):
             raise ClusterUnreachable("recorded port 80 answer is malformed")
@@ -706,10 +750,12 @@ def _parse_dns_response(
     question_name, offset = _read_dns_name(packet, offset)
     if offset + 4 > len(packet):
         raise ValueError("truncated DNS question")
-    question_type, _question_class = struct.unpack(
+    question_type, question_class = struct.unpack(
         "!HH", packet[offset : offset + 4]
     )
     offset += 4
+    if question_class != 1:
+        raise ValueError("response question class is not IN")
     if expected_name is not None and (
         question_name.lower().rstrip(".") != expected_name.lower().rstrip(".")
     ):
@@ -724,10 +770,12 @@ def _parse_dns_response(
         name, offset = _read_dns_name(packet, offset)
         if offset + 10 > len(packet):
             raise ValueError("truncated DNS answer")
-        rtype, _rclass, ttl, rdlength = struct.unpack(
+        rtype, rclass, ttl, rdlength = struct.unpack(
             "!HHIH", packet[offset : offset + 10]
         )
         offset += 10
+        if rclass != 1:
+            raise ValueError("DNS answer class is not IN")
         if offset + rdlength > len(packet):
             raise ValueError("truncated DNS answer data")
         rdata_offset = offset
@@ -798,8 +846,17 @@ def _recv_exact_byte_count(sock: socket.socket, size: int) -> bytes:
     return bytes(chunks)
 
 
+def _same_network_peer(answer: str, expected: str) -> bool:
+    try:
+        return ipaddress.ip_address(answer) == ipaddress.ip_address(expected)
+    except ValueError:
+        return answer == expected
+
+
 class DnsClient:
     """Read-only DNS probe over UDP and TCP using the standard library."""
+
+    QUERY_FLAGS = 0x0100  # RD=1: ask the server to recurse if it can.
 
     def __init__(self, timeout: float = 5.0, port: int = 53):
         self._timeout = timeout
@@ -819,7 +876,7 @@ class DnsClient:
             raise ClusterUnreachable(f"invalid DNS name {name!r}") from error
         query_id = int.from_bytes(os.urandom(2), "big")
         query = (
-            struct.pack("!HHHHHH", query_id, 0, 1, 0, 0, 0)
+            struct.pack("!HHHHHH", query_id, self.QUERY_FLAGS, 1, 0, 0, 0)
             + encoded_name
             + struct.pack("!HH", qtype, 1)
         )
@@ -828,12 +885,31 @@ class DnsClient:
                 with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
                     sock.settimeout(self._timeout)
                     sock.sendto(query, (server, self._port))
-                    packet, _ = sock.recvfrom(65535)
+                    packet, sender = sock.recvfrom(65535)
+                if (
+                    not isinstance(sender, tuple)
+                    or not sender
+                    or not isinstance(sender[0], str)
+                    or not _same_network_peer(sender[0], server)
+                ):
+                    raise ClusterUnreachable(
+                        "DNS UDP response came from an unexpected server"
+                    )
             else:
                 with socket.create_connection(
                     (server, self._port), timeout=self._timeout
                 ) as sock:
                     sock.settimeout(self._timeout)
+                    peer = sock.getpeername()
+                    if (
+                        not isinstance(peer, tuple)
+                        or not peer
+                        or not isinstance(peer[0], str)
+                        or not _same_network_peer(peer[0], server)
+                    ):
+                        raise ClusterUnreachable(
+                            "DNS TCP response came from an unexpected server"
+                        )
                     sock.sendall(struct.pack("!H", len(query)) + query)
                     length_bytes = _recv_exact_byte_count(sock, 2)
                     length = struct.unpack("!H", length_bytes)[0]
@@ -869,7 +945,7 @@ class RecordedDnsClient:
             )
         error = dns_section.get("error")
         if error is not None:
-            raise ClusterUnreachable(f"recorded DNS probe failed: {error}")
+            raise ClusterUnreachable("recorded DNS probe failed")
         queries = dns_section.get("queries")
         if not isinstance(queries, dict):
             raise ClusterUnreachable(
@@ -883,7 +959,7 @@ class RecordedDnsClient:
             raise ClusterUnreachable(f"recorded DNS response for {key} is malformed")
         if "error" in entry:
             raise ClusterUnreachable(
-                f"recorded DNS query for {key} failed: {entry.get('error')}"
+                f"recorded DNS query for {key} failed"
             )
         if (
             not isinstance(entry.get("rcode"), str)
@@ -958,9 +1034,7 @@ class RecordedResolverClient:
             )
         error = resolver.get("error")
         if error is not None:
-            raise ClusterUnreachable(
-                f"recorded system resolver probe failed: {error}"
-            )
+            raise ClusterUnreachable("recorded system resolver probe failed")
         queries = resolver.get("queries")
         if not isinstance(queries, dict):
             raise ClusterUnreachable(
@@ -978,7 +1052,7 @@ class RecordedResolverClient:
             )
         if "error" in entry:
             raise ClusterUnreachable(
-                f"recorded resolver query for {key} failed: {entry.get('error')}"
+                f"recorded resolver query for {key} failed"
             )
         if (
             not isinstance(entry.get("rcode"), str)
@@ -991,6 +1065,229 @@ class RecordedResolverClient:
         return entry
 
 
+def _normalize_split_dns_mapping(raw: Any) -> dict[str, list[str]]:
+    if not isinstance(raw, dict):
+        raise ValueError("split DNS mapping is not an object")
+    collected: dict[str, set[str]] = {}
+    for domain, values in raw.items():
+        if not isinstance(domain, str) or not domain.strip():
+            raise ValueError("split DNS mapping has an invalid domain")
+        if not isinstance(values, list) or not all(
+            isinstance(value, str) and value for value in values
+        ):
+            raise ValueError("split DNS mapping has invalid nameservers")
+        addresses: set[str] = set()
+        for value in values:
+            try:
+                parsed = ipaddress.ip_address(value)
+            except ValueError as error:
+                raise ValueError("split DNS nameserver is not an address") from error
+            addresses.add(str(parsed))
+        if not addresses:
+            raise ValueError("split DNS mapping has no nameservers")
+        key = domain.strip().lower().rstrip(".")
+        collected.setdefault(key, set()).update(addresses)
+    return {
+        domain: sorted(addresses)
+        for domain, addresses in collected.items()
+    }
+
+
+def parse_tailscale_split_dns_status(output: str) -> dict[str, list[str]]:
+    lines = output.splitlines()
+    mapping: dict[str, list[str]] = {}
+    in_section = False
+    found_section = False
+    for line in lines:
+        stripped = line.strip()
+        if stripped == "Split DNS Routes:":
+            if found_section:
+                raise ValueError("duplicate Split DNS Routes section")
+            in_section = True
+            found_section = True
+            continue
+        if not in_section:
+            continue
+        if not stripped:
+            if mapping:
+                in_section = False
+            continue
+        if stripped.endswith(":") and not stripped.startswith("-"):
+            in_section = False
+            continue
+        if not stripped.startswith("-"):
+            raise ValueError("malformed split DNS route line")
+        match = re.match(r"^-\s+(\S+)\s+->\s+(\S+)\s*$", stripped)
+        if match is None:
+            raise ValueError("malformed split DNS route line")
+        domain, nameserver = match.groups()
+        mapping.setdefault(domain.lower().rstrip("."), []).append(nameserver)
+    if not found_section:
+        raise ValueError("missing Split DNS Routes section")
+    try:
+        return _normalize_split_dns_mapping(mapping)
+    except ValueError as error:
+        raise ValueError(str(error)) from error
+
+
+class TailscaleDnsStatusClient:
+    """Read-only local `tailscale dns status` probe for effective split DNS."""
+
+    COMMAND = ("tailscale", "dns", "status")
+
+    def __init__(self, runner: Callable[..., Any] | None = None, timeout: float = 10.0):
+        self._runner = runner
+        self._timeout = timeout
+
+    def mapping(self) -> dict[str, list[str]]:
+        runner = self._runner or subprocess.run
+        try:
+            result = runner(
+                list(self.COMMAND),
+                capture_output=True,
+                text=True,
+                timeout=self._timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ClusterUnreachable(
+                f"tailscale dns status failed: {type(error).__name__}"
+            ) from error
+        if getattr(result, "returncode", 1) != 0:
+            raise ClusterUnreachable("tailscale dns status exited with an error")
+        output = getattr(result, "stdout", None)
+        if not isinstance(output, str):
+            raise ClusterUnreachable("tailscale dns status returned no text output")
+        try:
+            return parse_tailscale_split_dns_status(output)
+        except ValueError as error:
+            raise ClusterUnreachable(
+                f"could not parse tailscale dns status: {error}"
+            ) from error
+
+
+class RecordedTailscaleDnsStatusClient:
+    """Replays recorded effective split DNS mappings without running tailscale."""
+
+    def __init__(self, answers: Any):
+        self._answers = answers
+
+    def mapping(self) -> dict[str, list[str]]:
+        if not isinstance(self._answers, dict):
+            raise ClusterUnreachable("recorded probe answers must be a JSON object")
+        if self._answers.get("unreachable") is True:
+            raise ClusterUnreachable("recorded split DNS probe is unreachable")
+        section = self._answers.get("split_dns")
+        if not isinstance(section, dict):
+            raise ClusterUnreachable(
+                "recorded probe answers must contain a split_dns object"
+            )
+        error = section.get("error")
+        if error is not None:
+            raise ClusterUnreachable("recorded split DNS probe failed")
+        if section.get("malformed") is True:
+            raise ClusterUnreachable("recorded split DNS mapping is malformed")
+        if "output" in section:
+            output = section.get("output")
+            if not isinstance(output, str):
+                raise ClusterUnreachable("recorded split DNS output is malformed")
+            try:
+                return parse_tailscale_split_dns_status(output)
+            except ValueError as error:
+                raise ClusterUnreachable(
+                    f"recorded split DNS output is malformed: {error}"
+                ) from error
+        if "mapping" not in section:
+            raise ClusterUnreachable(
+                "recorded split DNS answer must contain a mapping"
+            )
+        try:
+            return _normalize_split_dns_mapping(section.get("mapping"))
+        except ValueError as error:
+            raise ClusterUnreachable(
+                f"recorded split DNS mapping is malformed: {error}"
+            ) from error
+
+
+class RouteProbeClient:
+    """Read-only local route lookup showing the interface to an address."""
+
+    COMMAND = ("ip", "-4", "route", "get")
+
+    def __init__(self, runner: Callable[..., Any] | None = None, timeout: float = 5.0):
+        self._runner = runner
+        self._timeout = timeout
+
+    def route_interface(self, address: str) -> str | None:
+        runner = self._runner or subprocess.run
+        try:
+            result = runner(
+                [*self.COMMAND, address],
+                capture_output=True,
+                text=True,
+                timeout=self._timeout,
+                check=False,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise ClusterUnreachable(
+                f"route lookup for {address} failed: {type(error).__name__}"
+            ) from error
+        if getattr(result, "returncode", 1) != 0:
+            raise ClusterUnreachable(
+                f"route lookup for {address} exited with an error"
+            )
+        output = getattr(result, "stdout", None)
+        if not isinstance(output, str) or not output.strip():
+            raise ClusterUnreachable(f"route lookup for {address} returned no output")
+        first_line = output.strip().splitlines()[0]
+        tokens = first_line.split()
+        if "dev" not in tokens:
+            return None
+        index = tokens.index("dev")
+        if index + 1 >= len(tokens):
+            raise ClusterUnreachable(
+                f"route lookup for {address} returned a malformed route"
+            )
+        interface = tokens[index + 1]
+        if not interface:
+            raise ClusterUnreachable(
+                f"route lookup for {address} returned a malformed route"
+            )
+        return interface
+
+
+class RecordedRouteProbeClient:
+    """Replays a recorded local route/interface probe answer."""
+
+    def __init__(self, answers: Any):
+        self._answers = answers
+
+    def route_interface(self, address: str) -> str | None:
+        del address
+        if not isinstance(self._answers, dict):
+            raise ClusterUnreachable("recorded probe answers must be a JSON object")
+        if self._answers.get("unreachable") is True:
+            raise ClusterUnreachable("recorded route probe is unreachable")
+        section = self._answers.get("route")
+        if not isinstance(section, dict):
+            raise ClusterUnreachable(
+                "recorded probe answers must contain a route object"
+            )
+        error = section.get("error")
+        if error is not None:
+            raise ClusterUnreachable("recorded route probe failed")
+        if section.get("malformed") is True:
+            raise ClusterUnreachable("recorded route probe answer is malformed")
+        if "interface" not in section:
+            raise ClusterUnreachable("recorded route answer must contain an interface")
+        interface = section.get("interface")
+        if interface is None:
+            return None
+        if not isinstance(interface, str) or not interface:
+            raise ClusterUnreachable("recorded route probe answer is malformed")
+        return interface
+
+
 class Evaluation:
     def __init__(
         self,
@@ -1001,6 +1298,8 @@ class Evaluation:
         dns_client: Any = None,
         resolver_client: Any = None,
         http_probe: Any = None,
+        split_dns_client: Any = None,
+        route_probe: Any = None,
     ):
         self.cluster = cluster
         self.root = Path(root)
@@ -1011,6 +1310,8 @@ class Evaluation:
         self._dns_client = dns_client
         self._resolver_client = resolver_client
         self._http_probe = http_probe
+        self._split_dns_client = split_dns_client
+        self._route_probe = route_probe
 
     def now(self) -> datetime:
         current = self._now if self._now is not None else datetime.now(timezone.utc)
@@ -1059,6 +1360,16 @@ class Evaluation:
             self._resolver_client = SystemResolverClient()
         return self._resolver_client.query(name, record_type)
 
+    def split_dns_mapping(self) -> dict[str, list[str]]:
+        if self._split_dns_client is None:
+            self._split_dns_client = TailscaleDnsStatusClient()
+        return self._split_dns_client.mapping()
+
+    def route_interface(self, address: str) -> str | None:
+        if self._route_probe is None:
+            self._route_probe = RouteProbeClient()
+        return self._route_probe.route_interface(address)
+
     def https_get(
         self, address: str, port: int, hostname: str, path: str = "/"
     ) -> dict[str, Any]:
@@ -1084,7 +1395,32 @@ def sanitize_text(text: str) -> str:
             index = equals
         return f"{value[:index].rstrip()}: [redacted]"
 
-    return INLINE_SECRET.sub(redact_assignment, text)
+    text = INLINE_SECRET.sub(redact_assignment, text)
+
+    def redact_tailnet_ipv4(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        try:
+            parsed = ipaddress.ip_address(raw)
+        except ValueError:
+            return raw
+        if parsed.version == 4 and parsed in TAILNET_IPV4_NETWORK:
+            return "[redacted tailnet address]"
+        return raw
+
+    def redact_tailnet_ipv6(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        try:
+            parsed = ipaddress.ip_address(raw)
+        except ValueError:
+            return raw
+        if parsed.version == 6 and parsed in TAILNET_IPV6_NETWORK:
+            return "[redacted tailnet address]"
+        return raw
+
+    text = TAILNET_NAME_CANDIDATE.sub("[redacted tailnet name]", text)
+    text = IPV4_CANDIDATE.sub(redact_tailnet_ipv4, text)
+    text = IPV6_CANDIDATE.sub(redact_tailnet_ipv6, text)
+    return text
 
 
 def sanitize_detail(text: str, limit: int = 240) -> str:
@@ -2229,6 +2565,35 @@ def _operator_oauth_credentials(
     return client_id, client_secret
 
 
+def _cluster_device_routes(
+    device: dict[str, Any],
+) -> tuple[set[str], set[str], list[str], list[str], list[str], list[str]] | None:
+    tags = _device_tags(device)
+    if not tags & {TAILSCALE_OPERATOR_TAG, TAILSCALE_PROXY_TAG}:
+        return None
+    allowed_routes = (
+        {GATEWAY_ROUTE_ADVERTISED}
+        if TAILSCALE_PROXY_TAG in tags
+        else set()
+    )
+    advertised = _device_routes(device, "advertisedRoutes")
+    enabled = _device_routes(device, "enabledRoutes")
+    unexpected_advertised = [
+        route for route in advertised if route not in allowed_routes
+    ]
+    unexpected_enabled = [
+        route for route in enabled if route not in allowed_routes
+    ]
+    return (
+        tags,
+        allowed_routes,
+        advertised,
+        enabled,
+        unexpected_advertised,
+        unexpected_enabled,
+    )
+
+
 def _check_tailnet_devices(
     devices: list[dict[str, Any]], problems: list[str]
 ) -> None:
@@ -2278,24 +2643,17 @@ def _check_tailnet_devices(
     for device in devices:
         if id(device) in checked_devices:
             continue
-        tags = _device_tags(device)
-        if not tags & {TAILSCALE_OPERATOR_TAG, TAILSCALE_PROXY_TAG}:
+        device_routes = _cluster_device_routes(device)
+        if device_routes is None:
             continue
-        allowed_routes = (
-            {GATEWAY_ROUTE_ADVERTISED}
-            if TAILSCALE_PROXY_TAG in tags
-            else set()
-        )
-        advertised = [
-            route
-            for route in _device_routes(device, "advertisedRoutes")
-            if route not in allowed_routes
-        ]
-        enabled = [
-            route
-            for route in _device_routes(device, "enabledRoutes")
-            if route not in allowed_routes
-        ]
+        (
+            _tags,
+            _allowed_routes,
+            _advertised,
+            _enabled,
+            advertised,
+            enabled,
+        ) = device_routes
         if advertised:
             problems.append(
                 f"cluster device {_device_label(device)} advertises routes: "
@@ -2386,7 +2744,7 @@ def _private_dns_service_address(
     if not unique:
         return None, f"{service_name} has no IPv4 Tailscale address"
     if len(unique) != 1:
-        return None, f"{service_name} has multiple Tailscale addresses: {', '.join(unique)}"
+        return None, f"{service_name} has multiple Tailscale addresses"
     return unique[0], None
 
 
@@ -2459,7 +2817,7 @@ def gate_private_dns(context: Evaluation) -> tuple[bool, str]:
                     )
                 if answer["data"] != PRIVATE_DNS_APP_ADDRESS:
                     problems.append(
-                        f"{transport} {PRIVATE_DNS_APP_HOST} A returned {answer['data']}"
+                        f"{transport} {PRIVATE_DNS_APP_HOST} A returned an unexpected address"
                     )
                 if answer["ttl"] != PRIVATE_DNS_APP_TTL:
                     problems.append(
@@ -2504,7 +2862,7 @@ def gate_private_dns(context: Evaluation) -> tuple[bool, str]:
         return False, "; ".join(problems)
     return (
         True,
-        f"{PRIVATE_DNS_NAMESPACE}/{PRIVATE_DNS_SERVICE_NAME} address {address}: "
+        f"{PRIVATE_DNS_NAMESPACE}/{PRIVATE_DNS_SERVICE_NAME} answers "
         f"{PRIVATE_DNS_APP_HOST} A {PRIVATE_DNS_APP_ADDRESS} TTL {PRIVATE_DNS_APP_TTL} "
         f"authoritative over UDP and TCP; AAAA NODATA; {PRIVATE_DNS_OTHER_HOST} REFUSED",
     )
@@ -2637,42 +2995,80 @@ def _resolver_addresses(
     return addresses, None
 
 
+def _public_non_app_resolver_problem(host: str, addresses: set[str]) -> str | None:
+    if not addresses:
+        return f"system resolver {host} A returned no addresses"
+    for raw_address in addresses:
+        try:
+            parsed = ipaddress.IPv4Address(raw_address)
+        except ValueError:
+            return f"system resolver {host} A returned a malformed address"
+        if parsed == ipaddress.IPv4Address(PRIVATE_DNS_APP_ADDRESS):
+            return (
+                f"system resolver {host} A returned the private app address "
+                f"{PRIVATE_DNS_APP_ADDRESS}"
+            )
+        if not parsed.is_global:
+            return f"system resolver {host} A returned a non-public address"
+    return None
+
+
 def gate_split_dns(context: Evaluation) -> tuple[bool, str]:
     configured = _configured_split_dns_address(context)
     live, live_problem = _private_dns_service_address(context)
+    mapping = context.split_dns_mapping()
     problems: list[str] = []
     if live is None:
         assert live_problem is not None
         problems.append(live_problem)
     elif live != configured:
         problems.append(
-            f"configured private DNS address {configured} does not match "
-            f"live Service address {live}"
+            "configured private DNS address does not match live Service address"
         )
-    expected = {
-        PRIVATE_DNS_APP_HOST: frozenset({PRIVATE_DNS_APP_ADDRESS}),
-        SPLIT_DNS_APEX_HOST: SPLIT_DNS_APEX_ADDRESSES,
-        SPLIT_DNS_OTHER_HOST: SPLIT_DNS_OTHER_ADDRESSES,
-    }
-    for host, expected_addresses in expected.items():
+    configured_nameservers = set(mapping.get(SPLIT_DNS_DOMAIN, []))
+    if not configured_nameservers:
+        problems.append(
+            f"effective Tailscale split DNS has no route for {SPLIT_DNS_DOMAIN}"
+        )
+    elif configured not in configured_nameservers:
+        problems.append(
+            f"effective Tailscale split DNS mapping for {SPLIT_DNS_DOMAIN} "
+            "does not match the configured private DNS address"
+        )
+    elif configured_nameservers != {configured}:
+        problems.append(
+            f"effective Tailscale split DNS mapping for {SPLIT_DNS_DOMAIN} "
+            "has unexpected nameservers"
+        )
+    for host in (PRIVATE_DNS_APP_HOST, SPLIT_DNS_APEX_HOST, SPLIT_DNS_OTHER_HOST):
         addresses, problem = _resolver_addresses(context, host)
         if addresses is None:
             assert problem is not None
             problems.append(problem)
-        elif addresses != expected_addresses:
-            actual = ", ".join(sorted(addresses)) if addresses else "no addresses"
-            wanted = ", ".join(sorted(expected_addresses))
-            problems.append(
-                f"system resolver {host} A returned {actual} instead of {wanted}"
-            )
+        elif host == PRIVATE_DNS_APP_HOST:
+            if not addresses:
+                problems.append(
+                    f"system resolver {host} A returned no addresses "
+                    f"instead of {PRIVATE_DNS_APP_ADDRESS}"
+                )
+            elif addresses != {PRIVATE_DNS_APP_ADDRESS}:
+                problems.append(
+                    f"system resolver {host} A did not return exactly "
+                    f"{PRIVATE_DNS_APP_ADDRESS}"
+                )
+        else:
+            public_problem = _public_non_app_resolver_problem(host, addresses)
+            if public_problem is not None:
+                problems.append(public_problem)
     if problems:
         return False, "; ".join(problems)
     return (
         True,
-        f"configured private DNS address {configured} matches "
-        f"platform-dns/private-dns Service address {live}; system resolver "
-        f"returns {PRIVATE_DNS_APP_ADDRESS} for {PRIVATE_DNS_APP_HOST}; "
-        f"{SPLIT_DNS_APEX_HOST} and {SPLIT_DNS_OTHER_HOST} unchanged",
+        "configured private DNS address matches live Service address and the "
+        f"effective Tailscale split DNS mapping for {SPLIT_DNS_DOMAIN}; system "
+        f"resolver returns {PRIVATE_DNS_APP_ADDRESS} for {PRIVATE_DNS_APP_HOST}; "
+        f"{SPLIT_DNS_APEX_HOST} and {SPLIT_DNS_OTHER_HOST} resolve to public "
+        "non-app addresses",
     )
 
 
@@ -2780,25 +3176,105 @@ def _gateway_address_problems(
     return problems
 
 
+def _condition_problem(
+    container_label: str,
+    condition_type: str,
+    conditions: Any,
+    generation: int,
+    *,
+    required: bool,
+) -> str | None:
+    status = _condition_status_from(conditions, condition_type)
+    if status is None:
+        if not required:
+            return None
+        return f"{container_label} is missing {condition_type} condition"
+    if status != "True":
+        return f"{container_label} {condition_type} condition is {status}"
+    if isinstance(conditions, list):
+        for condition in conditions:
+            if (
+                isinstance(condition, dict)
+                and condition.get("type") == condition_type
+            ):
+                if condition.get("observedGeneration") != generation:
+                    return (
+                        f"{container_label} {condition_type} condition "
+                        "observedGeneration is stale (does not match current "
+                        "generation)"
+                    )
+                break
+    return None
+
+
 def gate_gateway(context: Evaluation) -> tuple[bool, str]:
     label = f"Gateway {GATEWAY_NAMESPACE}/{GATEWAY_NAME}"
     gateway = _get_json(context, GATEWAY_PATH, label)
     if gateway is None:
         return False, f"{label} missing"
+    generation = _metadata(gateway).get("generation")
+    if (
+        not isinstance(generation, int)
+        or isinstance(generation, bool)
+        or generation < 1
+    ):
+        raise ClusterUnreachable(f"malformed {label} metadata.generation")
     problems: list[str] = []
+    conditions = _status(gateway).get("conditions")
+    if conditions is not None and not isinstance(conditions, list):
+        raise ClusterUnreachable(f"malformed {label} status.conditions")
     for condition in GATEWAY_CONDITIONS:
-        status = _condition_status(gateway, condition)
-        if status == "True":
-            continue
-        if status is None:
-            problems.append(f"{label} is missing {condition} condition")
-        else:
-            problems.append(f"{label} {condition} condition is {status}")
-    gateway_resolved = _condition_status(gateway, "ResolvedRefs")
-    if gateway_resolved is not None and gateway_resolved != "True":
-        problems.append(
-            f"{label} ResolvedRefs condition is {gateway_resolved}"
+        problem = _condition_problem(
+            label, condition, conditions, generation, required=True
         )
+        if problem is not None:
+            problems.append(problem)
+    if _condition_status_from(conditions, "ResolvedRefs") is not None:
+        problem = _condition_problem(
+            label, "ResolvedRefs", conditions, generation, required=False
+        )
+        if problem is not None:
+            problems.append(problem)
+    spec_listeners = _spec(gateway).get("listeners")
+    spec_listener_map: dict[str, tuple[int, str]] = {}
+    if not isinstance(spec_listeners, list) or not spec_listeners:
+        problems.append(f"{label} spec has no listeners")
+    else:
+        if not all(isinstance(listener, dict) for listener in spec_listeners):
+            raise ClusterUnreachable(f"malformed {label} spec.listeners")
+        for listener in spec_listeners:
+            name = listener.get("name")
+            port = listener.get("port")
+            protocol = listener.get("protocol")
+            if (
+                not isinstance(name, str)
+                or not name
+                or not isinstance(port, int)
+                or isinstance(port, bool)
+                or not 1 <= port <= 65535
+                or not isinstance(protocol, str)
+                or not protocol
+            ):
+                raise ClusterUnreachable(f"malformed {label} spec listener")
+            if name in spec_listener_map:
+                raise ClusterUnreachable(
+                    f"malformed {label} spec has duplicate listeners"
+                )
+            spec_listener_map[name] = (port, protocol.upper())
+        expected_listener = (
+            len(spec_listeners) == 1
+            and spec_listeners[0].get("name") == GATEWAY_LISTENER_NAME
+            and spec_listeners[0].get("port") == GATEWAY_LISTENER_PORT
+            and str(spec_listeners[0].get("protocol", "")).upper()
+            == GATEWAY_LISTENER_PROTOCOL
+            and spec_listeners[0].get("hostname") == WILDCARD_CERTIFICATE_DNS_NAME
+        )
+        if not expected_listener:
+            problems.append(
+                f"{label} spec listeners do not match one {GATEWAY_LISTENER_NAME} "
+                f"{GATEWAY_LISTENER_PROTOCOL} listener on port "
+                f"{GATEWAY_LISTENER_PORT} for {WILDCARD_CERTIFICATE_DNS_NAME}"
+            )
     listeners = _status(gateway).get("listeners")
     if listeners is None or listeners == []:
         problems.append(f"{label} has no status listeners")
@@ -2807,30 +3283,84 @@ def gate_gateway(context: Evaluation) -> tuple[bool, str]:
     ):
         raise ClusterUnreachable(f"malformed {label} status.listeners")
     else:
+        status_names: list[str] = []
         for index, listener in enumerate(listeners):
             name = listener.get("name")
-            listener_label = (
-                name
-                if isinstance(name, str) and name
-                else f"#{index}"
-            )
+            if not isinstance(name, str) or not name:
+                raise ClusterUnreachable(
+                    f"malformed {label} status listener name"
+                )
+            listener_label = f"{label} listener {name}"
+            if name in status_names:
+                problems.append(
+                    f"{label} has duplicate status listener {name}"
+                )
+            status_names.append(name)
+            if "port" in listener:
+                port = listener.get("port")
+                expected_port = spec_listener_map.get(name, (None, ""))[0]
+                if (
+                    not isinstance(port, int)
+                    or isinstance(port, bool)
+                    or (
+                        expected_port is not None
+                        and port != expected_port
+                    )
+                ):
+                    problems.append(
+                        f"{listener_label} status port does not match spec listener"
+                    )
             conditions = listener.get("conditions")
             if conditions is not None and not isinstance(conditions, list):
                 raise ClusterUnreachable(
-                    f"malformed {label} listener {listener_label} conditions"
+                    f"malformed {listener_label} conditions"
                 )
-            status = _condition_status_from(conditions, "ResolvedRefs")
-            if status == "True":
-                continue
-            if status is None:
+            problem = _condition_problem(
+                listener_label,
+                "ResolvedRefs",
+                conditions,
+                generation,
+                required=True,
+            )
+            if problem is not None:
+                problems.append(problem)
+            if isinstance(conditions, list):
+                for condition in conditions:
+                    if not isinstance(condition, dict):
+                        raise ClusterUnreachable(
+                            f"malformed {listener_label} conditions"
+                        )
+                    condition_type = condition.get("type")
+                    if not isinstance(condition_type, str) or not condition_type:
+                        raise ClusterUnreachable(
+                            f"malformed {listener_label} conditions"
+                        )
+                    if condition_type == "ResolvedRefs":
+                        continue
+                    if condition.get("observedGeneration") != generation:
+                        problems.append(
+                            f"{listener_label} {condition_type} condition "
+                            "observedGeneration is stale (does not match "
+                            "current generation)"
+                        )
+                    if (
+                        condition_type in ("Accepted", "Programmed")
+                        and condition.get("status") != "True"
+                    ):
+                        problems.append(
+                            f"{listener_label} {condition_type} condition is "
+                            f"{condition.get('status')}"
+                        )
+        if isinstance(spec_listeners, list) and all(
+            isinstance(listener, dict) for listener in spec_listeners
+        ):
+            if len(listeners) != len(spec_listeners):
                 problems.append(
-                    f"{label} listener {listener_label} is missing "
-                    "ResolvedRefs condition"
+                    f"{label} status listeners do not match spec listeners"
                 )
-            else:
+            elif set(status_names) != set(spec_listener_map):
                 problems.append(
-                    f"{label} listener {listener_label} ResolvedRefs "
-                    f"condition is {status}"
+                    f"{label} status listener names do not match spec listeners"
                 )
     problems.extend(_gateway_address_problems(_spec(gateway), "spec"))
     problems.extend(_gateway_address_problems(_status(gateway), "status"))
@@ -2838,8 +3368,8 @@ def gate_gateway(context: Evaluation) -> tuple[bool, str]:
         return False, "; ".join(problems)
     return (
         True,
-        f"{label} is Accepted and Programmed; every listener has ResolvedRefs; "
-        f"only address {GATEWAY_ADDRESS}",
+        f"{label} is Accepted and Programmed for the current generation; "
+        f"every current listener has ResolvedRefs; only address {GATEWAY_ADDRESS}",
     )
 
 
@@ -2853,46 +3383,82 @@ def _is_gateway_route_connector(device: dict[str, Any]) -> bool:
 def _check_gateway_route_tailnet(
     devices: list[dict[str, Any]], problems: list[str]
 ) -> None:
-    advertising: list[str] = []
+    qualifying: list[str] = []
     for device in devices:
-        tags = _device_tags(device)
-        if not tags & {TAILSCALE_OPERATOR_TAG, TAILSCALE_PROXY_TAG}:
+        device_label = _device_label(device)
+        device_routes = _cluster_device_routes(device)
+        if device_routes is None:
+            if _is_gateway_route_connector(device):
+                problems.append(
+                    f"gateway-route Connector device {device_label} is not tagged "
+                    f"{TAILSCALE_PROXY_TAG}"
+                )
+                if device.get("authorized") is not True:
+                    problems.append(
+                        f"gateway-route Connector device {device_label} is not authorized"
+                    )
             continue
-        allowed_routes = (
-            {GATEWAY_ROUTE_ADVERTISED}
-            if TAILSCALE_PROXY_TAG in tags
-            else set()
-        )
-        advertised = _device_routes(device, "advertisedRoutes")
-        unexpected = [
-            route for route in advertised if route not in allowed_routes
-        ]
-        if unexpected:
+        (
+            tags,
+            _allowed_routes,
+            advertised,
+            enabled,
+            unexpected_advertised,
+            unexpected_enabled,
+        ) = device_routes
+        if unexpected_advertised:
             problems.append(
-                f"cluster device {_device_label(device)} advertises unexpected routes: "
-                + ", ".join(unexpected)
+                f"cluster device {device_label} advertises unexpected routes: "
+                + ", ".join(unexpected_advertised)
             )
-        enabled = _device_routes(device, "enabledRoutes")
-        unexpected_enabled = [
-            route for route in enabled if route not in allowed_routes
-        ]
         if unexpected_enabled:
             problems.append(
-                f"cluster device {_device_label(device)} has unexpected enabled routes: "
+                f"cluster device {device_label} has unexpected enabled routes: "
                 + ", ".join(unexpected_enabled)
             )
         if (
             GATEWAY_ROUTE_ADVERTISED in advertised
-            and TAILSCALE_PROXY_TAG in tags
+            and TAILSCALE_PROXY_TAG not in tags
         ):
-            if _is_gateway_route_connector(device):
-                advertising.append(_device_label(device))
-            else:
+            problems.append(
+                f"cluster device {device_label} advertises "
+                f"{GATEWAY_ROUTE_ADVERTISED} but is not tagged "
+                f"{TAILSCALE_PROXY_TAG}"
+            )
+        if not _is_gateway_route_connector(device):
+            if GATEWAY_ROUTE_ADVERTISED in advertised:
                 problems.append(
-                    f"cluster device {_device_label(device)} advertises "
+                    f"cluster device {device_label} advertises "
                     f"{GATEWAY_ROUTE_ADVERTISED} but is not a gateway-route Connector device"
                 )
-    if not advertising:
+            continue
+        if TAILSCALE_PROXY_TAG not in tags:
+            problems.append(
+                f"gateway-route Connector device {device_label} is not tagged "
+                f"{TAILSCALE_PROXY_TAG}"
+            )
+        if device.get("authorized") is not True:
+            problems.append(
+                f"gateway-route Connector device {device_label} is not authorized"
+            )
+        if GATEWAY_ROUTE_ADVERTISED not in enabled:
+            problems.append(
+                f"gateway-route Connector device {device_label} does not enable "
+                f"{GATEWAY_ROUTE_ADVERTISED}"
+            )
+        if (
+            TAILSCALE_PROXY_TAG in tags
+            and device.get("authorized") is True
+            and advertised == [GATEWAY_ROUTE_ADVERTISED]
+            and GATEWAY_ROUTE_ADVERTISED in enabled
+        ):
+            qualifying.append(device_label)
+    advertised_anywhere = any(
+        _is_gateway_route_connector(device)
+        and GATEWAY_ROUTE_ADVERTISED in _device_routes(device, "advertisedRoutes")
+        for device in devices
+    )
+    if not qualifying and not advertised_anywhere:
         problems.append(
             "no gateway-route Connector device advertises "
             f"{GATEWAY_ROUTE_ADVERTISED}"
@@ -2925,6 +3491,15 @@ def gate_gateway_route(context: Evaluation) -> tuple[bool, str]:
             f"port {GATEWAY_ROUTE_HTTP_PORT} on {GATEWAY_ADDRESS} accepts connections; "
             "expected it not to accept connections"
         )
+    interface = context.route_interface(GATEWAY_ADDRESS)
+    if interface is None:
+        problems.append(
+            f"no route to {GATEWAY_ADDRESS} via a tailscale interface"
+        )
+    elif not interface.lower().startswith("tailscale"):
+        problems.append(
+            f"route to {GATEWAY_ADDRESS} does not use a tailscale interface"
+        )
     credentials = _operator_oauth_credentials(context, problems)
     if credentials is not None:
         client_id, client_secret = credentials
@@ -2932,11 +3507,13 @@ def gate_gateway_route(context: Evaluation) -> tuple[bool, str]:
         _check_gateway_route_tailnet(devices, problems)
     if problems:
         return False, "; ".join(problems)
+    assert interface is not None
     return (
         True,
         f"HTTPS {GATEWAY_ROUTE_HOST} via {GATEWAY_ADDRESS}:{GATEWAY_ROUTE_HTTPS_PORT} "
         f"returned {GATEWAY_ROUTE_EXPECTED_STATUS} with a verified certificate; port "
-        f"{GATEWAY_ROUTE_HTTP_PORT} does not accept connections; cluster advertises only "
+        f"{GATEWAY_ROUTE_HTTP_PORT} does not accept connections; route uses "
+        f"{interface}; cluster advertises and enables only "
         f"{GATEWAY_ROUTE_ADVERTISED}",
     )
 
@@ -2999,10 +3576,14 @@ def _smoke_resolver_problem(context: Evaluation) -> str | None:
     if addresses is None:
         return problem
     if addresses != {GATEWAY_ADDRESS}:
-        actual = ", ".join(sorted(addresses)) if addresses else "no addresses"
+        if not addresses:
+            return (
+                f"system resolver {SMOKE_HOST} A returned no addresses "
+                f"instead of {GATEWAY_ADDRESS}"
+            )
         return (
-            f"system resolver {SMOKE_HOST} A returned {actual} "
-            f"instead of {GATEWAY_ADDRESS}"
+            f"system resolver {SMOKE_HOST} A did not return exactly "
+            f"{GATEWAY_ADDRESS}"
         )
     return None
 
@@ -3021,8 +3602,10 @@ def _smoke_dial(
     port: int,
     *,
     protocol: str | None = None,
+    label: str | None = None,
 ) -> tuple[list[str] | None, list[str] | None, str | None]:
     path = _smoke_dial_path(host, port, protocol)
+    display = label or f"front /dial to {host}:{port}"
     try:
         response = context.https_get(
             GATEWAY_ADDRESS, SMOKE_HTTPS_PORT, SMOKE_HOST, path
@@ -3041,30 +3624,53 @@ def _smoke_dial(
         return (
             None,
             None,
-            f"HTTPS {SMOKE_HOST}{path} via {GATEWAY_ADDRESS}:{SMOKE_HTTPS_PORT} "
-            f"returned HTTP {status}, expected 200",
+            f"{display} returned HTTP {status}, expected 200",
         )
     body = response.get("body")
     if not isinstance(body, str):
         raise ClusterUnreachable("malformed HTTPS probe response body")
-    label = f"front /dial to {host}:{port}"
     try:
         document = json.loads(body)
     except json.JSONDecodeError as error:
-        raise ClusterUnreachable(f"{label} returned invalid JSON") from error
+        raise ClusterUnreachable(f"{display} returned invalid JSON") from error
     if not isinstance(document, dict):
-        raise ClusterUnreachable(f"{label} did not return a JSON object")
+        raise ClusterUnreachable(f"{display} did not return a JSON object")
     responses = document.get("responses", [])
     errors = document.get("errors", [])
     if not isinstance(responses, list) or not all(
         isinstance(item, str) for item in responses
     ):
-        raise ClusterUnreachable(f"{label} responses field is malformed")
+        raise ClusterUnreachable(f"{display} responses field is malformed")
     if not isinstance(errors, list) or not all(
         isinstance(item, str) for item in errors
     ):
-        raise ClusterUnreachable(f"{label} errors field is malformed")
+        raise ClusterUnreachable(f"{display} errors field is malformed")
     return responses, errors, None
+
+
+def _dial_denial_problem(
+    label: str,
+    target: str,
+    responses: list[str],
+    errors: list[str],
+) -> str | None:
+    if responses:
+        return f"{label} unexpectedly reached {target}"
+    if not errors:
+        return f"{label} to {target} returned no result"
+    for error in errors:
+        lowered = error.lower()
+        if any(marker in lowered for marker in DIAL_PROTOCOL_FAILURE_MARKERS):
+            return (
+                f"{label} to {target} failed with a protocol error instead of a "
+                "network-policy denial"
+            )
+        if not any(marker in lowered for marker in DIAL_NETWORK_FAILURE_MARKERS):
+            return (
+                f"{label} to {target} failed without a network-policy denial "
+                "signature"
+            )
+    return None
 
 
 def gate_smoke_path(context: Evaluation) -> tuple[bool, str]:
@@ -3084,7 +3690,10 @@ def gate_smoke_path(context: Evaluation) -> tuple[bool, str]:
             f"same Node {front['node']}"
         )
     responses, errors, dial_problem = _smoke_dial(
-        context, SMOKE_BACK, SMOKE_BACK_PORT
+        context,
+        SMOKE_BACK,
+        SMOKE_BACK_PORT,
+        label="front /dial to back Pod",
     )
     if dial_problem is not None:
         problems.append(dial_problem)
@@ -3092,11 +3701,11 @@ def gate_smoke_path(context: Evaluation) -> tuple[bool, str]:
         assert responses is not None and errors is not None
         expected = back["name"] if back is not None else None
         if errors:
-            problems.append("front /dial reported errors: " + _summarize(errors))
+            problems.append("front /dial reported errors")
         if expected is not None and responses != [expected]:
             if responses:
                 problems.append(
-                    f"front /dial returned responses {responses} instead of "
+                    "front /dial returned an unexpected response instead of "
                     f"back Pod {expected}"
                 )
             else:
@@ -3120,6 +3729,30 @@ def gate_smoke_denials(context: Evaluation) -> tuple[bool, str]:
     if resolver_problem is not None:
         problems.append(resolver_problem)
     back = _single_smoke_pod(context, SMOKE_BACK, problems, require_ip=True)
+    if back is not None:
+        responses, errors, dial_problem = _smoke_dial(
+            context,
+            SMOKE_BACK,
+            SMOKE_BACK_PORT,
+            label=f"positive-control front /dial to back Pod {back['name']}",
+        )
+        if dial_problem is not None:
+            problems.append(dial_problem)
+        else:
+            assert responses is not None and errors is not None
+            if errors:
+                problems.append("positive-control front /dial reported errors")
+            elif responses != [back["name"]]:
+                if responses:
+                    problems.append(
+                        "positive-control front /dial returned an unexpected "
+                        f"response instead of back Pod {back['name']}"
+                    )
+                else:
+                    problems.append(
+                        f"positive-control front /dial did not reach back Pod "
+                        f"{back['name']}"
+                    )
     responses, errors, dial_problem = _smoke_dial(
         context, SMOKE_INTERNET_HOST, SMOKE_INTERNET_PORT
     )
@@ -3127,17 +3760,14 @@ def gate_smoke_denials(context: Evaluation) -> tuple[bool, str]:
         problems.append(dial_problem)
     else:
         assert responses is not None and errors is not None
-        if responses:
-            problems.append(
-                f"front /dial unexpectedly reached "
-                f"{SMOKE_INTERNET_HOST}:{SMOKE_INTERNET_PORT}: "
-                f"{_summarize(responses)}"
-            )
-        elif not errors:
-            problems.append(
-                f"front /dial to {SMOKE_INTERNET_HOST}:{SMOKE_INTERNET_PORT} "
-                "returned no result"
-            )
+        denial_problem = _dial_denial_problem(
+            "front /dial",
+            f"{SMOKE_INTERNET_HOST}:{SMOKE_INTERNET_PORT}",
+            responses,
+            errors,
+        )
+        if denial_problem is not None:
+            problems.append(denial_problem)
     if back is not None:
         assert back["ip"] is not None
         responses, errors, dial_problem = _smoke_dial(
@@ -3145,22 +3775,22 @@ def gate_smoke_denials(context: Evaluation) -> tuple[bool, str]:
             back["ip"],
             SMOKE_BACK_UNDECLARED_PORT,
             protocol="udp",
+            label=f"front /dial to back Pod {back['name']} on undeclared port "
+            f"{SMOKE_BACK_UNDECLARED_PORT}",
         )
         if dial_problem is not None:
             problems.append(dial_problem)
         else:
             assert responses is not None and errors is not None
-            if responses:
-                problems.append(
-                    f"front /dial unexpectedly reached back Pod {back['name']} "
-                    f"on undeclared port {SMOKE_BACK_UNDECLARED_PORT}: "
-                    f"{_summarize(responses)}"
-                )
-            elif not errors:
-                problems.append(
-                    f"front /dial to back Pod {back['name']} on undeclared "
-                    f"port {SMOKE_BACK_UNDECLARED_PORT} returned no result"
-                )
+            denial_problem = _dial_denial_problem(
+                "front /dial",
+                f"back Pod {back['name']} on undeclared port "
+                f"{SMOKE_BACK_UNDECLARED_PORT}",
+                responses,
+                errors,
+            )
+            if denial_problem is not None:
+                problems.append(denial_problem)
     if context.tcp_connect(GATEWAY_ADDRESS, GATEWAY_ROUTE_HTTP_PORT):
         problems.append(
             f"port {GATEWAY_ROUTE_HTTP_PORT} on {GATEWAY_ADDRESS} accepts "
@@ -3171,11 +3801,12 @@ def gate_smoke_denials(context: Evaluation) -> tuple[bool, str]:
     assert back is not None
     return (
         True,
-        f"system resolver {SMOKE_HOST} returned {GATEWAY_ADDRESS}; front /dial "
-        f"to {SMOKE_INTERNET_HOST}:{SMOKE_INTERNET_PORT} failed; /dial to back "
-        f"Pod {back['name']} on undeclared port {SMOKE_BACK_UNDECLARED_PORT} "
-        f"failed; port {GATEWAY_ROUTE_HTTP_PORT} on {GATEWAY_ADDRESS} does not "
-        "accept connections",
+        f"system resolver {SMOKE_HOST} returned {GATEWAY_ADDRESS}; allowed "
+        f"/dial reached back Pod {back['name']}; denials to "
+        f"{SMOKE_INTERNET_HOST}:{SMOKE_INTERNET_PORT} and back port "
+        f"{SMOKE_BACK_UNDECLARED_PORT} failed at network layer; port "
+        f"{GATEWAY_ROUTE_HTTP_PORT} on {GATEWAY_ADDRESS} does not accept "
+        "connections",
     )
 
 
@@ -3336,6 +3967,109 @@ def _component_pins(root: Path) -> dict[str, str]:
     return pins
 
 
+def _platform_component_pins(context: Evaluation | None) -> dict[str, str]:
+    pins = {label: "not observed" for label in PLATFORM_PIN_LABELS}
+    if context is None:
+        return pins
+    try:
+        applications = _get_json(
+            context,
+            "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications",
+            "Argo CD Applications",
+        )
+    except (ClusterUnreachable, GateFailed):
+        applications = None
+    if isinstance(applications, dict) and isinstance(
+        applications.get("items"), list
+    ):
+        by_name: dict[str, dict[str, Any]] = {}
+        for item in applications["items"]:
+            if isinstance(item, dict):
+                name = _name(item)
+                if name:
+                    by_name[name] = item
+        for app_name, chart_name, label in PLATFORM_PIN_APPLICATIONS:
+            application = by_name.get(app_name)
+            if application is None:
+                continue
+            spec = _spec(application)
+            sources = spec.get("sources")
+            if not isinstance(sources, list):
+                sources = [spec.get("source")]
+            for source in sources:
+                if not isinstance(source, dict):
+                    continue
+                if source.get("chart") != chart_name:
+                    continue
+                revision = source.get("targetRevision")
+                if isinstance(revision, str) and revision:
+                    pins[label] = sanitize_detail(revision, limit=120)
+                break
+    try:
+        coredns = _get_json(
+            context,
+            "/apis/apps/v1/namespaces/platform-dns/deployments/private-dns",
+            "Deployment platform-dns/private-dns",
+        )
+    except (ClusterUnreachable, GateFailed):
+        coredns = None
+    if isinstance(coredns, dict):
+        containers = (
+            _spec(coredns)
+            .get("template", {})
+            .get("spec", {})
+            .get("containers", [])
+        )
+        if isinstance(containers, list):
+            for container in containers:
+                if not isinstance(container, dict):
+                    continue
+                if container.get("name") == "coredns" and isinstance(
+                    container.get("image"), str
+                ):
+                    pins["CoreDNS image"] = sanitize_detail(
+                        str(container["image"]), limit=200
+                    )
+                    break
+    smoke_images: dict[str, str] = {}
+    for component in (SMOKE_FRONT, SMOKE_BACK):
+        try:
+            deployment = _get_json(
+                context,
+                f"/apis/apps/v1/namespaces/{SMOKE_NAMESPACE}/deployments/{component}",
+                f"Deployment {SMOKE_NAMESPACE}/{component}",
+            )
+        except (ClusterUnreachable, GateFailed):
+            deployment = None
+        if not isinstance(deployment, dict):
+            continue
+        containers = (
+            _spec(deployment)
+            .get("template", {})
+            .get("spec", {})
+            .get("containers", [])
+        )
+        if not isinstance(containers, list):
+            continue
+        for container in containers:
+            if not isinstance(container, dict):
+                continue
+            if container.get("name") == component and isinstance(
+                container.get("image"), str
+            ):
+                smoke_images[component] = str(container["image"])
+                break
+    if smoke_images:
+        if len(smoke_images) == 2 and len(set(smoke_images.values())) != 1:
+            pins["agnhost image"] = (
+                "front and back Deployments use different images"
+            )
+        else:
+            image = next(iter(smoke_images.values()))
+            pins["agnhost image"] = sanitize_detail(image, limit=200)
+    return pins
+
+
 def build_report(
     *,
     label: str,
@@ -3346,6 +4080,7 @@ def build_report(
     verdict: str | None,
     verdict_state: str | None,
     platform_revision: str | None = None,
+    platform_pins: dict[str, str] | None = None,
 ) -> str:
     if not isinstance(platform_revision, str) or not PLATFORM_REVISION.fullmatch(
         platform_revision
@@ -3362,7 +4097,14 @@ def build_report(
     ]
     pins = _component_pins(root)
     for name in ("K3s", "Cilium", "Gateway API", "Argo CD chart", "Argo CD"):
-        lines.append(f"- Component pin {name}: {pins.get(name, 'not declared yet')}")
+        value = sanitize_detail(pins.get(name, "not declared yet"), limit=200)
+        lines.append(f"- Component pin {name}: {value}")
+    observed_platform_pins = platform_pins or {}
+    for name in PLATFORM_PIN_LABELS:
+        value = sanitize_detail(
+            observed_platform_pins.get(name, "not observed"), limit=200
+        )
+        lines.append(f"- Component pin {name}: {value}")
     lines.extend(["", "## Gates", ""])
     if results:
         lines.extend(
@@ -3399,6 +4141,8 @@ def run(
     dns_client: Any = None,
     resolver_client: Any = None,
     http_probe: Any = None,
+    split_dns_client: Any = None,
+    route_probe: Any = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     repository_root = Path(root) if root is not None else ROOT
@@ -3488,6 +4232,8 @@ def run(
                 dns_client=dns_client,
                 resolver_client=resolver_client,
                 http_probe=http_probe,
+                split_dns_client=split_dns_client,
+                route_probe=route_probe,
             )
             for gate in requested_gates:
                 try:
@@ -3576,6 +4322,7 @@ def run(
             verdict=args.verdict,
             verdict_state=verdict_state,
             platform_revision=platform_revision,
+            platform_pins=_platform_component_pins(evaluation),
         )
         report_name = f"{timestamp.strftime('%Y%m%dT%H%M%SZ')}-{label}.md"
         report_path = args.report / report_name
