@@ -1,10 +1,34 @@
+# Every collection, including dependencies, comes from Git so that installs do
+# not need Ansible Galaxy. Each version is the collection commit; the comment
+# names its release. When updating one, check its galaxy.yml for new dependencies.
 collections:
-  - name: community.general
-    version: 10.0.0
-  - name: kubernetes.core
-    version: 5.1.0
-  - name: community.docker
-    version: 4.7.0
+  - name: ansible-collections/community.general
+    type: git
+    source: https://github.com/ansible-collections/community.general.git
+    # 10.0.0
+    version: b05fa358e6b5d881aecc152852c0887056dbce10
+  - name: ansible-collections/kubernetes.core
+    type: git
+    source: https://github.com/ansible-collections/kubernetes.core.git
+    # 5.1.0
+    version: c93a7e2459b0e589f065d954799973eb16c71e7b
+  - name: ansible-collections/community.docker
+    type: git
+    source: https://github.com/ansible-collections/community.docker.git
+    # 4.7.0
+    version: 8c66e6299c460ea753cd4f24779a0e96afa13d84
+  # Required by community.docker.
+  - name: ansible-collections/community.library_inventory_filtering
+    type: git
+    source: https://github.com/ansible-collections/community.library_inventory_filtering.git
+    # 1.1.5
+    version: 5f70dd8678885157cb186e8b64382a30cab3e12f
+  # Required by k3s-ansible.
+  - name: ansible-collections/ansible.posix
+    type: git
+    source: https://github.com/ansible-collections/ansible.posix.git
+    # 2.2.2
+    version: e98d9a0756458be1ac710988498000973889075c
   - name: k3s-io/k3s-ansible
     type: git
     source: https://github.com/k3s-io/k3s-ansible.git
