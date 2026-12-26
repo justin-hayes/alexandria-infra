@@ -27,6 +27,7 @@ STORE_PLATFORM_FIXTURE = FIXTURE_DIR / "store-platform-answers.json"
 STORE_MOUSEION_FIXTURE = FIXTURE_DIR / "store-mouseion-answers.json"
 TAILSCALE_OPERATOR_FIXTURE = FIXTURE_DIR / "tailscale-operator-answers.json"
 PRIVATE_DNS_FIXTURE = FIXTURE_DIR / "private-dns-answers.json"
+SPLIT_DNS_FIXTURE = FIXTURE_DIR / "split-dns-answers.json"
 TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
@@ -111,6 +112,9 @@ class VerifyPlatformTests(unittest.TestCase):
         dns_client = self.verify.RecordedDnsClient(
             answers.get("probe", {}) if isinstance(answers, dict) else {}
         )
+        resolver_client = self.verify.RecordedResolverClient(
+            answers.get("probe", {}) if isinstance(answers, dict) else {}
+        )
         argv = list(arguments)
         if report is not None:
             argv.extend(["--report", str(report)])
@@ -125,6 +129,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 now=now,
                 tailnet_client=tailnet_client,
                 dns_client=dns_client,
+                resolver_client=resolver_client,
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -1537,7 +1542,6 @@ class VerifyPlatformTests(unittest.TestCase):
             "wildcard-certificate",
             "gateway",
             "gateway-route",
-            "split-dns",
             "smoke-path",
             "smoke-denials",
         )
@@ -1566,6 +1570,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertNotIn("store-mouseion", allowlist["PlatformReady"])
         self.assertNotIn("tailscale-operator", allowlist["PlatformReady"])
         self.assertNotIn("private-dns", allowlist["PlatformReady"])
+        self.assertNotIn("split-dns", allowlist["PlatformReady"])
         for gate in expected_stub_gates:
             self.assertEqual(
                 allowlist["PlatformReady"][gate],
@@ -1580,6 +1585,9 @@ class VerifyPlatformTests(unittest.TestCase):
         private_dns_answers = load_json(PRIVATE_DNS_FIXTURE)
         answers["requests"].update(private_dns_answers["requests"])
         answers["probe"].update(private_dns_answers["probe"])
+        split_dns_answers = load_json(SPLIT_DNS_FIXTURE)
+        answers["requests"].update(split_dns_answers["requests"])
+        answers["probe"].update(split_dns_answers["probe"])
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
@@ -1592,6 +1600,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("PASS store-mouseion", output)
         self.assertIn("PASS tailscale-operator", output)
         self.assertIn("PASS private-dns", output)
+        self.assertIn("PASS split-dns", output)
         self.assertIn("PlatformReady: withheld", output)
         for gate in expected_stub_gates:
             self.assertIn(f"FAIL {gate}", output)
@@ -1890,6 +1899,259 @@ class VerifyPlatformTests(unittest.TestCase):
                 )
                 self.assertEqual(code, 2, output)
                 self.assertIn(expected, output)
+
+    def test_split_dns_gate_passes_for_passing_answers(self) -> None:
+        answers = load_json(SPLIT_DNS_FIXTURE)
+        code, output, _ = self.run_command(
+            ["--gate", "split-dns"], answers=answers
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS split-dns", output)
+        self.assertIn("100.89.187.172", output)
+        self.assertIn("192.168.0.240", output)
+
+    def test_split_dns_gate_fails_for_failing_answers(self) -> None:
+        def mutate(mutator):
+            answers = copy.deepcopy(load_json(SPLIT_DNS_FIXTURE))
+            mutator(answers)
+            return answers
+
+        def queries(answers):
+            return answers["probe"]["resolver"]["queries"]
+
+        def wrong_app_address(answers):
+            queries(answers)["A x.apps.justinhayes.me"]["answers"][0][
+                "data"
+            ] = "192.168.0.241"
+
+        def empty_app_answers(answers):
+            queries(answers)["A x.apps.justinhayes.me"]["answers"] = []
+
+        def apex_changed(answers):
+            queries(answers)["A justinhayes.me"]["answers"][0][
+                "data"
+            ] = "203.0.113.10"
+
+        def other_changed(answers):
+            queries(answers)["A example.com"]["answers"][0][
+                "data"
+            ] = "203.0.113.10"
+
+        def resolver_refused(answers):
+            entry = queries(answers)["A x.apps.justinhayes.me"]
+            entry["rcode"] = "REFUSED"
+            entry["answers"] = []
+
+        def service_mismatch(answers):
+            answers["requests"][
+                "GET /api/v1/namespaces/platform-dns/services/private-dns"
+            ]["body"]["status"]["loadBalancer"]["ingress"][0][
+                "ip"
+            ] = "100.89.187.173"
+
+        def missing_service_address(answers):
+            answers["requests"][
+                "GET /api/v1/namespaces/platform-dns/services/private-dns"
+            ]["body"]["status"] = {"loadBalancer": {"ingress": []}}
+
+        def missing_service(answers):
+            answers["requests"][
+                "GET /api/v1/namespaces/platform-dns/services/private-dns"
+            ] = {"status": 404, "body": {}}
+
+        cases = (
+            (
+                "wrong-app-address",
+                wrong_app_address,
+                "system resolver x.apps.justinhayes.me A returned 192.168.0.241 instead of 192.168.0.240",
+            ),
+            (
+                "empty-app-answers",
+                empty_app_answers,
+                "system resolver x.apps.justinhayes.me A returned no addresses instead of 192.168.0.240",
+            ),
+            (
+                "apex-changed",
+                apex_changed,
+                "system resolver justinhayes.me A returned",
+            ),
+            (
+                "other-changed",
+                other_changed,
+                "system resolver example.com A returned",
+            ),
+            (
+                "resolver-refused",
+                resolver_refused,
+                "system resolver x.apps.justinhayes.me A returned REFUSED",
+            ),
+            (
+                "service-mismatch",
+                service_mismatch,
+                "configured private DNS address 100.89.187.172 does not match live Service address 100.89.187.173",
+            ),
+            ("missing-address", missing_service_address, "no Tailscale address"),
+            (
+                "missing-service",
+                missing_service,
+                "Service platform-dns/private-dns missing",
+            ),
+        )
+        for name, mutator, expected in cases:
+            with self.subTest(name=name):
+                code, output, _ = self.run_command(
+                    ["--gate", "split-dns"], answers=mutate(mutator)
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL split-dns", output)
+                self.assertIn(expected, output)
+
+    def test_split_dns_probe_and_malformed_answers_are_errors(self) -> None:
+        def mutate(mutator):
+            answers = copy.deepcopy(load_json(SPLIT_DNS_FIXTURE))
+            mutator(answers)
+            return answers
+
+        def queries(answers):
+            return answers["probe"]["resolver"]["queries"]
+
+        def resolver_error(answers):
+            answers["probe"]["resolver"] = {"error": "timeout"}
+
+        def malformed_response(answers):
+            queries(answers)["A x.apps.justinhayes.me"] = {"malformed": True}
+
+        def query_error(answers):
+            queries(answers)["A example.com"] = {"error": "connection-refused"}
+
+        def missing_query_answer(answers):
+            del queries(answers)["A justinhayes.me"]
+
+        def malformed_answer(answers):
+            queries(answers)["A x.apps.justinhayes.me"]["answers"] = [
+                {"name": "x.apps.justinhayes.me.", "type": "A"}
+            ]
+
+        def invalid_resolver_address(answers):
+            queries(answers)["A x.apps.justinhayes.me"]["answers"][0][
+                "data"
+            ] = "not-an-ip"
+
+        def malformed_service_status(answers):
+            answers["requests"][
+                "GET /api/v1/namespaces/platform-dns/services/private-dns"
+            ]["body"]["status"] = {"loadBalancer": {"ingress": "bad"}}
+
+        def invalid_service_address(answers):
+            answers["requests"][
+                "GET /api/v1/namespaces/platform-dns/services/private-dns"
+            ]["body"]["status"]["loadBalancer"]["ingress"][0][
+                "ip"
+            ] = "not-an-ip"
+
+        cases = (
+            ("resolver-error", resolver_error, "ERROR split-dns"),
+            ("malformed-response", malformed_response, "ERROR split-dns"),
+            ("query-error", query_error, "ERROR split-dns"),
+            ("missing-query", missing_query_answer, "ERROR split-dns"),
+            ("malformed-answer", malformed_answer, "ERROR split-dns"),
+            (
+                "invalid-resolver-address",
+                invalid_resolver_address,
+                "ERROR split-dns",
+            ),
+            (
+                "malformed-service",
+                malformed_service_status,
+                "ERROR split-dns",
+            ),
+            (
+                "invalid-service-address",
+                invalid_service_address,
+                "ERROR split-dns",
+            ),
+        )
+        for name, mutator, expected in cases:
+            with self.subTest(name=name):
+                code, output, _ = self.run_command(
+                    ["--gate", "split-dns"], answers=mutate(mutator)
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn(expected, output)
+
+    def test_split_dns_configured_address_errors_and_mismatch(self) -> None:
+        answers = load_json(SPLIT_DNS_FIXTURE)
+
+        def make_root(
+            name: str, text: str | None
+        ) -> Path:
+            root = self.tmp / f"split-dns-root-{name}"
+            path = root / "tofu/external/split-dns.tf"
+            path.parent.mkdir(parents=True)
+            if text is not None:
+                path.write_text(text, encoding="utf-8")
+            return root
+
+        passing_text = (
+            'locals {\n  private_dns_address = "100.89.187.172"\n}\n'
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "split-dns"],
+            answers=answers,
+            root=make_root("valid", passing_text),
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS split-dns", output)
+
+        error_cases = (
+            ("missing", None, "cannot read configured split DNS address"),
+            (
+                "invalid",
+                'locals {\n  private_dns_address = "not-an-ip"\n}\n',
+                "private_dns_address is not an IP address",
+            ),
+            (
+                "ipv6",
+                'locals {\n  private_dns_address = "fd7a:115c:a1e0::1"\n}\n',
+                "private_dns_address must be an IPv4 address",
+            ),
+            (
+                "duplicate",
+                'locals {\n  private_dns_address = "100.89.187.172"\n'
+                '  private_dns_address = "100.89.187.172"\n}\n',
+                "must set private_dns_address exactly once",
+            ),
+            (
+                "absent",
+                'locals {\n  other = "value"\n}\n',
+                "must set private_dns_address exactly once",
+            ),
+        )
+        for name, text, expected in error_cases:
+            with self.subTest(name=name):
+                code, output, _ = self.run_command(
+                    ["--gate", "split-dns"],
+                    answers=answers,
+                    root=make_root(name, text),
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR split-dns", output)
+                self.assertIn(expected, output)
+
+        code, output, _ = self.run_command(
+            ["--gate", "split-dns"],
+            answers=answers,
+            root=make_root(
+                "mismatch",
+                'locals {\n  private_dns_address = "100.89.187.173"\n}\n',
+            ),
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL split-dns", output)
+        self.assertIn(
+            "configured private DNS address 100.89.187.173 does not match live Service address 100.89.187.172",
+            output,
+        )
 
     def test_dns_client_parses_wire_responses(self) -> None:
         def encode_name(name: str) -> bytes:
