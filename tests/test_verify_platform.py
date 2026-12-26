@@ -33,6 +33,8 @@ WILDCARD_CERTIFICATE_PATH = "GET /apis/cert-manager.io/v1/namespaces/platform-ga
 WILDCARD_ISSUER_PATH = "GET /apis/cert-manager.io/v1/namespaces/platform-gateway/issuers/letsencrypt-production"
 GATEWAY_FIXTURE = FIXTURE_DIR / "gateway-answers.json"
 GATEWAY_PATH = "GET /apis/gateway.networking.k8s.io/v1/namespaces/platform-gateway/gateways/shared"
+GATEWAY_ROUTE_FIXTURE = FIXTURE_DIR / "gateway-route-answers.json"
+GATEWAY_ROUTE_DEPLOYMENT_PATH = "GET /apis/apps/v1/namespaces/tailscale/deployments/operator"
 TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
@@ -120,6 +122,9 @@ class VerifyPlatformTests(unittest.TestCase):
         resolver_client = self.verify.RecordedResolverClient(
             answers.get("probe", {}) if isinstance(answers, dict) else {}
         )
+        http_probe = self.verify.RecordedHttpProbeClient(
+            answers.get("probe", {}) if isinstance(answers, dict) else {}
+        )
         argv = list(arguments)
         if report is not None:
             argv.extend(["--report", str(report)])
@@ -135,6 +140,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 tailnet_client=tailnet_client,
                 dns_client=dns_client,
                 resolver_client=resolver_client,
+                http_probe=http_probe,
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -1319,7 +1325,7 @@ class VerifyPlatformTests(unittest.TestCase):
 
     def test_tailscale_operator_fails_on_cluster_device_routes(self) -> None:
         cases = (
-            ("advertisedRoutes", "192.168.0.240/32", "advertises routes"),
+            ("advertisedRoutes", "192.168.1.0/24", "advertises routes"),
             ("enabledRoutes", "192.168.1.0/24", "has enabled routes"),
         )
         for field, value, expected in cases:
@@ -1344,6 +1350,24 @@ class VerifyPlatformTests(unittest.TestCase):
                     f"cluster device alexandria-proxy {expected}", output
                 )
                 self.assertIn(value, output)
+
+    def test_tailscale_operator_allows_gateway_route_on_proxy_device(self) -> None:
+        answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+        answers["probe"]["tailnet_devices"]["devices"].append(
+            {
+                "name": "gateway-route-0.taildc9a7d.ts.net",
+                "hostname": "gateway-route-0",
+                "tags": ["tag:alexandria-platform"],
+                "authorized": True,
+                "advertisedRoutes": ["192.168.0.240/32"],
+                "enabledRoutes": ["192.168.0.240/32"],
+            }
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "tailscale-operator"], answers=answers
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS tailscale-operator", output)
 
     def test_tailscale_operator_ignores_routes_on_non_cluster_devices(self) -> None:
         answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
@@ -1956,9 +1980,231 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 2, output)
                 self.assertIn("ERROR gateway", output)
 
+    def test_gateway_route_passes(self) -> None:
+        answers = load_json(GATEWAY_ROUTE_FIXTURE)
+        report_dir = self.tmp / "gateway-route-report"
+        code, output, stderr = self.run_command(
+            ["--gate", "gateway-route"],
+            answers=answers,
+            report=report_dir,
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS gateway-route", output)
+        self.assertIn("x.apps.justinhayes.me", output)
+        self.assertIn("404", output)
+        self.assertIn("192.168.0.240/32", output)
+        self.assertNotIn(TAILSCALE_FIXTURE_CLIENT_ID, output)
+        self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, output)
+        report_text = next(report_dir.glob("*-gates.md")).read_text(encoding="utf-8")
+        self.assertNotIn(TAILSCALE_FIXTURE_CLIENT_ID, report_text)
+        self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, report_text)
+
+    def test_gateway_route_certificate_verification_failure(self) -> None:
+        answers = load_json(GATEWAY_ROUTE_FIXTURE)
+        answers["probe"]["http"]["https"] = {"error": "certificate"}
+        code, output, _ = self.run_command(
+            ["--gate", "gateway-route"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL gateway-route", output)
+        self.assertIn("certificate verification failed", output)
+
+    def test_gateway_route_wrong_status_fails(self) -> None:
+        for status in (200, 301, 503):
+            with self.subTest(status=status):
+                answers = load_json(GATEWAY_ROUTE_FIXTURE)
+                answers["probe"]["http"]["https"] = {"status": status}
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway-route"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL gateway-route", output)
+                self.assertIn(f"returned HTTP {status}, expected 404", output)
+
+    def test_gateway_route_port_80_connection_fails(self) -> None:
+        answers = load_json(GATEWAY_ROUTE_FIXTURE)
+        answers["probe"]["http"]["port_80"] = {"connected": True}
+        code, output, _ = self.run_command(
+            ["--gate", "gateway-route"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL gateway-route", output)
+        self.assertIn(
+            "port 80 on 192.168.0.240 accepts connections; expected refusal",
+            output,
+        )
+
+    def test_gateway_route_probe_timeout_or_error_exits_two(self) -> None:
+        cases = (
+            ("http-error", lambda probe: probe.update({"http": {"error": "timeout"}})),
+            (
+                "https-error",
+                lambda probe: probe["http"].update(
+                    {"https": {"error": "timeout"}}
+                ),
+            ),
+            (
+                "port-80-error",
+                lambda probe: probe["http"].update(
+                    {"port_80": {"error": "timeout"}}
+                ),
+            ),
+            (
+                "https-malformed",
+                lambda probe: probe["http"].update(
+                    {"https": {"malformed": True}}
+                ),
+            ),
+            (
+                "port-80-malformed",
+                lambda probe: probe["http"].update(
+                    {"port_80": {"connected": "bad"}}
+                ),
+            ),
+        )
+        for name, mutator in cases:
+            with self.subTest(name=name):
+                answers = load_json(GATEWAY_ROUTE_FIXTURE)
+                mutator(answers["probe"])
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway-route"], answers=answers
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR gateway-route", output)
+
+    def test_gateway_route_missing_and_wrong_routes_fail(self) -> None:
+        def connector_devices(answers):
+            return [
+                device
+                for device in answers["probe"]["tailnet_devices"]["devices"]
+                if device["hostname"].startswith("gateway-route-")
+            ]
+
+        with self.subTest(case="missing"):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            for device in connector_devices(answers):
+                device["advertisedRoutes"] = []
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn("FAIL gateway-route", output)
+            self.assertIn(
+                "no gateway-route Connector device advertises 192.168.0.240/32",
+                output,
+            )
+
+        with self.subTest(case="extra"):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            connector_devices(answers)[0]["advertisedRoutes"].append(
+                "192.168.0.0/24"
+            )
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn("FAIL gateway-route", output)
+            self.assertIn("advertises unexpected routes: 192.168.0.0/24", output)
+
+        with self.subTest(case="wrong"):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            for device in connector_devices(answers):
+                device["advertisedRoutes"] = ["192.168.0.0/24"]
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn("FAIL gateway-route", output)
+            self.assertIn("advertises unexpected routes: 192.168.0.0/24", output)
+            self.assertIn(
+                "no gateway-route Connector device advertises 192.168.0.240/32",
+                output,
+            )
+
+        with self.subTest(case="unexpected-enabled"):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            connector_devices(answers)[0]["enabledRoutes"].append(
+                "192.168.0.0/24"
+            )
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn("FAIL gateway-route", output)
+            self.assertIn(
+                "has unexpected enabled routes: 192.168.0.0/24", output
+            )
+
+        with self.subTest(case="non-connector-advertiser"):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            private_dns = next(
+                device
+                for device in answers["probe"]["tailnet_devices"]["devices"]
+                if device["hostname"] == "private-dns-0"
+            )
+            private_dns["advertisedRoutes"] = ["192.168.0.240/32"]
+            private_dns["enabledRoutes"] = ["192.168.0.240/32"]
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn("FAIL gateway-route", output)
+            self.assertIn(
+                "is not a gateway-route Connector device", output
+            )
+
+        with self.subTest(case="operator-advertises"):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            operator = next(
+                device
+                for device in answers["probe"]["tailnet_devices"]["devices"]
+                if device["hostname"] == "tailscale-operator"
+            )
+            operator["advertisedRoutes"] = ["192.168.0.240/32"]
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn("FAIL gateway-route", output)
+            self.assertIn(
+                "advertises unexpected routes: 192.168.0.240/32", output
+            )
+
+    def test_gateway_route_tailnet_api_error_exits_two(self) -> None:
+        for error in ("oauth", "devices"):
+            with self.subTest(error=error):
+                answers = load_json(GATEWAY_ROUTE_FIXTURE)
+                answers["probe"]["error"] = error
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway-route"], answers=answers
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR gateway-route", output)
+                self.assertNotIn(TAILSCALE_FIXTURE_CLIENT_ID, output)
+                self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, output)
+        with self.subTest(unreachable=True):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            answers["probe"]["unreachable"] = True
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 2, output)
+            self.assertIn("ERROR gateway-route", output)
+
+    def test_gateway_route_missing_oauth_secret_fails(self) -> None:
+        answers = load_json(GATEWAY_ROUTE_FIXTURE)
+        answers["requests"][
+            "GET /api/v1/namespaces/tailscale/secrets/operator-oauth"
+        ] = {"status": 404, "body": {}}
+        code, output, _ = self.run_command(
+            ["--gate", "gateway-route"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL gateway-route", output)
+        self.assertIn("Secret tailscale/operator-oauth missing", output)
+
     def test_platform_ready_gates_are_registered_and_stubs_withhold(self) -> None:
         expected_stub_gates = (
-            "gateway-route",
             "smoke-path",
             "smoke-denials",
         )
@@ -1990,6 +2236,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertNotIn("split-dns", allowlist["PlatformReady"])
         self.assertNotIn("wildcard-certificate", allowlist["PlatformReady"])
         self.assertNotIn("gateway", allowlist["PlatformReady"])
+        self.assertNotIn("gateway-route", allowlist["PlatformReady"])
         for gate in expected_stub_gates:
             self.assertEqual(
                 allowlist["PlatformReady"][gate],
@@ -2011,6 +2258,9 @@ class VerifyPlatformTests(unittest.TestCase):
         answers["requests"].update(wildcard_answers["requests"])
         gateway_answers = load_json(GATEWAY_FIXTURE)
         answers["requests"].update(gateway_answers["requests"])
+        gateway_route_answers = load_json(GATEWAY_ROUTE_FIXTURE)
+        answers["requests"].update(gateway_route_answers["requests"])
+        answers["probe"].update(gateway_route_answers["probe"])
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
@@ -2026,6 +2276,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("PASS split-dns", output)
         self.assertIn("PASS wildcard-certificate", output)
         self.assertIn("PASS gateway", output)
+        self.assertIn("PASS gateway-route", output)
         self.assertIn("PlatformReady: withheld", output)
         for gate in expected_stub_gates:
             self.assertIn(f"FAIL {gate}", output)

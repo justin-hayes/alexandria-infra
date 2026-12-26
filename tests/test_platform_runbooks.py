@@ -22,6 +22,7 @@ REQUIRED_RUNBOOKS = (
     "desec-token.md",
     "tailnet-policy.md",
     "private-dns-split.md",
+    "tailnet-routing.md",
 )
 EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md")
 REQUIRED_SECTIONS = (
@@ -78,6 +79,13 @@ RUNBOOK_REQUIREMENTS = {
         "EDGE-04",
         "EDGE-05",
         "LIFE-02",
+        "LIFE-11",
+    ),
+    "tailnet-routing.md": (
+        "EDGE-01",
+        "EDGE-02",
+        "EDGE-03",
+        "NET-08",
         "LIFE-11",
     ),
 }
