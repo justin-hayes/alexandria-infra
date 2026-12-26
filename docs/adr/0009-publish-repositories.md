@@ -17,6 +17,11 @@ Both repositories become public with their history, issues, and pull requests.
 Commits in old pull requests stay readable. That risk is accepted because they
 hold no secret.
 
+Some of those commits, in #201 and #203, hold details that §2 forbids. They are
+known exceptions. The details describe the network but give no access to it, and
+rewriting a branch would not remove them, because GitHub keeps the commits of
+every pull request.
+
 Making a repository private again does not remove copies that others have made.
 
 This section replaces the word "private" in `GITOPS-01` of the
@@ -24,6 +29,10 @@ This section replaces the word "private" in `GITOPS-01` of the
 stands.
 
 ### §2 What may be published
+
+This applies to the current files, to every new commit, and to the text of
+issues, pull requests and comments, including their edit history. The commits
+named in §1 are the only exceptions.
 
 | May be published | Must not be published |
 | --- | --- |

@@ -159,6 +159,13 @@ request, issue comment, review, or review comment is created or edited when the
 sender is the repository owner. It is a warning rather than a required check;
 `AGENTS.md` holds the prevention instructions.
 
+GitHub does not run `pull_request` workflows while a pull request has merge
+conflicts, so an edit made then is not checked. The workflow also runs when
+commits are pushed to a pull request, so pushing the fix for the conflict checks
+its title and body. If the conflict clears because `main` changed, nothing runs
+until the next edit or push. `pull_request_target` would close this gap but is
+not used.
+
 ## Platform readiness command
 
 `scripts/verify_platform.py` holds the readiness gates for the platform
