@@ -10,7 +10,7 @@ Run everything from the trusted control machine.
 
 ## Prerequisites
 
-- A checkout of `alexandria-infra` and access to the private
+- A checkout of `alexandria-infra` and access to the
   `alexandria-platform` repository.
 - The admin kubeconfig at `~/.kube/config` with context `k3s-ansible`, plus
   `kubectl`, `python3`, and `ansible-playbook` with the collections pinned in

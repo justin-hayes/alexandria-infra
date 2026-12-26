@@ -11,7 +11,7 @@ Run everything from the trusted control machine.
 
 ## Prerequisites
 
-- Git and remote access restored for `alexandria-infra` and the private
+- Git and remote access restored for `alexandria-infra` and the
   `alexandria-platform` repository, with a clean checkout of each. Use a
   scratch checkout under `~/.cache/scratch/` for the platform repository,
   never inside the infrastructure repository.

@@ -7,6 +7,24 @@ Hosted Bitwarden Secrets Manager is the sole runtime secret authority
 verify the boundary, the 90-day token rotation (`SECRET-07`), and the recovery
 exercise. It never records a token or a runtime value.
 
+## Setup wizard
+
+After Bitwarden Secrets Manager is available, run the authority wizard from the
+trusted control machine. It creates or verifies the two project boundaries and
+machine accounts, then stores only their access tokens in a dedicated encrypted
+Ansible Vault:
+
+```bash
+./scripts/setup-bitwarden-authority.sh
+```
+
+Use `./scripts/setup-bitwarden-authority.sh --dry-run` to walk the prompt flow
+without opening a browser, calling Bitwarden, or writing files. The wizard uses
+the official [machine account](https://bitwarden.com/help/machine-accounts/)
+and [access token](https://bitwarden.com/help/access-tokens/) procedures.
+Recovery inputs, boundary verification, 90-day rotation, and the recovery
+exercise are below.
+
 ## Recovery inputs
 
 These identifiers are not secrets. They belong in the encrypted recovery bundle

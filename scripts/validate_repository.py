@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import ipaddress
 import json
+import os
 import re
 import subprocess
 import sys
@@ -25,7 +26,7 @@ KNOWN_BAD_SECRET_FIXTURES = frozenset({FIXTURE_ROOT / "committed-secret.txt"})
 KNOWN_BAD_IDENTIFIER_FIXTURES: frozenset[Path] = frozenset()
 TAILNET_NAME = re.compile(r"(?<![A-Za-z0-9])tail[0-9a-f]{4,}\.ts\.net\b", re.IGNORECASE)
 IPV4_TOKEN = re.compile(
-    r"(?<![0-9A-Za-z])(?<!\d\.)(?:\d{1,3}\.){3}\d{1,3}(?![0-9A-Za-z])(?!\.\d)"
+    r"(?<![0-9A-Za-z.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9A-Za-z])(?!\.?[0-9A-Za-z])"
 )
 TAILNET_IPV4_RANGE = ipaddress.ip_network("100.64.0.0/10")
 ALLOWED_TAILNET_IPV4_NETWORK = ipaddress.ip_network("100.64.0.0/24")
@@ -33,23 +34,30 @@ ALLOWED_TAILNET_IPV4_ADDRESSES = frozenset({ipaddress.ip_address("100.100.100.10
 # Split so this tracked script does not match its own identifier rule.
 TAILNET_IPV6_PREFIX = "fd7a" + ":" + "115c" + ":" + "a1e0" + ":"
 IPV6_TAILNET_TOKEN = re.compile(
-    r"(?<![0-9A-Za-z:])"
+    r"(?<![0-9A-Za-z:.])(?:"
     + re.escape(TAILNET_IPV6_PREFIX)
-    + r"(?:(?:[0-9A-Fa-f:]*:)?\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f:]*)"
-    + r"(?![0-9A-Za-z:]|\.\d)",
+    + r")(?:[0-9a-f:]+(?:\.[0-9a-f]+)*)?"
+    r"(?![0-9A-Za-z:])(?!\.?[0-9A-Za-z])",
     re.IGNORECASE,
 )
 ALLOWED_TAILNET_IPV6 = re.compile(
     r"^" + re.escape(TAILNET_IPV6_PREFIX) + r":[0-9a-f]{1,4}$",
     re.IGNORECASE,
 )
+_EMAIL_DOMAIN_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?"
+_EMAIL_TLD = r"(?=[A-Za-z0-9-]*[A-Za-z])[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])"
 EMAIL_TOKEN = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@"
-    r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])"
+    + _EMAIL_DOMAIN_LABEL
+    + r"(?:\."
+    + _EMAIL_DOMAIN_LABEL
+    + r")*\."
+    + _EMAIL_TLD
+    + r"(?![A-Za-z0-9-])"
 )
 ALLOWED_EMAIL_DOMAINS = ("justinhayes.me", "example.com")
 ALLOWED_EMAIL_ADDRESSES = frozenset({"git@github.com"})
-KNOWN_SYSTEMD_UNITS = frozenset({"postgresql@19-main.service"})
+SYSTEMD_UNIT_STRINGS = frozenset({"postgresql@19-main.service"})
 SECRET_PATTERNS = (
     re.compile(r"(?:gh[pousr]|github_pat|AKIA)[A-Za-z0-9_\-]{12,}"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -67,6 +75,12 @@ MUTABLE_VERSION = re.compile(
     re.IGNORECASE,
 )
 MUTABLE_ACTION = re.compile(r"uses:\s*[^\s@]+@(?![0-9a-f]{40}\b)[^\s]+")
+EVENT_TEXT_CAUSING_OBJECTS = (
+    ("review", ("body",)),
+    ("comment", ("body",)),
+    ("pull_request", ("title", "body")),
+    ("issue", ("title", "body")),
+)
 
 
 def iter_files(paths: Iterable[Path]) -> Iterable[Path]:
@@ -160,11 +174,9 @@ def identifier_kinds(line: str) -> list[str]:
         break
     for match in EMAIL_TOKEN.finditer(line):
         address = match.group(0)
+        if address in SYSTEMD_UNIT_STRINGS or address in ALLOWED_EMAIL_ADDRESSES:
+            continue
         domain = address.rsplit("@", 1)[1].lower()
-        if address in KNOWN_SYSTEMD_UNITS:
-            continue
-        if address.lower() in ALLOWED_EMAIL_ADDRESSES:
-            continue
         if email_domain_allowed(domain):
             continue
         kinds.append("email address")
@@ -181,6 +193,69 @@ def check_identifiers(paths: Iterable[Path], skip_fixtures: bool = True) -> list
         for line_number, line in enumerate(text.splitlines(), start=1):
             for kind in identifier_kinds(line):
                 failures.append(report(path, f"line {line_number}: forbidden {kind}"))
+    return failures
+
+
+def event_owner_login(document: dict) -> str | None:
+    repository = document.get("repository")
+    if isinstance(repository, dict):
+        owner = repository.get("owner")
+        if isinstance(owner, dict):
+            login = owner.get("login")
+            if isinstance(login, str) and login:
+                return login
+    fallback = os.environ.get("GITHUB_REPOSITORY_OWNER")
+    return fallback or None
+
+
+def event_object_owned_by_owner(obj: dict, owner: str | None) -> bool:
+    if owner is None:
+        return True
+    user = obj.get("user")
+    if not isinstance(user, dict):
+        return True
+    login = user.get("login")
+    if not isinstance(login, str):
+        return True
+    return login == owner
+
+
+def check_event_text(path: Path) -> list[str]:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return [report(path, "event file could not be read")]
+    except UnicodeDecodeError:
+        return [report(path, "event file is not valid JSON")]
+    except json.JSONDecodeError as error:
+        return [report(path, f"event file is not valid JSON: {error.msg}")]
+    if not isinstance(document, dict):
+        return [report(path, "event file must contain a JSON object")]
+    failures: list[str] = []
+    owner = event_owner_login(document)
+    for object_name, fields in EVENT_TEXT_CAUSING_OBJECTS:
+        target = document.get(object_name)
+        if not isinstance(target, dict):
+            continue
+        if event_object_owned_by_owner(target, owner):
+            for field in fields:
+                text = target.get(field)
+                if not isinstance(text, str):
+                    continue
+                field_path = f"{object_name}.{field}"
+                for pattern in SECRET_PATTERNS:
+                    if pattern.search(text):
+                        failures.append(
+                            report(
+                                path,
+                                f"{field_path}: secret-like material matches {pattern.pattern!r}",
+                            )
+                        )
+                        break
+                for line in text.splitlines():
+                    for kind in identifier_kinds(line):
+                        failures.append(report(path, f"{field_path}: forbidden {kind}"))
+        break
     return failures
 
 
@@ -241,6 +316,12 @@ def run(check: str, paths: list[Path] | None = None) -> int:
         failures = check_secrets(paths or tracked_files(), skip_fixtures=paths is None)
     elif check == "identifiers":
         failures = check_identifiers(paths or tracked_files(), skip_fixtures=paths is None)
+    elif check == "event-text":
+        failures = (
+            check_event_text(paths[0])
+            if paths
+            else ["event-text requires a GitHub event JSON file path"]
+        )
     elif check == "immutable":
         failures = check_immutable_references(paths or DEFAULT_SCAN_ROOTS)
     elif check == "ownership":
@@ -259,7 +340,10 @@ def run(check: str, paths: list[Path] | None = None) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=("all", "secrets", "identifiers", "immutable", "ownership"))
+    parser.add_argument(
+        "check",
+        choices=("all", "secrets", "identifiers", "event-text", "immutable", "ownership"),
+    )
     parser.add_argument("paths", nargs="*", type=Path, help="optional files or directories to scan")
     args = parser.parse_args()
     paths = [path if path.is_absolute() else ROOT / path for path in args.paths]
