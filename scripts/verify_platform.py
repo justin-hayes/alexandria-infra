@@ -75,7 +75,6 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
 PLATFORM_ISSUE_URL = "https://github.com/justin-hayes/alexandria-platform/issues/"
 INFRA_ISSUE_URL = "https://github.com/justin-hayes/alexandria-infra/issues/"
 PLATFORM_GATE_TICKETS = {
-    "wildcard-certificate": f"{PLATFORM_ISSUE_URL}10",
     "gateway": f"{PLATFORM_ISSUE_URL}12",
     "gateway-route": f"{PLATFORM_ISSUE_URL}13",
     "split-dns": f"{INFRA_ISSUE_URL}61",
@@ -106,6 +105,20 @@ PRIVATE_DNS_APP_HOST = "x.apps.justinhayes.me"
 PRIVATE_DNS_APP_ADDRESS = "192.168.0.240"
 PRIVATE_DNS_APP_TTL = 300
 PRIVATE_DNS_OTHER_HOST = "example.com"
+WILDCARD_CERTIFICATE_NAMESPACE = "platform-gateway"
+WILDCARD_CERTIFICATE_NAME = "wildcard-apps"
+WILDCARD_CERTIFICATE_PATH = (
+    f"/apis/cert-manager.io/v1/namespaces/{WILDCARD_CERTIFICATE_NAMESPACE}"
+    f"/certificates/{WILDCARD_CERTIFICATE_NAME}"
+)
+WILDCARD_CERTIFICATE_DNS_NAME = "*.apps.justinhayes.me"
+WILDCARD_CERTIFICATE_MINIMUM_REMAINING = timedelta(days=21)
+PRODUCTION_ISSUER_NAME = "letsencrypt-production"
+PRODUCTION_ISSUER_PATH = (
+    f"/apis/cert-manager.io/v1/namespaces/{WILDCARD_CERTIFICATE_NAMESPACE}"
+    f"/issuers/{PRODUCTION_ISSUER_NAME}"
+)
+PRODUCTION_ACME_SERVER = "https://acme-v02.api.letsencrypt.org/directory"
 DNS_RECORD_TYPES = {"A": 1, "AAAA": 28}
 DNS_TYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 16: "TXT", 28: "AAAA"}
 DNS_RCODE_NAMES = {
@@ -2090,6 +2103,75 @@ def gate_private_dns(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def gate_wildcard_certificate(context: Evaluation) -> tuple[bool, str]:
+    certificate = _get_json(
+        context,
+        WILDCARD_CERTIFICATE_PATH,
+        "Certificate platform-gateway/wildcard-apps",
+    )
+    if certificate is None:
+        return False, "Certificate platform-gateway/wildcard-apps missing"
+    problems: list[str] = []
+    if not _has_condition(certificate, "Ready"):
+        problems.append("Certificate platform-gateway/wildcard-apps is not Ready")
+    spec = _spec(certificate)
+    dns_names = spec.get("dnsNames")
+    if (
+        not isinstance(dns_names, list)
+        or WILDCARD_CERTIFICATE_DNS_NAME not in dns_names
+    ):
+        problems.append(
+            "Certificate platform-gateway/wildcard-apps does not cover "
+            f"{WILDCARD_CERTIFICATE_DNS_NAME}"
+        )
+    not_after = _parse_rfc3339(_status(certificate).get("notAfter"))
+    if not_after is None:
+        problems.append(
+            "Certificate platform-gateway/wildcard-apps has no valid notAfter"
+        )
+    elif not_after - context.now() < WILDCARD_CERTIFICATE_MINIMUM_REMAINING:
+        problems.append(
+            "Certificate platform-gateway/wildcard-apps has less than 21 days remaining"
+        )
+    issuer_ref = spec.get("issuerRef")
+    issuer_ref = issuer_ref if isinstance(issuer_ref, dict) else {}
+    if (
+        issuer_ref.get("name") != PRODUCTION_ISSUER_NAME
+        or issuer_ref.get("kind") != "Issuer"
+        or issuer_ref.get("group") != "cert-manager.io"
+    ):
+        problems.append(
+            "Certificate platform-gateway/wildcard-apps does not reference "
+            f"production Issuer {PRODUCTION_ISSUER_NAME}"
+        )
+    else:
+        issuer = _get_json(
+            context,
+            PRODUCTION_ISSUER_PATH,
+            f"Issuer {WILDCARD_CERTIFICATE_NAMESPACE}/{PRODUCTION_ISSUER_NAME}",
+        )
+        if issuer is None:
+            problems.append(
+                f"Issuer {WILDCARD_CERTIFICATE_NAMESPACE}/{PRODUCTION_ISSUER_NAME} missing"
+            )
+        else:
+            acme = _spec(issuer).get("acme")
+            acme = acme if isinstance(acme, dict) else {}
+            if acme.get("server") != PRODUCTION_ACME_SERVER:
+                problems.append(
+                    f"Issuer {WILDCARD_CERTIFICATE_NAMESPACE}/{PRODUCTION_ISSUER_NAME} "
+                    "does not use the Let's Encrypt production ACME server"
+                )
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "Certificate platform-gateway/wildcard-apps is Ready, covers "
+        f"{WILDCARD_CERTIFICATE_DNS_NAME}, has at least 21 days remaining, and "
+        f"uses production Issuer {PRODUCTION_ISSUER_NAME}",
+    )
+
+
 def _stub_platform_gate(gate: str) -> Callable[[Evaluation], tuple[bool, str]]:
     issue_url = PLATFORM_GATE_TICKETS[gate]
 
@@ -2119,6 +2201,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "store-mouseion": gate_store_mouseion,
     "tailscale-operator": gate_tailscale_operator,
     "private-dns": gate_private_dns,
+    "wildcard-certificate": gate_wildcard_certificate,
     **{
         gate: _stub_platform_gate(gate) for gate in PLATFORM_GATE_TICKETS
     },
