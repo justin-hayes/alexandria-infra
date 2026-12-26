@@ -130,10 +130,11 @@ device list using the Operator's OAuth client read from the
 `tailscale/operator-oauth` Secret, sends read-only UDP and TCP DNS queries
 to the private DNS Tailscale Service address recorded in its Kubernetes
 `Service` status, queries the control machine's normal system resolver for
-the split DNS hosts, and runs read-only HTTPS/TLS and TCP connection probes
-against the Gateway address `192.168.0.240`; it never changes the cluster,
-the tailnet, either service, or port state, and OAuth credentials and tokens
-are never printed or written to reports.
+the split DNS hosts, runs read-only HTTPS/TLS and TCP connection probes
+against the Gateway address `192.168.0.240` including the smoke
+`/dial` requests, and never changes the cluster, the tailnet, either service,
+or port state; OAuth credentials and tokens are never printed or written to
+reports.
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
@@ -148,10 +149,8 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 `repository-scope`, `root-handoff`, and `ownership-disjoint`. `PlatformReady`
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
-`gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. Only
-`certificates-internal`, `store-platform`, `store-mouseion`,
-`wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
-`gateway-route`, and `split-dns` are implemented: `certificates-internal`
+`gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. All eleven are
+implemented: `certificates-internal`
 passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
@@ -205,10 +204,22 @@ machine's normal system resolver: `x.apps.justinhayes.me` A must return
 `192.168.0.240`, while `justinhayes.me` and `example.com` must return their
 recorded public addresses unchanged (a missing or malformed committed address
 is an evaluation error, and an address mismatch or wrong answer is a failure).
-The other two platform gates fail with the owning ticket URL and are
-allowlisted under `PlatformReady`, so `PlatformReady` stays withheld until
-those tickets replace their stubs and remove their allowlist entries.
-`MouseionOnboardingReady` has no gates yet, so it stays withheld.
+`smoke-path` resolves `smoke.apps.justinhayes.me` through the control machine's
+normal system resolver to `192.168.0.240`; reads the `platform-smoke` Pods to
+require one Running and Ready `front` Pod and one Running and Ready `back` Pod
+on different Nodes; and sends an HTTPS GET to
+`https://smoke.apps.justinhayes.me/dial?host=back&port=8080&request=hostname`
+via `192.168.0.240` with certificate verification, requiring HTTP 200 and an
+agnhost JSON `responses` array containing exactly the back Pod's hostname.
+`smoke-denials` resolves the same name to `192.168.0.240`, reads the back Pod's
+IP, sends verified-certificate HTTPS `/dial` requests through the front Pod to
+`1.1.1.1:443` and to the back Pod's undeclared UDP port `8081`, requires both
+to return agnhost `errors` with no `responses` (an HTTP error status from the
+route is a failure, not a denial), and requires port 80 on `192.168.0.240` not
+to accept connections (refused, timed-out, host-unreachable, or
+network-unreachable connection attempts pass; an established connection fails).
+`PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
+gates yet, so it stays withheld.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a
@@ -216,7 +227,8 @@ gate cannot be evaluated (including unreachable API, authorization failure, or
 a malformed recorded answer). Error precedence is `2`, then `1`, then `0`.
 
 Known failures live in `docs/validation/readiness-allowlist.json` as
-`{"BootstrapReady": {"<gate-id>": "<GitHub issue URL>"}}`. Every entry must name
+`{"BootstrapReady": {"<gate-id>": "<GitHub issue URL>"}}`; empty verdict maps
+such as `{"BootstrapReady": {}, "PlatformReady": {}}` are valid. Every entry must name
 an existing gate and an issue URL. An allowlisted failure prints its ticket and
 still withholds the verdict; a passing gate that is still allowlisted is itself
 a failure in the console, report and exit status, so un-allowlist gates when

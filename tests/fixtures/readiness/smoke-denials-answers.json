@@ -1,0 +1,76 @@
+{
+  "requests": {
+    "GET /api/v1/namespaces/platform-smoke/pods": {
+      "status": 200,
+      "body": {
+        "kind": "PodList",
+        "items": [
+          {
+            "metadata": {
+              "name": "front-7f5c8d9b6f-aaaaa",
+              "namespace": "platform-smoke",
+              "labels": {
+                "alexandria.io/workload": "platform-smoke",
+                "app.kubernetes.io/component": "front"
+              }
+            },
+            "spec": {"nodeName": "node02"},
+            "status": {
+              "phase": "Running",
+              "podIP": "10.42.0.11",
+              "conditions": [{"type": "Ready", "status": "True"}]
+            }
+          },
+          {
+            "metadata": {
+              "name": "back-6c4b7d8e5f-bbbbb",
+              "namespace": "platform-smoke",
+              "labels": {
+                "alexandria.io/workload": "platform-smoke",
+                "app.kubernetes.io/component": "back"
+              }
+            },
+            "spec": {"nodeName": "node03"},
+            "status": {
+              "phase": "Running",
+              "podIP": "10.42.0.12",
+              "conditions": [{"type": "Ready", "status": "True"}]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "probe": {
+    "resolver": {
+      "queries": {
+        "A smoke.apps.justinhayes.me": {
+          "rcode": "NOERROR",
+          "answers": [
+            {
+              "name": "smoke.apps.justinhayes.me.",
+              "type": "A",
+              "ttl": 0,
+              "data": "192.168.0.240"
+            }
+          ]
+        }
+      }
+    },
+    "http": {
+      "https_requests": {
+        "https://smoke.apps.justinhayes.me:443/dial?host=1.1.1.1&port=443&request=hostname": {
+          "status": 200,
+          "body": "{\"errors\":[\"Get \\\"http://1.1.1.1:443/hostname\\\": context deadline exceeded\"]}"
+        },
+        "https://smoke.apps.justinhayes.me:443/dial?host=10.42.0.12&port=8081&protocol=udp&request=hostname": {
+          "status": 200,
+          "body": "{\"errors\":[\"reading from udp connection failed. err:'read udp 10.42.0.11:42531->10.42.0.12:8081: i/o timeout'\"]}"
+        }
+      },
+      "port_80": {
+        "outcome": "refused"
+      }
+    }
+  }
+}
