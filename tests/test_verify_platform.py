@@ -1725,6 +1725,17 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("Gateway platform-gateway/shared", output)
         self.assertIn("192.168.0.240", output)
 
+    def test_gateway_passes_with_gateway_level_resolvedrefs_true(self) -> None:
+        answers = load_json(GATEWAY_FIXTURE)
+        answers["requests"][GATEWAY_PATH]["body"]["status"]["conditions"].append(
+            {"type": "ResolvedRefs", "status": "True"}
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "gateway"], answers=answers
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS gateway", output)
+
     def test_gateway_missing_is_failure(self) -> None:
         answers = load_json(GATEWAY_FIXTURE)
         answers["requests"][GATEWAY_PATH] = {"status": 404, "body": {}}
@@ -1735,8 +1746,8 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("FAIL gateway", output)
         self.assertIn("Gateway platform-gateway/shared missing", output)
 
-    def test_gateway_fails_for_failing_conditions(self) -> None:
-        for condition in ("Accepted", "Programmed", "ResolvedRefs"):
+    def test_gateway_fails_for_failing_gateway_conditions(self) -> None:
+        for condition in ("Accepted", "Programmed"):
             for scenario in ("false", "missing"):
                 with self.subTest(condition=condition, scenario=scenario):
                     answers = load_json(GATEWAY_FIXTURE)
@@ -1768,6 +1779,100 @@ class VerifyPlatformTests(unittest.TestCase):
                     self.assertEqual(code, 1, output)
                     self.assertIn("FAIL gateway", output)
                     self.assertIn(expected, output)
+
+    def test_gateway_optional_gateway_resolvedrefs_false_fails(self) -> None:
+        answers = load_json(GATEWAY_FIXTURE)
+        answers["requests"][GATEWAY_PATH]["body"]["status"]["conditions"].append(
+            {"type": "ResolvedRefs", "status": "False"}
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "gateway"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL gateway", output)
+        self.assertIn(
+            "Gateway platform-gateway/shared ResolvedRefs condition is False",
+            output,
+        )
+
+    def test_gateway_fails_for_failing_listener_conditions(self) -> None:
+        for scenario in ("false", "missing"):
+            with self.subTest(scenario=scenario):
+                answers = load_json(GATEWAY_FIXTURE)
+                listener = answers["requests"][GATEWAY_PATH]["body"]["status"][
+                    "listeners"
+                ][0]
+                conditions = listener["conditions"]
+                if scenario == "false":
+                    next(
+                        item
+                        for item in conditions
+                        if item["type"] == "ResolvedRefs"
+                    )["status"] = "False"
+                    expected = (
+                        "Gateway platform-gateway/shared listener https "
+                        "ResolvedRefs condition is False"
+                    )
+                else:
+                    listener["conditions"] = [
+                        item
+                        for item in conditions
+                        if item["type"] != "ResolvedRefs"
+                    ]
+                    expected = (
+                        "Gateway platform-gateway/shared listener https is "
+                        "missing ResolvedRefs condition"
+                    )
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL gateway", output)
+                self.assertIn(expected, output)
+
+    def test_gateway_fails_when_any_listener_lacks_resolvedrefs(self) -> None:
+        answers = load_json(GATEWAY_FIXTURE)
+        listeners = answers["requests"][GATEWAY_PATH]["body"]["status"][
+            "listeners"
+        ]
+        listeners.append(
+            {
+                "name": "http",
+                "conditions": [
+                    {"type": "Accepted", "status": "True"},
+                    {"type": "Programmed", "status": "True"},
+                ],
+            }
+        )
+        code, output, _ = self.run_command(
+            ["--gate", "gateway"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL gateway", output)
+        self.assertIn(
+            "Gateway platform-gateway/shared listener http is missing "
+            "ResolvedRefs condition",
+            output,
+        )
+
+    def test_gateway_fails_without_listeners(self) -> None:
+        for scenario in ("missing", "empty"):
+            with self.subTest(scenario=scenario):
+                answers = load_json(GATEWAY_FIXTURE)
+                status = answers["requests"][GATEWAY_PATH]["body"]["status"]
+                if scenario == "missing":
+                    status.pop("listeners")
+                else:
+                    status["listeners"] = []
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL gateway", output)
+                self.assertIn(
+                    "Gateway platform-gateway/shared has no status listeners",
+                    output,
+                )
 
     def test_gateway_fails_for_missing_wrong_or_extra_addresses(self) -> None:
         def mutate(mutator):
@@ -1841,7 +1946,14 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertIn(expected, output)
 
     def test_gateway_api_error_exits_two(self) -> None:
-        for scenario in ("http-500", "missing-answer", "malformed", "unreachable"):
+        for scenario in (
+            "http-500",
+            "missing-answer",
+            "malformed",
+            "malformed-listeners",
+            "malformed-listener-conditions",
+            "unreachable",
+        ):
             with self.subTest(scenario=scenario):
                 answers = load_json(GATEWAY_FIXTURE)
                 if scenario == "http-500":
@@ -1852,6 +1964,14 @@ class VerifyPlatformTests(unittest.TestCase):
                     answers["requests"][GATEWAY_PATH]["body"]["status"][
                         "addresses"
                     ] = "bad"
+                elif scenario == "malformed-listeners":
+                    answers["requests"][GATEWAY_PATH]["body"]["status"][
+                        "listeners"
+                    ] = "bad"
+                elif scenario == "malformed-listener-conditions":
+                    answers["requests"][GATEWAY_PATH]["body"]["status"][
+                        "listeners"
+                    ][0]["conditions"] = "bad"
                 else:
                     answers["unreachable"] = True
                 code, output, _ = self.run_command(

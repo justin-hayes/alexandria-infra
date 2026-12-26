@@ -154,9 +154,11 @@ Tailscale address from the `platform-dns/private-dns` Service status and queries
 it over both UDP and TCP: `x.apps.justinhayes.me` A must answer authoritatively
 `192.168.0.240` with TTL 300 and no recursion, AAAA must return NODATA, and
 `example.com` must be `REFUSED`; `gateway` reads the
-`platform-gateway/shared` Gateway and passes when its `Accepted`, `Programmed`,
-and `ResolvedRefs` conditions are all `True` and `192.168.0.240` is its only
-address in both the requested spec and the controller-reported status;
+`platform-gateway/shared` Gateway and passes when its Gateway-level `Accepted`
+and `Programmed` conditions are `True`, every listener in `status.listeners`
+reports `ResolvedRefs` `True` (a present Gateway-level `ResolvedRefs` must also
+be `True`), and `192.168.0.240` is its only address in both the requested spec
+and the controller-reported status;
 `gateway-route` sends an HTTPS GET for `https://x.apps.justinhayes.me/` to
 `192.168.0.240` (equivalent to
 `curl --resolve x.apps.justinhayes.me:443:192.168.0.240`), validates the

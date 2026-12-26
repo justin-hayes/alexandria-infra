@@ -145,7 +145,7 @@ GATEWAY_ROUTE_HTTPS_PORT = 443
 GATEWAY_ROUTE_HTTP_PORT = 80
 GATEWAY_ROUTE_EXPECTED_STATUS = 404
 GATEWAY_ROUTE_ADVERTISED = f"{GATEWAY_ADDRESS}/32"
-GATEWAY_CONDITIONS = ("Accepted", "Programmed", "ResolvedRefs")
+GATEWAY_CONDITIONS = ("Accepted", "Programmed")
 DNS_RECORD_TYPES = {"A": 1, "AAAA": 28}
 DNS_TYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 16: "TXT", 28: "AAAA"}
 DNS_RCODE_NAMES = {
@@ -1093,8 +1093,7 @@ def _has_condition(obj: dict[str, Any], condition_type: str) -> bool:
     )
 
 
-def _condition_status(obj: dict[str, Any], condition_type: str) -> Any:
-    conditions = _status(obj).get("conditions")
+def _condition_status_from(conditions: Any, condition_type: str) -> Any:
     if not isinstance(conditions, list):
         return None
     for condition in conditions:
@@ -1104,6 +1103,12 @@ def _condition_status(obj: dict[str, Any], condition_type: str) -> Any:
         ):
             return condition.get("status")
     return None
+
+
+def _condition_status(obj: dict[str, Any], condition_type: str) -> Any:
+    return _condition_status_from(
+        _status(obj).get("conditions"), condition_type
+    )
 
 
 def _replicas_ready(obj: dict[str, Any]) -> bool:
@@ -2653,13 +2658,52 @@ def gate_gateway(context: Evaluation) -> tuple[bool, str]:
             problems.append(f"{label} is missing {condition} condition")
         else:
             problems.append(f"{label} {condition} condition is {status}")
+    gateway_resolved = _condition_status(gateway, "ResolvedRefs")
+    if gateway_resolved is not None and gateway_resolved != "True":
+        problems.append(
+            f"{label} ResolvedRefs condition is {gateway_resolved}"
+        )
+    listeners = _status(gateway).get("listeners")
+    if listeners is None or listeners == []:
+        problems.append(f"{label} has no status listeners")
+    elif not isinstance(listeners, list) or not all(
+        isinstance(listener, dict) for listener in listeners
+    ):
+        raise ClusterUnreachable(f"malformed {label} status.listeners")
+    else:
+        for index, listener in enumerate(listeners):
+            name = listener.get("name")
+            listener_label = (
+                name
+                if isinstance(name, str) and name
+                else f"#{index}"
+            )
+            conditions = listener.get("conditions")
+            if conditions is not None and not isinstance(conditions, list):
+                raise ClusterUnreachable(
+                    f"malformed {label} listener {listener_label} conditions"
+                )
+            status = _condition_status_from(conditions, "ResolvedRefs")
+            if status == "True":
+                continue
+            if status is None:
+                problems.append(
+                    f"{label} listener {listener_label} is missing "
+                    "ResolvedRefs condition"
+                )
+            else:
+                problems.append(
+                    f"{label} listener {listener_label} ResolvedRefs "
+                    f"condition is {status}"
+                )
     problems.extend(_gateway_address_problems(_spec(gateway), "spec"))
     problems.extend(_gateway_address_problems(_status(gateway), "status"))
     if problems:
         return False, "; ".join(problems)
     return (
         True,
-        f"{label} is Accepted, Programmed and ResolvedRefs; only address {GATEWAY_ADDRESS}",
+        f"{label} is Accepted and Programmed; every listener has ResolvedRefs; "
+        f"only address {GATEWAY_ADDRESS}",
     )
 
 
