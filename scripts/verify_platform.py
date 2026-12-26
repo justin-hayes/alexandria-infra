@@ -145,6 +145,7 @@ GATEWAY_ROUTE_HTTPS_PORT = 443
 GATEWAY_ROUTE_HTTP_PORT = 80
 GATEWAY_ROUTE_EXPECTED_STATUS = 404
 GATEWAY_ROUTE_ADVERTISED = f"{GATEWAY_ADDRESS}/32"
+GATEWAY_ROUTE_DEVICE_PREFIX = "gateway-route-"
 GATEWAY_CONDITIONS = ("Accepted", "Programmed")
 DNS_RECORD_TYPES = {"A": 1, "AAAA": 28}
 DNS_TYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 16: "TXT", 28: "AAAA"}
@@ -2083,7 +2084,7 @@ def _device_tags(device: dict[str, Any]) -> set[str]:
     return set(raw)
 
 
-def _operator_device_names(device: dict[str, Any]) -> set[str]:
+def _device_names(device: dict[str, Any]) -> set[str]:
     names: set[str] = set()
     hostname = device.get("hostname")
     if isinstance(hostname, str) and hostname:
@@ -2148,7 +2149,7 @@ def _check_tailnet_devices(
     operator_devices = [
         device
         for device in devices
-        if TAILSCALE_OPERATOR_DEVICE in _operator_device_names(device)
+        if TAILSCALE_OPERATOR_DEVICE in _device_names(device)
     ]
     if not operator_devices:
         problems.append(
@@ -2707,6 +2708,13 @@ def gate_gateway(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def _is_gateway_route_connector(device: dict[str, Any]) -> bool:
+    return any(
+        name.startswith(GATEWAY_ROUTE_DEVICE_PREFIX)
+        for name in _device_names(device)
+    )
+
+
 def _check_gateway_route_tailnet(
     devices: list[dict[str, Any]], problems: list[str]
 ) -> None:
@@ -2715,20 +2723,44 @@ def _check_gateway_route_tailnet(
         tags = _device_tags(device)
         if not tags & {TAILSCALE_OPERATOR_TAG, TAILSCALE_PROXY_TAG}:
             continue
+        allowed_routes = (
+            {GATEWAY_ROUTE_ADVERTISED}
+            if TAILSCALE_PROXY_TAG in tags
+            else set()
+        )
         advertised = _device_routes(device, "advertisedRoutes")
         unexpected = [
-            route for route in advertised if route != GATEWAY_ROUTE_ADVERTISED
+            route for route in advertised if route not in allowed_routes
         ]
         if unexpected:
             problems.append(
                 f"cluster device {_device_label(device)} advertises unexpected routes: "
                 + ", ".join(unexpected)
             )
-        if GATEWAY_ROUTE_ADVERTISED in advertised:
-            advertising.append(_device_label(device))
+        enabled = _device_routes(device, "enabledRoutes")
+        unexpected_enabled = [
+            route for route in enabled if route not in allowed_routes
+        ]
+        if unexpected_enabled:
+            problems.append(
+                f"cluster device {_device_label(device)} has unexpected enabled routes: "
+                + ", ".join(unexpected_enabled)
+            )
+        if (
+            GATEWAY_ROUTE_ADVERTISED in advertised
+            and TAILSCALE_PROXY_TAG in tags
+        ):
+            if _is_gateway_route_connector(device):
+                advertising.append(_device_label(device))
+            else:
+                problems.append(
+                    f"cluster device {_device_label(device)} advertises "
+                    f"{GATEWAY_ROUTE_ADVERTISED} but is not a gateway-route Connector device"
+                )
     if not advertising:
         problems.append(
-            f"no cluster device advertises {GATEWAY_ROUTE_ADVERTISED}"
+            "no gateway-route Connector device advertises "
+            f"{GATEWAY_ROUTE_ADVERTISED}"
         )
 
 

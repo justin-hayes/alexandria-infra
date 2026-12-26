@@ -2090,7 +2090,8 @@ class VerifyPlatformTests(unittest.TestCase):
             self.assertEqual(code, 1, output)
             self.assertIn("FAIL gateway-route", output)
             self.assertIn(
-                "no cluster device advertises 192.168.0.240/32", output
+                "no gateway-route Connector device advertises 192.168.0.240/32",
+                output,
             )
 
         with self.subTest(case="extra"):
@@ -2116,7 +2117,57 @@ class VerifyPlatformTests(unittest.TestCase):
             self.assertIn("FAIL gateway-route", output)
             self.assertIn("advertises unexpected routes: 192.168.0.0/24", output)
             self.assertIn(
-                "no cluster device advertises 192.168.0.240/32", output
+                "no gateway-route Connector device advertises 192.168.0.240/32",
+                output,
+            )
+
+        with self.subTest(case="unexpected-enabled"):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            connector_devices(answers)[0]["enabledRoutes"].append(
+                "192.168.0.0/24"
+            )
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn("FAIL gateway-route", output)
+            self.assertIn(
+                "has unexpected enabled routes: 192.168.0.0/24", output
+            )
+
+        with self.subTest(case="non-connector-advertiser"):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            private_dns = next(
+                device
+                for device in answers["probe"]["tailnet_devices"]["devices"]
+                if device["hostname"] == "private-dns-0"
+            )
+            private_dns["advertisedRoutes"] = ["192.168.0.240/32"]
+            private_dns["enabledRoutes"] = ["192.168.0.240/32"]
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn("FAIL gateway-route", output)
+            self.assertIn(
+                "is not a gateway-route Connector device", output
+            )
+
+        with self.subTest(case="operator-advertises"):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            operator = next(
+                device
+                for device in answers["probe"]["tailnet_devices"]["devices"]
+                if device["hostname"] == "tailscale-operator"
+            )
+            operator["advertisedRoutes"] = ["192.168.0.240/32"]
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn("FAIL gateway-route", output)
+            self.assertIn(
+                "advertises unexpected routes: 192.168.0.240/32", output
             )
 
     def test_gateway_route_tailnet_api_error_exits_two(self) -> None:

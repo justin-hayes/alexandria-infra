@@ -83,10 +83,10 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
 - The `scripts/verify_platform.py` `gateway-route` gate constants: HTTPS GET
   `https://x.apps.justinhayes.me/` to `192.168.0.240:443` with system trust and
   hostname verification, expected HTTP 404; TCP connect to `192.168.0.240:80`
-  expected refused; Tailscale API devices query requiring at least one cluster
-  device tagged `tag:alexandria-platform` or `tag:k8s-operator` to advertise
-  exactly `192.168.0.240/32` and no cluster device to advertise any other
-  route.
+  expected refused; Tailscale API devices query requiring at least one
+  `gateway-route` Connector device (tagged `tag:alexandria-platform` with
+  hostname prefix `gateway-route-`) to advertise exactly `192.168.0.240/32` and
+  no cluster device to advertise or enable any other route.
 
 ## Commands
 
