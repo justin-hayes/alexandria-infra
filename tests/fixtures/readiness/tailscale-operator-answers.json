@@ -1,0 +1,69 @@
+{
+  "requests": {
+    "GET /apis/apps/v1/namespaces/tailscale/deployments/operator": {
+      "status": 200,
+      "body": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "operator",
+          "namespace": "tailscale"
+        },
+        "spec": {
+          "replicas": 1
+        },
+        "status": {
+          "readyReplicas": 1,
+          "availableReplicas": 1,
+          "conditions": [
+            {
+              "type": "Available",
+              "status": "True",
+              "reason": "MinimumReplicasAvailable",
+              "message": "Deployment has minimum availability."
+            }
+          ]
+        }
+      }
+    },
+    "GET /api/v1/namespaces/tailscale/secrets/operator-oauth": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+          "name": "operator-oauth",
+          "namespace": "tailscale"
+        },
+        "data": {
+          "client_id": "cmVhZGluZXNzLWZpeHR1cmUtY2xpZW50LWlk",
+          "client_secret": "cmVhZGluZXNzLWZpeHR1cmUtY2xpZW50LXNlY3JldA=="
+        }
+      }
+    }
+  },
+  "probe": {
+    "tailnet_devices": {
+      "devices": [
+        {
+          "name": "tailscale-operator.example.ts.net",
+          "hostname": "tailscale-operator",
+          "tags": ["tag:k8s-operator"],
+          "authorized": true,
+          "addresses": ["100.64.0.205", "fd7a:115c:a1e0::1f"],
+          "advertisedRoutes": [],
+          "enabledRoutes": []
+        },
+        {
+          "name": "dev01.example.ts.net",
+          "hostname": "dev01",
+          "tags": [],
+          "authorized": true,
+          "addresses": ["100.64.0.206", "fd7a:115c:a1e0::103"],
+          "advertisedRoutes": [],
+          "enabledRoutes": []
+        }
+      ]
+    }
+  }
+}

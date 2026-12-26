@@ -1,0 +1,112 @@
+{
+  "requests": {
+    "GET /api/v1/namespaces/tailscale/secrets/operator-oauth": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "Secret",
+        "metadata": {
+          "name": "operator-oauth",
+          "namespace": "tailscale"
+        },
+        "data": {
+          "client_id": "cmVhZGluZXNzLWZpeHR1cmUtY2xpZW50LWlk",
+          "client_secret": "cmVhZGluZXNzLWZpeHR1cmUtY2xpZW50LXNlY3JldA=="
+        }
+      }
+    }
+  },
+  "probe": {
+    "tailnet_devices": {
+      "devices": [
+        {
+          "name": "tailscale-operator.example.ts.net",
+          "hostname": "tailscale-operator",
+          "tags": [
+            "tag:k8s-operator"
+          ],
+          "authorized": true,
+          "addresses": [
+            "100.64.0.205",
+            "fd7a:115c:a1e0::1f"
+          ],
+          "advertisedRoutes": [],
+          "enabledRoutes": []
+        },
+        {
+          "name": "dev01.example.ts.net",
+          "hostname": "dev01",
+          "tags": [],
+          "authorized": true,
+          "addresses": [
+            "100.64.0.206",
+            "fd7a:115c:a1e0::103"
+          ],
+          "advertisedRoutes": [],
+          "enabledRoutes": []
+        },
+        {
+          "name": "gateway-route-0.example.ts.net",
+          "hostname": "gateway-route-0",
+          "tags": [
+            "tag:alexandria-platform"
+          ],
+          "authorized": true,
+          "addresses": [
+            "100.64.0.200",
+            "fd7a:115c:a1e0::100"
+          ],
+          "advertisedRoutes": [
+            "192.168.0.240/32"
+          ],
+          "enabledRoutes": [
+            "192.168.0.240/32"
+          ]
+        },
+        {
+          "name": "gateway-route-1.example.ts.net",
+          "hostname": "gateway-route-1",
+          "tags": [
+            "tag:alexandria-platform"
+          ],
+          "authorized": true,
+          "addresses": [
+            "100.64.0.201",
+            "fd7a:115c:a1e0::101"
+          ],
+          "advertisedRoutes": [
+            "192.168.0.240/32"
+          ],
+          "enabledRoutes": [
+            "192.168.0.240/32"
+          ]
+        },
+        {
+          "name": "private-dns-0.example.ts.net",
+          "hostname": "private-dns-0",
+          "tags": [
+            "tag:alexandria-platform"
+          ],
+          "authorized": true,
+          "addresses": [
+            "100.64.0.202",
+            "fd7a:115c:a1e0::102"
+          ],
+          "advertisedRoutes": [],
+          "enabledRoutes": []
+        }
+      ]
+    },
+    "http": {
+      "https": {
+        "status": 404
+      },
+      "port_80": {
+        "outcome": "timeout"
+      }
+    },
+    "route": {
+      "interface": "tailscale0"
+    }
+  }
+}

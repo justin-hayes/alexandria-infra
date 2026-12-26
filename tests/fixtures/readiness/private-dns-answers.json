@@ -1,0 +1,107 @@
+{
+  "requests": {
+    "GET /api/v1/namespaces/platform-dns/services/private-dns": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {
+          "name": "private-dns",
+          "namespace": "platform-dns",
+          "annotations": {
+            "tailscale.com/hostname": "private-dns",
+            "tailscale.com/proxy-group": "private-dns",
+            "tailscale.com/tags": "tag:alexandria-platform"
+          }
+        },
+        "spec": {
+          "type": "LoadBalancer",
+          "loadBalancerClass": "tailscale",
+          "selector": {
+            "app.kubernetes.io/name": "private-dns"
+          },
+          "ports": [
+            {
+              "name": "dns-udp",
+              "protocol": "UDP",
+              "port": 53,
+              "targetPort": "dns-udp"
+            },
+            {
+              "name": "dns-tcp",
+              "protocol": "TCP",
+              "port": 53,
+              "targetPort": "dns-tcp"
+            }
+          ]
+        },
+        "status": {
+          "loadBalancer": {
+            "ingress": [
+              {
+                "hostname": "private-dns.example.ts.net",
+                "ip": "100.64.0.10"
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "probe": {
+    "dns": {
+      "queries": {
+        "udp x.apps.justinhayes.me A": {
+          "rcode": "NOERROR",
+          "authoritative": true,
+          "recursion_available": false,
+          "answers": [
+            {
+              "name": "x.apps.justinhayes.me.",
+              "type": "A",
+              "ttl": 300,
+              "data": "192.168.0.240"
+            }
+          ]
+        },
+        "tcp x.apps.justinhayes.me A": {
+          "rcode": "NOERROR",
+          "authoritative": true,
+          "recursion_available": false,
+          "answers": [
+            {
+              "name": "x.apps.justinhayes.me.",
+              "type": "A",
+              "ttl": 300,
+              "data": "192.168.0.240"
+            }
+          ]
+        },
+        "udp x.apps.justinhayes.me AAAA": {
+          "rcode": "NOERROR",
+          "authoritative": true,
+          "recursion_available": false,
+          "answers": []
+        },
+        "tcp x.apps.justinhayes.me AAAA": {
+          "rcode": "NOERROR",
+          "authoritative": true,
+          "recursion_available": false,
+          "answers": []
+        },
+        "udp example.com A": {
+          "rcode": "REFUSED",
+          "authoritative": false,
+          "recursion_available": false,
+          "answers": []
+        },
+        "tcp example.com A": {
+          "rcode": "REFUSED",
+          "authoritative": false,
+          "recursion_available": false,
+          "answers": []
+        }
+      }
+    }
+  }
+}

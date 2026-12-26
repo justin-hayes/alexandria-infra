@@ -95,6 +95,13 @@ jobs:
           tofu init -backend=false -input=false -no-color
           tofu validate -no-color
 
+      - name: Validate external OpenTofu root without a backend
+        working-directory: tofu/external
+        run: |
+          tofu fmt -check -recursive
+          tofu init -backend=false -input=false -no-color
+          tofu validate -no-color
+
   database:
     needs: changes
     if: needs.changes.outputs.database == 'true'

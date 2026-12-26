@@ -7,7 +7,7 @@ credentials, or deployment authorities.
 
 The gate performs these checks:
 
-- exact OpenTofu formatting, backend-free initialization, and configuration validation;
+- exact OpenTofu formatting, backend-free initialization, and configuration validation for both the `tofu` and `tofu/external` roots;
 - installation of the pinned Ansible collections and syntax checks for the site, reset, database, and object-store playbooks;
 - a full-history gitleaks scan of every commit reachable from the pull request, including merge-commit diffs and commit messages, with redacted output, allowing only exact known fixture values by value and never by path;
 - repository policy checks for committed secrets, private identifiers, mutable component references, and ownership overlap;
@@ -35,7 +35,14 @@ ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/datab
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/object-store.yml
 python3 -m unittest -v --durations 0 $(ls tests/test_*.py | grep -v '^tests/test_database_playbook\.py$' | grep -v '^tests/test_object_store_playbook\.py$')
 (cd tofu && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
+(cd tofu/external && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
 ```
+
+Both OpenTofu checks are credential-free: `tofu/external` initializes and
+validates without `DESEC_API_TOKEN` or `TAILSCALE_API_KEY` because provider
+authentication is only read from the environment at plan or apply time. The
+tailnet policy's own tests run at Tailscale during a plan, so this check does
+not run them.
 
 The two playbook suites are excluded from that fast gate check; run them with
 the shard or parallel commands below.
@@ -164,8 +171,20 @@ sender is the repository owner. It is a warning rather than a required check;
 `scripts/verify_platform.py` holds the readiness gates for the platform
 verdicts (`docs/adr/0008-cilium-gateway-and-readiness-command.md` §4). It runs
 on the trusted control machine against the operator's current admin kubeconfig
-context (`~/.kube/config` by default, or `--kubeconfig`/`--context`). It only
-reads the cluster with `GET` requests and never changes it.
+context (`~/.kube/config` by default, or `--kubeconfig`/`--context`). It reads
+the cluster with `GET` requests, queries the Tailscale API for the tailnet
+device list using the Operator's OAuth client read from the
+`tailscale/operator-oauth` Secret, sends read-only UDP and TCP DNS queries
+with recursion desired (`RD=1`) to the private DNS Tailscale Service address
+recorded in its Kubernetes `Service` status, queries the control machine's
+normal system resolver for the split DNS hosts, reads the control machine's
+effective Tailscale split DNS mapping with the read-only
+`tailscale dns status` command, checks that the local route to the Gateway
+address uses a `tailscale` interface, runs read-only HTTPS/TLS and TCP
+connection probes against the Gateway address `192.168.0.240` including the
+smoke `/dial` requests, and never changes the cluster, the tailnet, either
+service, or port state; OAuth credentials and tokens are never printed or
+written to reports.
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
@@ -178,8 +197,98 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 `cilium-healthy`, `kube-proxy-replaced`, `hubble-relay`,
 `legacy-datapath-absent`, `cross-node-connectivity`, `argocd-healthy`,
 `repository-scope`, `root-handoff`, and `ownership-disjoint`. `PlatformReady`
-and `MouseionOnboardingReady` are accepted but have no gates yet, so they stay
-withheld until their tickets add gates.
+holds `certificates-internal`, `store-platform`, `store-mouseion`,
+`wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
+`gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. All eleven are
+implemented: `certificates-internal`
+passes when the
+cert-manager controller, cainjector, and webhook deployments are
+available and the `external-secrets/bitwarden-tls-certs` Certificate reports
+`Ready`; `store-platform` passes when the
+`external-secrets/bitwarden-sdk-server` Deployment reports the `Available`
+condition with ready and available replicas meeting `spec.replicas` (at least
+one), the `bitwarden-platform` `ClusterSecretStore` reports `Ready`, and the
+`external-secrets/platform-canary` `ExternalSecret` reports `Ready` with a
+successful `refreshTime` within the last two hours; `store-mouseion` passes
+under the same SDK-server, store, and canary checks for `bitwarden-mouseion` and
+`external-secrets/mouseion-canary`; `wildcard-certificate` reads the
+`platform-gateway/wildcard-apps` Certificate and its namespaced
+`letsencrypt-production` Issuer, and passes when the Certificate reports
+`Ready`, `spec.dnsNames` covers `*.apps.justinhayes.me`, `status.notAfter` is
+at least 21 days away, and the Issuer uses the Let's Encrypt production ACME
+server `https://acme-v02.api.letsencrypt.org/directory`;
+`tailscale-operator` passes when the
+`tailscale/operator` Deployment reports the `Available` condition with ready and
+available replicas meeting `spec.replicas`, its `operator-oauth` Secret provides
+`client_id`/`client_secret` for the Tailscale API, the `tailscale-operator`
+device is authorized and carries only `tag:k8s-operator`, and no cluster device
+tagged `tag:k8s-operator` or `tag:alexandria-platform` advertises or has enabled
+routes other than the Gateway route `192.168.0.240/32` (which only a
+`tag:alexandria-platform` device may carry); `private-dns` reads the
+Tailscale address from the `platform-dns/private-dns` Service status and queries
+it over both UDP and TCP with `RD=1`: each response must echo the query
+question with `IN` class, come from the queried server address, and use `IN`
+class answers. `x.apps.justinhayes.me` A must answer authoritatively
+`192.168.0.240` with TTL 300 and no recursion, AAAA must return NODATA, and
+`example.com` must be `REFUSED`; `gateway` reads the
+`platform-gateway/shared` Gateway and passes when its Gateway-level `Accepted`
+and `Programmed` conditions are `True` with `observedGeneration` matching
+`metadata.generation`, every current listener reports `ResolvedRefs` `True`
+and current-generation conditions, the spec has the single `https` HTTPS 443
+listener for `*.apps.justinhayes.me`, `status.listeners` matches the spec
+listener count/names (and any reported ports), any present Gateway-level
+`ResolvedRefs` is `True` and current, and `192.168.0.240` is its only address
+in both the requested spec and the controller-reported status;
+`gateway-route` requires the local route to `192.168.0.240` to use a
+`tailscale` interface, sends an HTTPS GET for
+`https://x.apps.justinhayes.me/` to `192.168.0.240` (equivalent to
+`curl --resolve x.apps.justinhayes.me:443:192.168.0.240`), validates the
+certificate chain and hostname, requires HTTP 404, requires that port 80 on
+`192.168.0.240` does not accept connections (a refused, timed-out,
+host-unreachable, or network-unreachable connection attempt passes; an
+established connection fails), and then uses the Tailscale API to require at
+least one authorized `gateway-route` Connector device (tagged
+`tag:alexandria-platform` with hostname prefix `gateway-route-`) whose
+`advertisedRoutes` are exactly `192.168.0.240/32` and whose `enabledRoutes`
+contain it, with one replica allowed to be absent while any remaining
+Connector device stays valid and no cluster device advertises or enables any
+other route; certificate verification failure, a wrong status, an accepted
+port 80 connection, a non-tailnet route, missing routes, extra or wrong
+routes, disabled/unauthorized/stale devices, or a missing OAuth Secret are
+failures, while HTTPS probe errors, unexpected TCP probe errors, route lookup
+errors, and Tailscale API errors are evaluation errors; `split-dns` reads the
+configured `private_dns_address` from the git-ignored
+`tofu/external/terraform.tfvars` on the trusted control machine (ignoring
+comments and requiring exactly one IPv4 assignment), compares it with the live
+`platform-dns/private-dns` Service address and the effective live Tailscale
+split DNS mapping from `tailscale dns status` (the `apps.justinhayes.me`
+mapping must map only to the configured/live address), and queries the
+control machine's normal system resolver: `x.apps.justinhayes.me` A must
+return `192.168.0.240`, while `justinhayes.me` and `example.com` must resolve
+to public non-app addresses (their exact public address sets are not pinned,
+so unrelated public DNS changes do not fail; a missing or malformed
+configured address or split DNS probe is an evaluation error, and an address
+or mapping mismatch or wrong answer is a failure).
+`smoke-path` resolves `smoke.apps.justinhayes.me` through the control machine's
+normal system resolver to `192.168.0.240`; reads the `platform-smoke` Pods to
+require one Running and Ready `front` Pod and one Running and Ready `back` Pod
+on different Nodes; and sends an HTTPS GET to
+`https://smoke.apps.justinhayes.me/dial?host=back&port=8080&request=hostname`
+via `192.168.0.240` with certificate verification, requiring HTTP 200 and an
+agnhost JSON `responses` array containing exactly the back Pod's hostname.
+`smoke-denials` resolves the same name to `192.168.0.240`, reads the back Pod's
+IP, requires the same allowed front-to-back `/dial` positive control to
+succeed, then sends verified-certificate HTTPS `/dial` requests through the
+front Pod to `1.1.1.1:443` and to the back Pod's undeclared UDP port `8081`;
+both denials must return no `responses` and an agnhost `errors` entry whose
+semantics show a network-layer policy denial (timeout, refused, or unreachable),
+not an unsupported protocol or HTTP/TLS protocol error, and an HTTP error
+status from the route is a failure, not a denial. It also requires port 80 on
+`192.168.0.240` not to accept connections (refused, timed-out,
+host-unreachable, or network-unreachable connection attempts pass; an
+established connection fails).
+`PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
+gates yet, so it stays withheld.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a
@@ -187,7 +296,8 @@ gate cannot be evaluated (including unreachable API, authorization failure, or
 a malformed recorded answer). Error precedence is `2`, then `1`, then `0`.
 
 Known failures live in `docs/validation/readiness-allowlist.json` as
-`{"BootstrapReady": {"<gate-id>": "<GitHub issue URL>"}}`. Every entry must name
+`{"BootstrapReady": {"<gate-id>": "<GitHub issue URL>"}}`; empty verdict maps
+such as `{"BootstrapReady": {}, "PlatformReady": {}}` are valid. Every entry must name
 an existing gate and an issue URL. An allowlisted failure prints its ticket and
 still withholds the verdict; a passing gate that is still allowlisted is itself
 a failure in the console, report and exit status, so un-allowlist gates when
@@ -195,11 +305,18 @@ their tickets land.
 
 With `--report <directory>` the command writes a sanitized Markdown report
 named `<UTC compact timestamp>-<verdict or gates>.md` containing the date,
-duration, source revisions, component pins read from the repository, each gate,
-and the final verdicts. Source revisions include the Infra commit and the
-reconciled `alexandria-platform` revision observed from the root Application
-when available; otherwise the report says it was not observed. Reports never
-contain Secret data, tokens, certificates, kubeconfig, or raw API objects.
+duration, source revisions, component pins, each gate, and the final verdicts.
+Source revisions include the Infra commit and the reconciled
+`alexandria-platform` revision observed from the root Application when
+available; otherwise the report says it was not observed. Component pins
+include the substrate versions read from the repository plus literal platform
+pins observed read-only from Argo CD Applications (cert-manager, External
+Secrets, cert-manager-desec-webhook, and Tailscale Operator chart
+targetRevisions) and Deployments (CoreDNS and agnhost image digests); any pin
+not observed is reported as `not observed`. Reports never contain Secret
+data, tokens, certificates, kubeconfig, tailnet addresses or names, raw
+backend response text, or raw API objects; passing and failing reports redact
+private identifiers by construction.
 
 Ownership declarations are parsed by the shared `scripts/ownership.py` helper
 in both `scripts/validate_repository.py` and the live `ownership-disjoint`
@@ -208,7 +325,9 @@ Infra CI check validates the Infra declaration only; `alexandria-platform`
 validates its own declaration, and the live gate checks that every declared
 Infra bootstrap claim exists without Argo CD tracking metadata.
 
-Without a cluster, the unit tests replay recorded Kubernetes answers from
+Without a cluster, tailnet, or system-resolver access, the unit tests replay
+recorded Kubernetes, Tailscale API, private DNS, normal-resolver, and
+HTTP/TLS and TCP port probe answers for passing and failing cases from
 `tests/fixtures/readiness/`:
 
 ```bash

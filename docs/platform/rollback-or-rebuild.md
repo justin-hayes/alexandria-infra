@@ -29,8 +29,8 @@ Run everything from the trusted control machine.
 ## Authoritative inputs
 
 - The current readiness result from `scripts/verify_platform.py` and the hard
-  gate that failed. `docs/validation/readiness-allowlist.json` is empty for
-  `BootstrapReady`; an allowlisted failure does not grant a verdict.
+  gate that failed. `docs/validation/readiness-allowlist.json` has no
+  `BootstrapReady` entries; an allowlisted failure does not grant a verdict.
 - Source declarations: `alexandria-infra` history, `ansible/inventory.yml`,
   `ansible/group_vars/all/vars.yml`, and the Bootstrap playbooks; the protected
   `main` branch of `alexandria-platform` (`GITOPS-01`), rooted at

@@ -88,7 +88,12 @@ def iter_files(paths: Iterable[Path]) -> Iterable[Path]:
         if path.is_file():
             yield path
         elif path.is_dir():
-            yield from sorted(item for item in path.rglob("*") if item.is_file())
+            # .terraform/ holds downloaded providers, which this repository does not own.
+            yield from sorted(
+                item
+                for item in path.rglob("*")
+                if item.is_file() and ".terraform" not in item.relative_to(path).parts
+            )
 
 
 def tracked_files() -> list[Path]:

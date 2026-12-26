@@ -125,8 +125,11 @@
 - name: Install and verify the Cilium bootstrap datapath
   ansible.builtin.import_playbook: bootstrap-network.yml
 
-- name: Install the pinned Argo CD bootstrap controllers
-  ansible.builtin.import_playbook: bootstrap-argocd.yml
-
+# Deliver the pre-ESO Bitwarden token Secrets before Argo CD waits for the
+# complete catalog. ESO stores and canaries in that catalog depend on them, so
+# a clean rebuild would otherwise time out with missing token Secrets.
 - name: Deliver the Bitwarden machine-account tokens to the cluster
   ansible.builtin.import_playbook: bootstrap-credentials.yml
+
+- name: Install the pinned Argo CD bootstrap controllers
+  ansible.builtin.import_playbook: bootstrap-argocd.yml

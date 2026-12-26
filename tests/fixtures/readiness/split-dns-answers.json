@@ -1,0 +1,121 @@
+{
+  "requests": {
+    "GET /api/v1/namespaces/platform-dns/services/private-dns": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "Service",
+        "metadata": {
+          "name": "private-dns",
+          "namespace": "platform-dns",
+          "annotations": {
+            "tailscale.com/hostname": "private-dns",
+            "tailscale.com/proxy-group": "private-dns",
+            "tailscale.com/tags": "tag:alexandria-platform"
+          }
+        },
+        "spec": {
+          "type": "LoadBalancer",
+          "loadBalancerClass": "tailscale",
+          "selector": {
+            "app.kubernetes.io/name": "private-dns"
+          },
+          "ports": [
+            {
+              "name": "dns-udp",
+              "protocol": "UDP",
+              "port": 53,
+              "targetPort": "dns-udp"
+            },
+            {
+              "name": "dns-tcp",
+              "protocol": "TCP",
+              "port": 53,
+              "targetPort": "dns-tcp"
+            }
+          ]
+        },
+        "status": {
+          "loadBalancer": {
+            "ingress": [
+              {
+                "hostname": "private-dns.example.ts.net",
+                "ip": "100.64.0.207"
+              }
+            ]
+          }
+        }
+      }
+    }
+  },
+  "probe": {
+    "resolver": {
+      "queries": {
+        "A x.apps.justinhayes.me": {
+          "rcode": "NOERROR",
+          "answers": [
+            {
+              "name": "x.apps.justinhayes.me.",
+              "type": "A",
+              "ttl": 0,
+              "data": "192.168.0.240"
+            }
+          ]
+        },
+        "A justinhayes.me": {
+          "rcode": "NOERROR",
+          "answers": [
+            {
+              "name": "justinhayes.me.",
+              "type": "A",
+              "ttl": 0,
+              "data": "185.199.108.153"
+            },
+            {
+              "name": "justinhayes.me.",
+              "type": "A",
+              "ttl": 0,
+              "data": "185.199.109.153"
+            },
+            {
+              "name": "justinhayes.me.",
+              "type": "A",
+              "ttl": 0,
+              "data": "185.199.110.153"
+            },
+            {
+              "name": "justinhayes.me.",
+              "type": "A",
+              "ttl": 0,
+              "data": "185.199.111.153"
+            }
+          ]
+        },
+        "A example.com": {
+          "rcode": "NOERROR",
+          "answers": [
+            {
+              "name": "example.com.",
+              "type": "A",
+              "ttl": 0,
+              "data": "104.20.23.154"
+            },
+            {
+              "name": "example.com.",
+              "type": "A",
+              "ttl": 0,
+              "data": "172.66.147.243"
+            }
+          ]
+        }
+      }
+    },
+    "split_dns": {
+      "mapping": {
+        "apps.justinhayes.me": [
+          "100.64.0.207"
+        ]
+      }
+    }
+  }
+}

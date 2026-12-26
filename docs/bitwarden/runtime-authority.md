@@ -39,6 +39,8 @@ as non-secret recovery inputs (`LIFE-07`).
 | Identity server URL | `https://vault.bitwarden.eu/identity` |
 | `alexandria-platform` project ID | `809297cc-559a-41bb-be0e-b4f201360555` |
 | `mouseion` project ID | `e15e2d44-2708-4305-abb4-b4f2013616d0` |
+| Platform canary | `external-secrets/platform-canary` |
+| Mouseion canary | `external-secrets/mouseion-canary` |
 
 ## Boundary
 
@@ -51,7 +53,31 @@ Tokens exist only in `ansible/group_vars/all/bitwarden-vault.yml`, a
 git-ignored Ansible Vault holding `vault_bitwarden_platform_machine_account_token`
 and `vault_bitwarden_mouseion_machine_account_token` (`SECRET-02`). Its
 passphrase stays outside the repository and outside the recovery bundle.
-Canary values are harmless and are never copied out of Bitwarden.
+Canary values are harmless and are never copied out of Bitwarden. The platform
+canary is `ExternalSecret external-secrets/platform-canary`, backed by
+`ClusterSecretStore bitwarden-platform`; it materializes Secret
+`external-secrets/platform-canary` key `value` from `platform.canary.value`.
+The mouseion canary is `ExternalSecret external-secrets/mouseion-canary`,
+backed by `ClusterSecretStore bitwarden-mouseion`; it materializes Secret
+`external-secrets/mouseion-canary` key `value` from `mouseion.canary.value`.
+
+The `alexandria-platform` project also holds `platform-gateway.desec.token`,
+the limited deSEC API token `alexandria-cert-manager` used by the cert-manager
+deSEC webhook (`EDGE-07`, `EDGE-08`). The scope is the component name allowed
+by the parent spec, not a namespace. The token is created in deSEC outside
+OpenTofu and never widens to domain or token management. Its secret exists only
+in Bitwarden; it is never written to OpenTofu HCL, variables, state, or the
+recovery bundle. Only its non-secret token ID enters the `tofu/external`
+variables. See [docs/platform/desec-token.md](../platform/desec-token.md) for
+creation, rotation, and removal.
+
+It also holds `tailscale.operator-oauth.client_id` and
+`tailscale.operator-oauth.client_secret`, the OAuth client that the Tailscale
+Operator uses, limited to `tag:k8s-operator`. The client is created in the
+Tailscale admin console outside OpenTofu (`EDGE-09`), and neither value enters
+HCL, variables, state, or the recovery bundle. See
+[docs/platform/tailnet-policy.md](../platform/tailnet-policy.md) for creation,
+rotation, and revocation.
 
 The current tokens were created on 2026-10-29 with a 90-day expiry, so they
 expire around 2027-01-27. Rotate them before that date.
@@ -84,7 +110,9 @@ bws_as mouseion secret list -o json | jq -r '.[].key'
 Expected:
 
 - `platform` sees only `809297cc-559a-41bb-be0e-b4f201360555 alexandria-platform`
-  and only the key `platform.canary.value`.
+  and only the keys `platform.canary.value`, `platform-gateway.desec.token`,
+  `tailscale.operator-oauth.client_id`, and
+  `tailscale.operator-oauth.client_secret`.
 - `mouseion` sees only `e15e2d44-2708-4305-abb4-b4f2013616d0 mouseion` and only
   the keys `mouseion.canary.value`, `mouseion.database.password`,
   `mouseion.database-readonly.password`
