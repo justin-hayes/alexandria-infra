@@ -9,7 +9,7 @@ The gate performs these checks:
 
 - exact OpenTofu formatting, backend-free initialization, and configuration validation;
 - installation of the pinned Ansible collections and syntax checks for the site, reset, database, and object-store playbooks;
-- a full-history gitleaks scan of every commit reachable from the pull request, with redacted output, allowing known test values by exact value and never by path;
+- a full-history gitleaks scan of every commit reachable from the pull request, with redacted output, allowing known fixture values and placeholders by value and never by path;
 - repository policy checks for committed secrets, mutable component references, and ownership overlap;
 - the Python test suite except the database and object-store playbook suites, including negative policy fixtures and the harness diagnostics, pre-baked image build, reuse, and cleanup tests in `tests/test_standalone_vm.py` (the validate job runs on every pull request, including docs-only changes).
 
@@ -40,7 +40,7 @@ The two playbook suites are excluded from that fast gate check; run them with
 the shard or parallel commands below.
 
 The secret scan reads `.gitleaks.toml` at the repository root, which extends the
-default gitleaks rules and allows known fixture values and placeholders by exact
+default gitleaks rules and allows known fixture values and placeholders by
 value; it never allows a path. The workflow installs gitleaks 8.30.1 from its
 GitHub release after checking the archive's SHA-256, and runs the scan over the
 full checkout (`fetch-depth: 0`) with `--log-opts=HEAD --redact`, so a finding
