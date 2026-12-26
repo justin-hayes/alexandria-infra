@@ -9,7 +9,7 @@ The gate performs these checks:
 
 - exact OpenTofu formatting, backend-free initialization, and configuration validation for both the `tofu` and `tofu/external` roots;
 - installation of the pinned Ansible collections and syntax checks for the site, reset, database, and object-store playbooks;
-- repository policy checks for committed secrets, mutable component references, and ownership overlap;
+- repository policy checks for committed secrets, private identifiers, mutable component references, and ownership overlap;
 - the Python test suite except the database and object-store playbook suites, including negative policy fixtures and the harness diagnostics, pre-baked image build, reuse, and cleanup tests in `tests/test_standalone_vm.py` (the validate job runs on every pull request, including docs-only changes).
 
 The database and object-store playbook tests each run in four parallel jobs,
@@ -92,6 +92,32 @@ naming every failing shard and its log path when any shard fails. Logs are kept
 for diagnosis, and the runner relies on the test harness cleanup to remove containers, networks,
 volumes, and loop devices. CI keeps its own four-shard matrices and does not use
 this local runner.
+
+## Private identifier rule
+
+`python3 scripts/validate_repository.py identifiers` scans every tracked file
+(the same file list as the secret check) and also runs as part of `all`. It
+refuses these private identifiers:
+
+- a generated tailnet name: `tail`, then at least four hexadecimal digits, then
+  `.ts.net` (case-insensitive), including a host name under one. `example.ts.net`,
+  names under `example.ts.net`, and the literal placeholder `<tailnet>.ts.net`
+  are allowed.
+- an IPv4 address in `100.64.0.0/10`, except the test range `100.64.0.0` through
+  `100.64.0.255` and Tailscale's public DNS address `100.100.100.100`.
+- an IPv6 address beginning with the tailnet prefix formed by the three
+  colon-separated groups `fd7a`, `115c`, and `a1e0`, except the compressed prefix
+  followed by exactly one hexadecimal group (the test form).
+- an email address, unless its domain is `justinhayes.me`, `github.com`,
+  `example.com`, a subdomain of one of those, or ends in `.invalid`. A systemd
+  unit such as `postgresql@19-main.service` is not an email address.
+
+A finding names the relative file path, line number, and kind (`tailnet name`,
+`tailnet IPv4 address`, `tailnet IPv6 address`, or `email address`) and never
+repeats the refused value. LAN addresses and Bitwarden organization or project
+IDs are allowed. Refused examples in tests are constructed at runtime rather than
+committed as literals; if known-bad identifier fixtures are added, they must be
+listed by exact path in `KNOWN_BAD_IDENTIFIER_FIXTURES`.
 
 ## Platform readiness command
 
@@ -324,4 +350,5 @@ run was removed there.
 
 The policy fixtures live in `tests/fixtures/policies/`. They are intentionally
 excluded from the repository-wide secret scan so the tests can pass known-bad
-content to each policy check explicitly.
+content to each policy check explicitly. Refused identifier examples are built at
+runtime in the tests so no refused value needs to be committed.

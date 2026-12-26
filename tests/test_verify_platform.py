@@ -1360,7 +1360,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
                 answers["probe"]["tailnet_devices"]["devices"].append(
                     {
-                        "name": "alexandria-proxy.taildc9a7d.ts.net",
+                        "name": "alexandria-proxy.example.ts.net",
                         "hostname": "alexandria-proxy",
                         "tags": ["tag:alexandria-platform"],
                         "authorized": True,
@@ -1382,7 +1382,7 @@ class VerifyPlatformTests(unittest.TestCase):
         answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
         answers["probe"]["tailnet_devices"]["devices"].append(
             {
-                "name": "gateway-route-0.taildc9a7d.ts.net",
+                "name": "gateway-route-0.example.ts.net",
                 "hostname": "gateway-route-0",
                 "tags": ["tag:alexandria-platform"],
                 "authorized": True,
@@ -3177,7 +3177,7 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(code, 0, output)
         self.assertIn("PASS split-dns", output)
-        self.assertIn("100.89.187.172", output)
+        self.assertIn("100.64.0.207", output)
         self.assertIn("192.168.0.240", output)
 
     def test_split_dns_gate_fails_for_failing_answers(self) -> None:
@@ -3217,7 +3217,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 "GET /api/v1/namespaces/platform-dns/services/private-dns"
             ]["body"]["status"]["loadBalancer"]["ingress"][0][
                 "ip"
-            ] = "100.89.187.173"
+            ] = "100.64.0.208"
 
         def missing_service_address(answers):
             answers["requests"][
@@ -3258,7 +3258,7 @@ class VerifyPlatformTests(unittest.TestCase):
             (
                 "service-mismatch",
                 service_mismatch,
-                "configured private DNS address 100.89.187.172 does not match live Service address 100.89.187.173",
+                "configured private DNS address 100.64.0.207 does not match live Service address 100.64.0.208",
             ),
             ("missing-address", missing_service_address, "no Tailscale address"),
             (
@@ -3363,7 +3363,7 @@ class VerifyPlatformTests(unittest.TestCase):
             return root
 
         passing_text = (
-            'locals {\n  private_dns_address = "100.89.187.172"\n}\n'
+            'locals {\n  private_dns_address = "100.64.0.207"\n}\n'
         )
         code, output, _ = self.run_command(
             ["--gate", "split-dns"],
@@ -3387,8 +3387,8 @@ class VerifyPlatformTests(unittest.TestCase):
             ),
             (
                 "duplicate",
-                'locals {\n  private_dns_address = "100.89.187.172"\n'
-                '  private_dns_address = "100.89.187.172"\n}\n',
+                'locals {\n  private_dns_address = "100.64.0.207"\n'
+                '  private_dns_address = "100.64.0.207"\n}\n',
                 "must set private_dns_address exactly once",
             ),
             (
@@ -3413,13 +3413,13 @@ class VerifyPlatformTests(unittest.TestCase):
             answers=answers,
             root=make_root(
                 "mismatch",
-                'locals {\n  private_dns_address = "100.89.187.173"\n}\n',
+                'locals {\n  private_dns_address = "100.64.0.208"\n}\n',
             ),
         )
         self.assertEqual(code, 1, output)
         self.assertIn("FAIL split-dns", output)
         self.assertIn(
-            "configured private DNS address 100.89.187.173 does not match live Service address 100.89.187.172",
+            "configured private DNS address 100.64.0.208 does not match live Service address 100.64.0.207",
             output,
         )
 

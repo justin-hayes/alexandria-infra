@@ -20,8 +20,9 @@ print, log, or commit an API access token or the client secret.
 - `tofu` 1.12.6, `curl`, and `jq`.
 - The recovery share and the bundle passphrase, as in
   [docs/platform/recovery-bundle.md](recovery-bundle.md).
-- A session on dev01 that does not use Tailscale, such as SSH to
-  `192.168.0.100`, while you apply. A wrong policy can cut off tailnet SSH.
+- A session on the trusted control machine that does not use Tailscale, such as
+  SSH to `192.168.0.100`, while you apply. A wrong policy can cut off tailnet
+  SSH.
 
 ## Authoritative inputs
 
@@ -31,8 +32,8 @@ print, log, or commit an API access token or the client secret.
   - `tailnet_operator_login`: the only member of `group:alexandria-users`.
   - `tailnet_shared_access`: the login, device and TCP ports for each person
     outside the tailnet with whom a device is shared.
-- `tailnet_hosts` in `tofu/external/tailnet.tf`: device addresses. A device that
-  joins the tailnet again can get a new address; update it here.
+  - `tailnet_hosts`: map of device addresses. A device that joins the tailnet
+    again can get a new address; update it here.
 - The OAuth client `alexandria-k8s-operator`, created outside OpenTofu
   (`EDGE-09`). Its ID and secret exist only in the Bitwarden project
   `alexandria-platform`, as `tailscale.operator-oauth.client_id` and
@@ -109,7 +110,8 @@ Devices tagged `tag:alexandria-platform` get automatic approval for the route
    ```
 
    Then, from a phone on mobile data and from a computer, both on the tailnet,
-   open an SSH session to dev01 and open Mouseion at its `ts.net` address.
+   open an SSH session to the trusted control machine and open Mouseion at its
+   `ts.net` address.
 
 6. Create the Operator's OAuth client. The policy must be applied first, or the
    tag does not exist. In the admin console, open
@@ -195,7 +197,8 @@ sharing, also remove the share in the admin console.
   approved route is `192.168.0.240/32`, and no device has any other route
   enabled.
 - `split-dns` returns `{}`. Only #61 changes that.
-- SSH to dev01 and Mouseion work from a phone and a computer.
+- SSH to the trusted control machine and Mouseion work from a phone and a
+  computer.
 - With the Operator's client, `devices` and `services` return 200. `acl` returns
   404, which is how Tailscale refuses it: the same request with the
   administration token returns 200.

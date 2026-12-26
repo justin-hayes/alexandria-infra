@@ -7,13 +7,6 @@ locals {
   gateway_ip    = "192.168.0.240"
   private_dns   = "svc:private-dns"
 
-  tailnet_hosts = {
-    alexandria = "100.83.99.84"
-    dev01      = "100.77.140.13"
-    mouseion   = "100.70.76.80"
-    pve        = "100.101.171.103"
-  }
-
   # Nothing outside the group may reach the Gateway or private DNS.
   tailnet_edge_tcp = ["${local.gateway_ip}:443", "${local.private_dns}:53"]
   tailnet_edge_udp = ["${local.private_dns}:53"]
@@ -35,7 +28,7 @@ resource "tailscale_acl" "tailnet" {
       "tag:alexandria-platform" = ["tag:k8s-operator"]
     }
 
-    hosts = local.tailnet_hosts
+    hosts = var.tailnet_hosts
 
     grants = concat(
       [

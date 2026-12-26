@@ -4,14 +4,13 @@ Live steps for #60 (`EDGE-01` to `EDGE-05`, `EDGE-09`), run from dev01 on
 2026-12-25. The policy was applied at 22:30:57Z. The procedure is in
 `docs/platform/tailnet-policy.md`. OpenTofu 1.12.6, `tailscale/tailscale` 0.30.0.
 
+Details of shared device access are not recorded here (ADR 0009 §2).
+
 ## Before
 
 - The policy was Tailscale's default: one grant from `*` to `*` on all ports.
 - The tailnet had one member and 10 devices, with no tags, advertised routes,
   Services or split DNS.
-- Four devices were shared with two logins outside the tailnet: dev01, mouseion
-  and pve with one, alexandria with the other. The default grant opened every
-  port on them.
 
 ## OpenTofu
 
@@ -29,10 +28,6 @@ Live steps for #60 (`EDGE-01` to `EDGE-05`, `EDGE-09`), run from dev01 on
 | `group:alexandria-users` | `autogroup:self` | All |
 | `group:alexandria-users` | `192.168.0.240/32` | TCP 443 |
 | `group:alexandria-users` | `svc:private-dns` | TCP and UDP 53 |
-| First login outside the tailnet | dev01 | TCP 22, 3000 |
-| First login outside the tailnet | mouseion | TCP 443 |
-| First login outside the tailnet | pve | TCP 443, 8006 |
-| Second login outside the tailnet | alexandria | TCP 443, 8096 |
 
 - No grant has `*` or an autogroup as its source.
 - Automatic approval for `tag:alexandria-platform` covers only
@@ -50,8 +45,6 @@ check for it by eye.
 
 - The operator confirmed that SSH to dev01 and Mouseion work over Tailscale from
   a computer and from a phone.
-- From dev01, the ports open on alexandria, mouseion and pve were the same before
-  and after, out of 22 checked.
 
 ## Operator's client
 
@@ -80,6 +73,4 @@ created and verified, with 10 files. The December monthly copy still predates
 
 - Reaching the Gateway or private DNS over the tailnet, and automatic approval.
   Neither exists yet (alexandria-platform#4, alexandria-platform#13).
-- That the logins outside the tailnet are limited to their ports, beyond the
-  policy tests.
 - Rotating or revoking the Operator's client.

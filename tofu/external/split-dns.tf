@@ -8,7 +8,7 @@
 # docs/platform/private-dns-split.md. The readiness command reads this committed
 # line and compares it with the live Service address.
 locals {
-  private_dns_address = "100.89.187.172"
+  private_dns_address = "100.64.0.207"
 }
 
 resource "tailscale_dns_split_nameservers" "apps" {
