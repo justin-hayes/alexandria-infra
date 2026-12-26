@@ -2773,6 +2773,7 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         for name, response, expected_body in cases:
             with self.subTest(name=name):
+                context = FakeContext(response)
                 with mock.patch.object(
                     self.verify.socket,
                     "create_connection",
@@ -2782,12 +2783,16 @@ class VerifyPlatformTests(unittest.TestCase):
                 ), mock.patch.object(
                     self.verify.ssl,
                     "create_default_context",
-                    side_effect=lambda: FakeContext(response),
+                    return_value=context,
                 ):
                     result = probe.https_get(
                         "192.168.0.240", 443, "smoke.apps.justinhayes.me", "/dial"
                     )
                 self.assertEqual(result, {"status": 200, "body": expected_body})
+                self.assertEqual(
+                    getattr(context, "minimum_version", None),
+                    self.verify.ssl.TLSVersion.TLSv1_2,
+                )
 
     def test_platform_ready_gates_are_registered_and_pass(self) -> None:
         self.assertEqual(
