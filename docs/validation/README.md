@@ -150,9 +150,11 @@ routes; `private-dns` reads the Tailscale address from the
 `x.apps.justinhayes.me` A must answer authoritatively `192.168.0.240` with TTL
 300 and no recursion, AAAA must return NODATA, and `example.com` must be
 `REFUSED`; `gateway` reads the `platform-gateway/shared` Gateway and passes when
-its `Accepted`, `Programmed`, and `ResolvedRefs` conditions are all `True` and
-`192.168.0.240` is its only address in both the requested spec and the
-controller-reported status; `split-dns` reads the committed
+its Gateway-level `Accepted` and `Programmed` conditions are `True`, every
+listener in `status.listeners` reports `ResolvedRefs` `True` (a present
+Gateway-level `ResolvedRefs` must also be `True`), and `192.168.0.240` is its
+only address in both the requested spec and the controller-reported status;
+`split-dns` reads the committed
 `private_dns_address` local from `tofu/external/split-dns.tf`, compares it with
 the live `platform-dns/private-dns` Service address, and queries the control
 machine's normal system resolver: `x.apps.justinhayes.me` A must return
