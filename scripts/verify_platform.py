@@ -75,7 +75,6 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
     "MouseionOnboardingReady": (),
 }
 EXPECTED_REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
-EXPECTED_REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
 GITHUB_ISSUE_URL = re.compile(
     r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$"
 )
