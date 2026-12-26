@@ -122,6 +122,13 @@ def source_contents() -> dict[str, str]:
         ),
         "tofu/external/terraform.tfvars": (
             f'desec_token_id = "{EXTERNAL_TFVARS_MARKER}"\n'
+            'tailnet_operator_login = "operator@example.com"\n'
+            "tailnet_hosts = {\n"
+            '  dev01 = "100.64.0.10"\n'
+            '  mouseion = "100.64.0.20"\n'
+            "}\n"
+            "tailnet_shared_access = []\n"
+            'private_dns_address = "100.64.0.207"\n'
         ),
     }
 
@@ -590,11 +597,14 @@ class RecoveryBundleTestCase(unittest.TestCase):
             missing_external_state = make_source(work / "missing-external-state")
             for path in (missing_external_state / "tofu/external").glob("*.tfstate"):
                 path.unlink()
+            missing_external_tfvars = make_source(work / "missing-external-tfvars")
+            (missing_external_tfvars / "tofu/external/terraform.tfvars").unlink()
             cases = (
                 (missing_vault, "ansible/group_vars/all/vault.yml"),
                 (missing_bitwarden, "ansible/group_vars/all/bitwarden-vault.yml"),
                 (missing_state, "tofu state"),
                 (missing_external_state, "tofu/external state"),
+                (missing_external_tfvars, "tofu/external/terraform.tfvars"),
             )
             for source_root, expected in cases:
                 with self.subTest(missing=expected):
@@ -608,6 +618,248 @@ class RecoveryBundleTestCase(unittest.TestCase):
                     self.assert_clean_temp(tmp)
                     self.assert_no_plaintext([destination, tmp])
             self.assert_repo_has_no_plaintext()
+
+    def test_external_tfvars_required_variables_and_values_are_validated(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            source, destination, tmp, env = self.make_environment(work)
+            create = self.run_script("create", "--source-root", source, env_extra=env)
+            self.assertEqual(create.returncode, 0, create.stderr)
+            before = self.snapshot_destination(destination)
+            valid = source_contents()["tofu/external/terraform.tfvars"]
+            sentinel = "-".join(("external", "tfvars", "value", "sentinel"))
+            invalid_cases = (
+                (
+                    "missing private_dns_address",
+                    valid.replace('private_dns_address = "100.64.0.207"\n', ""),
+                    "private_dns_address",
+                ),
+                (
+                    "missing tailnet_hosts",
+                    re.sub(
+                        r"tailnet_hosts = \{[^}]*\}\n",
+                        "",
+                        valid,
+                        flags=re.DOTALL,
+                    ),
+                    "tailnet_hosts",
+                ),
+                (
+                    "missing desec_token_id",
+                    valid.replace(
+                        f'desec_token_id = "{EXTERNAL_TFVARS_MARKER}"\n', ""
+                    ),
+                    "desec_token_id",
+                ),
+                (
+                    "missing operator login",
+                    valid.replace(
+                        'tailnet_operator_login = "operator@example.com"\n', ""
+                    ),
+                    "tailnet_operator_login",
+                ),
+                (
+                    "missing shared access",
+                    valid.replace("tailnet_shared_access = []\n", ""),
+                    "tailnet_shared_access",
+                ),
+                (
+                    "invalid private DNS address",
+                    valid.replace(
+                        'private_dns_address = "100.64.0.207"',
+                        f'private_dns_address = "{sentinel}"',
+                    ),
+                    "private_dns_address",
+                ),
+                (
+                    "IPv6 private DNS address",
+                    valid.replace(
+                        'private_dns_address = "100.64.0.207"',
+                        'private_dns_address = "2001:db8::1"',
+                    ),
+                    "private_dns_address",
+                ),
+                (
+                    "invalid tailnet host address",
+                    valid.replace(
+                        'dev01 = "100.64.0.10"', f'dev01 = "{sentinel}"'
+                    ),
+                    "tailnet_hosts",
+                ),
+                (
+                    "non-map tailnet hosts",
+                    valid.replace(
+                        'tailnet_hosts = {\n  dev01 = "100.64.0.10"\n'
+                        '  mouseion = "100.64.0.20"\n}',
+                        f'tailnet_hosts = "{sentinel}"',
+                    ),
+                    "tailnet_hosts",
+                ),
+                (
+                    "malformed HCL",
+                    f'private_dns_address = "{sentinel}\n',
+                    "not valid HCL",
+                ),
+            )
+            for index, (label, contents, expected) in enumerate(invalid_cases):
+                with self.subTest(case=label):
+                    mutated = source_contents()
+                    mutated["tofu/external/terraform.tfvars"] = contents
+                    bad_source = make_source(
+                        work / f"invalid-external-{index}", contents=mutated
+                    )
+                    result = self.run_script(
+                        "create", "--source-root", bad_source, env_extra=env
+                    )
+                    self.assertNotEqual(result.returncode, 0, label)
+                    self.assertIn(expected, result.stderr)
+                    self.assertNotIn(sentinel, result.stdout + result.stderr)
+                    self.assert_output_has_no_secrets(result)
+                    self.assert_destination_unchanged(destination, before)
+                    self.assert_clean_temp(tmp)
+                    self.assert_no_plaintext([destination, tmp])
+            self.assert_repo_has_no_plaintext()
+
+    def test_bundle_requires_valid_external_tfvars_inputs(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            _, destination, tmp, env = self.make_environment(work)
+            target = work / "restore-invalid-external"
+            sentinel = "-".join(("external", "bundle", "value", "sentinel"))
+            valid = source_contents()["tofu/external/terraform.tfvars"]
+            cases = (
+                (
+                    "missing external tfvars",
+                    None,
+                    "tofu/external/terraform.tfvars",
+                ),
+                (
+                    "missing private_dns_address",
+                    valid.replace('private_dns_address = "100.64.0.207"\n', ""),
+                    "private_dns_address",
+                ),
+                (
+                    "missing tailnet_hosts",
+                    re.sub(
+                        r"tailnet_hosts = \{[^}]*\}\n",
+                        "",
+                        valid,
+                        flags=re.DOTALL,
+                    ),
+                    "tailnet_hosts",
+                ),
+                (
+                    "invalid private_dns_address",
+                    valid.replace(
+                        'private_dns_address = "100.64.0.207"',
+                        f'private_dns_address = "{sentinel}"',
+                    ),
+                    "private_dns_address",
+                ),
+                (
+                    "invalid tailnet_hosts",
+                    valid.replace(
+                        'dev01 = "100.64.0.10"', f'dev01 = "{sentinel}"'
+                    ),
+                    "tailnet_hosts",
+                ),
+                (
+                    "malformed HCL",
+                    f'private_dns_address = "{sentinel}\n',
+                    "not valid HCL",
+                ),
+            )
+            for index, (label, contents, expected) in enumerate(cases):
+                with self.subTest(case=label):
+                    members = archive_members()
+                    if contents is None:
+                        members.pop("tofu/external/terraform.tfvars")
+                    else:
+                        members["tofu/external/terraform.tfvars"] = contents.encode(
+                            "utf-8"
+                        )
+                    members[MANIFEST_NAME] = manifest_bytes(members)
+                    bundle = work / f"bad-external-{index}.tar.gz.gpg"
+                    self.encrypt_archive(bundle, members)
+
+                    verify = self.run_script(
+                        "verify", "--bundle", bundle, env_extra=env
+                    )
+                    self.assertNotEqual(verify.returncode, 0, label)
+                    self.assertIn(expected, verify.stderr)
+                    self.assertNotIn(sentinel, verify.stdout + verify.stderr)
+                    self.assert_output_has_no_secrets(verify)
+
+                    restore = self.run_script(
+                        "restore",
+                        "--bundle",
+                        bundle,
+                        "--to",
+                        target,
+                        env_extra=env,
+                    )
+                    self.assertNotEqual(restore.returncode, 0, label)
+                    self.assertIn(expected, restore.stderr)
+                    self.assertNotIn(sentinel, restore.stdout + restore.stderr)
+                    self.assert_output_has_no_secrets(restore)
+                    self.assertFalse(target.exists())
+                    self.assert_clean_temp(tmp)
+                    self.assert_no_plaintext([destination, tmp])
+
+    def test_pre_cutover_legacy_bundle_fails_verify_and_remains_retained(self) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            work = Path(temporary)
+            source, destination, tmp, env = self.make_environment(work)
+            valid = source_contents()["tofu/external/terraform.tfvars"]
+            legacy_tfvars = valid.replace(
+                'private_dns_address = "100.64.0.207"\n', ""
+            )
+            self.assertNotEqual(legacy_tfvars, valid)
+            legacy_members = archive_members()
+            legacy_members["tofu/external/terraform.tfvars"] = legacy_tfvars.encode(
+                "utf-8"
+            )
+            legacy_members[MANIFEST_NAME] = manifest_bytes(legacy_members)
+            now = datetime.now(timezone.utc)
+            legacy_monthly = (
+                destination
+                / f"alexandria-recovery-monthly-{now.strftime('%Y%m')}.tar.gz.gpg"
+            )
+            self.encrypt_archive(legacy_monthly, legacy_members)
+            legacy_bytes = legacy_monthly.read_bytes()
+
+            legacy_verify = self.run_script(
+                "verify", "--bundle", legacy_monthly, env_extra=env
+            )
+            self.assertNotEqual(legacy_verify.returncode, 0)
+            self.assertIn("private_dns_address", legacy_verify.stderr)
+            self.assert_output_has_no_secrets(legacy_verify)
+
+            legacy_restore_target = work / "restore-legacy"
+            legacy_restore = self.run_script(
+                "restore",
+                "--bundle",
+                legacy_monthly,
+                "--to",
+                legacy_restore_target,
+                env_extra=env,
+            )
+            self.assertNotEqual(legacy_restore.returncode, 0)
+            self.assertIn("private_dns_address", legacy_restore.stderr)
+            self.assertFalse(legacy_restore_target.exists())
+            self.assertEqual(legacy_monthly.read_bytes(), legacy_bytes)
+
+            create = self.run_script("create", "--source-root", source, env_extra=env)
+            self.assertEqual(create.returncode, 0, create.stderr)
+            self.assertEqual(legacy_monthly.read_bytes(), legacy_bytes)
+            transactions = self.transaction_bundles(destination)
+            self.assertEqual(len(transactions), 1)
+            self.assertEqual(len(self.monthly_bundles(destination)), 1)
+            verify = self.run_script("verify", env_extra=env)
+            self.assertEqual(verify.returncode, 0, verify.stderr)
+            self.assert_output_has_no_secrets(verify)
+            self.assert_clean_temp(tmp)
+            self.assert_no_plaintext([destination, tmp])
 
     def test_bundle_requires_state_in_each_tofu_root(self) -> None:
         with tempfile.TemporaryDirectory() as temporary:

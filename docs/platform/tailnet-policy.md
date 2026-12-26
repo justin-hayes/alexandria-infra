@@ -29,11 +29,18 @@ print, log, or commit an API access token or the client secret.
 - `tofu/external/tailnet.tf`: the whole policy, including its tests. The next
   apply removes any edit made in the admin console.
 - `tofu/external/terraform.tfvars`, git-ignored and kept in the recovery bundle:
+  - `desec_token_id`: the non-secret ID of the limited deSEC token managed by
+    [docs/platform/desec-token.md](desec-token.md).
   - `tailnet_operator_login`: the only member of `group:alexandria-users`.
   - `tailnet_shared_access`: the login, device and TCP ports for each person
     outside the tailnet with whom a device is shared.
   - `tailnet_hosts`: map of device addresses. A device that joins the tailnet
     again can get a new address; update it here.
+  - `private_dns_address`: the non-secret IPv4 address of `svc:private-dns`,
+    updated for a rebuilt cluster as in
+    [docs/platform/private-dns-split.md](private-dns-split.md).
+  The recovery bundle validator requires all five variables to be present and
+  valid in this file.
 - The OAuth client `alexandria-k8s-operator`, created outside OpenTofu
   (`EDGE-09`). Its ID and secret exist only in the Bitwarden project
   `alexandria-platform`, as `tailscale.operator-oauth.client_id` and
@@ -85,6 +92,10 @@ Devices tagged `tag:alexandria-platform` get automatic approval for the route
    tofu -chdir=tofu/external state list
    tofu -chdir=tofu/external import tailscale_acl.tailnet acl
    ```
+
+   With the final root after #61, `state list` contains
+   `tailscale_acl.tailnet`, `tailscale_dns_split_nameservers.apps`, and the two
+   `desec_token_policy` resources; none of them is unexpected.
 
 4. Plan, review and apply. Tailscale runs the policy's tests during the plan:
 
@@ -191,12 +202,16 @@ sharing, also remove the share in the admin console.
 
 - The plan before the first apply updates `tailscale_acl.tailnet` in place and
   destroys nothing. The plan after an apply reports no changes.
-- `tofu -chdir=tofu/external state list` shows `tailscale_acl.tailnet` and the
-  two `desec_token_policy` resources.
+- `tofu -chdir=tofu/external state list` shows
+  `tailscale_acl.tailnet`, `tailscale_dns_split_nameservers.apps`, and the two
+  `desec_token_policy` resources.
 - No grant has `*` or an autogroup as its source. The only automatically
   approved route is `192.168.0.240/32`, and no device has any other route
   enabled.
-- `split-dns` returns `{}`. Only #61 changes that.
+- `split-dns` returns `{}` before #61; after #61 it maps only
+  `apps.justinhayes.me` to the configured `private_dns_address` in git-ignored
+  `tofu/external/terraform.tfvars` (placeholder `100.64.0.207` only in tracked
+  docs). Only #61 changes that setting.
 - SSH to the trusted control machine and Mouseion work from a phone and a
   computer.
 - With the Operator's client, `devices` and `services` return 200. `acl` returns

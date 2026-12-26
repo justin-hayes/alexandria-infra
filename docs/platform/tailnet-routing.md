@@ -9,8 +9,10 @@ Run live checks from the trusted control machine. The canonical checkout is
 `alexandria-platform` and is reconciled by Argo CD; no live edit is
 authoritative. Tailscale grants network reachability only. Traffic follows `tailnet client -> Tailscale Connector -> 192.168.0.240 ->
 Cilium Envoy -> HTTPRoute backend`; Tailscale L7 ingress is not in this path
-(`EDGE-01`). Source addresses and Envoy forwarding headers are preserved for
-diagnostics but are never interpreted as tailnet user identity (`NET-08`).
+(`EDGE-01`). The Connector keeps Tailscale's default subnet-router SNAT, so
+source addresses and Envoy forwarding headers observed at Cilium/Envoy are
+addresses after SNAT, not the original client address; they are diagnostic data
+only and are never interpreted as tailnet user identity (`NET-08`).
 
 ## Prerequisites
 
@@ -25,6 +27,10 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
 - The shared Gateway `platform-gateway/shared` from #12 is Accepted,
   Programmed, and ResolvedRefs at `192.168.0.240`, and its wildcard certificate
   `platform-gateway/wildcard-apps-tls` is Ready for `*.apps.justinhayes.me`.
+- The Ansible-installed Cilium GatewayClass `cilium` uses the
+  `CiliumGatewayClassConfig` `kube-system/alexandria-gateway` with
+  `allocateLoadBalancerNodePorts: false`, so the generated shared Gateway
+  Service has no LAN-reachable NodePort entry path.
 - The `alexandria-platform` `main` branch includes the `tailnet-route`
   Application and `components/tailnet-route`, and the `platform` AppProject
   allows the cluster-scoped `Connector` and `ProxyClass` kinds.
@@ -39,9 +45,12 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
   and a short-lived Tailscale API access token, supplied only as
   `TAILSCALE_API_KEY` in the shell, for read-only route inspection.
 - Linux tailnet clients that need the route, including the trusted control
-  machine, have `tailscale set --accept-routes` applied. Mobile and macOS
-  clients accept advertised subnet routes through their Tailscale client
-  without this Linux preference.
+  machine, require the one-time client-local preference
+  `tailscale set --accept-routes` (documented by ticket #13; it makes no
+  cluster or per-application configuration change). Mobile and desktop
+  Tailscale clients accept advertised subnet routes according to their own
+  client UI/settings behavior; open the Tailscale client on the device and
+  confirm the Gateway route is accepted.
 - A session on the trusted control machine that does not depend on Tailscale,
   such as SSH to `192.168.0.100`, while changing the route. Pod deletion
   resilience checks are live cluster mutations and are queued with the change
@@ -76,10 +85,13 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
 - `platform-gateway/shared` Gateway spec and `platform-gateway/wildcard-apps`
   Certificate status from #12 and #10: one HTTPS listener on 443 for
   `*.apps.justinhayes.me` and no port 80 listener.
-- Linux client route-acceptance preference: `tailscale set --accept-routes`
-  (stored as `RouteAll: true` in tailscaled preferences). Without it, a Linux
-  client still sees the tailnet route as advertised and approved but does not
-  install `192.168.0.240/32`.
+- One-time Linux client route-acceptance preference:
+  `tailscale set --accept-routes` (stored as `RouteAll: true` in tailscaled
+  preferences). Without it, a Linux client still sees the tailnet route as
+  advertised and approved but does not install `192.168.0.240/32`. Mobile and
+  desktop clients use their own Tailscale client UI/settings for advertised
+  subnet routes; confirm acceptance on the device rather than assuming a
+  preference.
 - The `scripts/verify_platform.py` `gateway-route` gate constants: HTTPS GET
   `https://x.apps.justinhayes.me/` to `192.168.0.240:443` with system trust and
   hostname verification, expected HTTP 404; TCP connect to `192.168.0.240:80`
@@ -134,9 +146,9 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
    ip -4 route show table 52 | grep '192.168.0.240'
    ```
 
-   Mobile and macOS clients need no Linux preference change; open their
-   Tailscale client and confirm the advertised route is accepted if the app
-   asks.
+   For mobile and desktop clients, open the device's Tailscale client and
+   confirm the advertised route is accepted; no Linux preference command
+   applies.
 
 4. From a client with the route accepted, check the Gateway directly and then
    through the Gate:
@@ -160,25 +172,57 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
    tailscale status | grep -E 'gateway-route-[01]'
    ```
 
-5. Prove either Connector replica can be lost without failing the gate. Delete
-   one Pod at a time and wait for the replacement to become Ready before
-   rerunning the gate:
+5. Prove the gate still passes while a Connector replica/Pod is actually
+   absent, not only after a replacement becomes Ready. First make the second
+   replica durably absent by scaling the Connector StatefulSet to one replica,
+   confirm `gateway-route-1` is gone, and run the gate while only one replica
+   exists:
 
    ```bash
-   for pod in $(kubectl --context k3s-ansible -n tailscale get pods \
-     -l tailscale.com/parent-resource=gateway-route \
-     -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}'); do
-     kubectl --context k3s-ansible -n tailscale delete pod "$pod"
+   set -euo pipefail
+   kubectl --context k3s-ansible -n tailscale scale statefulset gateway-route --replicas=1
+   kubectl --context k3s-ansible -n tailscale wait --for=delete pod/gateway-route-1 --timeout=180s
+   if kubectl --context k3s-ansible -n tailscale get pod gateway-route-1 >/dev/null 2>&1; then
+     echo "gateway-route-1 is still present"
+     exit 1
+   fi
+   kubectl --context k3s-ansible -n tailscale get pods \
+     -l tailscale.com/parent-resource=gateway-route
+   python3 scripts/verify_platform.py --gate gateway-route --context k3s-ansible
+   kubectl --context k3s-ansible -n tailscale scale statefulset gateway-route --replicas=2
+   kubectl --context k3s-ansible -n tailscale wait \
+     --for=condition=Ready pod \
+     -l tailscale.com/parent-resource=gateway-route --timeout=300s
+   python3 scripts/verify_platform.py --gate gateway-route --context k3s-ansible
+   ```
+
+   Then, for each Connector Pod, delete it and run the gate while that Pod is
+   actually absent, before waiting for its replacement to become Ready. If a
+   replacement already exists before the gate starts, stop and repeat that
+   iteration so the passing gate output is recorded with the tested Pod
+   absent:
+
+   ```bash
+   set -euo pipefail
+   for pod in gateway-route-0 gateway-route-1; do
+     kubectl --context k3s-ansible -n tailscale delete pod "$pod" --wait=true
+     if kubectl --context k3s-ansible -n tailscale get pod "$pod" >/dev/null 2>&1; then
+       echo "STOP: replacement for $pod exists before the gate; repeat this iteration"
+       exit 1
+     fi
+     python3 scripts/verify_platform.py --gate gateway-route --context k3s-ansible
      kubectl --context k3s-ansible -n tailscale wait \
        --for=condition=Ready pod \
-       -l tailscale.com/parent-resource=gateway-route --timeout=180s
+       -l tailscale.com/parent-resource=gateway-route --timeout=300s
      python3 scripts/verify_platform.py --gate gateway-route --context k3s-ansible
    done
    ```
 
-   These Pod deletions mutate the cluster; run them only in the live
-   verification window and record both outputs. The operator recreates the Pod
-   and the StatefulSet keeps the two replicas scheduled on different Nodes.
+   These scale and Pod deletions mutate the cluster; run them only in the live
+   verification window and record the Pod list showing the tested replica/Pod
+   absent alongside the `PASS gateway-route` output before recovery. The
+   operator recreates the Pod and the StatefulSet keeps the two declared
+   replicas scheduled on different Nodes; ensure it is back at two replicas.
 
 6. End the credential shell and record sanitized evidence as described below:
 
@@ -247,8 +291,13 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
   `x.apps.justinhayes.me` via `192.168.0.240`; port 80 does not accept
   connections; and `python3 scripts/verify_platform.py --gate gateway-route`
   prints `PASS gateway-route` and exits `0`.
-- After deleting either Connector Pod, the replacement becomes Ready and the
-  gate still prints `PASS gateway-route`.
+- After scaling to one replica and confirming `gateway-route-1` is absent,
+  `python3 scripts/verify_platform.py --gate gateway-route` still prints
+  `PASS gateway-route` and exits `0`. After restoring two replicas it still
+  passes.
+- While either tested Connector Pod is absent after deletion, the gate still
+  prints `PASS gateway-route`; after the replacement becomes Ready the gate
+  passes again.
 
 ## Hard stops
 
@@ -266,8 +315,9 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
   `192.168.0.240/32`, adds a Tailscale `Ingress`, adds an extra route, or
   disables source NAT. Stop; revert the manifest.
 - The two Connector Pods are not on different Nodes, or only one replica is
-  configured. Stop and fix the `replicas` or anti-affinity before recording
-  acceptance.
+  configured in Git. Stop and fix the `replicas` or anti-affinity before
+  recording acceptance. (Scaling to one replica only as the live absence test
+  in step 5 is temporary and must be restored to two.)
 - HTTPS verification fails, returns anything other than 404, or port 80 accepts
   a connection. Stop and fix the Gateway or certificate path.
 - The Tailscale API shows a missing route, an extra route, or a route from a
@@ -314,5 +364,6 @@ Connector and ProxyClass route, replicas, tags, and anti-affinity; the
 device hostnames with tags and `advertisedRoutes`/`enabledRoutes`; the command
 and output from `tailscale set --accept-routes`, `tailscale debug prefs`, and
 `ip route`; the verified HTTPS status `404` and port 80 non-connection output; the
-`PASS gateway-route` gate output before, during, and after each Pod deletion;
-the repository validation result; and any failure or rollback action.
+`PASS gateway-route` gate output while the tested replica/Pod is absent and
+after recovery for each test; the repository validation result; and any failure
+or rollback action.

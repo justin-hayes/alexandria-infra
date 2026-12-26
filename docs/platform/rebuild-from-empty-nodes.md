@@ -158,8 +158,11 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    ```
 
    `site.yml` imports `bootstrap-network.yml` (Gateway API CRDs and Cilium),
-   then `bootstrap-argocd.yml` (pinned Argo CD, repository Secret, staged root
-   handoff), then `bootstrap-credentials.yml` (the two Bitwarden token Secrets).
+   then `bootstrap-credentials.yml` (the `external-secrets` Namespace and the
+   two Bitwarden token Secrets), then `bootstrap-argocd.yml` (pinned Argo CD,
+   repository Secret, and staged root handoff). The token Secrets must exist
+   before Argo CD advances the root to the complete catalog, because the ESO
+   stores and canaries that must become Healthy depend on them.
 
 7. From the repository root, run the credential-free and end-to-end gates:
 
@@ -171,10 +174,51 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    kubectl --context k3s-ansible -n argocd get applications
    ```
 
-8. If rebuild diagnosis changed the Ansible Vault or OpenTofu state as an
-   accepted change, create and verify a new bundle from the same checkout used
-   for this rebuild (the canonical trusted checkout below; substitute its path
-   with the checkout root if you used another clean checkout) as in
+8. Continue on the same clean checkout to `PlatformReady`. Wait for the root
+   Application and its reconciled platform Applications to be Synced and
+   Healthy at the complete catalog, then verify the rebuilt private DNS
+   Service address and the external git-ignored inputs. The private DNS Service
+   address is not committed; it must agree with `private_dns_address` in
+   git-ignored `tofu/external/terraform.tfvars`. Also verify `tailnet_hosts`
+   matches the current tailnet devices and that `desec_token_id`,
+   `tailnet_operator_login`, and `tailnet_shared_access` are present there. Do
+   not print or commit the tfvars contents:
+
+   ```bash
+   kubectl --context k3s-ansible -n argocd get application root
+   kubectl --context k3s-ansible -n argocd get applications
+   kubectl --context k3s-ansible -n platform-dns get service private-dns \
+     -o jsonpath='{range .status.loadBalancer.ingress[*]}{.ip}{"\n"}{end}'
+   ```
+
+   If the Service has no single IPv4 Tailscale address, or its address differs
+   from `private_dns_address`, stop before applying split DNS. Once the
+   Service has one stable IPv4 address, update git-ignored
+   `tofu/external/terraform.tfvars` on the trusted control machine (never a
+   tracked file) with `private_dns_address` and any changed `tailnet_hosts`
+   device addresses, repeating the pre-apply comparison and reviewed plan from
+   [docs/platform/private-dns-split.md](private-dns-split.md). Apply split DNS
+   only after that comparison matches and the plan shows only
+   `tailscale_dns_split_nameservers.apps`:
+
+   ```bash
+   python3 scripts/verify_platform.py --gate split-dns --context k3s-ansible
+   python3 scripts/verify_platform.py --verdict PlatformReady --context k3s-ansible --report docs/evidence/platform/
+   ```
+
+   If split DNS is already applied for the rebuilt Service address, verify the
+   Tailscale mapping and the `split-dns` gate; if the mapping is absent or
+   points at an old address, reapply it through `tofu -chdir=tofu/external`
+   with `TAILSCALE_API_KEY` and `DESEC_API_TOKEN` supplied only as environment
+   credentials as documented in
+   [docs/platform/private-dns-split.md](private-dns-split.md). Never edit split
+   DNS directly in the Tailscale admin console.
+
+9. If rebuild diagnosis changed the Ansible Vault or OpenTofu state as an
+   accepted change, or step 8 changed git-ignored `tofu/external/terraform.tfvars`,
+   create and verify a new bundle from the same checkout used for this rebuild
+   (the canonical trusted checkout below; substitute its path with the checkout
+   root if you used another clean checkout) as in
    [docs/platform/recovery-bundle.md](recovery-bundle.md):
 
    ```bash
@@ -202,14 +246,23 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   persistent state.
 - `kubectl get nodes` shows exactly `node01`, `node02`, and `node03`, all
   Ready on `v1.36.8+k3s1`.
-- `kubectl -n argocd get applications` shows only `root` in the `default`
-  project, Synced and Healthy at `clusters/homelab` on `main`.
 - `verify_platform.py --verdict BootstrapReady --context k3s-ansible` exits 0
   with `BootstrapReady: granted` and an empty allowlist; the report is written
   under `docs/evidence/platform/`.
-- No Vault passphrase, bundle passphrase, secret value, private key, token, or
-  decrypted bundle content appears in output or is left in a temporary
-  directory.
+- The complete-catalog root Application and reconciled platform Applications
+  are Synced and Healthy at `clusters/homelab` on `main`; the rebuilt
+  `platform-dns/private-dns` Service has one IPv4 address matching git-ignored
+  `private_dns_address` in `tofu/external/terraform.tfvars`, and `tailnet_hosts`
+  matches current tailnet devices. Split DNS maps `apps.justinhayes.me` to that
+  address and `verify_platform.py --gate split-dns --context k3s-ansible` exits
+  0.
+- `verify_platform.py --verdict PlatformReady --context k3s-ansible --report
+  docs/evidence/platform/` exits 0 with `PlatformReady: granted`; all
+  PlatformReady gates pass and the report is written under
+  `docs/evidence/platform/`.
+- No Vault passphrase, bundle passphrase, secret value, private key, token,
+  live private address in tracked Git, or decrypted bundle content appears in
+  output or is left in a temporary directory.
 
 ## Hard stops
 
@@ -229,6 +282,17 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   corrective attempt or 60 minutes of diagnosis (`LIFE-05`); restore the prior
   declaration and follow
   [rollback or rebuild](rollback-or-rebuild.md) rather than improvising.
+- The rebuilt `platform-dns/private-dns` Service is missing, has no single IPv4
+  Tailscale address, or its address differs from git-ignored
+  `private_dns_address` in `tofu/external/terraform.tfvars`, or the required
+  tfvars inputs (`desec_token_id`, `tailnet_hosts`, `tailnet_operator_login`,
+  `tailnet_shared_access`, `private_dns_address`) are missing or invalid. Stop
+  before applying split DNS; correct the git-ignored inputs and repeat the
+  pre-apply comparison and reviewed plan in
+  [docs/platform/private-dns-split.md](private-dns-split.md).
+- A `split-dns` gate failure after apply, or any plan outside
+  `tailscale_dns_split_nameservers.apps`. Stop and follow
+  [docs/platform/private-dns-split.md](private-dns-split.md).
 - Never run OpenTofu before restoring the newest verified bundle and installing
   its OpenTofu state and variables; never apply a plan that changes `db01`,
   `obj01`, or any resource outside the three cluster Nodes. Stop on any such
@@ -265,8 +329,10 @@ Record under `docs/evidence/platform/` the UTC start and end times, the
 Synology snapshot check result (`LIFE-08`), the repository revision and
 component pins, the bundle path and `verify` result, any OpenTofu plan address
 list and apply result, the `reset.yml` and both `site.yml` run summaries, the
-`git check-ignore` and `git status` results, and the `verify_platform.py` report
-path with the final `BootstrapReady` verdict. Record any failure and the
-rollback or rebuild action. Never record bundle contents, passphrases, Vault
-values, OpenTofu state, secret values, tokens, private keys, kubeconfig
-contents, or raw Secret data.
+`git check-ignore` and `git status` results, the sanitized private DNS address
+comparison and split-DNS reapply/verification result, and the
+`verify_platform.py` report path with the final `BootstrapReady` and
+`PlatformReady` verdicts. Record any failure and the rollback or rebuild
+action. Never record bundle contents, passphrases, Vault values, OpenTofu
+state, secret values, tokens, private keys, live private addresses in tracked
+Git, kubeconfig contents, or raw Secret data.

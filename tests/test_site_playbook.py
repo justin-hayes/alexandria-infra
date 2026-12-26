@@ -31,7 +31,50 @@ def k3s_role_includes() -> dict[str, dict]:
 class SitePlaybookTests(unittest.TestCase):
     """The full site run keeps K3s role secret output out of verbose logs (SECRET-02, SECRET-05)."""
 
-    def test_k3s_role_includes_apply_no_log(self) -> None:
+    def test_bootstrap_import_order_is_network_credentials_argocd(self) -> None:
+        imports = [
+            str(item["ansible.builtin.import_playbook"])
+            for item in yaml.safe_load(SITE.read_text(encoding="utf-8"))
+            if isinstance(item, dict) and "ansible.builtin.import_playbook" in item
+        ]
+        self.assertEqual(
+            imports,
+            [
+                "bootstrap-network.yml",
+                "bootstrap-credentials.yml",
+                "bootstrap-argocd.yml",
+            ],
+        )
+
+    def test_credentials_are_delivered_before_root_complete_catalog_wait(self) -> None:
+        imports = [
+            str(item["ansible.builtin.import_playbook"])
+            for item in yaml.safe_load(SITE.read_text(encoding="utf-8"))
+            if isinstance(item, dict) and "ansible.builtin.import_playbook" in item
+        ]
+        credentials = imports.index("bootstrap-credentials.yml")
+        argocd = imports.index("bootstrap-argocd.yml")
+        self.assertLess(credentials, argocd)
+
+        credentials_text = (
+            ROOT / "ansible/playbooks/bootstrap-credentials.yml"
+        ).read_text(encoding="utf-8")
+        for expected in (
+            "bitwarden-platform-token",
+            "bitwarden-mouseion-token",
+            "external-secrets",
+            "kind: Secret",
+        ):
+            self.assertIn(expected, credentials_text)
+
+        argocd_text = (
+            ROOT / "ansible/playbooks/bootstrap-argocd.yml"
+        ).read_text(encoding="utf-8")
+        self.assertIn(
+            "Wait for the Argo CD root Application to become Healthy at the complete catalog",
+            argocd_text,
+        )
+        self.assertIn("argocd_root_complete_path", argocd_text)
         includes = k3s_role_includes()
         for role in ("prereq", "k3s_server", "k3s_agent"):
             self.assertIn(role, includes, f"site.yml must include k3s role {role}")

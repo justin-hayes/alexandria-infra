@@ -313,6 +313,64 @@ class PlatformRunbookTests(unittest.TestCase):
         self.assertIn("vault_bitwarden_mouseion_machine_account_token", rotate)
         self.assertIn("repository-scope", rotate)
 
+    def test_rebuild_runbook_reaches_platform_ready_and_checks_split_dns_inputs(
+        self,
+    ) -> None:
+        rebuild = self.runbook_texts["rebuild-from-empty-nodes.md"]
+        for expected in (
+            "PlatformReady",
+            "private_dns_address",
+            "tailnet_hosts",
+            "PlatformReady --context k3s-ansible --report",
+            "scripts/verify_platform.py --gate split-dns",
+            "docs/platform/private-dns-split.md",
+            "bootstrap-credentials.yml",
+            "bootstrap-argocd.yml",
+        ):
+            self.assertIn(expected, rebuild)
+        import_section = rebuild[rebuild.index("`site.yml` imports"):]
+        self.assertLess(
+            import_section.index("bootstrap-credentials.yml"),
+            import_section.index("bootstrap-argocd.yml"),
+        )
+
+    def test_split_dns_runbook_enforces_preapply_hard_stop_and_plan_review(self) -> None:
+        split = self.runbook_texts["private-dns-split.md"]
+        for expected in (
+            "set -euo pipefail",
+            "must set private_dns_address",
+            "exactly once",
+            "Live and configured private_dns_address match",
+            "Never apply in the same command block as the plan review",
+            "repeat step 2's comparison",
+        ):
+            self.assertIn(expected, split)
+
+    def test_desec_runbook_orders_policies_before_secret_and_protects_header(self) -> None:
+        desec = self.runbook_texts["desec-token.md"]
+        normalized = re.sub(r"\s+", " ", desec)
+        self.assertIn("Do not store its secret in Bitwarden yet", normalized)
+        self.assertIn("Only after step 4 has applied both policies", normalized)
+        self.assertIn("curl -sS -o /dev/null -w '%{http_code}\\n' -K -", desec)
+        self.assertNotIn('-H "Authorization: Token', desec)
+        self.assertIn("tailscale_dns_split_nameservers.apps", desec)
+        self.assertIn("prevent_destroy", desec)
+
+    def test_tailnet_runbooks_record_nodeport_absence_and_snat_wording(self) -> None:
+        routing = self.runbook_texts["tailnet-routing.md"]
+        self.assertIn("default subnet-router SNAT", routing)
+        self.assertIn("never interpreted as tailnet user identity", routing)
+        self.assertNotIn(
+            "Source addresses and Envoy forwarding headers are preserved for",
+            routing,
+        )
+        self.assertIn("actually absent", routing)
+        self.assertIn("PASS gateway-route", routing)
+        policy = self.runbook_texts["tailnet-policy.md"]
+        self.assertIn("tailscale_dns_split_nameservers.apps", policy)
+        self.assertIn("private_dns_address", policy)
+        self.assertIn("desec_token_id", policy)
+
     def test_runbooks_expose_no_secret_material(self) -> None:
         result = subprocess.run(
             [sys.executable, str(VALIDATOR), "secrets", str(DOCS)],

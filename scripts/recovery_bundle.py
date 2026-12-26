@@ -7,6 +7,7 @@ import argparse
 import errno
 import getpass
 import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -35,6 +36,15 @@ VAULT_PATHS = (
     "ansible/group_vars/all/bitwarden-vault.yml",
 )
 TOFU_ROOTS = ("tofu", "tofu/external")
+EXTERNAL_TFVARS_PATH = "tofu/external/terraform.tfvars"
+EXTERNAL_TFVARS_REQUIRED = (
+    "desec_token_id",
+    "tailnet_hosts",
+    "private_dns_address",
+    "tailnet_operator_login",
+    "tailnet_shared_access",
+)
+TAILNET_LOGIN_RE = re.compile(r"^[^@*\s]+@[^@*\s]+$")
 MAX_TRANSACTION_BUNDLES = 10
 MAX_MONTHLY_BUNDLES = 12
 NON_SECRET_KEYS = (
@@ -359,6 +369,279 @@ def _parse_non_secret_inputs(source_root: Path) -> dict[str, str]:
     return {key: parsed[key] for key in NON_SECRET_KEYS}
 
 
+class _TfvarsParseError(Exception):
+    """The external root's non-secret tfvars file cannot be parsed."""
+
+
+def _strip_hcl_comments(text: str) -> str:
+    result: list[str] = []
+    index = 0
+    length = len(text)
+    in_string = False
+    escaped = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            result.append(char)
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            result.append(char)
+            index += 1
+            continue
+        if char == "#":
+            newline = text.find("\n", index)
+            if newline == -1:
+                break
+            result.append("\n")
+            index = newline + 1
+            continue
+        if text.startswith("//", index):
+            newline = text.find("\n", index)
+            if newline == -1:
+                break
+            result.append("\n")
+            index = newline + 1
+            continue
+        if text.startswith("/*", index):
+            closing = text.find("*/", index + 2)
+            if closing == -1:
+                raise _TfvarsParseError("unterminated block comment")
+            result.append("\n" * text.count("\n", index, closing + 2))
+            index = closing + 2
+            continue
+        result.append(char)
+        index += 1
+    if in_string:
+        raise _TfvarsParseError("unterminated string")
+    return "".join(result)
+
+
+def _scan_hcl_quoted(text: str, index: int) -> tuple[str, int]:
+    start = index
+    index += 1
+    escaped = False
+    while index < len(text):
+        char = text[index]
+        if escaped:
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        elif char == '"':
+            raw = text[start : index + 1]
+            try:
+                value = json.loads(raw)
+            except json.JSONDecodeError:
+                raise _TfvarsParseError("invalid quoted string") from None
+            if not isinstance(value, str):
+                raise _TfvarsParseError("invalid quoted string")
+            return value, index + 1
+        elif char == "\n":
+            raise _TfvarsParseError("unterminated string")
+        index += 1
+    raise _TfvarsParseError("unterminated string")
+
+
+def _scan_hcl_balanced(
+    text: str, index: int, opener: str, closer: str
+) -> tuple[str, int]:
+    start = index
+    depth = 0
+    in_string = False
+    escaped = False
+    while index < len(text):
+        char = text[index]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            index += 1
+            continue
+        if char == opener:
+            depth += 1
+        elif char == closer:
+            depth -= 1
+            if depth == 0:
+                return text[start + 1 : index], index + 1
+        index += 1
+    raise _TfvarsParseError("unterminated collection")
+
+
+def _parse_external_tfvars(text: str) -> dict[str, tuple[str, str]]:
+    cleaned = _strip_hcl_comments(text)
+    assignments: dict[str, tuple[str, str]] = {}
+    index = 0
+    length = len(cleaned)
+    while True:
+        while index < length and (
+            cleaned[index].isspace() or cleaned[index] in ",;"
+        ):
+            index += 1
+        if index >= length:
+            break
+        start = index
+        if not (cleaned[index].isalpha() or cleaned[index] == "_"):
+            raise _TfvarsParseError("expected a variable name")
+        while index < length and (
+            cleaned[index].isalnum() or cleaned[index] in "_-"
+        ):
+            index += 1
+        key = cleaned[start:index]
+        while index < length and cleaned[index] in " \t":
+            index += 1
+        if index >= length or cleaned[index] != "=":
+            raise _TfvarsParseError(f"expected '=' after {key}")
+        index += 1
+        while index < length and cleaned[index] in " \t":
+            index += 1
+        if index >= length:
+            raise _TfvarsParseError(f"missing value for {key}")
+        if cleaned[index] == '"':
+            value, index = _scan_hcl_quoted(cleaned, index)
+            kind = "string"
+        elif cleaned[index] == "{":
+            value, index = _scan_hcl_balanced(cleaned, index, "{", "}")
+            kind = "map"
+        elif cleaned[index] == "[":
+            value, index = _scan_hcl_balanced(cleaned, index, "[", "]")
+            kind = "list"
+        else:
+            raise _TfvarsParseError(f"unsupported value for {key}")
+        while index < length and cleaned[index] in " \t\r":
+            index += 1
+        if index < length and cleaned[index] not in "\n;":
+            raise _TfvarsParseError(f"unexpected text after {key}")
+        if index < length and cleaned[index] in "\n;":
+            index += 1
+        if key in assignments:
+            raise _TfvarsParseError(f"duplicate variable {key}")
+        assignments[key] = (kind, value)
+    return assignments
+
+
+def _parse_external_tfvars_map(inner: str) -> dict[str, str]:
+    entries: dict[str, str] = {}
+    index = 0
+    length = len(inner)
+    while True:
+        while index < length and (inner[index].isspace() or inner[index] == ","):
+            index += 1
+        if index >= length:
+            break
+        if inner[index] == '"':
+            key, index = _scan_hcl_quoted(inner, index)
+        elif inner[index].isalpha() or inner[index] == "_":
+            start = index
+            while index < length and (
+                inner[index].isalnum() or inner[index] in "_-"
+            ):
+                index += 1
+            key = inner[start:index]
+        else:
+            raise _TfvarsParseError("invalid map key")
+        while index < length and inner[index].isspace():
+            index += 1
+        if index >= length or inner[index] != "=":
+            raise _TfvarsParseError("expected '=' in map")
+        index += 1
+        while index < length and inner[index].isspace():
+            index += 1
+        if index >= length or inner[index] != '"':
+            raise _TfvarsParseError("map values must be quoted strings")
+        value, index = _scan_hcl_quoted(inner, index)
+        if not key.strip() or not value.strip():
+            raise _TfvarsParseError("map entries must be non-empty")
+        if key in entries:
+            raise _TfvarsParseError("duplicate map key")
+        entries[key] = value
+        separator = False
+        while index < length and inner[index] in " \t\r\n,":
+            if inner[index] in "\n,":
+                separator = True
+            index += 1
+        if index < length and not separator:
+            raise _TfvarsParseError("map entries must be separated")
+    return entries
+
+
+def _validate_external_tfvars_text(text: str) -> None:
+    try:
+        assignments = _parse_external_tfvars(text)
+    except _TfvarsParseError as error:
+        raise RecoveryBundleError(
+            f"{EXTERNAL_TFVARS_PATH} is not valid HCL: {error}"
+        ) from None
+    missing = [
+        key for key in EXTERNAL_TFVARS_REQUIRED if key not in assignments
+    ]
+    if missing:
+        raise RecoveryBundleError(
+            f"{EXTERNAL_TFVARS_PATH} is missing required variable(s): "
+            + ", ".join(missing)
+        )
+    invalid: list[str] = []
+
+    kind, value = assignments["desec_token_id"]
+    if kind != "string" or not value.strip():
+        invalid.append("desec_token_id")
+
+    kind, value = assignments["private_dns_address"]
+    if kind != "string":
+        invalid.append("private_dns_address")
+    else:
+        try:
+            ipaddress.IPv4Address(value.strip())
+        except ValueError:
+            invalid.append("private_dns_address")
+
+    kind, value = assignments["tailnet_operator_login"]
+    if kind != "string" or not TAILNET_LOGIN_RE.fullmatch(value.strip()):
+        invalid.append("tailnet_operator_login")
+
+    kind, value = assignments["tailnet_hosts"]
+    if kind != "map":
+        invalid.append("tailnet_hosts")
+    else:
+        try:
+            hosts = _parse_external_tfvars_map(value)
+        except _TfvarsParseError:
+            invalid.append("tailnet_hosts")
+        else:
+            if not hosts:
+                invalid.append("tailnet_hosts")
+            else:
+                for address in hosts.values():
+                    try:
+                        ipaddress.ip_address(address.strip())
+                    except ValueError:
+                        invalid.append("tailnet_hosts")
+                        break
+
+    kind, _ = assignments["tailnet_shared_access"]
+    if kind != "list":
+        invalid.append("tailnet_shared_access")
+
+    if invalid:
+        raise RecoveryBundleError(
+            f"{EXTERNAL_TFVARS_PATH} has invalid required variable(s): "
+            + ", ".join(dict.fromkeys(invalid))
+        )
+
+
 def _tofu_root_sources(
     source_root: Path, root: str
 ) -> tuple[dict[str, Path], bool]:
@@ -389,6 +672,16 @@ def _selected_sources(source_root: Path) -> tuple[dict[str, Path], dict[str, str
         if not path.is_file():
             raise RecoveryBundleError(f"missing required input: {relative}")
         selected[relative] = path
+    external_tfvars = source_root / EXTERNAL_TFVARS_PATH
+    if not external_tfvars.is_file():
+        raise RecoveryBundleError(f"missing required input: {EXTERNAL_TFVARS_PATH}")
+    try:
+        external_tfvars_text = external_tfvars.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise RecoveryBundleError(
+            f"cannot read required input: {EXTERNAL_TFVARS_PATH}"
+        ) from None
+    _validate_external_tfvars_text(external_tfvars_text)
     for root in TOFU_ROOTS:
         root_selected, has_state = _tofu_root_sources(source_root, root)
         selected.update(root_selected)
@@ -567,6 +860,22 @@ def _validate_contents(contents_dir: Path, extracted: list[str]) -> None:
             raise RecoveryBundleError(
                 f"recovery bundle is missing a {root} state file"
             )
+    if (
+        EXTERNAL_TFVARS_PATH not in checksums
+        or not (contents_dir / PurePosixPath(EXTERNAL_TFVARS_PATH)).is_file()
+    ):
+        raise RecoveryBundleError(
+            f"recovery bundle is missing {EXTERNAL_TFVARS_PATH}"
+        )
+    try:
+        external_tfvars_text = (
+            contents_dir / PurePosixPath(EXTERNAL_TFVARS_PATH)
+        ).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        raise RecoveryBundleError(
+            f"cannot read {EXTERNAL_TFVARS_PATH} in recovery bundle"
+        ) from None
+    _validate_external_tfvars_text(external_tfvars_text)
     try:
         inputs = json.loads(
             (contents_dir / PurePosixPath(NON_SECRET_INPUTS_PATH)).read_text(
