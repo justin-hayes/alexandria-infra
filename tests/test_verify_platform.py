@@ -11,7 +11,7 @@ import sys
 import tempfile
 import unittest
 import urllib.error
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import jinja2
@@ -27,6 +27,9 @@ STORE_PLATFORM_FIXTURE = FIXTURE_DIR / "store-platform-answers.json"
 STORE_MOUSEION_FIXTURE = FIXTURE_DIR / "store-mouseion-answers.json"
 TAILSCALE_OPERATOR_FIXTURE = FIXTURE_DIR / "tailscale-operator-answers.json"
 PRIVATE_DNS_FIXTURE = FIXTURE_DIR / "private-dns-answers.json"
+WILDCARD_CERTIFICATE_FIXTURE = FIXTURE_DIR / "wildcard-certificate-answers.json"
+WILDCARD_CERTIFICATE_PATH = "GET /apis/cert-manager.io/v1/namespaces/platform-gateway/certificates/wildcard-apps"
+WILDCARD_ISSUER_PATH = "GET /apis/cert-manager.io/v1/namespaces/platform-gateway/issuers/letsencrypt-production"
 TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
@@ -1532,9 +1535,157 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertNotIn("invalid_client", message)
                 self.assertNotIn("upstream detail", message)
 
+    def test_wildcard_certificate_passes(self) -> None:
+        now = datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc)
+        code, output, _ = self.run_command(
+            ["--gate", "wildcard-certificate"],
+            answers=load_json(WILDCARD_CERTIFICATE_FIXTURE),
+            now=now,
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS wildcard-certificate", output)
+        self.assertIn("wildcard-apps", output)
+        self.assertIn("letsencrypt-production", output)
+
+    def test_wildcard_certificate_passes_at_21_day_boundary(self) -> None:
+        now = datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc)
+        answers = load_json(WILDCARD_CERTIFICATE_FIXTURE)
+        answers["requests"][WILDCARD_CERTIFICATE_PATH]["body"]["status"][
+            "notAfter"
+        ] = (now + timedelta(days=21)).isoformat().replace("+00:00", "Z")
+        code, output, _ = self.run_command(
+            ["--gate", "wildcard-certificate"],
+            answers=answers,
+            now=now,
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS wildcard-certificate", output)
+
+    def test_wildcard_certificate_fails_for_failing_answers(self) -> None:
+        now = datetime(2026, 12, 26, 9, 0, tzinfo=timezone.utc)
+
+        def mutate(mutator):
+            answers = copy.deepcopy(load_json(WILDCARD_CERTIFICATE_FIXTURE))
+            mutator(answers)
+            return answers
+
+        def certificate(answers):
+            return answers["requests"][WILDCARD_CERTIFICATE_PATH]["body"]
+
+        def issuer(answers):
+            return answers["requests"][WILDCARD_ISSUER_PATH]["body"]
+
+        def missing(answers):
+            answers["requests"][WILDCARD_CERTIFICATE_PATH] = {
+                "status": 404,
+                "body": {},
+            }
+
+        def not_ready(answers):
+            certificate(answers)["status"]["conditions"][0]["status"] = "False"
+
+        def missing_wildcard(answers):
+            certificate(answers)["spec"]["dnsNames"] = ["apps.justinhayes.me"]
+
+        def short_validity(answers):
+            certificate(answers)["status"]["notAfter"] = "2027-01-15T00:00:00Z"
+
+        def malformed_not_after(answers):
+            certificate(answers)["status"]["notAfter"] = "not-a-date"
+
+        def staging_issuer_ref(answers):
+            certificate(answers)["spec"]["issuerRef"]["name"] = "letsencrypt-staging"
+
+        def cluster_issuer_ref(answers):
+            certificate(answers)["spec"]["issuerRef"]["kind"] = "ClusterIssuer"
+
+        def staging_issuer_server(answers):
+            issuer(answers)["spec"]["acme"][
+                "server"
+            ] = "https://acme-staging-v02.api.letsencrypt.org/directory"
+
+        def missing_issuer(answers):
+            answers["requests"][WILDCARD_ISSUER_PATH] = {"status": 404, "body": {}}
+
+        cases = (
+            (
+                "missing",
+                missing,
+                "Certificate platform-gateway/wildcard-apps missing",
+            ),
+            (
+                "not-ready",
+                not_ready,
+                "Certificate platform-gateway/wildcard-apps is not Ready",
+            ),
+            (
+                "missing-wildcard",
+                missing_wildcard,
+                "does not cover *.apps.justinhayes.me",
+            ),
+            (
+                "short-validity",
+                short_validity,
+                "less than 21 days remaining",
+            ),
+            (
+                "malformed-not-after",
+                malformed_not_after,
+                "no valid notAfter",
+            ),
+            (
+                "staging-issuer-ref",
+                staging_issuer_ref,
+                "does not reference production Issuer letsencrypt-production",
+            ),
+            (
+                "cluster-issuer-ref",
+                cluster_issuer_ref,
+                "does not reference production Issuer letsencrypt-production",
+            ),
+            (
+                "staging-issuer-server",
+                staging_issuer_server,
+                "does not use the Let's Encrypt production ACME server",
+            ),
+            (
+                "missing-issuer",
+                missing_issuer,
+                "Issuer platform-gateway/letsencrypt-production missing",
+            ),
+        )
+        for name, mutator, expected in cases:
+            with self.subTest(name=name):
+                code, output, _ = self.run_command(
+                    ["--gate", "wildcard-certificate"],
+                    answers=mutate(mutator),
+                    now=now,
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL wildcard-certificate", output)
+                self.assertIn(expected, output)
+
+    def test_wildcard_certificate_api_error_exits_two(self) -> None:
+        for path in (WILDCARD_CERTIFICATE_PATH, WILDCARD_ISSUER_PATH):
+            with self.subTest(path=path):
+                answers = load_json(WILDCARD_CERTIFICATE_FIXTURE)
+                answers["requests"][path]["status"] = 500
+                code, output, _ = self.run_command(
+                    ["--gate", "wildcard-certificate"], answers=answers
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR wildcard-certificate", output)
+        with self.subTest(missing_answer=True):
+            answers = load_json(WILDCARD_CERTIFICATE_FIXTURE)
+            answers["requests"].pop(WILDCARD_CERTIFICATE_PATH)
+            code, output, _ = self.run_command(
+                ["--gate", "wildcard-certificate"], answers=answers
+            )
+            self.assertEqual(code, 2, output)
+            self.assertIn("ERROR wildcard-certificate", output)
+
     def test_platform_ready_gates_are_registered_and_stubs_withhold(self) -> None:
         expected_stub_gates = (
-            "wildcard-certificate",
             "gateway",
             "gateway-route",
             "split-dns",
@@ -1566,6 +1717,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertNotIn("store-mouseion", allowlist["PlatformReady"])
         self.assertNotIn("tailscale-operator", allowlist["PlatformReady"])
         self.assertNotIn("private-dns", allowlist["PlatformReady"])
+        self.assertNotIn("wildcard-certificate", allowlist["PlatformReady"])
         for gate in expected_stub_gates:
             self.assertEqual(
                 allowlist["PlatformReady"][gate],
@@ -1580,6 +1732,8 @@ class VerifyPlatformTests(unittest.TestCase):
         private_dns_answers = load_json(PRIVATE_DNS_FIXTURE)
         answers["requests"].update(private_dns_answers["requests"])
         answers["probe"].update(private_dns_answers["probe"])
+        wildcard_answers = load_json(WILDCARD_CERTIFICATE_FIXTURE)
+        answers["requests"].update(wildcard_answers["requests"])
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
@@ -1592,6 +1746,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("PASS store-mouseion", output)
         self.assertIn("PASS tailscale-operator", output)
         self.assertIn("PASS private-dns", output)
+        self.assertIn("PASS wildcard-certificate", output)
         self.assertIn("PlatformReady: withheld", output)
         for gate in expected_stub_gates:
             self.assertIn(f"FAIL {gate}", output)

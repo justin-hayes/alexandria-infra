@@ -121,7 +121,8 @@ holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. Only
 `certificates-internal`, `store-platform`, `store-mouseion`,
-`tailscale-operator`, and `private-dns` are implemented: `certificates-internal`
+`wildcard-certificate`, `tailscale-operator`, and `private-dns` are implemented:
+`certificates-internal`
 passes when the cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
 `Ready`; `store-platform` passes when the
@@ -131,7 +132,13 @@ one), the `bitwarden-platform` `ClusterSecretStore` reports `Ready`, and the
 `external-secrets/platform-canary` `ExternalSecret` reports `Ready` with a
 successful `refreshTime` within the last two hours; `store-mouseion` passes
 under the same SDK-server, store, and canary checks for `bitwarden-mouseion` and
-`external-secrets/mouseion-canary`; `tailscale-operator` passes when the
+`external-secrets/mouseion-canary`; `wildcard-certificate` reads the
+`platform-gateway/wildcard-apps` Certificate and its namespaced
+`letsencrypt-production` Issuer, and passes when the Certificate reports
+`Ready`, `spec.dnsNames` covers `*.apps.justinhayes.me`, `status.notAfter` is
+at least 21 days away, and the Issuer uses the Let's Encrypt production ACME
+server `https://acme-v02.api.letsencrypt.org/directory`;
+`tailscale-operator` passes when the
 `tailscale/operator` Deployment reports the `Available` condition with ready and
 available replicas meeting `spec.replicas`, its `operator-oauth` Secret provides
 `client_id`/`client_secret` for the Tailscale API, the `tailscale-operator`
@@ -141,7 +148,7 @@ routes; `private-dns` reads the Tailscale address from the
 `platform-dns/private-dns` Service status and queries it over both UDP and TCP:
 `x.apps.justinhayes.me` A must answer authoritatively `192.168.0.240` with TTL
 300 and no recursion, AAAA must return NODATA, and `example.com` must be
-`REFUSED`. The other six platform gates fail
+`REFUSED`. The other five platform gates fail
 with the owning ticket URL and are allowlisted under `PlatformReady`, so
 `PlatformReady` stays withheld until those tickets replace their stubs and
 remove their allowlist entries. `MouseionOnboardingReady` has no gates yet, so
