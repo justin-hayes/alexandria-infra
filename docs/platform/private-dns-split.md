@@ -4,13 +4,13 @@ This runbook adds tailnet split DNS through the `tofu/external` OpenTofu root so
 that only `apps.justinhayes.me` resolves through the private DNS Tailscale
 Service. It covers `EDGE-04`, `EDGE-05`, `LIFE-02`, and `LIFE-11`.
 
-Run everything from the trusted control machine (dev01 on the current cluster),
-where the canonical checkout is `/home/justin/Code/alexandria-infra` and holds
-the OpenTofu state. The readiness gate queries the control machine's normal
-system resolver, so run it on dev01. One apply changes one external
-configuration surface, split DNS for `apps.justinhayes.me` (`LIFE-02`), and no
-other DNS setting, search path, tailnet grant, or deSEC record. Never print,
-log, or commit an API access token, state contents, or tfvars contents.
+Run everything from the trusted control machine, where the canonical checkout
+is `/home/justin/Code/alexandria-infra` and holds the OpenTofu state. The
+readiness gate queries the control machine's normal system resolver, so run it
+on the trusted control machine. One apply changes one external configuration
+surface, split DNS for `apps.justinhayes.me` (`LIFE-02`), and no other DNS
+setting, search path, tailnet grant, or deSEC record. Never print, log, or
+commit an API access token, state contents, or tfvars contents.
 
 ## Prerequisites
 
@@ -21,25 +21,26 @@ log, or commit an API access token, state contents, or tfvars contents.
   environment, because the same `tofu/external` root holds the token policies
   described in [docs/platform/desec-token.md](desec-token.md).
 - The non-secret `tofu/external/terraform.tfvars` values for this root
-  (`desec_token_id`, `tailnet_operator_login`, and `tailnet_shared_access`), as
-  described in [docs/platform/tailnet-policy.md](tailnet-policy.md).
+  (`desec_token_id`, `tailnet_hosts`, `tailnet_operator_login`, and
+  `tailnet_shared_access`), as described in
+  [docs/platform/tailnet-policy.md](tailnet-policy.md).
 - `tofu` 1.12.6, `kubectl`, `curl`, `jq`, and `dig` or `getent`.
 - The live `platform-dns/private-dns` Service from the private DNS ticket
   (`alexandria-platform#4`) with a single IPv4 Tailscale Service address. Its
-  recorded address is `100.89.187.172` (`private-dns.taildc9a7d.ts.net`), in
+  recorded address is `100.64.0.207` (`private-dns.example.ts.net`), in
   `docs/evidence/platform/20261226T090627Z-private-dns.md`.
 - Admin kubeconfig context `k3s-ansible` on the control machine.
 - The recovery share and bundle passphrase, as in
   [docs/platform/recovery-bundle.md](recovery-bundle.md), to create a new
   recovery bundle after the apply (`LIFE-08`).
-- A session on dev01 that does not depend on Tailscale, such as SSH to
-  `192.168.0.100`, while you apply, and the change window for this external
-  configuration mutation.
+- A session on the trusted control machine that does not depend on Tailscale,
+  such as SSH to `192.168.0.100`, while you apply, and the change window for
+  this external configuration mutation.
 
 ## Authoritative inputs
 
 - `tofu/external/split-dns.tf`: commits the address as the single local
-  `private_dns_address = "100.89.187.172"` and declares one
+  `private_dns_address = "100.64.0.207"` and declares one
   `tailscale_dns_split_nameservers.apps` resource with
   `domain = "apps.justinhayes.me"` and
   `nameservers = [local.private_dns_address]`. This is the only committed source
@@ -115,8 +116,9 @@ log, or commit an API access token, state contents, or tfvars contents.
    tofu -chdir=tofu/external state list
    ```
 
-4. Verify Tailscale, the normal resolver on dev01, and the readiness gate.
-   `justinhayes.me` and `example.com` must still return their public answers:
+4. Verify Tailscale, the normal resolver on the trusted control machine, and
+   the readiness gate. `justinhayes.me` and `example.com` must still return
+   their public answers:
 
    ```bash
    ts tailnet/-/dns/split-dns | jq .
@@ -198,16 +200,16 @@ verified recovery bundle first, then check the live Service address as above.
   `tofu/external state list` includes it beside the existing
   `tailscale_acl.tailnet` and two `desec_token_policy` resources.
 - Tailscale's split DNS API returns only `apps.justinhayes.me` mapped to the
-  configured and live address (`100.89.187.172` for the current cluster); no
+  configured and live address (`100.64.0.207` for the current cluster); no
   other domain, global nameserver, search path, or grant changes.
-- Dev01's normal resolver returns `192.168.0.240` for
+- The trusted control machine's normal resolver returns `192.168.0.240` for
   `x.apps.justinhayes.me`. `justinhayes.me` and `example.com` return their
   unchanged public addresses, and `python3 scripts/verify_platform.py --gate
   split-dns --context k3s-ansible` passes.
 - Removing the resource and applying destroys only the split DNS setting:
-  Tailscale returns `{}` and dev01 no longer returns `192.168.0.240` for
-  `x.apps.justinhayes.me`. Restoring the file and applying restores both the
-  setting and the passing gate.
+  Tailscale returns `{}` and the trusted control machine no longer returns
+  `192.168.0.240` for `x.apps.justinhayes.me`. Restoring the file and applying
+  restores both the setting and the passing gate.
 - The recovery bundle is created and passes `verify`.
 
 ## Hard stops
@@ -262,7 +264,7 @@ section to the existing file if it already records #4), and never record
 tokens, state, tfvars, or raw Kubernetes Secret data. Include: the UTC date and
 source revisions; the live Service address and hostname; the committed address;
 the initial, removal, restore, and next `tofu plan`/`apply` summaries and state
-list; the Tailscale split DNS response; the dev01 normal-resolver answers for
-`x.apps.justinhayes.me`, `justinhayes.me`, and `example.com`; the
-`verify_platform.py --gate split-dns` result; the recovery bundle name and
-`verify` result; and any failure or rollback action.
+list; the Tailscale split DNS response; the trusted control machine's
+normal-resolver answers for `x.apps.justinhayes.me`, `justinhayes.me`, and
+`example.com`; the `verify_platform.py --gate split-dns` result; the recovery
+bundle name and `verify` result; and any failure or rollback action.

@@ -4,11 +4,10 @@ This runbook operates and verifies the Tailscale Connector that advertises only
 the shared Gateway address `192.168.0.240/32` to the tailnet. It covers
 `EDGE-01`, `EDGE-02`, `EDGE-03`, `NET-08`, and `LIFE-11`.
 
-Run live checks from the trusted control machine (dev01 on the current
-cluster). The canonical checkout is `/home/justin/Code/alexandria-infra`. The
-Connector itself is desired state in `alexandria-platform` and is reconciled by
-Argo CD; no live edit is authoritative. Tailscale grants network reachability
-only. Traffic follows `tailnet client -> Tailscale Connector -> 192.168.0.240 ->
+Run live checks from the trusted control machine. The canonical checkout is
+`/home/justin/Code/alexandria-infra`. The Connector itself is desired state in
+`alexandria-platform` and is reconciled by Argo CD; no live edit is
+authoritative. Tailscale grants network reachability only. Traffic follows `tailnet client -> Tailscale Connector -> 192.168.0.240 ->
 Cilium Envoy -> HTTPRoute backend`; Tailscale L7 ingress is not in this path
 (`EDGE-01`). Source addresses and Envoy forwarding headers are preserved for
 diagnostics but are never interpreted as tailnet user identity (`NET-08`).
@@ -39,13 +38,14 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
 - Owner or Admin access to the [Tailscale admin console](https://console.tailscale.com/admin)
   and a short-lived Tailscale API access token, supplied only as
   `TAILSCALE_API_KEY` in the shell, for read-only route inspection.
-- Linux tailnet clients that need the route, including dev01, have
-  `tailscale set --accept-routes` applied. Mobile and macOS clients accept
-  advertised subnet routes through their Tailscale client without this Linux
-  preference.
-- A session on dev01 that does not depend on Tailscale, such as SSH to
-  `192.168.0.100`, while changing the route. Pod deletion resilience checks are
-  live cluster mutations and are queued with the change window.
+- Linux tailnet clients that need the route, including the trusted control
+  machine, have `tailscale set --accept-routes` applied. Mobile and macOS
+  clients accept advertised subnet routes through their Tailscale client
+  without this Linux preference.
+- A session on the trusted control machine that does not depend on Tailscale,
+  such as SSH to `192.168.0.100`, while changing the route. Pod deletion
+  resilience checks are live cluster mutations and are queued with the change
+  window.
 - The recovery share and bundle passphrase, as in
   `docs/platform/recovery-bundle.md`, for the retained evidence record.
 
@@ -124,8 +124,9 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
        | {hostname, tags, advertisedRoutes, enabledRoutes}'
    ```
 
-3. On every Linux client that must reach the Gateway, including dev01, accept
-   subnet routes and verify the preference and installed route:
+3. On every Linux client that must reach the Gateway, including the trusted
+   control machine, accept subnet routes and verify the preference and
+   installed route:
 
    ```bash
    tailscale set --accept-routes
@@ -151,8 +152,8 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
    The HTTPS request has no `-k`; it must verify the public wildcard
    certificate and return `404`. The HTTP request on port 80 must fail to
    connect. The readiness gate must print `PASS gateway-route` and exit `0`.
-   On dev01, `tailscale status` must also list the `gateway-route-0` and
-   `gateway-route-1` peers on the tailnet:
+   On the trusted control machine, `tailscale status` must also list the
+   `gateway-route-0` and `gateway-route-1` peers on the tailnet:
 
    ```bash
    tailscale status
@@ -239,8 +240,9 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
   auto-approver, enabling) only `192.168.0.240/32`; no cluster device
   advertises any other route, and the operator device still has only
   `tag:k8s-operator` with no routes.
-- `tailscale set --accept-routes` gives `RouteAll` `true` on dev01 and other
-  Linux clients, and they install `192.168.0.240` in the Tailscale route table.
+- `tailscale set --accept-routes` gives `RouteAll` `true` on the trusted control
+  machine and other Linux clients, and they install `192.168.0.240` in the
+  Tailscale route table.
 - The HTTPS GET returns `404` with a verified certificate for
   `x.apps.justinhayes.me` via `192.168.0.240`; port 80 does not accept
   connections; and `python3 scripts/verify_platform.py --gate gateway-route`

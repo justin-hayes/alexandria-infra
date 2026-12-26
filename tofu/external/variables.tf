@@ -9,6 +9,12 @@ variable "desec_token_id" {
   }
 }
 
+variable "tailnet_hosts" {
+  description = "Tailnet address of each device that the policy names."
+  type        = map(string)
+  nullable    = false
+}
+
 variable "tailnet_operator_login" {
   description = "Tailscale login of the operator, the only member of group:alexandria-users."
   type        = string
@@ -35,8 +41,8 @@ variable "tailnet_shared_access" {
   }
 
   validation {
-    condition     = alltrue([for share in var.tailnet_shared_access : contains(["alexandria", "dev01", "mouseion", "pve"], share.host)])
-    error_message = "Each host must be a device named in local.tailnet_hosts."
+    condition     = alltrue([for share in var.tailnet_shared_access : contains(keys(var.tailnet_hosts), share.host)])
+    error_message = "Each host must be a device named in var.tailnet_hosts."
   }
 
   validation {

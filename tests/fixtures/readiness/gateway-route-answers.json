@@ -20,41 +20,41 @@
     "tailnet_devices": {
       "devices": [
         {
-          "name": "tailscale-operator.taildc9a7d.ts.net",
+          "name": "tailscale-operator.example.ts.net",
           "hostname": "tailscale-operator",
           "tags": [
             "tag:k8s-operator"
           ],
           "authorized": true,
           "addresses": [
-            "100.65.195.53",
+            "100.64.0.205",
             "fd7a:115c:a1e0::1f"
           ],
           "advertisedRoutes": [],
           "enabledRoutes": []
         },
         {
-          "name": "dev01.taildc9a7d.ts.net",
+          "name": "dev01.example.ts.net",
           "hostname": "dev01",
           "tags": [],
           "authorized": true,
           "addresses": [
-            "100.77.140.13",
-            "fd7a:115c:a1e0::6f34:8c10"
+            "100.64.0.206",
+            "fd7a:115c:a1e0::103"
           ],
           "advertisedRoutes": [],
           "enabledRoutes": []
         },
         {
-          "name": "gateway-route-0.taildc9a7d.ts.net",
+          "name": "gateway-route-0.example.ts.net",
           "hostname": "gateway-route-0",
           "tags": [
             "tag:alexandria-platform"
           ],
           "authorized": true,
           "addresses": [
-            "100.101.102.103",
-            "fd7a:115c:a1e0::101:6667"
+            "100.64.0.200",
+            "fd7a:115c:a1e0::100"
           ],
           "advertisedRoutes": [
             "192.168.0.240/32"
@@ -64,15 +64,15 @@
           ]
         },
         {
-          "name": "gateway-route-1.taildc9a7d.ts.net",
+          "name": "gateway-route-1.example.ts.net",
           "hostname": "gateway-route-1",
           "tags": [
             "tag:alexandria-platform"
           ],
           "authorized": true,
           "addresses": [
-            "100.101.102.104",
-            "fd7a:115c:a1e0::101:6668"
+            "100.64.0.201",
+            "fd7a:115c:a1e0::101"
           ],
           "advertisedRoutes": [
             "192.168.0.240/32"
@@ -82,15 +82,15 @@
           ]
         },
         {
-          "name": "private-dns-0.taildc9a7d.ts.net",
+          "name": "private-dns-0.example.ts.net",
           "hostname": "private-dns-0",
           "tags": [
             "tag:alexandria-platform"
           ],
           "authorized": true,
           "addresses": [
-            "100.101.102.105",
-            "fd7a:115c:a1e0::101:6669"
+            "100.64.0.202",
+            "fd7a:115c:a1e0::102"
           ],
           "advertisedRoutes": [],
           "enabledRoutes": []

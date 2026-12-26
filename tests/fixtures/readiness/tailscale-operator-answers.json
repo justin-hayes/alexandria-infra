@@ -46,20 +46,20 @@
     "tailnet_devices": {
       "devices": [
         {
-          "name": "tailscale-operator.taildc9a7d.ts.net",
+          "name": "tailscale-operator.example.ts.net",
           "hostname": "tailscale-operator",
           "tags": ["tag:k8s-operator"],
           "authorized": true,
-          "addresses": ["100.65.195.53", "fd7a:115c:a1e0::1f"],
+          "addresses": ["100.64.0.205", "fd7a:115c:a1e0::1f"],
           "advertisedRoutes": [],
           "enabledRoutes": []
         },
         {
-          "name": "dev01.taildc9a7d.ts.net",
+          "name": "dev01.example.ts.net",
           "hostname": "dev01",
           "tags": [],
           "authorized": true,
-          "addresses": ["100.77.140.13", "fd7a:115c:a1e0::6f34:8c10"],
+          "addresses": ["100.64.0.206", "fd7a:115c:a1e0::103"],
           "advertisedRoutes": [],
           "enabledRoutes": []
         }

@@ -39,7 +39,7 @@
           "loadBalancer": {
             "ingress": [
               {
-                "hostname": "private-dns.taildc9a7d.ts.net",
+                "hostname": "private-dns.example.ts.net",
                 "ip": "100.64.0.10"
               }
             ]
