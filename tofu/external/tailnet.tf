@@ -1,7 +1,7 @@
 # OpenTofu owns the whole tailnet policy (EDGE-05). Edits made in the Tailscale
 # admin console are drift and the next apply removes them. The Operator's OAuth
 # client is created outside OpenTofu so that its secret never enters state
-# (EDGE-09). Split DNS is not managed here yet (#61).
+# (EDGE-09). Split DNS for apps.justinhayes.me is managed in split-dns.tf.
 locals {
   tailnet_users = "group:alexandria-users"
   gateway_ip    = "192.168.0.240"

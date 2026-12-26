@@ -101,9 +101,10 @@ on the trusted control machine against the operator's current admin kubeconfig
 context (`~/.kube/config` by default, or `--kubeconfig`/`--context`). It reads
 the cluster with `GET` requests, queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
-`tailscale/operator-oauth` Secret, and sends read-only UDP and TCP DNS queries
+`tailscale/operator-oauth` Secret, sends read-only UDP and TCP DNS queries
 to the private DNS Tailscale Service address recorded in its Kubernetes
-`Service` status; it never changes the cluster or either service, and OAuth
+`Service` status, and queries the control machine's normal system resolver for
+the split DNS hosts; it never changes the cluster or either service, and OAuth
 credentials and tokens are never printed or written to reports.
 
 ```bash
@@ -121,10 +122,9 @@ holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. Only
 `certificates-internal`, `store-platform`, `store-mouseion`,
-`wildcard-certificate`, `tailscale-operator`, `private-dns`, and `gateway` are
-implemented:
-`certificates-internal`
-passes when the cert-manager controller, cainjector, and webhook deployments are
+`wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`, and
+`split-dns` are implemented: `certificates-internal` passes when the
+cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
 `Ready`; `store-platform` passes when the
 `external-secrets/bitwarden-sdk-server` Deployment reports the `Available`
@@ -152,11 +152,17 @@ routes; `private-dns` reads the Tailscale address from the
 `REFUSED`; `gateway` reads the `platform-gateway/shared` Gateway and passes when
 its `Accepted`, `Programmed`, and `ResolvedRefs` conditions are all `True` and
 `192.168.0.240` is its only address in both the requested spec and the
-controller-reported status. The other four platform gates fail
-with the owning ticket URL and are allowlisted under `PlatformReady`, so
-`PlatformReady` stays withheld until those tickets replace their stubs and
-remove their allowlist entries. `MouseionOnboardingReady` has no gates yet, so
-it stays withheld.
+controller-reported status; `split-dns` reads the committed
+`private_dns_address` local from `tofu/external/split-dns.tf`, compares it with
+the live `platform-dns/private-dns` Service address, and queries the control
+machine's normal system resolver: `x.apps.justinhayes.me` A must return
+`192.168.0.240`, while `justinhayes.me` and `example.com` must return their
+recorded public addresses unchanged (a missing or malformed committed address
+is an evaluation error, and an address mismatch or wrong answer is a failure).
+The other three platform gates fail with the owning ticket URL and are
+allowlisted under `PlatformReady`, so `PlatformReady` stays withheld until
+those tickets replace their stubs and remove their allowlist entries.
+`MouseionOnboardingReady` has no gates yet, so it stays withheld.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a
@@ -185,8 +191,9 @@ Infra CI check validates the Infra declaration only; `alexandria-platform`
 validates its own declaration, and the live gate checks that every declared
 Infra bootstrap claim exists without Argo CD tracking metadata.
 
-Without a cluster or tailnet access, the unit tests replay recorded Kubernetes
-and Tailscale API answers from `tests/fixtures/readiness/`:
+Without a cluster, tailnet, or system-resolver access, the unit tests replay
+recorded Kubernetes, Tailscale API, private DNS, and normal-resolver answers
+from `tests/fixtures/readiness/`:
 
 ```bash
 python3 -m unittest discover -s tests -p test_verify_platform.py -v --durations 0
