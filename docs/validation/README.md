@@ -121,7 +121,8 @@ holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. Only
 `certificates-internal`, `store-platform`, `store-mouseion`,
-`wildcard-certificate`, `tailscale-operator`, and `private-dns` are implemented:
+`wildcard-certificate`, `tailscale-operator`, `private-dns`, and `gateway` are
+implemented:
 `certificates-internal`
 passes when the cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
@@ -148,7 +149,10 @@ routes; `private-dns` reads the Tailscale address from the
 `platform-dns/private-dns` Service status and queries it over both UDP and TCP:
 `x.apps.justinhayes.me` A must answer authoritatively `192.168.0.240` with TTL
 300 and no recursion, AAAA must return NODATA, and `example.com` must be
-`REFUSED`. The other five platform gates fail
+`REFUSED`; `gateway` reads the `platform-gateway/shared` Gateway and passes when
+its `Accepted`, `Programmed`, and `ResolvedRefs` conditions are all `True` and
+`192.168.0.240` is its only address in both the requested spec and the
+controller-reported status. The other four platform gates fail
 with the owning ticket URL and are allowlisted under `PlatformReady`, so
 `PlatformReady` stays withheld until those tickets replace their stubs and
 remove their allowlist entries. `MouseionOnboardingReady` has no gates yet, so

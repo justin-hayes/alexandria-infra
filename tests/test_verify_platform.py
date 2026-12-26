@@ -30,6 +30,8 @@ PRIVATE_DNS_FIXTURE = FIXTURE_DIR / "private-dns-answers.json"
 WILDCARD_CERTIFICATE_FIXTURE = FIXTURE_DIR / "wildcard-certificate-answers.json"
 WILDCARD_CERTIFICATE_PATH = "GET /apis/cert-manager.io/v1/namespaces/platform-gateway/certificates/wildcard-apps"
 WILDCARD_ISSUER_PATH = "GET /apis/cert-manager.io/v1/namespaces/platform-gateway/issuers/letsencrypt-production"
+GATEWAY_FIXTURE = FIXTURE_DIR / "gateway-answers.json"
+GATEWAY_PATH = "GET /apis/gateway.networking.k8s.io/v1/namespaces/platform-gateway/gateways/shared"
 TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
@@ -1684,9 +1686,153 @@ class VerifyPlatformTests(unittest.TestCase):
             self.assertEqual(code, 2, output)
             self.assertIn("ERROR wildcard-certificate", output)
 
+    def test_gateway_passes(self) -> None:
+        code, output, _ = self.run_command(
+            ["--gate", "gateway"],
+            answers=load_json(GATEWAY_FIXTURE),
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS gateway", output)
+        self.assertIn("Gateway platform-gateway/shared", output)
+        self.assertIn("192.168.0.240", output)
+
+    def test_gateway_missing_is_failure(self) -> None:
+        answers = load_json(GATEWAY_FIXTURE)
+        answers["requests"][GATEWAY_PATH] = {"status": 404, "body": {}}
+        code, output, _ = self.run_command(
+            ["--gate", "gateway"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL gateway", output)
+        self.assertIn("Gateway platform-gateway/shared missing", output)
+
+    def test_gateway_fails_for_failing_conditions(self) -> None:
+        for condition in ("Accepted", "Programmed", "ResolvedRefs"):
+            for scenario in ("false", "missing"):
+                with self.subTest(condition=condition, scenario=scenario):
+                    answers = load_json(GATEWAY_FIXTURE)
+                    body = answers["requests"][GATEWAY_PATH]["body"]
+                    conditions = body["status"]["conditions"]
+                    if scenario == "false":
+                        next(
+                            item
+                            for item in conditions
+                            if item["type"] == condition
+                        )["status"] = "False"
+                        expected = (
+                            f"Gateway platform-gateway/shared {condition} "
+                            "condition is False"
+                        )
+                    else:
+                        body["status"]["conditions"] = [
+                            item
+                            for item in conditions
+                            if item["type"] != condition
+                        ]
+                        expected = (
+                            "Gateway platform-gateway/shared is missing "
+                            f"{condition} condition"
+                        )
+                    code, output, _ = self.run_command(
+                        ["--gate", "gateway"], answers=answers
+                    )
+                    self.assertEqual(code, 1, output)
+                    self.assertIn("FAIL gateway", output)
+                    self.assertIn(expected, output)
+
+    def test_gateway_fails_for_missing_wrong_or_extra_addresses(self) -> None:
+        def mutate(mutator):
+            answers = copy.deepcopy(load_json(GATEWAY_FIXTURE))
+            mutator(answers["requests"][GATEWAY_PATH]["body"])
+            return answers
+
+        def missing_status(body):
+            body["status"].pop("addresses")
+
+        def missing_spec(body):
+            body["spec"].pop("addresses")
+
+        def wrong_status(body):
+            body["status"]["addresses"][0]["value"] = "192.168.0.241"
+
+        def wrong_spec(body):
+            body["spec"]["addresses"][0]["value"] = "192.168.0.241"
+
+        def extra_status(body):
+            body["status"]["addresses"].append(
+                {"type": "IPAddress", "value": "192.168.0.241"}
+            )
+
+        def extra_spec(body):
+            body["spec"]["addresses"].append(
+                {"type": "IPAddress", "value": "192.168.0.241"}
+            )
+
+        cases = (
+            (
+                "missing-status",
+                missing_status,
+                "Gateway platform-gateway/shared has no status address",
+            ),
+            (
+                "missing-spec",
+                missing_spec,
+                "Gateway platform-gateway/shared has no spec address",
+            ),
+            (
+                "wrong-status",
+                wrong_status,
+                "Gateway platform-gateway/shared status address is "
+                "192.168.0.241, expected 192.168.0.240",
+            ),
+            (
+                "wrong-spec",
+                wrong_spec,
+                "Gateway platform-gateway/shared spec address is "
+                "192.168.0.241, expected 192.168.0.240",
+            ),
+            (
+                "extra-status",
+                extra_status,
+                "Gateway platform-gateway/shared has 2 status addresses",
+            ),
+            (
+                "extra-spec",
+                extra_spec,
+                "Gateway platform-gateway/shared has 2 spec addresses",
+            ),
+        )
+        for name, mutator, expected in cases:
+            with self.subTest(name=name):
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway"], answers=mutate(mutator)
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL gateway", output)
+                self.assertIn(expected, output)
+
+    def test_gateway_api_error_exits_two(self) -> None:
+        for scenario in ("http-500", "missing-answer", "malformed", "unreachable"):
+            with self.subTest(scenario=scenario):
+                answers = load_json(GATEWAY_FIXTURE)
+                if scenario == "http-500":
+                    answers["requests"][GATEWAY_PATH]["status"] = 500
+                elif scenario == "missing-answer":
+                    answers["requests"].pop(GATEWAY_PATH)
+                elif scenario == "malformed":
+                    answers["requests"][GATEWAY_PATH]["body"]["status"][
+                        "addresses"
+                    ] = "bad"
+                else:
+                    answers["unreachable"] = True
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway"], answers=answers
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR gateway", output)
+
     def test_platform_ready_gates_are_registered_and_stubs_withhold(self) -> None:
         expected_stub_gates = (
-            "gateway",
             "gateway-route",
             "split-dns",
             "smoke-path",
@@ -1718,6 +1864,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertNotIn("tailscale-operator", allowlist["PlatformReady"])
         self.assertNotIn("private-dns", allowlist["PlatformReady"])
         self.assertNotIn("wildcard-certificate", allowlist["PlatformReady"])
+        self.assertNotIn("gateway", allowlist["PlatformReady"])
         for gate in expected_stub_gates:
             self.assertEqual(
                 allowlist["PlatformReady"][gate],
@@ -1734,6 +1881,8 @@ class VerifyPlatformTests(unittest.TestCase):
         answers["probe"].update(private_dns_answers["probe"])
         wildcard_answers = load_json(WILDCARD_CERTIFICATE_FIXTURE)
         answers["requests"].update(wildcard_answers["requests"])
+        gateway_answers = load_json(GATEWAY_FIXTURE)
+        answers["requests"].update(gateway_answers["requests"])
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
@@ -1747,6 +1896,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("PASS tailscale-operator", output)
         self.assertIn("PASS private-dns", output)
         self.assertIn("PASS wildcard-certificate", output)
+        self.assertIn("PASS gateway", output)
         self.assertIn("PlatformReady: withheld", output)
         for gate in expected_stub_gates:
             self.assertIn(f"FAIL {gate}", output)

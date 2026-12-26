@@ -1,0 +1,85 @@
+{
+  "requests": {
+    "GET /apis/gateway.networking.k8s.io/v1/namespaces/platform-gateway/gateways/shared": {
+      "status": 200,
+      "body": {
+        "apiVersion": "gateway.networking.k8s.io/v1",
+        "kind": "Gateway",
+        "metadata": {
+          "name": "shared",
+          "namespace": "platform-gateway"
+        },
+        "spec": {
+          "gatewayClassName": "cilium",
+          "addresses": [
+            {
+              "type": "IPAddress",
+              "value": "192.168.0.240"
+            }
+          ],
+          "listeners": [
+            {
+              "name": "https",
+              "protocol": "HTTPS",
+              "port": 443,
+              "hostname": "*.apps.justinhayes.me",
+              "tls": {
+                "mode": "Terminate",
+                "certificateRefs": [
+                  {
+                    "kind": "Secret",
+                    "name": "wildcard-apps-tls"
+                  }
+                ]
+              },
+              "allowedRoutes": {
+                "namespaces": {
+                  "from": "Selector",
+                  "selector": {
+                    "matchLabels": {
+                      "alexandria.io/gateway-access": "true"
+                    }
+                  }
+                }
+              }
+            }
+          ]
+        },
+        "status": {
+          "addresses": [
+            {
+              "type": "IPAddress",
+              "value": "192.168.0.240"
+            }
+          ],
+          "conditions": [
+            {
+              "type": "Accepted",
+              "status": "True",
+              "observedGeneration": 1,
+              "lastTransitionTime": "2026-12-26T09:00:00Z",
+              "reason": "Accepted",
+              "message": "Gateway accepted"
+            },
+            {
+              "type": "Programmed",
+              "status": "True",
+              "observedGeneration": 1,
+              "lastTransitionTime": "2026-12-26T09:00:00Z",
+              "reason": "Programmed",
+              "message": "Gateway programmed"
+            },
+            {
+              "type": "ResolvedRefs",
+              "status": "True",
+              "observedGeneration": 1,
+              "lastTransitionTime": "2026-12-26T09:00:00Z",
+              "reason": "ResolvedRefs",
+              "message": "All references resolved"
+            }
+          ]
+        }
+      }
+    }
+  }
+}
