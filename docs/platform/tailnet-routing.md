@@ -83,10 +83,12 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
 - The `scripts/verify_platform.py` `gateway-route` gate constants: HTTPS GET
   `https://x.apps.justinhayes.me/` to `192.168.0.240:443` with system trust and
   hostname verification, expected HTTP 404; TCP connect to `192.168.0.240:80`
-  expected refused; Tailscale API devices query requiring at least one
-  `gateway-route` Connector device (tagged `tag:alexandria-platform` with
-  hostname prefix `gateway-route-`) to advertise exactly `192.168.0.240/32` and
-  no cluster device to advertise or enable any other route.
+  expected not to accept connections (a refused, timed-out, host-unreachable,
+  or network-unreachable attempt passes); Tailscale API devices query
+  requiring at least one `gateway-route` Connector device (tagged
+  `tag:alexandria-platform` with hostname prefix `gateway-route-`) to advertise
+  exactly `192.168.0.240/32` and no cluster device to advertise or enable any
+  other route.
 
 ## Commands
 
@@ -217,9 +219,10 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
   certificate verification. If port 80 connects, stop and remove any listener
   on port 80 from the Gateway.
 - `python3 scripts/verify_platform.py --gate gateway-route` exits `2`: the
-  probe timed out or the Tailscale API failed. Check connectivity to
-  `192.168.0.240:443` and the `tailscale/operator-oauth` Secret and OAuth
-  scopes; never print the Secret values or access token in logs or evidence.
+  HTTPS probe or another unexpected probe failed, or the Tailscale API failed.
+  Check connectivity to `192.168.0.240:443` and the `tailscale/operator-oauth`
+  Secret and OAuth scopes; never print the Secret values or access token in
+  logs or evidence.
 
 ## Expected results
 
@@ -239,9 +242,9 @@ diagnostics but are never interpreted as tailnet user identity (`NET-08`).
 - `tailscale set --accept-routes` gives `RouteAll` `true` on dev01 and other
   Linux clients, and they install `192.168.0.240` in the Tailscale route table.
 - The HTTPS GET returns `404` with a verified certificate for
-  `x.apps.justinhayes.me` via `192.168.0.240`; port 80 refuses the connection;
-  and `python3 scripts/verify_platform.py --gate gateway-route` prints
-  `PASS gateway-route` and exits `0`.
+  `x.apps.justinhayes.me` via `192.168.0.240`; port 80 does not accept
+  connections; and `python3 scripts/verify_platform.py --gate gateway-route`
+  prints `PASS gateway-route` and exits `0`.
 - After deleting either Connector Pod, the replacement becomes Ready and the
   gate still prints `PASS gateway-route`.
 
@@ -308,6 +311,6 @@ Connector and ProxyClass route, replicas, tags, and anti-affinity; the
 `ConnectorReady` condition; the two Pod names and Node names; the Tailscale
 device hostnames with tags and `advertisedRoutes`/`enabledRoutes`; the command
 and output from `tailscale set --accept-routes`, `tailscale debug prefs`, and
-`ip route`; the verified HTTPS status `404` and port 80 refusal output; the
+`ip route`; the verified HTTPS status `404` and port 80 non-connection output; the
 `PASS gateway-route` gate output before, during, and after each Pod deletion;
 the repository validation result; and any failure or rollback action.

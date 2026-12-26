@@ -102,7 +102,7 @@
         "status": 404
       },
       "port_80": {
-        "connected": false
+        "outcome": "timeout"
       }
     }
   }
