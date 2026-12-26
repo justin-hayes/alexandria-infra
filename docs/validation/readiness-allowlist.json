@@ -1,7 +1,6 @@
 {
   "BootstrapReady": {},
   "PlatformReady": {
-    "wildcard-certificate": "https://github.com/justin-hayes/alexandria-platform/issues/10",
     "gateway": "https://github.com/justin-hayes/alexandria-platform/issues/12",
     "gateway-route": "https://github.com/justin-hayes/alexandria-platform/issues/13",
     "smoke-path": "https://github.com/justin-hayes/alexandria-platform/issues/5",
