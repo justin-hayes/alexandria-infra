@@ -132,7 +132,7 @@ to the stable requirement IDs defined here.
 
 ### GitOps and artifacts
 
-- **GITOPS-01:** A private `alexandria-platform` repository is the sole desired
+- **GITOPS-01:** The `alexandria-platform` repository is the sole desired
   state source for the Reconciled platform. Argo CD reconciles only its
   protected `main` branch and immutable published packages.
 - **GITOPS-02:** The repository uses an explicit Kustomize catalog rooted at
@@ -247,7 +247,7 @@ to the stable requirement IDs defined here.
   and gives every other authenticated subject an explicit no-permission role.
 - **ACCESS-03:** Anonymous access, local API accounts, automation tokens, and
   the web terminal are disabled. Sessions last eight hours.
-- **ACCESS-04:** A separate GitHub App provides exact-URL private Git access
+- **ACCESS-04:** A separate GitHub App provides exact-URL Git access
   with only Metadata read and Contents read. It has no webhooks, user
   authorization, owner-wide template, PAT, deploy key, or fallback credential.
 - **ACCESS-05:** Ansible owns each Argo repository Secret and the GitHub App
