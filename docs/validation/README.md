@@ -97,7 +97,8 @@ this local runner.
 
 `python3 scripts/validate_repository.py identifiers` scans every tracked file
 (the same file list as the secret check) and also runs as part of `all`. It
-refuses these private identifiers:
+decodes files as UTF-8 with invalid bytes replaced, so an encoding error does
+not skip the rest of a file. It refuses these private identifiers:
 
 - a generated tailnet name: `tail`, then at least four hexadecimal digits, then
   `.ts.net` (case-insensitive), including a host name under one. `example.ts.net`,
@@ -106,11 +107,15 @@ refuses these private identifiers:
 - an IPv4 address in `100.64.0.0/10`, except the test range `100.64.0.0` through
   `100.64.0.255` and Tailscale's public DNS address `100.100.100.100`.
 - an IPv6 address beginning with the tailnet prefix formed by the three
-  colon-separated groups `fd7a`, `115c`, and `a1e0`, except the compressed prefix
-  followed by exactly one hexadecimal group (the test form).
-- an email address, unless its domain is `justinhayes.me`, `github.com`,
-  `example.com`, a subdomain of one of those, or ends in `.invalid`. A systemd
-  unit such as `postgresql@19-main.service` is not an email address.
+  colon-separated groups `fd7a`, `115c`, and `a1e0`, including IPv4-embedded
+  dotted-tail forms, except the compressed prefix followed by exactly one
+  hexadecimal group (the test form).
+- an email address, unless its domain is `justinhayes.me` or `example.com` (or a
+  subdomain of either), it ends in `.invalid`, or the full address is exactly
+  `git@github.com`. Other `github.com` addresses and subdomains are refused.
+  Sentence punctuation around an address is not part of the address. The known
+  systemd unit `postgresql@19-main.service` is not an email address; no general
+  systemd suffix is exempt.
 
 A finding names the relative file path, line number, and kind (`tailnet name`,
 `tailnet IPv4 address`, `tailnet IPv6 address`, or `email address`) and never
