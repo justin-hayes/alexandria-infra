@@ -1,7 +1,4 @@
 {
   "BootstrapReady": {},
-  "PlatformReady": {
-    "smoke-path": "https://github.com/justin-hayes/alexandria-platform/issues/5",
-    "smoke-denials": "https://github.com/justin-hayes/alexandria-platform/issues/5"
-  }
+  "PlatformReady": {}
 }

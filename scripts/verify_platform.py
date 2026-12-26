@@ -74,12 +74,7 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
     ),
     "MouseionOnboardingReady": (),
 }
-PLATFORM_ISSUE_URL = "https://github.com/justin-hayes/alexandria-platform/issues/"
-PLATFORM_GATE_TICKETS = {
-    "smoke-path": f"{PLATFORM_ISSUE_URL}5",
-    "smoke-denials": f"{PLATFORM_ISSUE_URL}5",
-}
-
+EXPECTED_REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
 EXPECTED_REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
 GITHUB_ISSUE_URL = re.compile(
     r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$"
@@ -147,6 +142,20 @@ GATEWAY_ROUTE_EXPECTED_STATUS = 404
 GATEWAY_ROUTE_ADVERTISED = f"{GATEWAY_ADDRESS}/32"
 GATEWAY_ROUTE_DEVICE_PREFIX = "gateway-route-"
 GATEWAY_CONDITIONS = ("Accepted", "Programmed")
+SMOKE_NAMESPACE = "platform-smoke"
+SMOKE_HOST = "smoke.apps.justinhayes.me"
+SMOKE_PATH = "/dial"
+SMOKE_PODS_PATH = f"/api/v1/namespaces/{SMOKE_NAMESPACE}/pods"
+SMOKE_WORKLOAD_LABEL = "alexandria.io/workload"
+SMOKE_COMPONENT_LABEL = "app.kubernetes.io/component"
+SMOKE_WORKLOAD = "platform-smoke"
+SMOKE_FRONT = "front"
+SMOKE_BACK = "back"
+SMOKE_BACK_PORT = 8080
+SMOKE_BACK_UNDECLARED_PORT = 8081
+SMOKE_INTERNET_HOST = "1.1.1.1"
+SMOKE_INTERNET_PORT = 443
+SMOKE_HTTPS_PORT = 443
 DNS_RECORD_TYPES = {"A": 1, "AAAA": 28}
 DNS_TYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 16: "TXT", 28: "AAAA"}
 DNS_RCODE_NAMES = {
@@ -437,8 +446,8 @@ class HttpProbeClient:
                     try:
                         tls.sendall(request.encode("ascii"))
                         response = bytearray()
-                        while b"\r\n\r\n" not in response and len(response) < 65536:
-                            chunk = tls.recv(4096)
+                        while len(response) < 1048576:
+                            chunk = tls.recv(65536)
                             if not chunk:
                                 break
                             response.extend(chunk)
@@ -452,7 +461,14 @@ class HttpProbeClient:
             raise ClusterUnreachable(
                 f"HTTPS connection to {address}:{port} failed: {type(error).__name__}"
             ) from error
-        status_line = bytes(response).split(b"\r\n", 1)[0]
+        raw_response = bytes(response)
+        if b"\r\n\r\n" not in raw_response:
+            raise ClusterUnreachable(
+                f"HTTPS response from {hostname} via {address}:{port} had no complete header block"
+            )
+        header_block, body_bytes = raw_response.split(b"\r\n\r\n", 1)
+        header_lines = header_block.split(b"\r\n")
+        status_line = header_lines[0] if header_lines else b""
         parts = status_line.split()
         if (
             len(parts) < 2
@@ -462,7 +478,43 @@ class HttpProbeClient:
             raise ClusterUnreachable(
                 f"HTTPS response from {hostname} via {address}:{port} had no valid HTTP status line"
             )
-        return {"status": int(parts[1])}
+        headers: dict[bytes, bytes] = {}
+        for line in header_lines[1:]:
+            if b":" not in line:
+                continue
+            key, value = line.split(b":", 1)
+            headers[key.strip().lower()] = value.strip()
+        if headers.get(b"transfer-encoding", b"").lower() == b"chunked":
+            decoded = bytearray()
+            remaining = body_bytes
+            try:
+                while remaining:
+                    size_line, rest = remaining.split(b"\r\n", 1)
+                    size = int(size_line.split(b";", 1)[0], 16)
+                    if size == 0:
+                        break
+                    decoded.extend(rest[:size])
+                    if rest[size : size + 2] != b"\r\n":
+                        raise ValueError("missing chunk terminator")
+                    remaining = rest[size + 2 :]
+            except (ValueError, IndexError) as error:
+                raise ClusterUnreachable(
+                    f"HTTPS response from {hostname} via {address}:{port} had a malformed chunked body"
+                ) from error
+            body_bytes = bytes(decoded)
+        content_length = headers.get(b"content-length")
+        if content_length is not None:
+            try:
+                length = int(content_length)
+            except ValueError as error:
+                raise ClusterUnreachable(
+                    f"HTTPS response from {hostname} via {address}:{port} had a malformed Content-Length"
+                ) from error
+            body_bytes = body_bytes[:length]
+        return {
+            "status": int(parts[1]),
+            "body": body_bytes.decode("utf-8", errors="replace"),
+        }
 
     def tcp_connect(self, address: str, port: int) -> bool:
         try:
@@ -507,9 +559,24 @@ class RecordedHttpProbeClient:
     def https_get(
         self, address: str, port: int, hostname: str, path: str = "/"
     ) -> dict[str, Any]:
-        del address, port, hostname, path
+        del address
         section = self._section()
-        entry = section.get("https")
+        requests = section.get("https_requests")
+        entry: Any = None
+        key = f"https://{hostname}:{port}{path}"
+        if requests is not None:
+            if not isinstance(requests, dict):
+                raise ClusterUnreachable(
+                    "recorded https_requests must be an object"
+                )
+            entry = requests.get(key)
+        if entry is None and isinstance(section.get("https"), dict):
+            entry = section.get("https")
+        if not isinstance(entry, dict):
+            if requests is not None:
+                raise ClusterUnreachable(
+                    f"recorded HTTP answers have no answer for {key}"
+                )
         if not isinstance(entry, dict):
             raise ClusterUnreachable(
                 "recorded HTTP answers have no https object"
@@ -524,7 +591,10 @@ class RecordedHttpProbeClient:
         status = entry.get("status")
         if not isinstance(status, int) or isinstance(status, bool):
             raise ClusterUnreachable("recorded HTTPS status is malformed")
-        return {"status": status}
+        body = entry.get("body", "")
+        if not isinstance(body, str):
+            raise ClusterUnreachable("recorded HTTPS body is malformed")
+        return {"status": status, "body": body}
 
     def tcp_connect(self, address: str, port: int) -> bool:
         del address, port
@@ -2823,14 +2893,242 @@ def gate_gateway_route(context: Evaluation) -> tuple[bool, str]:
     )
 
 
-def _stub_platform_gate(gate: str) -> Callable[[Evaluation], tuple[bool, str]]:
-    issue_url = PLATFORM_GATE_TICKETS[gate]
+def _smoke_component_pods(context: Evaluation, component: str) -> list[dict[str, Any]]:
+    pods = _list_items(context, SMOKE_PODS_PATH, f"{SMOKE_NAMESPACE} Pods")
+    selected: list[dict[str, Any]] = []
+    for pod in pods:
+        labels = _labels(pod)
+        if labels.get(SMOKE_WORKLOAD_LABEL) != SMOKE_WORKLOAD:
+            continue
+        if labels.get(SMOKE_COMPONENT_LABEL) != component:
+            continue
+        if _status(pod).get("phase") != "Running" or not _has_condition(pod, "Ready"):
+            continue
+        selected.append(pod)
+    return selected
 
-    def evaluator(context: Evaluation) -> tuple[bool, str]:
-        del context
-        return False, f"not implemented; delivered by {issue_url}"
 
-    return evaluator
+def _single_smoke_pod(
+    context: Evaluation,
+    component: str,
+    problems: list[str],
+    *,
+    require_ip: bool = False,
+) -> dict[str, Any] | None:
+    pods = _smoke_component_pods(context, component)
+    if len(pods) != 1:
+        problems.append(
+            f"expected one Running and Ready {component} Pod in {SMOKE_NAMESPACE}, found {len(pods)}"
+        )
+        return None
+    pod = pods[0]
+    name = _name(pod)
+    node = _spec(pod).get("nodeName")
+    if (
+        not isinstance(name, str)
+        or not name
+        or not isinstance(node, str)
+        or not node
+    ):
+        problems.append(f"{component} Pod is missing its name or Node")
+        return None
+    ip: str | None = None
+    if require_ip:
+        raw_ip = _status(pod).get("podIP")
+        if not isinstance(raw_ip, str) or not raw_ip:
+            problems.append(f"{component} Pod {name} has no podIP")
+            return None
+        try:
+            ip = str(ipaddress.IPv4Address(raw_ip))
+        except ValueError:
+            problems.append(f"{component} Pod {name} has an invalid podIP")
+            return None
+    return {"name": name, "node": node, "ip": ip}
+
+
+def _smoke_resolver_problem(context: Evaluation) -> str | None:
+    addresses, problem = _resolver_addresses(context, SMOKE_HOST)
+    if addresses is None:
+        return problem
+    if addresses != {GATEWAY_ADDRESS}:
+        actual = ", ".join(sorted(addresses)) if addresses else "no addresses"
+        return (
+            f"system resolver {SMOKE_HOST} A returned {actual} "
+            f"instead of {GATEWAY_ADDRESS}"
+        )
+    return None
+
+
+def _smoke_dial_path(host: str, port: int, protocol: str | None = None) -> str:
+    params = [("host", host), ("port", str(port))]
+    if protocol is not None:
+        params.append(("protocol", protocol))
+    params.append(("request", "hostname"))
+    return f"{SMOKE_PATH}?{urllib.parse.urlencode(params)}"
+
+
+def _smoke_dial(
+    context: Evaluation,
+    host: str,
+    port: int,
+    *,
+    protocol: str | None = None,
+) -> tuple[list[str] | None, list[str] | None, str | None]:
+    path = _smoke_dial_path(host, port, protocol)
+    try:
+        response = context.https_get(
+            GATEWAY_ADDRESS, SMOKE_HTTPS_PORT, SMOKE_HOST, path
+        )
+    except TlsCertificateError as error:
+        return (
+            None,
+            None,
+            f"HTTPS {SMOKE_HOST} via {GATEWAY_ADDRESS}:{SMOKE_HTTPS_PORT} "
+            f"certificate verification failed: {error}",
+        )
+    if not isinstance(response, dict):
+        raise ClusterUnreachable("malformed HTTPS probe response")
+    status = response.get("status")
+    if status != 200:
+        return (
+            None,
+            None,
+            f"HTTPS {SMOKE_HOST}{path} via {GATEWAY_ADDRESS}:{SMOKE_HTTPS_PORT} "
+            f"returned HTTP {status}, expected 200",
+        )
+    body = response.get("body")
+    if not isinstance(body, str):
+        raise ClusterUnreachable("malformed HTTPS probe response body")
+    label = f"front /dial to {host}:{port}"
+    try:
+        document = json.loads(body)
+    except json.JSONDecodeError as error:
+        raise ClusterUnreachable(f"{label} returned invalid JSON") from error
+    if not isinstance(document, dict):
+        raise ClusterUnreachable(f"{label} did not return a JSON object")
+    responses = document.get("responses", [])
+    errors = document.get("errors", [])
+    if not isinstance(responses, list) or not all(
+        isinstance(item, str) for item in responses
+    ):
+        raise ClusterUnreachable(f"{label} responses field is malformed")
+    if not isinstance(errors, list) or not all(
+        isinstance(item, str) for item in errors
+    ):
+        raise ClusterUnreachable(f"{label} errors field is malformed")
+    return responses, errors, None
+
+
+def gate_smoke_path(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    resolver_problem = _smoke_resolver_problem(context)
+    if resolver_problem is not None:
+        problems.append(resolver_problem)
+    front = _single_smoke_pod(context, SMOKE_FRONT, problems)
+    back = _single_smoke_pod(context, SMOKE_BACK, problems)
+    if (
+        front is not None
+        and back is not None
+        and front["node"] == back["node"]
+    ):
+        problems.append(
+            f"front Pod {front['name']} and back Pod {back['name']} run on the "
+            f"same Node {front['node']}"
+        )
+    responses, errors, dial_problem = _smoke_dial(
+        context, SMOKE_BACK, SMOKE_BACK_PORT
+    )
+    if dial_problem is not None:
+        problems.append(dial_problem)
+    else:
+        assert responses is not None and errors is not None
+        expected = back["name"] if back is not None else None
+        if errors:
+            problems.append("front /dial reported errors: " + _summarize(errors))
+        if expected is not None and responses != [expected]:
+            if responses:
+                problems.append(
+                    f"front /dial returned responses {responses} instead of "
+                    f"back Pod {expected}"
+                )
+            else:
+                problems.append(
+                    f"front /dial did not reach back Pod {expected}"
+                )
+    if problems:
+        return False, "; ".join(problems)
+    assert front is not None and back is not None
+    return (
+        True,
+        f"system resolver {SMOKE_HOST} returned {GATEWAY_ADDRESS}; HTTPS with a "
+        f"verified certificate reached back Pod {back['name']} on Node "
+        f"{back['node']} from front Pod {front['name']} on Node {front['node']}",
+    )
+
+
+def gate_smoke_denials(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    resolver_problem = _smoke_resolver_problem(context)
+    if resolver_problem is not None:
+        problems.append(resolver_problem)
+    back = _single_smoke_pod(context, SMOKE_BACK, problems, require_ip=True)
+    responses, errors, dial_problem = _smoke_dial(
+        context, SMOKE_INTERNET_HOST, SMOKE_INTERNET_PORT
+    )
+    if dial_problem is not None:
+        problems.append(dial_problem)
+    else:
+        assert responses is not None and errors is not None
+        if responses:
+            problems.append(
+                f"front /dial unexpectedly reached "
+                f"{SMOKE_INTERNET_HOST}:{SMOKE_INTERNET_PORT}: "
+                f"{_summarize(responses)}"
+            )
+        elif not errors:
+            problems.append(
+                f"front /dial to {SMOKE_INTERNET_HOST}:{SMOKE_INTERNET_PORT} "
+                "returned no result"
+            )
+    if back is not None:
+        assert back["ip"] is not None
+        responses, errors, dial_problem = _smoke_dial(
+            context,
+            back["ip"],
+            SMOKE_BACK_UNDECLARED_PORT,
+            protocol="udp",
+        )
+        if dial_problem is not None:
+            problems.append(dial_problem)
+        else:
+            assert responses is not None and errors is not None
+            if responses:
+                problems.append(
+                    f"front /dial unexpectedly reached back Pod {back['name']} "
+                    f"on undeclared port {SMOKE_BACK_UNDECLARED_PORT}: "
+                    f"{_summarize(responses)}"
+                )
+            elif not errors:
+                problems.append(
+                    f"front /dial to back Pod {back['name']} on undeclared "
+                    f"port {SMOKE_BACK_UNDECLARED_PORT} returned no result"
+                )
+    if context.tcp_connect(GATEWAY_ADDRESS, GATEWAY_ROUTE_HTTP_PORT):
+        problems.append(
+            f"port {GATEWAY_ROUTE_HTTP_PORT} on {GATEWAY_ADDRESS} accepts "
+            "connections; expected it not to accept connections"
+        )
+    if problems:
+        return False, "; ".join(problems)
+    assert back is not None
+    return (
+        True,
+        f"system resolver {SMOKE_HOST} returned {GATEWAY_ADDRESS}; front /dial "
+        f"to {SMOKE_INTERNET_HOST}:{SMOKE_INTERNET_PORT} failed; /dial to back "
+        f"Pod {back['name']} on undeclared port {SMOKE_BACK_UNDECLARED_PORT} "
+        f"failed; port {GATEWAY_ROUTE_HTTP_PORT} on {GATEWAY_ADDRESS} does not "
+        "accept connections",
+    )
 
 
 EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
@@ -2856,9 +3154,8 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "gateway": gate_gateway,
     "gateway-route": gate_gateway_route,
     "split-dns": gate_split_dns,
-    **{
-        gate: _stub_platform_gate(gate) for gate in PLATFORM_GATE_TICKETS
-    },
+    "smoke-path": gate_smoke_path,
+    "smoke-denials": gate_smoke_denials,
 }
 
 

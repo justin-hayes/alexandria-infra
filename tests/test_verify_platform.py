@@ -37,6 +37,18 @@ WILDCARD_ISSUER_PATH = "GET /apis/cert-manager.io/v1/namespaces/platform-gateway
 GATEWAY_FIXTURE = FIXTURE_DIR / "gateway-answers.json"
 GATEWAY_PATH = "GET /apis/gateway.networking.k8s.io/v1/namespaces/platform-gateway/gateways/shared"
 GATEWAY_ROUTE_FIXTURE = FIXTURE_DIR / "gateway-route-answers.json"
+SMOKE_PATH_FIXTURE = FIXTURE_DIR / "smoke-path-answers.json"
+SMOKE_DENIALS_FIXTURE = FIXTURE_DIR / "smoke-denials-answers.json"
+SMOKE_PATH_KEY = (
+    "https://smoke.apps.justinhayes.me:443/dial?host=back&port=8080&request=hostname"
+)
+SMOKE_INTERNET_KEY = (
+    "https://smoke.apps.justinhayes.me:443/dial?host=1.1.1.1&port=443&request=hostname"
+)
+SMOKE_BACK_PORT_KEY = (
+    "https://smoke.apps.justinhayes.me:443/dial?"
+    "host=10.42.0.12&port=8081&protocol=udp&request=hostname"
+)
 GATEWAY_ROUTE_DEPLOYMENT_PATH = "GET /apis/apps/v1/namespaces/tailscale/deployments/operator"
 TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
@@ -57,6 +69,18 @@ def load_verify_module():
 
 def load_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def merge_mapping(target, source):
+    for key, value in source.items():
+        if (
+            key in target
+            and isinstance(target[key], dict)
+            and isinstance(value, dict)
+        ):
+            merge_mapping(target[key], value)
+        else:
+            target[key] = copy.deepcopy(value)
 
 
 def passing_answers():
@@ -2269,11 +2293,477 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("FAIL gateway-route", output)
         self.assertIn("Secret tailscale/operator-oauth missing", output)
 
-    def test_platform_ready_gates_are_registered_and_stubs_withhold(self) -> None:
-        expected_stub_gates = (
-            "smoke-path",
-            "smoke-denials",
+    def test_smoke_path_passes(self) -> None:
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-path"],
+            answers=load_json(SMOKE_PATH_FIXTURE),
         )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS smoke-path", output)
+        self.assertIn("smoke.apps.justinhayes.me", output)
+        self.assertIn("192.168.0.240", output)
+        self.assertIn("back-6c4b7d8e5f-bbbbb", output)
+        self.assertIn("Node node03", output)
+        self.assertIn("front-7f5c8d9b6f-aaaaa", output)
+        self.assertIn("Node node02", output)
+
+    def test_smoke_path_resolver_failures(self) -> None:
+        answers = load_json(SMOKE_PATH_FIXTURE)
+        query = answers["probe"]["resolver"]["queries"][
+            "A smoke.apps.justinhayes.me"
+        ]
+        query["rcode"] = "NXDOMAIN"
+        query["answers"] = []
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-path"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-path", output)
+        self.assertIn(
+            "system resolver smoke.apps.justinhayes.me A returned NXDOMAIN",
+            output,
+        )
+
+        wrong = load_json(SMOKE_PATH_FIXTURE)
+        wrong["probe"]["resolver"]["queries"]["A smoke.apps.justinhayes.me"][
+            "answers"
+        ][0]["data"] = "192.168.0.99"
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-path"], answers=wrong
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-path", output)
+        self.assertIn(
+            "system resolver smoke.apps.justinhayes.me A returned 192.168.0.99 instead of 192.168.0.240",
+            output,
+        )
+
+    def test_smoke_path_tls_and_http_failures(self) -> None:
+        answers = load_json(SMOKE_PATH_FIXTURE)
+        answers["probe"]["http"]["https_requests"][SMOKE_PATH_KEY] = {
+            "error": "certificate"
+        }
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-path"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-path", output)
+        self.assertIn("certificate verification failed", output)
+
+        status = load_json(SMOKE_PATH_FIXTURE)
+        status["probe"]["http"]["https_requests"][SMOKE_PATH_KEY] = {
+            "status": 404,
+            "body": "",
+        }
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-path"], answers=status
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-path", output)
+        self.assertIn("returned HTTP 404, expected 200", output)
+
+    def test_smoke_path_fails_when_dial_does_not_reach_back_pod(self) -> None:
+        cases = (
+            (
+                "errors",
+                "{\"errors\":[\"Get 'http://back:8080/hostname': connection refused\"]}",
+                "front /dial reported errors",
+            ),
+            (
+                "wrong-hostname",
+                "{\"responses\":[\"front-7f5c8d9b6f-aaaaa\"]}",
+                "instead of back Pod back-6c4b7d8e5f-bbbbb",
+            ),
+            (
+                "empty",
+                "{}",
+                "front /dial did not reach back Pod back-6c4b7d8e5f-bbbbb",
+            ),
+        )
+        for name, body, expected in cases:
+            with self.subTest(name=name):
+                answers = load_json(SMOKE_PATH_FIXTURE)
+                answers["probe"]["http"]["https_requests"][SMOKE_PATH_KEY][
+                    "body"
+                ] = body
+                code, output, _ = self.run_command(
+                    ["--gate", "smoke-path"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL smoke-path", output)
+                self.assertIn(expected, output)
+
+    def test_smoke_path_fails_when_pods_share_a_node(self) -> None:
+        answers = load_json(SMOKE_PATH_FIXTURE)
+        pods = answers["requests"]["GET /api/v1/namespaces/platform-smoke/pods"][
+            "body"
+        ]["items"]
+        back = next(
+            pod
+            for pod in pods
+            if pod["metadata"]["labels"]["app.kubernetes.io/component"] == "back"
+        )
+        back["spec"]["nodeName"] = "node02"
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-path"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-path", output)
+        self.assertIn("run on the same Node node02", output)
+
+    def test_smoke_path_fails_when_pods_are_missing_or_not_ready(self) -> None:
+        path = "GET /api/v1/namespaces/platform-smoke/pods"
+        answers = load_json(SMOKE_PATH_FIXTURE)
+        answers["requests"][path]["body"]["items"] = [
+            pod
+            for pod in answers["requests"][path]["body"]["items"]
+            if pod["metadata"]["labels"]["app.kubernetes.io/component"] != "back"
+        ]
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-path"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-path", output)
+        self.assertIn(
+            "expected one Running and Ready back Pod in platform-smoke, found 0",
+            output,
+        )
+
+        not_ready = load_json(SMOKE_PATH_FIXTURE)
+        back = not_ready["requests"][path]["body"]["items"][1]
+        back["status"]["conditions"][0]["status"] = "False"
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-path"], answers=not_ready
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn(
+            "expected one Running and Ready back Pod in platform-smoke, found 0",
+            output,
+        )
+
+        duplicate = load_json(SMOKE_PATH_FIXTURE)
+        items = duplicate["requests"][path]["body"]["items"]
+        items.append(copy.deepcopy(items[1]))
+        items[2]["metadata"]["name"] = "back-6c4b7d8e5f-ccccc"
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-path"], answers=duplicate
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn(
+            "expected one Running and Ready back Pod in platform-smoke, found 2",
+            output,
+        )
+
+    def test_smoke_path_probe_errors_exit_two(self) -> None:
+        cases = (
+            (
+                "missing-pods-answer",
+                lambda answers: answers["requests"].pop(
+                    "GET /api/v1/namespaces/platform-smoke/pods"
+                ),
+            ),
+            (
+                "malformed-pods-list",
+                lambda answers: answers["requests"][
+                    "GET /api/v1/namespaces/platform-smoke/pods"
+                ].update({"body": {}}),
+            ),
+            (
+                "missing-dial-answer",
+                lambda answers: answers["probe"]["http"]["https_requests"].pop(
+                    SMOKE_PATH_KEY
+                ),
+            ),
+            (
+                "malformed-dial-body",
+                lambda answers: answers["probe"]["http"]["https_requests"][
+                    SMOKE_PATH_KEY
+                ].update({"body": "not-json"}),
+            ),
+            (
+                "missing-resolver-answer",
+                lambda answers: answers["probe"]["resolver"]["queries"].pop(
+                    "A smoke.apps.justinhayes.me"
+                ),
+            ),
+            (
+                "http-probe-error",
+                lambda answers: answers["probe"]["http"].update(
+                    {"error": "timeout"}
+                ),
+            ),
+        )
+        for name, mutator in cases:
+            with self.subTest(name=name):
+                answers = load_json(SMOKE_PATH_FIXTURE)
+                mutator(answers)
+                code, output, _ = self.run_command(
+                    ["--gate", "smoke-path"], answers=answers
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR smoke-path", output)
+
+    def test_smoke_denials_passes(self) -> None:
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-denials"],
+            answers=load_json(SMOKE_DENIALS_FIXTURE),
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS smoke-denials", output)
+        self.assertIn("192.168.0.240", output)
+        self.assertIn("1.1.1.1:443", output)
+        self.assertIn("8081", output)
+        self.assertIn("port 80", output)
+        self.assertIn("does not accept connections", output)
+        self.assertIn("back-6c4b7d8e5f-bbbbb", output)
+
+    def test_smoke_denials_passes_for_port_80_non_connection_outcomes(self) -> None:
+        for port_80 in (
+            {"connected": False},
+            {"outcome": "refused"},
+            {"outcome": "timeout"},
+            {"outcome": "host-unreachable"},
+            {"outcome": "network-unreachable"},
+        ):
+            with self.subTest(port_80=port_80):
+                answers = load_json(SMOKE_DENIALS_FIXTURE)
+                answers["probe"]["http"]["port_80"] = port_80
+                code, output, _ = self.run_command(
+                    ["--gate", "smoke-denials"], answers=answers
+                )
+                self.assertEqual(code, 0, output)
+                self.assertIn("PASS smoke-denials", output)
+                self.assertIn("port 80 on 192.168.0.240 does not accept connections", output)
+
+    def test_smoke_denials_port_80_connection_fails(self) -> None:
+        answers = load_json(SMOKE_DENIALS_FIXTURE)
+        answers["probe"]["http"]["port_80"] = {"connected": True}
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-denials"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-denials", output)
+        self.assertIn(
+            "port 80 on 192.168.0.240 accepts connections; expected it not to accept connections",
+            output,
+        )
+
+    def test_smoke_denials_fails_when_either_dial_succeeds(self) -> None:
+        cases = (
+            (SMOKE_INTERNET_KEY, "{\"responses\":[\"1.1.1.1\"]}", "unexpectedly reached 1.1.1.1:443"),
+            (
+                SMOKE_BACK_PORT_KEY,
+                "{\"responses\":[\"back-6c4b7d8e5f-bbbbb\"]}",
+                "unexpectedly reached back Pod back-6c4b7d8e5f-bbbbb on undeclared port 8081",
+            ),
+        )
+        for key, body, expected in cases:
+            with self.subTest(key=key):
+                answers = load_json(SMOKE_DENIALS_FIXTURE)
+                answers["probe"]["http"]["https_requests"][key]["body"] = body
+                code, output, _ = self.run_command(
+                    ["--gate", "smoke-denials"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL smoke-denials", output)
+                self.assertIn(expected, output)
+
+    def test_smoke_denials_requires_dial_responses_and_route_availability(self) -> None:
+        for key in (SMOKE_INTERNET_KEY, SMOKE_BACK_PORT_KEY):
+            with self.subTest(case="wrong-status", key=key):
+                answers = load_json(SMOKE_DENIALS_FIXTURE)
+                answers["probe"]["http"]["https_requests"][key] = {
+                    "status": 404,
+                    "body": "",
+                }
+                code, output, _ = self.run_command(
+                    ["--gate", "smoke-denials"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL smoke-denials", output)
+                self.assertIn("returned HTTP 404, expected 200", output)
+
+            with self.subTest(case="certificate", key=key):
+                answers = load_json(SMOKE_DENIALS_FIXTURE)
+                answers["probe"]["http"]["https_requests"][key] = {
+                    "error": "certificate"
+                }
+                code, output, _ = self.run_command(
+                    ["--gate", "smoke-denials"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL smoke-denials", output)
+                self.assertIn("certificate verification failed", output)
+
+            with self.subTest(case="no-result", key=key):
+                answers = load_json(SMOKE_DENIALS_FIXTURE)
+                answers["probe"]["http"]["https_requests"][key]["body"] = "{}"
+                code, output, _ = self.run_command(
+                    ["--gate", "smoke-denials"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL smoke-denials", output)
+                self.assertIn("returned no result", output)
+
+    def test_smoke_denials_fails_when_back_pod_or_resolver_invalid(self) -> None:
+        answers = load_json(SMOKE_DENIALS_FIXTURE)
+        answers["probe"]["resolver"]["queries"]["A smoke.apps.justinhayes.me"][
+            "answers"
+        ][0]["data"] = "192.168.0.99"
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-denials"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-denials", output)
+        self.assertIn("instead of 192.168.0.240", output)
+
+        missing_ip = load_json(SMOKE_DENIALS_FIXTURE)
+        path = "GET /api/v1/namespaces/platform-smoke/pods"
+        missing_ip["requests"][path]["body"]["items"][1]["status"].pop("podIP")
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-denials"], answers=missing_ip
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-denials", output)
+        self.assertIn(
+            "back Pod back-6c4b7d8e5f-bbbbb has no podIP", output
+        )
+
+        missing_back = load_json(SMOKE_DENIALS_FIXTURE)
+        missing_back["requests"][path]["body"]["items"] = [
+            pod
+            for pod in missing_back["requests"][path]["body"]["items"]
+            if pod["metadata"]["labels"]["app.kubernetes.io/component"] != "back"
+        ]
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-denials"], answers=missing_back
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-denials", output)
+        self.assertIn(
+            "expected one Running and Ready back Pod in platform-smoke, found 0",
+            output,
+        )
+
+    def test_smoke_denials_probe_errors_exit_two(self) -> None:
+        cases = (
+            (
+                "malformed-dial-body",
+                lambda answers: answers["probe"]["http"]["https_requests"][
+                    SMOKE_INTERNET_KEY
+                ].update({"body": "not-json"}),
+            ),
+            (
+                "missing-dial-answer",
+                lambda answers: answers["probe"]["http"]["https_requests"].pop(
+                    SMOKE_BACK_PORT_KEY
+                ),
+            ),
+            (
+                "port-80-error",
+                lambda answers: answers["probe"]["http"].update(
+                    {"port_80": {"error": "unexpected"}}
+                ),
+            ),
+            (
+                "port-80-unknown-outcome",
+                lambda answers: answers["probe"]["http"].update(
+                    {"port_80": {"outcome": "garbled"}}
+                ),
+            ),
+            (
+                "missing-pods-answer",
+                lambda answers: answers["requests"].pop(
+                    "GET /api/v1/namespaces/platform-smoke/pods"
+                ),
+            ),
+        )
+        for name, mutator in cases:
+            with self.subTest(name=name):
+                answers = load_json(SMOKE_DENIALS_FIXTURE)
+                mutator(answers)
+                code, output, _ = self.run_command(
+                    ["--gate", "smoke-denials"], answers=answers
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR smoke-denials", output)
+
+    def test_http_probe_returns_status_and_body(self) -> None:
+        probe = self.verify.HttpProbeClient(timeout=0.1)
+
+        class FakeTls:
+            def __init__(self, response: bytes):
+                self._response = response
+                self._sent = bytearray()
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def sendall(self, data: bytes) -> None:
+                self._sent.extend(data)
+
+            def recv(self, size: int) -> bytes:
+                del size
+                chunk = self._response
+                self._response = b""
+                return chunk
+
+        class FakeRaw:
+            def __init__(self, tls):
+                self._tls = tls
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __getattr__(self, name):
+                return getattr(self._tls, name)
+
+        class FakeContext:
+            def __init__(self, response: bytes):
+                self._response = response
+
+            def wrap_socket(self, raw, server_hostname=None):
+                del raw, server_hostname
+                return FakeTls(self._response)
+
+        cases = (
+            (
+                "content-length",
+                b"HTTP/1.1 200 OK\r\nContent-Length: 11\r\n\r\n{\"ok\":true}\r\nX",
+                "{\"ok\":true}",
+            ),
+            (
+                "chunked",
+                b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n"
+                b"b\r\n{\"ok\":true}\r\n0\r\n\r\n",
+                "{\"ok\":true}",
+            ),
+        )
+        for name, response, expected_body in cases:
+            with self.subTest(name=name):
+                with mock.patch.object(
+                    self.verify.socket,
+                    "create_connection",
+                    side_effect=lambda *args, **kwargs: FakeRaw(
+                        FakeTls(response)
+                    ),
+                ), mock.patch.object(
+                    self.verify.ssl,
+                    "create_default_context",
+                    side_effect=lambda: FakeContext(response),
+                ):
+                    result = probe.https_get(
+                        "192.168.0.240", 443, "smoke.apps.justinhayes.me", "/dial"
+                    )
+                self.assertEqual(result, {"status": 200, "body": expected_body})
+
+    def test_platform_ready_gates_are_registered_and_pass(self) -> None:
         self.assertEqual(
             self.verify.VERDICT_GATES["PlatformReady"],
             (
@@ -2291,63 +2781,101 @@ class VerifyPlatformTests(unittest.TestCase):
             ),
         )
         allowlist = load_json(ALLOWLIST)
-        self.assertEqual(
-            set(allowlist["PlatformReady"]), set(expected_stub_gates)
-        )
-        self.assertNotIn("certificates-internal", allowlist["PlatformReady"])
-        self.assertNotIn("store-platform", allowlist["PlatformReady"])
-        self.assertNotIn("store-mouseion", allowlist["PlatformReady"])
-        self.assertNotIn("tailscale-operator", allowlist["PlatformReady"])
-        self.assertNotIn("private-dns", allowlist["PlatformReady"])
-        self.assertNotIn("split-dns", allowlist["PlatformReady"])
-        self.assertNotIn("wildcard-certificate", allowlist["PlatformReady"])
-        self.assertNotIn("gateway", allowlist["PlatformReady"])
-        self.assertNotIn("gateway-route", allowlist["PlatformReady"])
-        for gate in expected_stub_gates:
-            self.assertEqual(
-                allowlist["PlatformReady"][gate],
-                self.verify.PLATFORM_GATE_TICKETS[gate],
-            )
+        self.assertEqual(allowlist["PlatformReady"], {})
+        self.assertEqual(allowlist["BootstrapReady"], {})
+        self.assertEqual(self.verify.validate_allowlist(allowlist), [])
+
         answers = load_json(CERTIFICATES_FIXTURE)
-        answers["requests"].update(load_json(STORE_PLATFORM_FIXTURE)["requests"])
-        answers["requests"].update(load_json(STORE_MOUSEION_FIXTURE)["requests"])
-        tailscale_answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
-        answers["requests"].update(tailscale_answers["requests"])
-        answers["probe"] = dict(tailscale_answers["probe"])
-        private_dns_answers = load_json(PRIVATE_DNS_FIXTURE)
-        answers["requests"].update(private_dns_answers["requests"])
-        answers["probe"].update(private_dns_answers["probe"])
-        split_dns_answers = load_json(SPLIT_DNS_FIXTURE)
-        answers["requests"].update(split_dns_answers["requests"])
-        answers["probe"].update(split_dns_answers["probe"])
-        wildcard_answers = load_json(WILDCARD_CERTIFICATE_FIXTURE)
-        answers["requests"].update(wildcard_answers["requests"])
-        gateway_answers = load_json(GATEWAY_FIXTURE)
-        answers["requests"].update(gateway_answers["requests"])
-        gateway_route_answers = load_json(GATEWAY_ROUTE_FIXTURE)
-        answers["requests"].update(gateway_route_answers["requests"])
-        answers["probe"].update(gateway_route_answers["probe"])
+        for fixture in (
+            STORE_PLATFORM_FIXTURE,
+            STORE_MOUSEION_FIXTURE,
+            TAILSCALE_OPERATOR_FIXTURE,
+            PRIVATE_DNS_FIXTURE,
+            SPLIT_DNS_FIXTURE,
+            WILDCARD_CERTIFICATE_FIXTURE,
+            GATEWAY_FIXTURE,
+            GATEWAY_ROUTE_FIXTURE,
+            SMOKE_PATH_FIXTURE,
+            SMOKE_DENIALS_FIXTURE,
+        ):
+            fixture_answers = load_json(fixture)
+            answers["requests"].update(fixture_answers.get("requests", {}))
+            if "probe" in fixture_answers:
+                probe = answers.setdefault("probe", {})
+                merge_mapping(probe, fixture_answers["probe"])
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
             allowlist=allowlist,
             now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
         )
-        self.assertEqual(code, 1)
-        self.assertIn("PASS certificates-internal", output)
-        self.assertIn("PASS store-platform", output)
-        self.assertIn("PASS store-mouseion", output)
-        self.assertIn("PASS tailscale-operator", output)
-        self.assertIn("PASS private-dns", output)
-        self.assertIn("PASS split-dns", output)
-        self.assertIn("PASS wildcard-certificate", output)
-        self.assertIn("PASS gateway", output)
-        self.assertIn("PASS gateway-route", output)
+        self.assertEqual(code, 0, output)
+        self.assertIn("PlatformReady: granted", output)
+        for gate in self.verify.VERDICT_GATES["PlatformReady"]:
+            self.assertIn(f"PASS {gate}", output)
+
+    def test_platform_ready_withheld_on_gate_failure(self) -> None:
+        answers = self.build_platform_ready_answers()
+        answers["probe"]["http"]["https_requests"][SMOKE_PATH_KEY]["body"] = (
+            "{\"errors\":[\"timeout\"]}"
+        )
+        code, output, _ = self.run_command(
+            ["--verdict", "PlatformReady"],
+            answers=answers,
+            allowlist=load_json(ALLOWLIST),
+            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-path", output)
         self.assertIn("PlatformReady: withheld", output)
-        for gate in expected_stub_gates:
-            self.assertIn(f"FAIL {gate}", output)
-            self.assertIn("not implemented; delivered by", output)
-            self.assertIn(self.verify.PLATFORM_GATE_TICKETS[gate], output)
+
+    def test_platform_ready_empty_allowlist_and_stale_entry_behaviour(self) -> None:
+        self.assertEqual(
+            self.verify.validate_allowlist(
+                {"BootstrapReady": {}, "PlatformReady": {}}
+            ),
+            [],
+        )
+        self.assertEqual(
+            self.verify.validate_allowlist({"PlatformReady": {}}), []
+        )
+        stale = {
+            "BootstrapReady": {},
+            "PlatformReady": {
+                "smoke-path": "https://github.com/justin-hayes/alexandria-platform/issues/5"
+            },
+        }
+        code, output, _ = self.run_command(
+            ["--verdict", "PlatformReady"],
+            answers=self.build_platform_ready_answers(),
+            allowlist=stale,
+            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-path", output)
+        self.assertIn("passing gate is still allowlisted", output)
+        self.assertIn("PlatformReady: withheld", output)
+
+    def build_platform_ready_answers(self) -> dict:
+        answers = load_json(CERTIFICATES_FIXTURE)
+        for fixture in (
+            STORE_PLATFORM_FIXTURE,
+            STORE_MOUSEION_FIXTURE,
+            TAILSCALE_OPERATOR_FIXTURE,
+            PRIVATE_DNS_FIXTURE,
+            SPLIT_DNS_FIXTURE,
+            WILDCARD_CERTIFICATE_FIXTURE,
+            GATEWAY_FIXTURE,
+            GATEWAY_ROUTE_FIXTURE,
+            SMOKE_PATH_FIXTURE,
+            SMOKE_DENIALS_FIXTURE,
+        ):
+            fixture_answers = load_json(fixture)
+            answers["requests"].update(fixture_answers.get("requests", {}))
+            if "probe" in fixture_answers:
+                probe = answers.setdefault("probe", {})
+                merge_mapping(probe, fixture_answers["probe"])
+        return answers
 
     def test_mouseion_onboarding_verdict_is_withheld_without_gates(self) -> None:
         verdict = "MouseionOnboardingReady"
