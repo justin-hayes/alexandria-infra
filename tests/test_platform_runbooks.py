@@ -75,6 +75,45 @@ REFERENCE_PATTERN = re.compile(
     r"(?:ansible/)?playbooks/[A-Za-z0-9_./-]+\.yml"
     r"|scripts/[A-Za-z0-9_.-]+\.(?:py|sh)"
 )
+SENTENCE_BOUNDARY = re.compile(r"(?<=[.!?])\s+")
+BLOCK_START = re.compile(r"^\s*(?:[-*+]\s|\d+[.)]\s|#|\||>)")
+
+
+def sentence_units(text: str) -> list[str]:
+    """Split Markdown prose into sentence-sized units, keeping list items apart."""
+    blocks: list[str] = []
+    current: list[str] = []
+    in_fence = False
+
+    def flush() -> None:
+        if current:
+            blocks.append(re.sub(r"\s+", " ", " ".join(current)).strip())
+            current.clear()
+
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("```"):
+            flush()
+            in_fence = not in_fence
+            continue
+        if in_fence:
+            flush()
+            if stripped:
+                blocks.append(stripped)
+            continue
+        if not stripped:
+            flush()
+            continue
+        if BLOCK_START.match(line):
+            flush()
+            current.append(stripped)
+        else:
+            current.append(stripped)
+    flush()
+    units: list[str] = []
+    for block in blocks:
+        units.extend(part.strip() for part in SENTENCE_BOUNDARY.split(block) if part.strip())
+    return units
 
 
 def normalize_reference(reference: str) -> str:
@@ -304,28 +343,40 @@ class PlatformRunbookTests(unittest.TestCase):
                 text.lower(),
                 f"docs/platform/{document.name} names the control machine",
             )
-            collapsed = re.sub(r"\s+", " ", text)
-            infra_positions = [
-                match.start()
-                for match in re.finditer(r"alexandria-infra", collapsed, re.IGNORECASE)
-            ]
-            not_found_positions = [
-                match.start()
-                for match in re.finditer(r"\b404\b", collapsed, re.IGNORECASE)
-            ]
-            for infra_position in infra_positions:
-                for not_found_position in not_found_positions:
-                    self.assertGreater(
-                        abs(infra_position - not_found_position),
-                        200,
-                        f"docs/platform/{document.name} expects a 404 for alexandria-infra",
-                    )
+            for unit in sentence_units(text):
+                self.assertFalse(
+                    re.search(r"alexandria-infra", unit, re.IGNORECASE)
+                    and re.search(r"\b404\b", unit, re.IGNORECASE),
+                    f"docs/platform/{document.name} expects a 404 for alexandria-infra: {unit}",
+                )
         for name in ("github-app.md", "rotate-bootstrap-credentials.md"):
             text = (DOCS / name).read_text(encoding="utf-8")
             self.assertIn(
                 "GET /installation/repositories",
                 text,
                 f"docs/platform/{name} must check the installation repositories list",
+            )
+            units = sentence_units(text)
+            self.assertTrue(
+                any(
+                    "GET /installation/repositories" in unit
+                    and "justin-hayes/alexandria-platform" in unit
+                    and re.search(r"\b(?:only|exactly)\b", unit)
+                    for unit in units
+                ),
+                f"docs/platform/{name} must state that GET /installation/repositories "
+                "lists only justin-hayes/alexandria-platform",
+            )
+            self.assertTrue(
+                any(
+                    re.search(r"\bprivate repository\b", unit, re.IGNORECASE)
+                    and "outside the installation" in unit.lower()
+                    and re.search(r"\b404\b", unit)
+                    and re.search(r"do not record\b.*\bname\b", unit, re.IGNORECASE)
+                    for unit in units
+                ),
+                f"docs/platform/{name} must state that reading any private repository "
+                "outside the installation returns 404 without recording its name",
             )
 
 
