@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import errno
 import hashlib
 import hmac
 import ipaddress
@@ -12,6 +13,7 @@ import json
 import os
 import re
 import socket
+import ssl
 import struct
 import subprocess
 import sys
@@ -74,7 +76,6 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
 }
 PLATFORM_ISSUE_URL = "https://github.com/justin-hayes/alexandria-platform/issues/"
 PLATFORM_GATE_TICKETS = {
-    "gateway-route": f"{PLATFORM_ISSUE_URL}13",
     "smoke-path": f"{PLATFORM_ISSUE_URL}5",
     "smoke-denials": f"{PLATFORM_ISSUE_URL}5",
 }
@@ -138,6 +139,12 @@ GATEWAY_PATH = (
     f"/gateways/{GATEWAY_NAME}"
 )
 GATEWAY_ADDRESS = "192.168.0.240"
+GATEWAY_ROUTE_HOST = "x.apps.justinhayes.me"
+GATEWAY_ROUTE_PATH = "/"
+GATEWAY_ROUTE_HTTPS_PORT = 443
+GATEWAY_ROUTE_HTTP_PORT = 80
+GATEWAY_ROUTE_EXPECTED_STATUS = 404
+GATEWAY_ROUTE_ADVERTISED = f"{GATEWAY_ADDRESS}/32"
 GATEWAY_CONDITIONS = ("Accepted", "Programmed", "ResolvedRefs")
 DNS_RECORD_TYPES = {"A": 1, "AAAA": 28}
 DNS_TYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 16: "TXT", 28: "AAAA"}
@@ -382,6 +389,152 @@ class RecordedTailnetClient:
         ):
             raise ClusterUnreachable("recorded tailnet devices are malformed")
         return devices
+
+
+class TlsCertificateError(Exception):
+    """The HTTPS server presented a certificate that failed verification."""
+
+
+class HttpProbeClient:
+    """Read-only HTTP/TLS probe: one HTTPS GET and one TCP connect test."""
+
+    def __init__(self, timeout: float = 10.0):
+        self._timeout = timeout
+
+    def https_get(
+        self, address: str, port: int, hostname: str, path: str = "/"
+    ) -> dict[str, Any]:
+        context = ssl.create_default_context()
+        try:
+            with socket.create_connection(
+                (address, port), timeout=self._timeout
+            ) as raw:
+                try:
+                    tls = context.wrap_socket(raw, server_hostname=hostname)
+                except ssl.SSLCertVerificationError as error:
+                    detail = (
+                        error.verify_message
+                        if getattr(error, "verify_message", None)
+                        else "verification failed"
+                    )
+                    raise TlsCertificateError(
+                        f"certificate verification failed for {hostname}: {detail}"
+                    ) from error
+                except OSError as error:
+                    raise ClusterUnreachable(
+                        f"HTTPS connection to {hostname} via {address}:{port} failed: {type(error).__name__}"
+                    ) from error
+                with tls:
+                    request = (
+                        f"GET {path} HTTP/1.1\r\n"
+                        f"Host: {hostname}\r\n"
+                        "User-Agent: alexandria-verify-platform\r\n"
+                        "Accept: */*\r\n"
+                        "Connection: close\r\n"
+                        "\r\n"
+                    )
+                    try:
+                        tls.sendall(request.encode("ascii"))
+                        response = bytearray()
+                        while b"\r\n\r\n" not in response and len(response) < 65536:
+                            chunk = tls.recv(4096)
+                            if not chunk:
+                                break
+                            response.extend(chunk)
+                    except OSError as error:
+                        raise ClusterUnreachable(
+                            f"HTTPS response from {hostname} via {address}:{port} failed: {type(error).__name__}"
+                        ) from error
+        except (TlsCertificateError, ClusterUnreachable):
+            raise
+        except OSError as error:
+            raise ClusterUnreachable(
+                f"HTTPS connection to {address}:{port} failed: {type(error).__name__}"
+            ) from error
+        status_line = bytes(response).split(b"\r\n", 1)[0]
+        parts = status_line.split()
+        if (
+            len(parts) < 2
+            or not parts[0].startswith(b"HTTP/")
+            or not parts[1].isdigit()
+        ):
+            raise ClusterUnreachable(
+                f"HTTPS response from {hostname} via {address}:{port} had no valid HTTP status line"
+            )
+        return {"status": int(parts[1])}
+
+    def tcp_connect(self, address: str, port: int) -> bool:
+        try:
+            with socket.create_connection((address, port), timeout=self._timeout):
+                return True
+        except ConnectionRefusedError:
+            return False
+        except OSError as error:
+            if getattr(error, "errno", None) == errno.ECONNREFUSED:
+                return False
+            raise ClusterUnreachable(
+                f"TCP connection to {address}:{port} failed: {type(error).__name__}"
+            ) from error
+
+
+class RecordedHttpProbeClient:
+    """Replays recorded HTTP/TLS probe answers without network access."""
+
+    def __init__(self, answers: Any):
+        self._answers = answers
+
+    def _section(self) -> dict[str, Any]:
+        if not isinstance(self._answers, dict):
+            raise ClusterUnreachable("recorded probe answers must be a JSON object")
+        if self._answers.get("unreachable") is True:
+            raise ClusterUnreachable("recorded HTTP probe is unreachable")
+        section = self._answers.get("http")
+        if not isinstance(section, dict):
+            raise ClusterUnreachable(
+                "recorded probe answers must contain an http object"
+            )
+        error = section.get("error")
+        if error is not None:
+            raise ClusterUnreachable(f"recorded HTTP probe failed: {error}")
+        return section
+
+    def https_get(
+        self, address: str, port: int, hostname: str, path: str = "/"
+    ) -> dict[str, Any]:
+        del address, port, hostname, path
+        section = self._section()
+        entry = section.get("https")
+        if not isinstance(entry, dict):
+            raise ClusterUnreachable(
+                "recorded HTTP answers have no https object"
+            )
+        if entry.get("malformed") is True:
+            raise ClusterUnreachable("recorded HTTPS response is malformed")
+        error = entry.get("error")
+        if error == "certificate":
+            raise TlsCertificateError("recorded certificate verification failed")
+        if error is not None:
+            raise ClusterUnreachable(f"recorded HTTPS probe failed: {error}")
+        status = entry.get("status")
+        if not isinstance(status, int) or isinstance(status, bool):
+            raise ClusterUnreachable("recorded HTTPS status is malformed")
+        return {"status": status}
+
+    def tcp_connect(self, address: str, port: int) -> bool:
+        del address, port
+        section = self._section()
+        entry = section.get("port_80")
+        if not isinstance(entry, dict):
+            raise ClusterUnreachable(
+                "recorded HTTP answers have no port_80 object"
+            )
+        error = entry.get("error")
+        if error is not None:
+            raise ClusterUnreachable(f"recorded port 80 probe failed: {error}")
+        connected = entry.get("connected")
+        if not isinstance(connected, bool):
+            raise ClusterUnreachable("recorded port 80 answer is malformed")
+        return connected
 
 
 def _dns_name_bytes(name: str) -> bytes:
@@ -760,6 +913,7 @@ class Evaluation:
         tailnet_client: Any = None,
         dns_client: Any = None,
         resolver_client: Any = None,
+        http_probe: Any = None,
     ):
         self.cluster = cluster
         self.root = Path(root)
@@ -769,6 +923,7 @@ class Evaluation:
         self._tailnet_client = tailnet_client
         self._dns_client = dns_client
         self._resolver_client = resolver_client
+        self._http_probe = http_probe
 
     def now(self) -> datetime:
         current = self._now if self._now is not None else datetime.now(timezone.utc)
@@ -816,6 +971,18 @@ class Evaluation:
         if self._resolver_client is None:
             self._resolver_client = SystemResolverClient()
         return self._resolver_client.query(name, record_type)
+
+    def https_get(
+        self, address: str, port: int, hostname: str, path: str = "/"
+    ) -> dict[str, Any]:
+        if self._http_probe is None:
+            self._http_probe = HttpProbeClient()
+        return self._http_probe.https_get(address, port, hostname, path)
+
+    def tcp_connect(self, address: str, port: int) -> bool:
+        if self._http_probe is None:
+            self._http_probe = HttpProbeClient()
+        return self._http_probe.tcp_connect(address, port)
 
 
 def sanitize_text(text: str) -> str:
@@ -2022,8 +2189,21 @@ def _check_tailnet_devices(
         tags = _device_tags(device)
         if not tags & {TAILSCALE_OPERATOR_TAG, TAILSCALE_PROXY_TAG}:
             continue
-        advertised = _device_routes(device, "advertisedRoutes")
-        enabled = _device_routes(device, "enabledRoutes")
+        allowed_routes = (
+            {GATEWAY_ROUTE_ADVERTISED}
+            if TAILSCALE_PROXY_TAG in tags
+            else set()
+        )
+        advertised = [
+            route
+            for route in _device_routes(device, "advertisedRoutes")
+            if route not in allowed_routes
+        ]
+        enabled = [
+            route
+            for route in _device_routes(device, "enabledRoutes")
+            if route not in allowed_routes
+        ]
         if advertised:
             problems.append(
                 f"cluster device {_device_label(device)} advertises routes: "
@@ -2483,6 +2663,73 @@ def gate_gateway(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def _check_gateway_route_tailnet(
+    devices: list[dict[str, Any]], problems: list[str]
+) -> None:
+    advertising: list[str] = []
+    for device in devices:
+        tags = _device_tags(device)
+        if not tags & {TAILSCALE_OPERATOR_TAG, TAILSCALE_PROXY_TAG}:
+            continue
+        advertised = _device_routes(device, "advertisedRoutes")
+        unexpected = [
+            route for route in advertised if route != GATEWAY_ROUTE_ADVERTISED
+        ]
+        if unexpected:
+            problems.append(
+                f"cluster device {_device_label(device)} advertises unexpected routes: "
+                + ", ".join(unexpected)
+            )
+        if GATEWAY_ROUTE_ADVERTISED in advertised:
+            advertising.append(_device_label(device))
+    if not advertising:
+        problems.append(
+            f"no cluster device advertises {GATEWAY_ROUTE_ADVERTISED}"
+        )
+
+
+def gate_gateway_route(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    try:
+        https = context.https_get(
+            GATEWAY_ADDRESS,
+            GATEWAY_ROUTE_HTTPS_PORT,
+            GATEWAY_ROUTE_HOST,
+            GATEWAY_ROUTE_PATH,
+        )
+    except TlsCertificateError as error:
+        problems.append(
+            f"HTTPS {GATEWAY_ROUTE_HOST} via {GATEWAY_ADDRESS}:{GATEWAY_ROUTE_HTTPS_PORT} "
+            f"certificate verification failed: {error}"
+        )
+    else:
+        status = https.get("status") if isinstance(https, dict) else None
+        if status != GATEWAY_ROUTE_EXPECTED_STATUS:
+            problems.append(
+                f"HTTPS {GATEWAY_ROUTE_HOST} via {GATEWAY_ADDRESS}:{GATEWAY_ROUTE_HTTPS_PORT} "
+                f"returned HTTP {status}, expected {GATEWAY_ROUTE_EXPECTED_STATUS}"
+            )
+    if context.tcp_connect(GATEWAY_ADDRESS, GATEWAY_ROUTE_HTTP_PORT):
+        problems.append(
+            f"port {GATEWAY_ROUTE_HTTP_PORT} on {GATEWAY_ADDRESS} accepts connections; "
+            "expected refusal"
+        )
+    credentials = _operator_oauth_credentials(context, problems)
+    if credentials is not None:
+        client_id, client_secret = credentials
+        devices = context.tailnet_devices(client_id, client_secret)
+        _check_gateway_route_tailnet(devices, problems)
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"HTTPS {GATEWAY_ROUTE_HOST} via {GATEWAY_ADDRESS}:{GATEWAY_ROUTE_HTTPS_PORT} "
+        f"returned {GATEWAY_ROUTE_EXPECTED_STATUS} with a verified certificate; port "
+        f"{GATEWAY_ROUTE_HTTP_PORT} refused connections; cluster advertises only "
+        f"{GATEWAY_ROUTE_ADVERTISED}",
+    )
+
+
 def _stub_platform_gate(gate: str) -> Callable[[Evaluation], tuple[bool, str]]:
     issue_url = PLATFORM_GATE_TICKETS[gate]
 
@@ -2514,6 +2761,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "private-dns": gate_private_dns,
     "wildcard-certificate": gate_wildcard_certificate,
     "gateway": gate_gateway,
+    "gateway-route": gate_gateway_route,
     "split-dns": gate_split_dns,
     **{
         gate: _stub_platform_gate(gate) for gate in PLATFORM_GATE_TICKETS
@@ -2712,6 +2960,7 @@ def run(
     tailnet_client: Any = None,
     dns_client: Any = None,
     resolver_client: Any = None,
+    http_probe: Any = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     repository_root = Path(root) if root is not None else ROOT
@@ -2800,6 +3049,7 @@ def run(
                 tailnet_client=tailnet_client,
                 dns_client=dns_client,
                 resolver_client=resolver_client,
+                http_probe=http_probe,
             )
             for gate in requested_gates:
                 try:

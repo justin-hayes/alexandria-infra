@@ -103,9 +103,11 @@ the cluster with `GET` requests, queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
 `tailscale/operator-oauth` Secret, sends read-only UDP and TCP DNS queries
 to the private DNS Tailscale Service address recorded in its Kubernetes
-`Service` status, and queries the control machine's normal system resolver for
-the split DNS hosts; it never changes the cluster or either service, and OAuth
-credentials and tokens are never printed or written to reports.
+`Service` status, queries the control machine's normal system resolver for
+the split DNS hosts, and runs read-only HTTPS/TLS and TCP connection probes
+against the Gateway address `192.168.0.240`; it never changes the cluster,
+the tailnet, either service, or port state, and OAuth credentials and tokens
+are never printed or written to reports.
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
@@ -122,8 +124,9 @@ holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. Only
 `certificates-internal`, `store-platform`, `store-mouseion`,
-`wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`, and
-`split-dns` are implemented: `certificates-internal` passes when the
+`wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
+`gateway-route`, and `split-dns` are implemented: `certificates-internal`
+passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
 `Ready`; `store-platform` passes when the
@@ -143,23 +146,35 @@ server `https://acme-v02.api.letsencrypt.org/directory`;
 `tailscale/operator` Deployment reports the `Available` condition with ready and
 available replicas meeting `spec.replicas`, its `operator-oauth` Secret provides
 `client_id`/`client_secret` for the Tailscale API, the `tailscale-operator`
-device is authorized and carries only `tag:k8s-operator`, and no device tagged
-`tag:k8s-operator` or `tag:alexandria-platform` advertises or has enabled
-routes; `private-dns` reads the Tailscale address from the
-`platform-dns/private-dns` Service status and queries it over both UDP and TCP:
-`x.apps.justinhayes.me` A must answer authoritatively `192.168.0.240` with TTL
-300 and no recursion, AAAA must return NODATA, and `example.com` must be
-`REFUSED`; `gateway` reads the `platform-gateway/shared` Gateway and passes when
-its `Accepted`, `Programmed`, and `ResolvedRefs` conditions are all `True` and
-`192.168.0.240` is its only address in both the requested spec and the
-controller-reported status; `split-dns` reads the committed
+device is authorized and carries only `tag:k8s-operator`, and no cluster device
+tagged `tag:k8s-operator` or `tag:alexandria-platform` advertises or has enabled
+routes other than the Gateway route `192.168.0.240/32` (which only a
+`tag:alexandria-platform` device may carry); `private-dns` reads the
+Tailscale address from the `platform-dns/private-dns` Service status and queries
+it over both UDP and TCP: `x.apps.justinhayes.me` A must answer authoritatively
+`192.168.0.240` with TTL 300 and no recursion, AAAA must return NODATA, and
+`example.com` must be `REFUSED`; `gateway` reads the
+`platform-gateway/shared` Gateway and passes when its `Accepted`, `Programmed`,
+and `ResolvedRefs` conditions are all `True` and `192.168.0.240` is its only
+address in both the requested spec and the controller-reported status;
+`gateway-route` sends an HTTPS GET for `https://x.apps.justinhayes.me/` to
+`192.168.0.240` (equivalent to
+`curl --resolve x.apps.justinhayes.me:443:192.168.0.240`), validates the
+certificate chain and hostname, requires HTTP 404, requires a TCP connection to
+port 80 on `192.168.0.240` to be refused, and then uses the Tailscale API to
+require at least one cluster device tagged `tag:alexandria-platform` or
+`tag:k8s-operator` to advertise exactly `192.168.0.240/32` and no cluster device
+to advertise any other route; certificate verification failure, a wrong status,
+a port 80 connection, missing routes, extra or wrong routes, or a missing OAuth
+Secret are failures, while probe timeouts and Tailscale API errors are
+evaluation errors; `split-dns` reads the committed
 `private_dns_address` local from `tofu/external/split-dns.tf`, compares it with
 the live `platform-dns/private-dns` Service address, and queries the control
 machine's normal system resolver: `x.apps.justinhayes.me` A must return
 `192.168.0.240`, while `justinhayes.me` and `example.com` must return their
 recorded public addresses unchanged (a missing or malformed committed address
 is an evaluation error, and an address mismatch or wrong answer is a failure).
-The other three platform gates fail with the owning ticket URL and are
+The other two platform gates fail with the owning ticket URL and are
 allowlisted under `PlatformReady`, so `PlatformReady` stays withheld until
 those tickets replace their stubs and remove their allowlist entries.
 `MouseionOnboardingReady` has no gates yet, so it stays withheld.
@@ -192,8 +207,9 @@ validates its own declaration, and the live gate checks that every declared
 Infra bootstrap claim exists without Argo CD tracking metadata.
 
 Without a cluster, tailnet, or system-resolver access, the unit tests replay
-recorded Kubernetes, Tailscale API, private DNS, and normal-resolver answers
-from `tests/fixtures/readiness/`:
+recorded Kubernetes, Tailscale API, private DNS, normal-resolver, and
+HTTP/TLS and TCP port probe answers for passing and failing cases from
+`tests/fixtures/readiness/`:
 
 ```bash
 python3 -m unittest discover -s tests -p test_verify_platform.py -v --durations 0
