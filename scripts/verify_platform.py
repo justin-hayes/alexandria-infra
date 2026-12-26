@@ -74,7 +74,6 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
 }
 PLATFORM_ISSUE_URL = "https://github.com/justin-hayes/alexandria-platform/issues/"
 PLATFORM_GATE_TICKETS = {
-    "gateway": f"{PLATFORM_ISSUE_URL}12",
     "gateway-route": f"{PLATFORM_ISSUE_URL}13",
     "smoke-path": f"{PLATFORM_ISSUE_URL}5",
     "smoke-denials": f"{PLATFORM_ISSUE_URL}5",
@@ -132,6 +131,14 @@ PRODUCTION_ISSUER_PATH = (
     f"/issuers/{PRODUCTION_ISSUER_NAME}"
 )
 PRODUCTION_ACME_SERVER = "https://acme-v02.api.letsencrypt.org/directory"
+GATEWAY_NAMESPACE = "platform-gateway"
+GATEWAY_NAME = "shared"
+GATEWAY_PATH = (
+    f"/apis/gateway.networking.k8s.io/v1/namespaces/{GATEWAY_NAMESPACE}"
+    f"/gateways/{GATEWAY_NAME}"
+)
+GATEWAY_ADDRESS = "192.168.0.240"
+GATEWAY_CONDITIONS = ("Accepted", "Programmed", "ResolvedRefs")
 DNS_RECORD_TYPES = {"A": 1, "AAAA": 28}
 DNS_TYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 16: "TXT", 28: "AAAA"}
 DNS_RCODE_NAMES = {
@@ -917,6 +924,19 @@ def _has_condition(obj: dict[str, Any], condition_type: str) -> bool:
         and condition.get("status") == "True"
         for condition in conditions
     )
+
+
+def _condition_status(obj: dict[str, Any], condition_type: str) -> Any:
+    conditions = _status(obj).get("conditions")
+    if not isinstance(conditions, list):
+        return None
+    for condition in conditions:
+        if (
+            isinstance(condition, dict)
+            and condition.get("type") == condition_type
+        ):
+            return condition.get("status")
+    return None
 
 
 def _replicas_ready(obj: dict[str, Any]) -> bool:
@@ -2404,6 +2424,65 @@ def gate_wildcard_certificate(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def _gateway_address_problems(
+    container: dict[str, Any], field: str
+) -> list[str]:
+    label = f"Gateway {GATEWAY_NAMESPACE}/{GATEWAY_NAME}"
+    addresses = container.get("addresses")
+    if addresses is None or addresses == []:
+        return [f"{label} has no {field} address"]
+    if not isinstance(addresses, list) or not all(
+        isinstance(item, dict) for item in addresses
+    ):
+        raise ClusterUnreachable(f"malformed {label} {field}.addresses")
+    values: list[str] = []
+    problems: list[str] = []
+    for item in addresses:
+        value = item.get("value")
+        if not isinstance(value, str) or not value:
+            raise ClusterUnreachable(
+                f"malformed {label} {field}.addresses entry"
+            )
+        if item.get("type", "IPAddress") != "IPAddress":
+            problems.append(
+                f"{label} {field} address {value} is not type IPAddress"
+            )
+        values.append(value)
+    if len(values) != 1:
+        problems.append(
+            f"{label} has {len(values)} {field} addresses: {', '.join(values)}"
+        )
+    elif values[0] != GATEWAY_ADDRESS:
+        problems.append(
+            f"{label} {field} address is {values[0]}, expected {GATEWAY_ADDRESS}"
+        )
+    return problems
+
+
+def gate_gateway(context: Evaluation) -> tuple[bool, str]:
+    label = f"Gateway {GATEWAY_NAMESPACE}/{GATEWAY_NAME}"
+    gateway = _get_json(context, GATEWAY_PATH, label)
+    if gateway is None:
+        return False, f"{label} missing"
+    problems: list[str] = []
+    for condition in GATEWAY_CONDITIONS:
+        status = _condition_status(gateway, condition)
+        if status == "True":
+            continue
+        if status is None:
+            problems.append(f"{label} is missing {condition} condition")
+        else:
+            problems.append(f"{label} {condition} condition is {status}")
+    problems.extend(_gateway_address_problems(_spec(gateway), "spec"))
+    problems.extend(_gateway_address_problems(_status(gateway), "status"))
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"{label} is Accepted, Programmed and ResolvedRefs; only address {GATEWAY_ADDRESS}",
+    )
+
+
 def _stub_platform_gate(gate: str) -> Callable[[Evaluation], tuple[bool, str]]:
     issue_url = PLATFORM_GATE_TICKETS[gate]
 
@@ -2434,6 +2513,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "tailscale-operator": gate_tailscale_operator,
     "private-dns": gate_private_dns,
     "wildcard-certificate": gate_wildcard_certificate,
+    "gateway": gate_gateway,
     "split-dns": gate_split_dns,
     **{
         gate: _stub_platform_gate(gate) for gate in PLATFORM_GATE_TICKETS
