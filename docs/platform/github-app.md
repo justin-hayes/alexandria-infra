@@ -37,8 +37,8 @@ Expected: `app_id` is `6392746`, `repository_selection` is `selected`, and `perm
 Using an installation token, check the repositories the installation can reach and check that a private repository outside the installation is refused. Do not record the name of the private repository used for the refused read. Expected results:
 
 - `GET /repos/justin-hayes/alexandria-platform` returns 200.
-- `GET /installation/repositories` lists exactly `justin-hayes/alexandria-platform`.
-- `GET /repos/<owner>/<private-repository-outside-installation>` returns 404.
+- `GET /installation/repositories` lists only `justin-hayes/alexandria-platform`.
+- A read of any private repository outside the installation returns 404 (for example, `GET /repos/<owner>/<private-repository-outside-installation>` returns 404); do not record its name.
 
 If any extra permission, repository, webhook, or user authorization appears, revoke the installation and key before continuing.
 
@@ -59,7 +59,7 @@ Rotate every 180 days, and also immediately after any exposure or scope change (
    ```
    Keep the vault file mode `0600`, and never commit it. Record the new rotation date here and schedule the next reminder (issue #200 is the current one; create a replacement issue titled for the new next rotation date with label `ready-for-human` when it closes).
 3. Update the Argo CD repository Secret from Ansible with the same variables (the Ansible play owned by ticket #193 that creates the single repository Secret in `argocd`). For the rotation, re-run that play so the Secret holds the new key; in the meantime, do not place the key in Git, a Kubernetes manifest, or shell output.
-4. Prove the replacement before revocation: request a fresh installation token from the App using the new private key, confirm the repository installation permissions are still only Metadata read and Contents read, confirm `GET /installation/repositories` lists exactly `justin-hayes/alexandria-platform`, confirm reading `justin-hayes/alexandria-platform` succeeds and reading a private repository outside the installation returns 404 (do not record its name), and confirm Argo CD (installed by ticket #62) reconciles `justin-hayes/alexandria-platform` with the replacement (repository connection healthy, root Application Synced and Healthy) and logs show no authentication error for the repository.
+4. Prove the replacement before revocation: request a fresh installation token from the App using the new private key, confirm the repository installation permissions are still only Metadata read and Contents read, confirm `GET /installation/repositories` lists only `justin-hayes/alexandria-platform`, confirm reading `justin-hayes/alexandria-platform` succeeds and reading any private repository outside the installation returns 404 (do not record its name), and confirm Argo CD (installed by ticket #62) reconciles `justin-hayes/alexandria-platform` with the replacement (repository connection healthy, root Application Synced and Healthy) and logs show no authentication error for the repository.
 5. Only after step 4 succeeds, revoke the old private key: GitHub App settings, **Private keys**, delete the old key. Re-run step 4 once more to prove nothing still depends on the revoked key.
 6. Re-run `python3 scripts/validate_repository.py all` in the infrastructure repository and confirm no key material is committed.
 

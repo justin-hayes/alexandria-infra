@@ -100,13 +100,18 @@ repository root before the next verification command.
    python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
    ```
 
-   Follow the token checks in [docs/platform/github-app.md](github-app.md) to
-   confirm the installation still has only Metadata read and Contents read,
-   `GET /installation/repositories` lists exactly
-   `justin-hayes/alexandria-platform`, reading `justin-hayes/alexandria-platform`
-   succeeds, and reading a private repository outside the installation returns
-   404 (do not record its name). Confirm Argo CD's repository connection is
-   healthy and `root` remains Synced and Healthy.
+   Follow the installation-token checks in
+   [docs/platform/github-app.md](github-app.md) and confirm:
+
+   - the installation still has only Metadata read and Contents read;
+   - `GET /installation/repositories` lists only
+     `justin-hayes/alexandria-platform`;
+   - reading `justin-hayes/alexandria-platform` succeeds;
+   - reading any private repository outside the installation returns 404 (do
+     not record its name).
+
+   Confirm Argo CD's repository connection is healthy and `root` remains
+   Synced and Healthy.
 
 5. Before revoking the old key, create and verify a new recovery bundle from the
    canonical trusted checkout so the newest verified bundle contains the new
