@@ -132,3 +132,17 @@ jobs:
         env:
           OBJECT_STORE_TEST_SHARD: ${{ matrix.shard }}
         run: python -m unittest discover -s tests -p test_object_store_playbook.py -v --durations 0
+
+  validation-complete:
+    needs: [changes, validate, database, object-store]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Check job results
+        env:
+          NEEDS_JSON: ${{ toJSON(needs) }}
+        run: |
+          printf '%s' "$NEEDS_JSON" | python3 scripts/ci_result.py
