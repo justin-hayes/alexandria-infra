@@ -23,8 +23,10 @@ commit an API access token, state contents, or tfvars contents.
 - The non-secret `tofu/external/terraform.tfvars` values for this root
   (`desec_token_id`, `tailnet_hosts`, `tailnet_operator_login`,
   `tailnet_shared_access`, and `private_dns_address`), as described in
-  [docs/platform/tailnet-policy.md](tailnet-policy.md). This file is
-  git-ignored and kept in the recovery bundle; never commit it.
+  [docs/platform/tailnet-policy.md](tailnet-policy.md),
+  [docs/platform/desec-token.md](desec-token.md), and
+  [Authoritative inputs](#authoritative-inputs). This file is git-ignored and
+  kept in the recovery bundle; never commit it.
 - `tofu` 1.12.6, `kubectl`, `curl`, `jq`, and `dig` or `getent`.
 - The live `platform-dns/private-dns` Service from the private DNS ticket
   (`alexandria-platform#4`) with a single IPv4 Tailscale Service address. Its
