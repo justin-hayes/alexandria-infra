@@ -1,42 +1,119 @@
 # alexandria-infra
 
-Infrastructure-as-code for the homelab: a Proxmox server + Synology NAS.
+## Introduction
 
-Currently provisions a 3-node k3s cluster (1 master + 2 workers) cloned from a Proxmox template. See [`docs/spec/build-spec.md`](docs/spec/build-spec.md) for the runbook.
+Alexandria is a homelab on one Proxmox server and a Synology NAS. It runs a
+three-Node k3s cluster, a shared PostgreSQL Database VM (`db01`), a Garage
+Object store VM (`obj01`), and Mouseion. The infrastructure is defined in code
+with OpenTofu and Ansible so the Bootstrap substrate and Standalone VMs can be
+rebuilt from Git and backups.
 
-## Layout
+## Architecture
 
-- `tofu/` — OpenTofu (bpg/proxmox): VMs cloned from template `9000`, cloud-init static IPs, sizing
-- `ansible/` — hardens Standalone VMs and uses k3s-io/k3s-ansible to install the cluster
-- `scripts/setup-bitwarden-authority.sh` — rerunnable wizard for Bitwarden runtime authority setup
-- `tests/` — tests for the repository policy checks and PostgreSQL procedures
-- `docs/spec/` — infrastructure build runbook and the k3s platform implementation specification
-- `docs/platform-repository.md` — the private Desired-state repository and published platform ticket index
-- `docs/postgresql/` — PostgreSQL deployment and recovery contract for `db01`
-- `docs/garage/` — Garage object storage contract for `obj01`
-- `docs/validation/` — pull-request validation procedure and ownership policy
-- `docs/research/` — research findings behind the chosen approach
-- `CONTEXT.md` — domain vocabulary
+```mermaid
+flowchart TB
+  subgraph Proxmox["Proxmox server"]
+    subgraph Cluster["k3s cluster: one Master and two Workers"]
+      node01["node01 (Master)"]
+      node02["node02 (Worker)"]
+      node03["node03 (Worker)"]
+      ArgoCD["Argo CD"]
+      Bootstrap["Bootstrap substrate: K3s, Cilium, Gateway API, Argo CD"]
+      Reconciled["Reconciled platform"]
+    end
+    db01["db01: Database VM, PostgreSQL 19"]
+    obj01["obj01: Object store VM, Garage"]
+  end
+
+  Synology["Synology NAS: backups and recovery bundles"]
+  Bitwarden["Bitwarden Secrets Manager: runtime secrets"]
+  PlatformRepo["alexandria-platform Desired-state repository"]
+  dev01["dev01: trusted control machine"]
+  Mouseion["Mouseion"]
+
+  PlatformRepo -->|"desired state"| ArgoCD
+  ArgoCD -->|"reconciles"| Reconciled
+  Bootstrap -->|"installs and configures"| ArgoCD
+  dev01 -->|"hosts"| Mouseion
+  Mouseion -->|"App database"| db01
+  Mouseion -->|"App bucket"| obj01
+  db01 -->|"encrypted backups"| Synology
+  obj01 -->|"encrypted backups"| Synology
+  Bitwarden -.->|"runtime secrets"| Reconciled
+  Bitwarden -.->|"runtime secrets"| Mouseion
+```
+
+This repository owns the Bootstrap substrate and the Standalone VMs `db01` and
+`obj01`. `alexandria-platform`, the Desired-state repository, owns the
+Reconciled platform that Argo CD reconciles.
+
+## Highlights
+
+- Recovery drills: [PostgreSQL on db01](docs/evidence/postgresql/2026-12-23-db01-recovery-drill.md)
+  and [Garage on obj01](docs/evidence/garage/2026-12-25-obj01-recovery-drill.md),
+  with their procedures in [PostgreSQL backup and recovery](docs/postgresql/backup-and-recovery.md)
+  and [Garage backup and recovery](docs/garage/backup-and-recovery.md).
+- [Rebuild from empty Nodes](docs/platform/rebuild-from-empty-nodes.md).
+- [Platform readiness command](docs/validation/README.md#platform-readiness-command)
+  (`scripts/verify_platform.py`).
+- [Credential-free pull-request validation](docs/validation/README.md).
+- [Decision records](docs/adr/).
 
 ## Status
 
-- ✅ 3-node k3s cluster provisioned and verified (`kubectl get nodes` → 3 Ready)
-- ⬜ Synology NAS integration (out of scope for the cluster effort)
+Working now:
 
-## Bitwarden runtime authority
+- The three-Node cluster runs the Bootstrap substrate: K3s, Cilium, Gateway API
+  CRDs, and Argo CD, proven at `BootstrapReady`.
+- The Database VM `db01` runs PostgreSQL 19 with encrypted pgBackRest backups
+  to the Synology NAS; its recovery drill passed.
+- The Object store VM `obj01` runs Garage with encrypted restic snapshots to
+  the Synology NAS; its recovery drill passed.
+- Mouseion runs on `dev01` against its App database on `db01` and its App
+  bucket on `obj01`.
+- Bitwarden Secrets Manager is the runtime secret authority; see the
+  [Bitwarden runtime authority runbook](docs/bitwarden/runtime-authority.md).
 
-After Bitwarden Secrets Manager is available, run the authority wizard from the
-trusted control machine. It creates or verifies the two project boundaries and
-machine accounts, then stores only their access tokens in a dedicated encrypted
-Ansible Vault:
+In progress:
 
-```bash
-./scripts/setup-bitwarden-authority.sh
-```
+- Private HTTPS for cluster applications: [#186](https://github.com/justin-hayes/alexandria-infra/issues/186).
+- Safe operator access to Argo CD and the cluster: [#187](https://github.com/justin-hayes/alexandria-infra/issues/187).
+- Preparing the cluster to receive Mouseion: [#188](https://github.com/justin-hayes/alexandria-infra/issues/188).
 
-Use `./scripts/setup-bitwarden-authority.sh --dry-run` to walk the prompt flow
-without opening a browser, calling Bitwarden, or writing files. The wizard uses
-the official [machine account](https://bitwarden.com/help/machine-accounts/)
-and [access token](https://bitwarden.com/help/access-tokens/) procedures.
-Recovery inputs, boundary verification, 90-day rotation, and the recovery
-exercise are in [docs/bitwarden/runtime-authority.md](docs/bitwarden/runtime-authority.md).
+## Repositories
+
+- [`alexandria-infra`](https://github.com/justin-hayes/alexandria-infra) — this repository; OpenTofu and Ansible for the Bootstrap substrate and Standalone VMs.
+- [`alexandria-platform`](https://github.com/justin-hayes/alexandria-platform) — the Desired-state repository for the Reconciled platform.
+- [`mouseion`](https://github.com/justin-hayes/mouseion) — Mouseion's application source, images, and Helm chart (AGPL-3.0).
+
+## Finding your way around
+
+- `tofu/` — OpenTofu (bpg/proxmox): three Nodes and Standalone VMs `db01` and
+  `obj01`, cloned from Template `9000` with Cloud-init static IPs and sizing.
+- `ansible/` — Ansible: Standalone VM baseline, Bootstrap substrate (K3s,
+  Gateway API CRDs, Cilium/Hubble, Argo CD), and the `db01` and `obj01`
+  playbooks.
+- `scripts/` — readiness command, Bitwarden authority wizard, recovery bundle,
+  certificate issuance, repository policy checks and ownership helper, CI
+  result check, and validation runner.
+- `tests/` — credential-free policy, procedure, and playbook tests.
+- `docs/adr/` — accepted decision records.
+- `docs/spec/` — infrastructure build runbook and the k3s platform
+  implementation specification.
+- `docs/platform/` — rebuild, recovery-bundle, credential, and Argo CD operator
+  runbooks.
+- `docs/platform-repository.md` — the Desired-state repository and its ticket
+  index.
+- `docs/postgresql/` — PostgreSQL deployment and recovery contract for `db01`.
+- `docs/garage/` — Garage object storage contract for `obj01`.
+- `docs/bitwarden/` — Bitwarden runtime secret authority runbook.
+- `docs/validation/` — pull-request validation procedure, readiness command, and
+  ownership policy.
+- `docs/evidence/` — recovery drill and validation evidence.
+- `docs/research/` — research findings behind the chosen approach.
+- `CONTEXT.md` — domain vocabulary.
+
+## Licence
+
+This repository is licensed under the [Apache License 2.0](LICENSE). Report
+security problems privately through the [security policy](SECURITY.md).
