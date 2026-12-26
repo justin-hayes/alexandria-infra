@@ -122,9 +122,9 @@ holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. Only
 `certificates-internal`, `store-platform`, `store-mouseion`,
-`wildcard-certificate`, `tailscale-operator`, `private-dns`, and `split-dns`
-are implemented: `certificates-internal` passes when the cert-manager
-controller, cainjector, and webhook deployments are
+`wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`, and
+`split-dns` are implemented: `certificates-internal` passes when the
+cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
 `Ready`; `store-platform` passes when the
 `external-secrets/bitwarden-sdk-server` Deployment reports the `Available`
@@ -149,17 +149,20 @@ routes; `private-dns` reads the Tailscale address from the
 `platform-dns/private-dns` Service status and queries it over both UDP and TCP:
 `x.apps.justinhayes.me` A must answer authoritatively `192.168.0.240` with TTL
 300 and no recursion, AAAA must return NODATA, and `example.com` must be
-`REFUSED`; `split-dns` reads the committed `private_dns_address` local from
-`tofu/external/split-dns.tf`, compares it with the live
-`platform-dns/private-dns` Service address, and queries the control machine's
-normal system resolver: `x.apps.justinhayes.me` A must return `192.168.0.240`,
-while `justinhayes.me` and `example.com` must return their recorded public
-addresses unchanged (a missing or malformed committed address is an evaluation
-error, and an address mismatch or wrong answer is a failure). The other four
-platform gates fail with the owning ticket URL and are allowlisted under
-`PlatformReady`, so `PlatformReady` stays withheld until those tickets replace
-their stubs and remove their allowlist entries. `MouseionOnboardingReady` has
-no gates yet, so it stays withheld.
+`REFUSED`; `gateway` reads the `platform-gateway/shared` Gateway and passes when
+its `Accepted`, `Programmed`, and `ResolvedRefs` conditions are all `True` and
+`192.168.0.240` is its only address in both the requested spec and the
+controller-reported status; `split-dns` reads the committed
+`private_dns_address` local from `tofu/external/split-dns.tf`, compares it with
+the live `platform-dns/private-dns` Service address, and queries the control
+machine's normal system resolver: `x.apps.justinhayes.me` A must return
+`192.168.0.240`, while `justinhayes.me` and `example.com` must return their
+recorded public addresses unchanged (a missing or malformed committed address
+is an evaluation error, and an address mismatch or wrong answer is a failure).
+The other three platform gates fail with the owning ticket URL and are
+allowlisted under `PlatformReady`, so `PlatformReady` stays withheld until
+those tickets replace their stubs and remove their allowlist entries.
+`MouseionOnboardingReady` has no gates yet, so it stays withheld.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a
