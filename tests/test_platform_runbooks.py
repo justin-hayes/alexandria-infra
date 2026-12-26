@@ -294,6 +294,40 @@ class PlatformRunbookTests(unittest.TestCase):
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 
+    def test_runbooks_match_public_repository_access(self) -> None:
+        platform_documents = sorted(DOCS.glob("*.md"))
+        self.assertTrue(platform_documents, "docs/platform has no runbook documents")
+        for document in platform_documents:
+            text = document.read_text(encoding="utf-8")
+            self.assertNotIn(
+                "dev01",
+                text.lower(),
+                f"docs/platform/{document.name} names the control machine",
+            )
+            collapsed = re.sub(r"\s+", " ", text)
+            infra_positions = [
+                match.start()
+                for match in re.finditer(r"alexandria-infra", collapsed, re.IGNORECASE)
+            ]
+            not_found_positions = [
+                match.start()
+                for match in re.finditer(r"\b404\b", collapsed, re.IGNORECASE)
+            ]
+            for infra_position in infra_positions:
+                for not_found_position in not_found_positions:
+                    self.assertGreater(
+                        abs(infra_position - not_found_position),
+                        200,
+                        f"docs/platform/{document.name} expects a 404 for alexandria-infra",
+                    )
+        for name in ("github-app.md", "rotate-bootstrap-credentials.md"):
+            text = (DOCS / name).read_text(encoding="utf-8")
+            self.assertIn(
+                "GET /installation/repositories",
+                text,
+                f"docs/platform/{name} must check the installation repositories list",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

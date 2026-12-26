@@ -10,7 +10,7 @@ machine. The destination is the Synology NFS export
 
 - `gpg` (GnuPG) on the trusted control machine.
 - The Synology NFS export `192.168.0.189:/volume1/alexandria-recovery`,
-  exported only to the trusted control machine (dev01), mounted at
+  exported only to the trusted control machine, mounted at
   `/srv/alexandria-recovery` and persisted in `/etc/fstab` with
   `_netdev,nofail`. Before writing any bundle, confirm the mount:
 

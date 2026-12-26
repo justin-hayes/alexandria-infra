@@ -1,6 +1,6 @@
 # Platform repository index
 
-Issue 52 created the private [alexandria-platform](https://github.com/justin-hayes/alexandria-platform)
+Issue 52 created the [alexandria-platform](https://github.com/justin-hayes/alexandria-platform)
 Desired-state repository. Its `main` branch is protected and requires the
 credential-free `validate` pull-request check before promotion.
 

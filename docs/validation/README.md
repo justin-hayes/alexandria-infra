@@ -9,6 +9,7 @@ The gate performs these checks:
 
 - exact OpenTofu formatting, backend-free initialization, and configuration validation;
 - installation of the pinned Ansible collections and syntax checks for the site, reset, database, and object-store playbooks;
+- a full-history gitleaks scan of every commit reachable from the pull request, with redacted output, allowing known fixture values and placeholders by value and never by path;
 - repository policy checks for committed secrets, private identifiers, mutable component references, and ownership overlap;
 - the Python test suite except the database and object-store playbook suites, including negative policy fixtures and the harness diagnostics, pre-baked image build, reuse, and cleanup tests in `tests/test_standalone_vm.py` (the validate job runs on every pull request, including docs-only changes).
 
@@ -25,6 +26,7 @@ Run the local equivalent from the repository root:
 ```bash
 python3 -m pip install kubernetes==32.0.1 ansible-core==2.19.2
 ansible-galaxy collection install --requirements-file ansible/requirements.yml
+gitleaks git . --log-opts=HEAD --redact
 python3 scripts/validate_repository.py all
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/site.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/reset.yml
@@ -36,6 +38,15 @@ python3 -m unittest -v --durations 0 $(ls tests/test_*.py | grep -v '^tests/test
 
 The two playbook suites are excluded from that fast gate check; run them with
 the shard or parallel commands below.
+
+The secret scan reads `.gitleaks.toml` at the repository root, which extends the
+default gitleaks rules and allows known fixture values and placeholders by
+value; it never allows a path. The workflow installs gitleaks 8.30.1 from its
+GitHub release after checking the archive's SHA-256, and runs the scan over the
+full checkout (`fetch-depth: 0`) with `--log-opts=HEAD --redact`, so a finding
+never prints a secret in the log. To allow a new test value, add its exact value
+(escaped for regex) to the `regexes` list in `.gitleaks.toml`; do not add path
+allowlists.
 
 To run one object-store shard locally, select it with the same environment
 variable the CI jobs use and keep verbose output so each test is named with its

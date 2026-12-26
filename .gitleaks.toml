@@ -1,0 +1,13 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Known fixture values and placeholders. Add exact values only, never a path."
+regexTarget = "match"
+regexes = [
+  '''test-sentinel-[a-z0-9-]+''',
+  '''dGVzdC1zZW50aW5lbC''',
+  '''cmVhZGluZXNzLWZpeHR1cmUt''',
+  '''mouseion-rotated-secret-abcdef0123456789abcdef0123456789''',
+  '''replace-with-''',
+]
