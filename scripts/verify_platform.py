@@ -458,6 +458,7 @@ class HttpProbeClient:
         self, address: str, port: int, hostname: str, path: str = "/"
     ) -> dict[str, Any]:
         context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
         try:
             with socket.create_connection(
                 (address, port), timeout=self._timeout
