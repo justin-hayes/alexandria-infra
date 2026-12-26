@@ -124,6 +124,20 @@ class VerifyPlatformTests(unittest.TestCase):
         path.write_text(json.dumps(document), encoding="utf-8")
         return path
 
+    def repository_root_with_split_dns_tfvars(
+        self,
+        name: str,
+        tfvars: str = 'private_dns_address = "100.64.0.207"\n',
+    ) -> Path:
+        root = self.tmp / f"split-dns-{name}"
+        root.mkdir(parents=True)
+        for directory in ("ansible", "docs"):
+            (root / directory).symlink_to(ROOT / directory)
+        path = root / "tofu/external/terraform.tfvars"
+        path.parent.mkdir(parents=True)
+        path.write_text(tfvars, encoding="utf-8")
+        return root
+
     def run_command(
         self,
         arguments: list[str],
@@ -2807,6 +2821,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ["--verdict", "PlatformReady"],
             answers=answers,
             allowlist=allowlist,
+            root=self.repository_root_with_split_dns_tfvars("verdict-pass"),
             now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
         )
         self.assertEqual(code, 0, output)
@@ -2823,6 +2838,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ["--verdict", "PlatformReady"],
             answers=answers,
             allowlist=load_json(ALLOWLIST),
+            root=self.repository_root_with_split_dns_tfvars("withheld"),
             now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
         )
         self.assertEqual(code, 1, output)
@@ -2849,6 +2865,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ["--verdict", "PlatformReady"],
             answers=self.build_platform_ready_answers(),
             allowlist=stale,
+            root=self.repository_root_with_split_dns_tfvars("stale"),
             now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
         )
         self.assertEqual(code, 1, output)
@@ -3173,7 +3190,9 @@ class VerifyPlatformTests(unittest.TestCase):
     def test_split_dns_gate_passes_for_passing_answers(self) -> None:
         answers = load_json(SPLIT_DNS_FIXTURE)
         code, output, _ = self.run_command(
-            ["--gate", "split-dns"], answers=answers
+            ["--gate", "split-dns"],
+            answers=answers,
+            root=self.repository_root_with_split_dns_tfvars("passing"),
         )
         self.assertEqual(code, 0, output)
         self.assertIn("PASS split-dns", output)
@@ -3181,6 +3200,8 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("192.168.0.240", output)
 
     def test_split_dns_gate_fails_for_failing_answers(self) -> None:
+        root = self.repository_root_with_split_dns_tfvars("failing")
+
         def mutate(mutator):
             answers = copy.deepcopy(load_json(SPLIT_DNS_FIXTURE))
             mutator(answers)
@@ -3270,13 +3291,15 @@ class VerifyPlatformTests(unittest.TestCase):
         for name, mutator, expected in cases:
             with self.subTest(name=name):
                 code, output, _ = self.run_command(
-                    ["--gate", "split-dns"], answers=mutate(mutator)
+                    ["--gate", "split-dns"], answers=mutate(mutator), root=root
                 )
                 self.assertEqual(code, 1, output)
                 self.assertIn("FAIL split-dns", output)
                 self.assertIn(expected, output)
 
     def test_split_dns_probe_and_malformed_answers_are_errors(self) -> None:
+        root = self.repository_root_with_split_dns_tfvars("probe-errors")
+
         def mutate(mutator):
             answers = copy.deepcopy(load_json(SPLIT_DNS_FIXTURE))
             mutator(answers)
@@ -3344,7 +3367,7 @@ class VerifyPlatformTests(unittest.TestCase):
         for name, mutator, expected in cases:
             with self.subTest(name=name):
                 code, output, _ = self.run_command(
-                    ["--gate", "split-dns"], answers=mutate(mutator)
+                    ["--gate", "split-dns"], answers=mutate(mutator), root=root
                 )
                 self.assertEqual(code, 2, output)
                 self.assertIn(expected, output)
@@ -3356,14 +3379,17 @@ class VerifyPlatformTests(unittest.TestCase):
             name: str, text: str | None
         ) -> Path:
             root = self.tmp / f"split-dns-root-{name}"
-            path = root / "tofu/external/split-dns.tf"
+            path = root / "tofu/external/terraform.tfvars"
             path.parent.mkdir(parents=True)
             if text is not None:
                 path.write_text(text, encoding="utf-8")
             return root
 
         passing_text = (
-            'locals {\n  private_dns_address = "100.64.0.207"\n}\n'
+            '# private_dns_address = "100.64.0.208"\n'
+            '// private_dns_address = "100.64.0.209"\n'
+            '/* private_dns_address = "100.64.0.210" */\n'
+            'private_dns_address = "100.64.0.207" # live Service\n'
         )
         code, output, _ = self.run_command(
             ["--gate", "split-dns"],
@@ -3377,23 +3403,28 @@ class VerifyPlatformTests(unittest.TestCase):
             ("missing", None, "cannot read configured split DNS address"),
             (
                 "invalid",
-                'locals {\n  private_dns_address = "not-an-ip"\n}\n',
+                'private_dns_address = "not-an-ip"\n',
                 "private_dns_address is not an IP address",
             ),
             (
                 "ipv6",
-                'locals {\n  private_dns_address = "fd7a:115c:a1e0::1"\n}\n',
+                'private_dns_address = "2001:db8::1"\n',
                 "private_dns_address must be an IPv4 address",
             ),
             (
                 "duplicate",
-                'locals {\n  private_dns_address = "100.64.0.207"\n'
-                '  private_dns_address = "100.64.0.207"\n}\n',
+                'private_dns_address = "100.64.0.207"\n'
+                'private_dns_address = "100.64.0.207"\n',
                 "must set private_dns_address exactly once",
             ),
             (
                 "absent",
-                'locals {\n  other = "value"\n}\n',
+                'other = "value"\n',
+                "must set private_dns_address exactly once",
+            ),
+            (
+                "commented-only",
+                '# private_dns_address = "100.64.0.207"\nother = "value"\n',
                 "must set private_dns_address exactly once",
             ),
         )
@@ -3413,7 +3444,7 @@ class VerifyPlatformTests(unittest.TestCase):
             answers=answers,
             root=make_root(
                 "mismatch",
-                'locals {\n  private_dns_address = "100.64.0.208"\n}\n',
+                'private_dns_address = "100.64.0.208"\n',
             ),
         )
         self.assertEqual(code, 1, output)

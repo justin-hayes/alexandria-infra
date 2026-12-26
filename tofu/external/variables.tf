@@ -15,6 +15,17 @@ variable "tailnet_hosts" {
   nullable    = false
 }
 
+variable "private_dns_address" {
+  description = "Non-secret IPv4 address of the svc:private-dns Tailscale Service, supplied in git-ignored terraform.tfvars."
+  type        = string
+  nullable    = false
+
+  validation {
+    condition     = can(regex("^(?:[0-9]{1,3}\\.){3}[0-9]{1,3}$", var.private_dns_address)) && can(cidrhost("${var.private_dns_address}/32", 0))
+    error_message = "private_dns_address must be a non-empty IPv4 address."
+  }
+}
+
 variable "tailnet_operator_login" {
   description = "Tailscale login of the operator, the only member of group:alexandria-users."
   type        = string

@@ -97,9 +97,9 @@ PRIVATE_DNS_APP_HOST = "x.apps.justinhayes.me"
 PRIVATE_DNS_APP_ADDRESS = "192.168.0.240"
 PRIVATE_DNS_APP_TTL = 300
 PRIVATE_DNS_OTHER_HOST = "example.com"
-SPLIT_DNS_CONFIG_RELATIVE = Path("tofu/external/split-dns.tf")
-SPLIT_DNS_CONFIG_PATTERN = re.compile(
-    r'(?m)^\s*private_dns_address\s*=\s*"([^"]*)"\s*$'
+SPLIT_DNS_TFVARS_RELATIVE = Path("tofu/external/terraform.tfvars")
+SPLIT_DNS_TFVARS_PATTERN = re.compile(
+    r'(?m)^[ \t]*private_dns_address[ \t]*=[ \t]*"([^"]*)"[ \t]*$'
 )
 SPLIT_DNS_APEX_HOST = "justinhayes.me"
 SPLIT_DNS_APEX_ADDRESSES = frozenset(
@@ -2510,9 +2510,58 @@ def gate_private_dns(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def _strip_hcl_comments(text: str) -> str:
+    """Remove #, //, and /* */ comments outside double-quoted strings."""
+    result: list[str] = []
+    index = 0
+    length = len(text)
+    in_string = False
+    while index < length:
+        char = text[index]
+        if in_string:
+            result.append(char)
+            if char == "\\" and index + 1 < length:
+                result.append(text[index + 1])
+                index += 2
+                continue
+            if char == '"':
+                in_string = False
+            index += 1
+            continue
+        if char == '"':
+            in_string = True
+            result.append(char)
+            index += 1
+            continue
+        if char == "#":
+            newline = text.find("\n", index)
+            if newline == -1:
+                break
+            result.append("\n")
+            index = newline + 1
+            continue
+        if text.startswith("//", index):
+            newline = text.find("\n", index)
+            if newline == -1:
+                break
+            result.append("\n")
+            index = newline + 1
+            continue
+        if text.startswith("/*", index):
+            closing = text.find("*/", index + 2)
+            if closing == -1:
+                break
+            result.append("\n" * text.count("\n", index, closing + 2))
+            index = closing + 2
+            continue
+        result.append(char)
+        index += 1
+    return "".join(result)
+
+
 def _configured_split_dns_address(context: Evaluation) -> str:
-    relative = SPLIT_DNS_CONFIG_RELATIVE.as_posix()
-    path = context.root / SPLIT_DNS_CONFIG_RELATIVE
+    relative = SPLIT_DNS_TFVARS_RELATIVE.as_posix()
+    path = context.root / SPLIT_DNS_TFVARS_RELATIVE
     try:
         text = path.read_text(encoding="utf-8")
     except OSError as error:
@@ -2520,7 +2569,7 @@ def _configured_split_dns_address(context: Evaluation) -> str:
             f"cannot read configured split DNS address from {relative}: "
             f"{type(error).__name__}"
         ) from error
-    values = SPLIT_DNS_CONFIG_PATTERN.findall(text)
+    values = SPLIT_DNS_TFVARS_PATTERN.findall(_strip_hcl_comments(text))
     if len(values) != 1:
         raise ClusterUnreachable(
             f"{relative} must set private_dns_address exactly once"

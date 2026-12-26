@@ -21,14 +21,17 @@ commit an API access token, state contents, or tfvars contents.
   environment, because the same `tofu/external` root holds the token policies
   described in [docs/platform/desec-token.md](desec-token.md).
 - The non-secret `tofu/external/terraform.tfvars` values for this root
-  (`desec_token_id`, `tailnet_hosts`, `tailnet_operator_login`, and
-  `tailnet_shared_access`), as described in
-  [docs/platform/tailnet-policy.md](tailnet-policy.md).
+  (`desec_token_id`, `tailnet_hosts`, `tailnet_operator_login`,
+  `tailnet_shared_access`, and `private_dns_address`), as described in
+  [docs/platform/tailnet-policy.md](tailnet-policy.md). This file is
+  git-ignored and kept in the recovery bundle; never commit it.
 - `tofu` 1.12.6, `kubectl`, `curl`, `jq`, and `dig` or `getent`.
 - The live `platform-dns/private-dns` Service from the private DNS ticket
   (`alexandria-platform#4`) with a single IPv4 Tailscale Service address. Its
-  recorded address is `100.64.0.207` (`private-dns.example.ts.net`), in
-  `docs/evidence/platform/20261226T090627Z-private-dns.md`.
+  non-secret configured address is `private_dns_address` in git-ignored
+  `tofu/external/terraform.tfvars` (sanitized evidence placeholder:
+  `100.64.0.207` at `private-dns.example.ts.net`); the live address is never
+  committed.
 - Admin kubeconfig context `k3s-ansible` on the control machine.
 - The recovery share and bundle passphrase, as in
   [docs/platform/recovery-bundle.md](recovery-bundle.md), to create a new
@@ -39,19 +42,22 @@ commit an API access token, state contents, or tfvars contents.
 
 ## Authoritative inputs
 
-- `tofu/external/split-dns.tf`: commits the address as the single local
-  `private_dns_address = "100.64.0.207"` and declares one
+- `tofu/external/split-dns.tf`: commits one
   `tailscale_dns_split_nameservers.apps` resource with
   `domain = "apps.justinhayes.me"` and
-  `nameservers = [local.private_dns_address]`. This is the only committed source
-  for the configured address; `scripts/verify_platform.py` parses that exact
-  line and requires it to appear once as an IPv4 address.
+  `nameservers = [var.private_dns_address]`. It contains no address.
+- `tofu/external/terraform.tfvars`: the git-ignored non-secret input on the
+  trusted control machine that sets `private_dns_address` to the single IPv4
+  address of `svc:private-dns` (for example `100.64.0.207`). This is the only
+  configured source for the address; `scripts/verify_platform.py` reads this
+  file on the trusted control machine, ignores comments, and requires exactly
+  one IPv4 `private_dns_address = "..."` assignment.
 - The live Service address read from
   `kubectl --context k3s-ansible -n platform-dns get service private-dns`
   (`status.loadBalancer.ingress[*].ip`). It must be one IPv4 address equal to
-  the committed value before any apply.
+  the configured value in `tofu/external/terraform.tfvars` before any apply.
 - The control machine's normal system resolver answers, which
-  `scripts/verify_platform.py --gate split-dns` compares with its committed
+  `scripts/verify_platform.py --gate split-dns` compares with its recorded
   `SPLIT_DNS_*` baselines:
   - `x.apps.justinhayes.me` A: `192.168.0.240`.
   - `justinhayes.me` A: `185.199.108.153`, `185.199.109.153`,
@@ -83,24 +89,26 @@ commit an API access token, state contents, or tfvars contents.
    }
    ```
 
-2. Compare the committed address with the live Service address before
+2. Compare the configured address with the live Service address before
    applying, and save the current split DNS setting as the rollback copy:
 
    ```bash
    live_ip="$(kubectl --context k3s-ansible -n platform-dns \
      get service private-dns -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
-   committed_ip="$(sed -n \
+   configured_ip="$(sed -n \
      's/^[[:space:]]*private_dns_address[[:space:]]*=[[:space:]]*"\([0-9.]*\)".*/\1/p' \
-     tofu/external/split-dns.tf)"
-   printf 'live=%s committed=%s\n' "$live_ip" "$committed_ip"
-   test -n "$live_ip" && test "$live_ip" = "$committed_ip"
+     tofu/external/terraform.tfvars)"
+   printf 'live=%s configured=%s\n' "$live_ip" "$configured_ip"
+   test -n "$live_ip" && test "$live_ip" = "$configured_ip"
    install -d -m 0700 ~/.cache/scratch/private-dns-split
    ts tailnet/-/dns/split-dns > ~/.cache/scratch/private-dns-split/before.json
    jq . ~/.cache/scratch/private-dns-split/before.json
    ```
 
-   If the Service has no single IPv4 address, or the values differ, stop and
-   follow [Rebuilt cluster or new private DNS address](#rebuilt-cluster-or-new-private-dns-address).
+   If the Service has no single IPv4 address, `private_dns_address` is missing
+   or malformed in `tofu/external/terraform.tfvars`, or the values differ, stop
+   and follow
+   [Rebuilt cluster or new private DNS address](#rebuilt-cluster-or-new-private-dns-address).
    The saved copy should show `{}` before the first apply (or the existing
    `apps.justinhayes.me` setting on a reapply).
 
@@ -133,8 +141,9 @@ commit an API access token, state contents, or tfvars contents.
 
 5. Demonstrate removal and reapply, and record both results for the evidence.
    Save the file, remove only the `tailscale_dns_split_nameservers.apps`
-   resource block from `tofu/external/split-dns.tf` (keep the locals block),
-   then apply and inspect the unset state:
+   resource block from `tofu/external/split-dns.tf` (leave its comments; the
+   git-ignored `tofu/external/terraform.tfvars` is unchanged), then apply and
+   inspect the unset state:
 
    ```bash
    cp tofu/external/split-dns.tf ~/.cache/scratch/private-dns-split/split-dns.tf
@@ -182,16 +191,17 @@ commit an API access token, state contents, or tfvars contents.
 
 A rebuilt cluster can get a new Tailscale Service address for
 `svc:private-dns`. Rerun step 2; when the live Service address differs from
-`private_dns_address` in `tofu/external/split-dns.tf` (or the Service is not
-ready yet), stop before applying. Once the Service has one stable IPv4
-address, update the single `private_dns_address` line in
-`tofu/external/split-dns.tf` to that address in a reviewed commit, then run
-step 3 with the administration credentials, step 4 (the gate fails on a
-committed-versus-live mismatch until they match), and step 6 to create a new
-recovery bundle containing the updated `tofu/external` state. Do not edit the
-address in the Tailscale admin console directly; OpenTofu owns it and would
-remove the edit on the next apply. If the state was lost, restore the newest
-verified recovery bundle first, then check the live Service address as above.
+`private_dns_address` in git-ignored `tofu/external/terraform.tfvars` (or the
+Service is not ready yet), stop before applying. Once the Service has one
+stable IPv4 address, update `private_dns_address` in
+`tofu/external/terraform.tfvars` on the trusted control machine (never in a
+tracked file) to that address, then run step 3 with the administration
+credentials, step 4 (the gate fails on a configured-versus-live mismatch until
+they match), and step 6 to create a new recovery bundle containing the updated
+`tofu/external` state and tfvars. Do not edit the address in the Tailscale
+admin console directly; OpenTofu owns it and would remove the edit on the next
+apply. If the state was lost, restore the newest verified recovery bundle
+first, then check the live Service address as above.
 
 ## Expected results
 
@@ -200,8 +210,9 @@ verified recovery bundle first, then check the live Service address as above.
   `tofu/external state list` includes it beside the existing
   `tailscale_acl.tailnet` and two `desec_token_policy` resources.
 - Tailscale's split DNS API returns only `apps.justinhayes.me` mapped to the
-  configured and live address (`100.64.0.207` for the current cluster); no
-  other domain, global nameserver, search path, or grant changes.
+  configured and live address (sanitized evidence placeholder: `100.64.0.207`;
+  the configured value is in git-ignored `tofu/external/terraform.tfvars`);
+  no other domain, global nameserver, search path, or grant changes.
 - The trusted control machine's normal resolver returns `192.168.0.240` for
   `x.apps.justinhayes.me`. `justinhayes.me` and `example.com` return their
   unchanged public addresses, and `python3 scripts/verify_platform.py --gate
@@ -215,8 +226,12 @@ verified recovery bundle first, then check the live Service address as above.
 ## Hard stops
 
 - The live `platform-dns/private-dns` Service is missing, has no single IPv4
-  Tailscale address, or its address differs from the committed
-  `private_dns_address`. Stop; use the update procedure above.
+  Tailscale address, or its address differs from the configured
+  `private_dns_address` in git-ignored `tofu/external/terraform.tfvars`. Stop;
+  use the update procedure above.
+- `private_dns_address` is missing, duplicated, commented out, or not one IPv4
+  address in `tofu/external/terraform.tfvars`. Stop and correct the non-secret
+  variable before applying.
 - The Tailscale admin credential or deSEC administration credential is
   unavailable, or is requested in HCL, tfvars, state, output, or Git. Stop and
   report the missing input; never invent a value.
@@ -240,7 +255,9 @@ verified recovery bundle first, then check the live Service address as above.
   committed version (or the saved copy from step 5) and run
   `tofu -chdir=tofu/external plan` and `apply` so the plan changes only
   `tailscale_dns_split_nameservers.apps`. Confirm with `ts tailnet/-/dns/split-dns`
-  that the response matches `before.json`. In an emergency, the Tailscale admin
+  that the response matches `before.json`. If only `private_dns_address`
+  changed, restore its previous value in git-ignored
+  `tofu/external/terraform.tfvars` and apply. In an emergency, the Tailscale admin
   console's **DNS > Nameservers > Split DNS** page can remove
   `apps.justinhayes.me`; then revert Git and plan until no changes remain.
 - If the state is lost, restore the newest verified recovery bundle as in
@@ -250,8 +267,9 @@ verified recovery bundle first, then check the live Service address as above.
   and confirm the next plan reports no changes.
 - If a rebuilt cluster gets a new `svc:private-dns` address, follow
   [Rebuilt cluster or new private DNS address](#rebuilt-cluster-or-new-private-dns-address):
-  update the committed value, apply, verify the gate, and create a new recovery
-  bundle. Never point split DNS at a guessed or stale address.
+  update the configured value in `tofu/external/terraform.tfvars`, apply,
+  verify the gate, and create a new recovery bundle. Never point split DNS at a
+  guessed or stale address.
 - If public site or mail answers were changed by mistake, restore them from
   [docs/platform/desec-token.md](desec-token.md)'s zone records outside
   OpenTofu; this root must never manage the zone.
@@ -261,10 +279,12 @@ verified recovery bundle first, then check the live Service address as above.
 Record a sanitized file at
 `docs/evidence/platform/<UTC timestamp>-private-dns.md` (append a split DNS
 section to the existing file if it already records #4), and never record
-tokens, state, tfvars, or raw Kubernetes Secret data. Include: the UTC date and
-source revisions; the live Service address and hostname; the committed address;
-the initial, removal, restore, and next `tofu plan`/`apply` summaries and state
-list; the Tailscale split DNS response; the trusted control machine's
+tokens, state, raw tfvars contents, real private tailnet identifiers, or raw
+Kubernetes Secret data. Include: the UTC date and source revisions; the live
+Service address and hostname as sanitized placeholders; the configured address
+read from git-ignored `tofu/external/terraform.tfvars` on the trusted control
+machine; the initial, removal, restore, and next `tofu plan`/`apply` summaries
+and state list; the Tailscale split DNS response; the trusted control machine's
 normal-resolver answers for `x.apps.justinhayes.me`, `justinhayes.me`, and
 `example.com`; the `verify_platform.py --gate split-dns` result; the recovery
 bundle name and `verify` result; and any failure or rollback action.

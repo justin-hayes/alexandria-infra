@@ -197,12 +197,13 @@ exactly `192.168.0.240/32` and no cluster device to advertise or enable any
 other route; certificate verification failure, a wrong status, an accepted
 port 80 connection, missing routes, extra or wrong routes, or a missing OAuth
 Secret are failures, while HTTPS probe errors, unexpected TCP probe errors,
-and Tailscale API errors are evaluation errors; `split-dns` reads the committed
-`private_dns_address` local from `tofu/external/split-dns.tf`, compares it with
+and Tailscale API errors are evaluation errors; `split-dns` reads the configured `private_dns_address` from the git-ignored
+`tofu/external/terraform.tfvars` on the trusted control machine (ignoring
+comments and requiring exactly one IPv4 assignment), compares it with
 the live `platform-dns/private-dns` Service address, and queries the control
 machine's normal system resolver: `x.apps.justinhayes.me` A must return
 `192.168.0.240`, while `justinhayes.me` and `example.com` must return their
-recorded public addresses unchanged (a missing or malformed committed address
+recorded public addresses unchanged (a missing or malformed configured address
 is an evaluation error, and an address mismatch or wrong answer is a failure).
 `smoke-path` resolves `smoke.apps.justinhayes.me` through the control machine's
 normal system resolver to `192.168.0.240`; reads the `platform-smoke` Pods to
