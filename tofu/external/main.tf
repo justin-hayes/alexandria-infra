@@ -4,6 +4,10 @@
 resource "desec_token_policy" "default" {
   token_id   = var.desec_token_id
   perm_write = false
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }
 
 resource "desec_token_policy" "apps_acme_challenge_txt" {
@@ -15,4 +19,8 @@ resource "desec_token_policy" "apps_acme_challenge_txt" {
 
   # deSEC rejects a policy when the token has no default policy yet.
   depends_on = [desec_token_policy.default]
+
+  lifecycle {
+    prevent_destroy = true
+  }
 }

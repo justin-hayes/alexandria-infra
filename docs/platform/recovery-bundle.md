@@ -40,6 +40,12 @@ machine. The destination is the Synology NFS export
   - every `tofu/external/*.tfstate`, `tofu/external/*.tfstate.backup` and
     `tofu/external/*.tfvars`
   - never `*.example` files or anything under `.terraform/`
+- `tofu/external/terraform.tfvars`, git-ignored and non-secret, must define
+  `desec_token_id`, `tailnet_hosts` (a non-empty map of device names to IP
+  addresses), `private_dns_address` (one IPv4 address),
+  `tailnet_operator_login`, and `tailnet_shared_access` (a list). `create`
+  rejects a missing or invalid file before writing a bundle, and `verify` and
+  `restore` validate the bundled copy with the same parser.
 - `docs/bitwarden/runtime-authority.md`, whose seven documented non-secret
   recovery inputs (region, web vault, organization ID, API server URL,
   identity server URL, and the `alexandria-platform` and `mouseion` project
@@ -63,7 +69,9 @@ checksum of every other archived file. It never contains `.terraform/`
 directories or their contents, `*.example` files, Bitwarden runtime values,
 certificates, application data, or any key listed above. Because this repository
 uses both OpenTofu roots, `create` and `verify` require at least one `*.tfstate`
-file in `tofu/` and at least one in `tofu/external/`.
+file in `tofu/` and at least one in `tofu/external/`, and require a valid
+`tofu/external/terraform.tfvars` with all five required inputs above. Error
+messages name missing or invalid variables only and never echo variable values.
 
 ## Commands
 
@@ -190,9 +198,13 @@ symlinks, and never overwrites a path outside or inside the target directory.
 
 ## Hard stops
 
-- A missing `RECOVERY_BUNDLE_DIR`, vault file, OpenTofu state file, or recovery
-  input document; a non-directory destination; or a `tofu` or `tofu/external`
-  directory with no `*.tfstate` file.
+- A missing `RECOVERY_BUNDLE_DIR`, vault file, OpenTofu state file, external
+  `tofu/external/terraform.tfvars`, or recovery input document; a
+  non-directory destination; a `tofu` or `tofu/external` directory with no
+  `*.tfstate` file; or an external tfvars missing `desec_token_id`,
+  `tailnet_hosts`, `private_dns_address`, `tailnet_operator_login`, or
+  `tailnet_shared_access`, with an invalid IPv4 `private_dns_address`, a
+  non-map or non-IP `tailnet_hosts`, or malformed HCL.
 - A `RECOVERY_BUNDLE_DIR` that is not the mounted NFS export
   `192.168.0.189:/volume1/alexandria-recovery` at `/srv/alexandria-recovery`
   (confirm with `findmnt -T /srv/alexandria-recovery`).
@@ -229,6 +241,27 @@ than indexing on an unverifiable bundle. Restore
 before investigating. If no verified bundle exists, stop and rebuild the
 Ansible Vault and OpenTofu authority inputs by hand before running `create`
 again.
+
+### Retained pre-cutover bundles
+
+Bundles created before the external tfvars validation (for example the
+December 2026 monthly copy made before `tofu/external/` existed, or a #53/#60
+bundle whose `tofu/external/terraform.tfvars` lacks `private_dns_address`) fail
+current `verify` and `restore`. Keep them untouched; never hand-edit a bundle
+or overwrite the current month's monthly copy. Directory retention still keeps
+the ten newest transaction and twelve newest monthly bundle names, and `create`
+keeps installing a fresh transaction bundle and never replaces an existing
+monthly copy. `verify` without `--bundle` selects the newest transaction bundle,
+so a new valid bundle is used while an old monthly copy fails only when named
+explicitly. To recover from a pre-cutover bundle, restore it with a checkout of
+the repository at a source revision compatible with that bundle (the revision
+recorded for that bundle's creation), or use the explicit migration procedure:
+restore those files, install the missing non-secret git-ignored
+`tofu/external/terraform.tfvars` inputs (`tailnet_hosts`, `private_dns_address`,
+`desec_token_id`, `tailnet_operator_login`, `tailnet_shared_access`), then use
+the current checkout's `scripts/recovery_bundle.py create` and `verify` to
+produce and verify a new bundle. Restore from a current bundle only with
+`restore --to` on a new empty directory.
 
 The ad-hoc `~/backups/alexandria-infra/alexandria-recovery-20261224T213039Z.tar.gz.gpg`
 copy is left untouched; #192 creates the first bundle under this command.

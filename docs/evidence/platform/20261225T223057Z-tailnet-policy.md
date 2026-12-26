@@ -16,8 +16,10 @@ Details of shared device access are not recorded here (ADR 0009 §2).
 
 - `tailscale_acl.tailnet` was imported before any change.
 - Apply: 0 added, 1 changed, 0 destroyed. The next plan showed no changes.
-- `state list`: `desec_token_policy.apps_acme_challenge_txt`,
-  `desec_token_policy.default` and `tailscale_acl.tailnet`.
+- `state list` at the time of this #60 run (before #61 added split DNS):
+  `desec_token_policy.apps_acme_challenge_txt`,
+  `desec_token_policy.default` and `tailscale_acl.tailnet`. The final shared
+  root also includes `tailscale_dns_split_nameservers.apps`.
 - The Tailscale and deSEC administration tokens and the Operator's client secret
   are not in the state file.
 

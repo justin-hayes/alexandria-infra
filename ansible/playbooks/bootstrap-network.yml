@@ -36,6 +36,11 @@
         rollOutPods: true
       gatewayAPI:
         enabled: true
+        # Ansible owns the GatewayClass resource and points it at the
+        # CiliumGatewayClassConfig below so generated Gateway Services do not
+        # allocate LAN-reachable NodePorts.
+        gatewayClass:
+          create: false
       hubble:
         enabled: true
         relay:
@@ -173,6 +178,94 @@
       changed_when: false
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Wait for the Cilium GatewayClassConfig CRD
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --context {{ kube_context }} wait --for=condition=Established
+          crd/ciliumgatewayclassconfigs.cilium.io --timeout=5m
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Configure the shared GatewayClass to suppress NodePorts
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        apply: true
+        server_side_apply:
+          field_manager: alexandria-infra
+        definition:
+          apiVersion: cilium.io/v2alpha1
+          kind: CiliumGatewayClassConfig
+          metadata:
+            name: alexandria-gateway
+            namespace: kube-system
+          spec:
+            service:
+              allocateLoadBalancerNodePorts: false
+
+    - name: Register the Cilium GatewayClass with the NodePort-suppressed configuration
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        apply: true
+        server_side_apply:
+          field_manager: alexandria-infra
+        definition:
+          apiVersion: gateway.networking.k8s.io/v1
+          kind: GatewayClass
+          metadata:
+            name: cilium
+          spec:
+            controllerName: io.cilium/gateway-controller
+            description: The default Cilium GatewayClass
+            parametersRef:
+              group: cilium.io
+              kind: CiliumGatewayClassConfig
+              name: alexandria-gateway
+              namespace: kube-system
+
+    - name: Read the Cilium GatewayClass and its configuration
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: gateway.networking.k8s.io/v1
+        kind: GatewayClass
+        name: cilium
+      register: cilium_gatewayclass
+
+    - name: Read the Cilium GatewayClass configuration
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: cilium.io/v2alpha1
+        kind: CiliumGatewayClassConfig
+        namespace: kube-system
+        name: alexandria-gateway
+      register: cilium_gatewayclass_config
+
+    - name: Confirm the Cilium GatewayClass suppresses NodePorts for Gateway Services
+      ansible.builtin.assert:
+        that:
+          - cilium_gatewayclass.resources | length == 1
+          - cilium_gatewayclass.resources[0].spec.controllerName == 'io.cilium/gateway-controller'
+          - >-
+            (cilium_gatewayclass.resources[0].spec.parametersRef | default({})).get('group') == 'cilium.io'
+          - >-
+            (cilium_gatewayclass.resources[0].spec.parametersRef | default({})).get('kind') == 'CiliumGatewayClassConfig'
+          - >-
+            (cilium_gatewayclass.resources[0].spec.parametersRef | default({})).get('name') == 'alexandria-gateway'
+          - >-
+            (cilium_gatewayclass.resources[0].spec.parametersRef | default({})).get('namespace') == 'kube-system'
+          - cilium_gatewayclass_config.resources | length == 1
+          - >-
+            (cilium_gatewayclass_config.resources[0].spec.service | default({})).get('allocateLoadBalancerNodePorts') is sameas false
+        fail_msg: >-
+          The Cilium GatewayClass must use the alexandria-gateway configuration
+          that sets allocateLoadBalancerNodePorts=false.
 
     - name: Confirm BGP and L2 announcement resources are absent
       ansible.builtin.command:
