@@ -12,11 +12,29 @@
   dependencyDashboard: { enabled: true },
   vulnerabilityAlerts: { enabled: true },
   enabledManagers: ["github-actions", "terraform"],
-  "github-actions": { semanticCommitType: "ci", pinDigests: true },
+  "github-actions": { semanticCommitType: "ci" },
   packageRules: [
     {
       matchDatasources: ["docker", "helm"],
       enabled: false,
+    },
+    {
+      // Only actions have digests. The tool versions passed to them do not.
+      matchManagers: ["github-actions"],
+      matchDepTypes: ["action"],
+      pinDigests: true,
+    },
+    {
+      // Renovate reads required_version as Terraform's version. It is OpenTofu's.
+      matchManagers: ["terraform"],
+      matchDepNames: ["hashicorp/terraform"],
+      overridePackageName: "opentofu/opentofu",
+    },
+    {
+      // required_version is exact, so it must change together with CI's version.
+      matchDepNames: ["hashicorp/terraform", "opentofu"],
+      groupName: "OpenTofu",
+      extractVersion: "^v(?<version>.+)$",
     },
   ],
 }
