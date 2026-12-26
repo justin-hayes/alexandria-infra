@@ -80,6 +80,7 @@ class RepositoryValidationTests(unittest.TestCase):
             ],
         )
         self.assertIn("```mermaid", text)
+
     def run_validator(self, check: str, path: Path | None = None) -> subprocess.CompletedProcess[str]:
         command = [sys.executable, str(VALIDATOR), check]
         if path is not None:

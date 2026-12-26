@@ -31,9 +31,9 @@ flowchart TB
   dev01["dev01: trusted control machine"]
   Mouseion["Mouseion"]
 
-  PlatformRepo -->|"reconciles"| ArgoCD
-  ArgoCD --> Reconciled
-  Bootstrap --> ArgoCD
+  PlatformRepo -->|"desired state"| ArgoCD
+  ArgoCD -->|"reconciles"| Reconciled
+  Bootstrap -->|"installs and configures"| ArgoCD
   dev01 -->|"hosts"| Mouseion
   Mouseion -->|"App database"| db01
   Mouseion -->|"App bucket"| obj01
@@ -94,7 +94,8 @@ In progress:
   Gateway API CRDs, Cilium/Hubble, Argo CD), and the `db01` and `obj01`
   playbooks.
 - `scripts/` — readiness command, Bitwarden authority wizard, recovery bundle,
-  certificate issuance, repository policy checks, and validation runner.
+  certificate issuance, repository policy checks and ownership helper, CI
+  result check, and validation runner.
 - `tests/` — credential-free policy, procedure, and playbook tests.
 - `docs/adr/` — accepted decision records.
 - `docs/spec/` — infrastructure build runbook and the k3s platform
