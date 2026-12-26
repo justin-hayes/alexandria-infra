@@ -99,9 +99,11 @@ this local runner.
 verdicts (`docs/adr/0008-cilium-gateway-and-readiness-command.md` §4). It runs
 on the trusted control machine against the operator's current admin kubeconfig
 context (`~/.kube/config` by default, or `--kubeconfig`/`--context`). It reads
-the cluster with `GET` requests and queries the Tailscale API for the tailnet
+the cluster with `GET` requests, queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
-`tailscale/operator-oauth` Secret; it never changes either, and OAuth
+`tailscale/operator-oauth` Secret, and sends read-only UDP and TCP DNS queries
+to the private DNS Tailscale Service address recorded in its Kubernetes
+`Service` status; it never changes the cluster or either service, and OAuth
 credentials and tokens are never printed or written to reports.
 
 ```bash
@@ -118,14 +120,14 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. Only
-`certificates-internal`, `store-platform`, `store-mouseion`, and
-`tailscale-operator` are implemented: `certificates-internal` passes when the
-cert-manager controller, cainjector, and webhook deployments are available and
-the `external-secrets/bitwarden-tls-certs` Certificate reports `Ready`;
-`store-platform` passes when the `external-secrets/bitwarden-sdk-server`
-Deployment reports the `Available` condition with ready and available replicas
-meeting `spec.replicas` (at least one), the `bitwarden-platform`
-`ClusterSecretStore` reports `Ready`, and the
+`certificates-internal`, `store-platform`, `store-mouseion`,
+`tailscale-operator`, and `private-dns` are implemented: `certificates-internal`
+passes when the cert-manager controller, cainjector, and webhook deployments are
+available and the `external-secrets/bitwarden-tls-certs` Certificate reports
+`Ready`; `store-platform` passes when the
+`external-secrets/bitwarden-sdk-server` Deployment reports the `Available`
+condition with ready and available replicas meeting `spec.replicas` (at least
+one), the `bitwarden-platform` `ClusterSecretStore` reports `Ready`, and the
 `external-secrets/platform-canary` `ExternalSecret` reports `Ready` with a
 successful `refreshTime` within the last two hours; `store-mouseion` passes
 under the same SDK-server, store, and canary checks for `bitwarden-mouseion` and
@@ -135,7 +137,11 @@ available replicas meeting `spec.replicas`, its `operator-oauth` Secret provides
 `client_id`/`client_secret` for the Tailscale API, the `tailscale-operator`
 device is authorized and carries only `tag:k8s-operator`, and no device tagged
 `tag:k8s-operator` or `tag:alexandria-platform` advertises or has enabled
-routes. The other seven platform gates fail
+routes; `private-dns` reads the Tailscale address from the
+`platform-dns/private-dns` Service status and queries it over both UDP and TCP:
+`x.apps.justinhayes.me` A must answer authoritatively `192.168.0.240` with TTL
+300 and no recursion, AAAA must return NODATA, and `example.com` must be
+`REFUSED`. The other six platform gates fail
 with the owning ticket URL and are allowlisted under `PlatformReady`, so
 `PlatformReady` stays withheld until those tickets replace their stubs and
 remove their allowlist entries. `MouseionOnboardingReady` has no gates yet, so
