@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -26,6 +27,53 @@ class RepositoryValidationTests(unittest.TestCase):
     def test_repository_identifiers_pass(self) -> None:
         result = self.run_validator("identifiers")
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def run_event_text(self, document: dict) -> subprocess.CompletedProcess[str]:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "event.json"
+            path.write_text(json.dumps(document), encoding="utf-8")
+            return self.run_validator("event-text", path)
+
+    def test_event_text_refuses_tailnet_name_and_token_in_each_field(self) -> None:
+        tailnet = "tail" + "1a2b" + ".ts.net"
+        token = "ghp" + "_" + "A1b2C3d4E5f6G7h8I9j0"
+        for kind in ("issue", "pull_request", "comment", "review"):
+            for field in ("title", "body"):
+                for refused, rule in (
+                    (tailnet, "tailnet name"),
+                    (token, "secret-like material"),
+                ):
+                    with self.subTest(kind=kind, field=field, rule=rule):
+                        payload = {"title": "Ordinary title", "body": "Ordinary body"}
+                        payload[field] = refused
+                        result = self.run_event_text({kind: payload})
+                        self.assertNotEqual(result.returncode, 0)
+                        self.assertIn(f"{kind}.{field}", result.stderr)
+                        self.assertIn(rule, result.stderr)
+                        self.assertNotIn(refused, result.stderr)
+
+    def test_event_text_allows_ordinary_text_and_empty_body(self) -> None:
+        for kind in ("issue", "pull_request", "comment", "review"):
+            for body in ("", None, "Update the validation guide and link the ADR."):
+                with self.subTest(kind=kind, body=body):
+                    result = self.run_event_text(
+                        {kind: {"title": "Fix validation guide", "body": body}}
+                    )
+                    self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_event_text_checks_parent_title_and_body(self) -> None:
+        refused = "tail" + "1a2b" + ".ts.net"
+        result = self.run_event_text(
+            {
+                "action": "submitted",
+                "review": {"body": "Looks good"},
+                "pull_request": {"title": refused, "body": "Ordinary description"},
+            }
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("pull_request.title", result.stderr)
+        self.assertIn("tailnet name", result.stderr)
+        self.assertNotIn(refused, result.stderr)
 
     def test_secret_fixture_is_rejected(self) -> None:
         result = self.run_validator("secrets", FIXTURES / "committed-secret.txt")

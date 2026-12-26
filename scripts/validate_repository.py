@@ -75,6 +75,8 @@ MUTABLE_VERSION = re.compile(
     re.IGNORECASE,
 )
 MUTABLE_ACTION = re.compile(r"uses:\s*[^\s@]+@(?![0-9a-f]{40}\b)[^\s]+")
+EVENT_TEXT_OBJECTS = ("issue", "pull_request", "comment", "review")
+EVENT_TEXT_FIELDS = ("title", "body")
 
 
 def iter_files(paths: Iterable[Path]) -> Iterable[Path]:
@@ -187,6 +189,50 @@ def check_identifiers(paths: Iterable[Path], skip_fixtures: bool = True) -> list
     return failures
 
 
+def event_text_fields(value: object, prefix: str) -> Iterable[tuple[str, str]]:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            field = f"{prefix}.{key}"
+            if key in EVENT_TEXT_FIELDS and isinstance(child, str):
+                yield field, child
+            else:
+                yield from event_text_fields(child, field)
+    elif isinstance(value, list):
+        for index, child in enumerate(value):
+            yield from event_text_fields(child, f"{prefix}[{index}]")
+
+
+def check_event_text(path: Path) -> list[str]:
+    try:
+        document = json.loads(path.read_text(encoding="utf-8"))
+    except OSError:
+        return [report(path, "event file could not be read")]
+    except UnicodeDecodeError:
+        return [report(path, "event file is not valid JSON")]
+    except json.JSONDecodeError as error:
+        return [report(path, f"event file is not valid JSON: {error.msg}")]
+    if not isinstance(document, dict):
+        return [report(path, "event file must contain a JSON object")]
+    failures: list[str] = []
+    for object_name in EVENT_TEXT_OBJECTS:
+        if object_name not in document:
+            continue
+        for field_path, text in event_text_fields(document[object_name], object_name):
+            for pattern in SECRET_PATTERNS:
+                if pattern.search(text):
+                    failures.append(
+                        report(
+                            path,
+                            f"{field_path}: secret-like material matches {pattern.pattern!r}",
+                        )
+                    )
+                    break
+            for line in text.splitlines():
+                for kind in identifier_kinds(line):
+                    failures.append(report(path, f"{field_path}: forbidden {kind}"))
+    return failures
+
+
 def check_immutable_references(paths: Iterable[Path]) -> list[str]:
     failures: list[str] = []
     for path in iter_files(paths):
@@ -244,6 +290,12 @@ def run(check: str, paths: list[Path] | None = None) -> int:
         failures = check_secrets(paths or tracked_files(), skip_fixtures=paths is None)
     elif check == "identifiers":
         failures = check_identifiers(paths or tracked_files(), skip_fixtures=paths is None)
+    elif check == "event-text":
+        failures = (
+            check_event_text(paths[0])
+            if paths
+            else ["event-text requires a GitHub event JSON file path"]
+        )
     elif check == "immutable":
         failures = check_immutable_references(paths or DEFAULT_SCAN_ROOTS)
     elif check == "ownership":
@@ -262,7 +314,10 @@ def run(check: str, paths: list[Path] | None = None) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("check", choices=("all", "secrets", "identifiers", "immutable", "ownership"))
+    parser.add_argument(
+        "check",
+        choices=("all", "secrets", "identifiers", "event-text", "immutable", "ownership"),
+    )
     parser.add_argument("paths", nargs="*", type=Path, help="optional files or directories to scan")
     args = parser.parse_args()
     paths = [path if path.is_absolute() else ROOT / path for path in args.paths]
