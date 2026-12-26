@@ -9,7 +9,7 @@ The gate performs these checks:
 
 - exact OpenTofu formatting, backend-free initialization, and configuration validation;
 - installation of the pinned Ansible collections and syntax checks for the site, reset, database, and object-store playbooks;
-- a full-history gitleaks scan of every commit reachable from the pull request, with redacted output, allowing known fixture values and placeholders by value and never by path;
+- a full-history gitleaks scan of every commit reachable from the pull request, including merge-commit diffs and commit messages, with redacted output, allowing only exact known fixture values by value and never by path;
 - repository policy checks for committed secrets, private identifiers, mutable component references, and ownership overlap;
 - the Python test suite except the database and object-store playbook suites, including negative policy fixtures and the harness diagnostics, pre-baked image build, reuse, and cleanup tests in `tests/test_standalone_vm.py` (the validate job runs on every pull request, including docs-only changes).
 
@@ -26,7 +26,8 @@ Run the local equivalent from the repository root:
 ```bash
 python3 -m pip install kubernetes==32.0.1 ansible-core==2.19.2
 ansible-galaxy collection install --requirements-file ansible/requirements.yml
-gitleaks git . --log-opts=HEAD --redact
+gitleaks git . --log-opts="-m HEAD" --redact
+git log --format='%B' HEAD | gitleaks stdin --redact
 python3 scripts/validate_repository.py all
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/site.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/reset.yml
@@ -40,13 +41,19 @@ The two playbook suites are excluded from that fast gate check; run them with
 the shard or parallel commands below.
 
 The secret scan reads `.gitleaks.toml` at the repository root, which extends the
-default gitleaks rules and allows known fixture values and placeholders by
-value; it never allows a path. The workflow installs gitleaks 8.30.1 from its
-GitHub release after checking the archive's SHA-256, and runs the scan over the
-full checkout (`fetch-depth: 0`) with `--log-opts=HEAD --redact`, so a finding
-never prints a secret in the log. To allow a new test value, add its exact value
-(escaped for regex) to the `regexes` list in `.gitleaks.toml`; do not add path
-allowlists.
+default gitleaks rules and allows only exact known fixture values and
+placeholders by value; it never allows a path or a prefix. Allowlist entries use
+`regexTarget = "secret"` with anchored, escaped exact values. Gitleaks' built-in
+default rule allowlists are the pinned scanner policy, not repository
+test-value allowances. The workflow installs gitleaks 8.30.1 from its GitHub
+release after checking the archive's SHA-256, and runs
+`gitleaks git . --log-opts="-m HEAD" --redact` over the full checkout
+(`fetch-depth: 0`), so merge-commit diffs as well as ordinary commits are
+scanned and a finding never prints a secret in the log. It also scans commit
+messages with `git log --format='%B' HEAD | gitleaks stdin --redact`. To allow a
+new test value, add its exact value, anchored and escaped for regex, to the
+`regexes` list in `.gitleaks.toml`; do not add path allowlists, prefixes, or
+broad patterns.
 
 To run one object-store shard locally, select it with the same environment
 variable the CI jobs use and keep verbose output so each test is named with its
@@ -100,21 +107,32 @@ this local runner.
 ## Private identifier rule
 
 `python3 scripts/validate_repository.py identifiers` scans every tracked file
-(the same file list as the secret check) and also runs as part of `all`. It
-refuses these private identifiers:
+(the same file list as the secret check) and also runs as part of `all`. Files
+are decoded as UTF-8 with replacement characters so invalid bytes never hide an
+identifier elsewhere in the file. It refuses these private identifiers:
 
 - a generated tailnet name: `tail`, then at least four hexadecimal digits, then
   `.ts.net` (case-insensitive), including a host name under one. `example.ts.net`,
   names under `example.ts.net`, and the literal placeholder `<tailnet>.ts.net`
   are allowed.
 - an IPv4 address in `100.64.0.0/10`, except the test range `100.64.0.0` through
-  `100.64.0.255` and Tailscale's public DNS address `100.100.100.100`.
+  `100.64.0.255` and Tailscale's public DNS address `100.100.100.100`. Tokens are
+  complete dotted/numeric values: sentence-ending punctuation such as a trailing
+  period is allowed around an address, while an address embedded in a longer
+  dotted or numeric string is not treated as a token.
 - an IPv6 address beginning with the tailnet prefix formed by the three
-  colon-separated groups `fd7a`, `115c`, and `a1e0`, except the compressed prefix
-  followed by exactly one hexadecimal group (the test form).
-- an email address, unless its domain is `justinhayes.me`, `github.com`,
-  `example.com`, a subdomain of one of those, or ends in `.invalid`. A systemd
-  unit such as `postgresql@19-main.service` is not an email address.
+  colon-separated groups `fd7a`, `115c`, and `a1e0`, evaluating the complete
+  token including any dotted IPv4 tail. The only allowed form is the compressed
+  prefix followed by exactly one hexadecimal group, case-insensitively (the test
+  form).
+- an email address, unless its domain is `justinhayes.me` or a subdomain,
+  `example.com` or a subdomain, or ends in `.invalid`, or the address is exactly
+  `git@github.com`. Other addresses at `github.com` or its subdomains are
+  refused. Domain and TLD tokens accept punycode and hyphenated labels. The
+  systemd unit `postgresql@19-main.service` is exempt through an explicit
+  constant of known unit strings (matched case-sensitively); there is no
+  suffix-wide exemption, so a new systemd unit string must be added explicitly
+  to that constant.
 
 A finding names the relative file path, line number, and kind (`tailnet name`,
 `tailnet IPv4 address`, `tailnet IPv6 address`, or `email address`) and never
@@ -122,6 +140,24 @@ repeats the refused value. LAN addresses and Bitwarden organization or project
 IDs are allowed. Refused examples in tests are constructed at runtime rather than
 committed as literals; if known-bad identifier fixtures are added, they must be
 listed by exact path in `KNOWN_BAD_IDENTIFIER_FIXTURES`.
+
+## Event text check
+
+`python3 scripts/validate_repository.py event-text <event.json>` checks a GitHub
+event payload with the same secret and identifier rules. It is not part of
+`all`, because there is no event file to read. The check derives the repository
+owner login from `repository.owner.login`, falling back to
+`GITHUB_REPOSITORY_OWNER`, and scans only objects authored by that owner.
+Payloads without owner or author metadata are scanned. Only the causing object's
+fields are checked: issue title and body for issues, pull request title and
+body for pull requests, comment body for issue and review comments, and review
+body for reviews. Parent and other-author text is not scanned. A finding names
+the field path and rule kind and never repeats the value.
+
+`.github/workflows/check-event-text.yml` runs the check after an issue, pull
+request, issue comment, review, or review comment is created or edited when the
+sender is the repository owner. It is a warning rather than a required check;
+`AGENTS.md` holds the prevention instructions.
 
 ## Platform readiness command
 
