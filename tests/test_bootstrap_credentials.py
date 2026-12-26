@@ -201,7 +201,7 @@ class BootstrapCredentialsTests(unittest.TestCase):
         }
         self.assertTrue(expected.issubset(bootstrap), expected - bootstrap)
 
-    def test_site_imports_credentials_after_last_bootstrap_play(self) -> None:
+    def test_site_imports_credentials_before_argocd_complete_catalog_wait(self) -> None:
         imports = [
             item["ansible.builtin.import_playbook"]
             for item in yaml.safe_load(SITE.read_text(encoding="utf-8"))
@@ -210,7 +210,17 @@ class BootstrapCredentialsTests(unittest.TestCase):
         credentials = "bootstrap-credentials.yml"
         self.assertIn(credentials, imports)
         bootstrap_imports = [name for name in imports if name.startswith("bootstrap-")]
-        self.assertEqual(bootstrap_imports[-1], credentials)
+        self.assertEqual(
+            bootstrap_imports,
+            [
+                "bootstrap-network.yml",
+                credentials,
+                "bootstrap-argocd.yml",
+            ],
+        )
+        self.assertLess(
+            imports.index(credentials), imports.index("bootstrap-argocd.yml")
+        )
 
     def test_rotation_step_names_the_exact_playbook_command(self) -> None:
         text = ROTATION_DOC.read_text(encoding="utf-8")

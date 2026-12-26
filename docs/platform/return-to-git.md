@@ -44,8 +44,8 @@ Run everything from the trusted control machine.
   Ansible owns the Bootstrap substrate and `argocd-cm`, `argocd-cmd-params-cm`,
   and `argocd-rbac-cm`; `alexandria-platform` owns the projects, child
   Applications, and Argo CD's route.
-- `docs/validation/readiness-allowlist.json`, which must be empty for
-  `BootstrapReady`, and `scripts/verify_platform.py`.
+- `docs/validation/readiness-allowlist.json`, whose `BootstrapReady` section
+  must be empty, and `scripts/verify_platform.py`.
 - The incident record from
   [break-glass access](break-glass-argocd-port-forward.md) and the previous
   sanitized report under `docs/evidence/platform/`.

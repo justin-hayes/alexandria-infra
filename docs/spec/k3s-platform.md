@@ -185,8 +185,9 @@ to the stable requirement IDs defined here.
   reconcilers and broad or regular-expression grants are disabled.
 - **SECRET-05:** Every `ExternalSecret` uses explicit `spec.data`, remote names
   of `<scope>.<target-secret>.<key>`, `Periodic` refresh at one hour,
-  `creationPolicy: Owner`, and `deletionPolicy: Retain`. The scope is `platform`
-  or `mouseion`, matching the Bitwarden project. `dataFrom.find` is forbidden.
+  `creationPolicy: Owner`, and `deletionPolicy: Retain`. The scope is the
+  project's or component's name, matching the Bitwarden project. `dataFrom.find`
+  is forbidden.
 - **SECRET-06:** One harmless canary per project continuously proves store
   access. Store and canary failures are visible in Argo CD health.
 - **SECRET-07:** Machine tokens rotate every 90 days; runtime values use their

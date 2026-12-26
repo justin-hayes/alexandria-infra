@@ -10,4 +10,6 @@ regexes = [
   "^dGVzdC1zZW50aW5lbC1hcmdvY2Qtc2lnbmluZy1zZWNyZXQ=$",
   "^mouseion\\-rotated\\-secret\\-abcdef0123456789abcdef0123456789$",
   "^test\\-sentinel\\-private\\-key\\-0003$",
+  "^cmVhZGluZXNzLWZpeHR1cmUtY2xpZW50LWlk$",
+  "^cmVhZGluZXNzLWZpeHR1cmUtY2xpZW50LXNlY3JldA==$",
 ]
