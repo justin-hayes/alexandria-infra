@@ -1,6 +1,6 @@
 # Every collection, including dependencies, comes from Git so that installs do
 # not need Ansible Galaxy. Each version is the collection commit; the comment
-# names its release. When updating one, check its galaxy.yml for new dependencies.
+# names its release. CI fails if a collection needs one that is not listed here.
 collections:
   - name: ansible-collections/community.general
     type: git

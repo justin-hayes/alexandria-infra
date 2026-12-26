@@ -9,6 +9,7 @@ The gate performs these checks:
 
 - exact OpenTofu formatting, backend-free initialization, and configuration validation for both the `tofu` and `tofu/external` roots;
 - installation of the pinned Ansible collections and syntax checks for the site, reset, database, and object-store playbooks;
+- a check that every dependency of those collections is itself pinned in `ansible/requirements.yml`, at a compatible version, so that no install needs Ansible Galaxy (locally, a collection left over from an earlier install can hide a missing pin; CI starts clean);
 - a full-history gitleaks scan of every commit reachable from the pull request, including merge-commit diffs and commit messages, with redacted output, allowing only exact known fixture values by value and never by path;
 - repository policy checks for committed secrets, private identifiers, mutable component references, and ownership overlap;
 - the Python test suite except the database and object-store playbook suites, including negative policy fixtures and the harness diagnostics, pre-baked image build, reuse, and cleanup tests in `tests/test_standalone_vm.py` (the validate job runs on every pull request, including docs-only changes).
@@ -25,7 +26,8 @@ Run the local equivalent from the repository root:
 
 ```bash
 python3 -m pip install kubernetes==32.0.1 ansible-core==2.19.2
-ansible-galaxy collection install --requirements-file ansible/requirements.yml
+ansible-galaxy collection install --no-deps --requirements-file ansible/requirements.yml
+python3 scripts/check_collection_dependencies.py
 gitleaks git . --log-opts="-m HEAD" --redact
 git log --format='%B' HEAD | gitleaks stdin --redact
 python3 scripts/validate_repository.py all
