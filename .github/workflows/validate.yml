@@ -65,7 +65,10 @@ jobs:
       - name: Install test and Ansible dependencies
         run: |
           python -m pip install --disable-pip-version-check kubernetes==32.0.1 ansible-core==2.19.2
-          ansible-galaxy collection install --requirements-file ansible/requirements.yml
+          ansible-galaxy collection install --no-deps --requirements-file ansible/requirements.yml
+
+      - name: Check collection dependencies are pinned
+        run: python scripts/check_collection_dependencies.py
 
       - name: Run repository policy checks
         run: python scripts/validate_repository.py all
@@ -122,7 +125,7 @@ jobs:
       - name: Install Ansible dependencies
         run: |
           python -m pip install --disable-pip-version-check kubernetes==32.0.1 ansible-core==2.19.2
-          ansible-galaxy collection install --requirements-file ansible/requirements.yml
+          ansible-galaxy collection install --no-deps --requirements-file ansible/requirements.yml
 
       - name: Run database playbook tests
         env:
@@ -149,7 +152,7 @@ jobs:
       - name: Install Ansible dependencies
         run: |
           python -m pip install --disable-pip-version-check kubernetes==32.0.1 ansible-core==2.19.2
-          ansible-galaxy collection install --requirements-file ansible/requirements.yml
+          ansible-galaxy collection install --no-deps --requirements-file ansible/requirements.yml
 
       - name: Run object store playbook tests (shard ${{ matrix.shard }})
         env:
