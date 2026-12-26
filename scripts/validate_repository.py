@@ -227,13 +227,9 @@ def check_event_text(path: Path) -> list[str]:
                         )
                     )
                     break
-            kinds: list[str] = []
             for line in text.splitlines():
                 for kind in identifier_kinds(line):
-                    if kind not in kinds:
-                        kinds.append(kind)
-            for kind in kinds:
-                failures.append(report(path, f"{field_path}: forbidden {kind}"))
+                    failures.append(report(path, f"{field_path}: forbidden {kind}"))
     return failures
 
 
