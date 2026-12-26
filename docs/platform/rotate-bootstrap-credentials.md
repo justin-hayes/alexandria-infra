@@ -102,9 +102,11 @@ repository root before the next verification command.
 
    Follow the token checks in [docs/platform/github-app.md](github-app.md) to
    confirm the installation still has only Metadata read and Contents read,
-   reading `justin-hayes/alexandria-platform` succeeds, and reading
-   `justin-hayes/alexandria-infra` returns 404. Confirm Argo CD's repository
-   connection is healthy and `root` remains Synced and Healthy.
+   `GET /installation/repositories` lists exactly
+   `justin-hayes/alexandria-platform`, reading `justin-hayes/alexandria-platform`
+   succeeds, and reading a private repository outside the installation returns
+   404 (do not record its name). Confirm Argo CD's repository connection is
+   healthy and `root` remains Synced and Healthy.
 
 5. Before revoking the old key, create and verify a new recovery bundle from the
    canonical trusted checkout so the newest verified bundle contains the new
@@ -276,4 +278,5 @@ and expiry dates, the commands run, boundary verification results,
 Synology snapshot check result (`LIFE-08`), and the new bundle path and
 `verify` result. Never record secret values, private keys,
 tokens, installation tokens, passphrases, Vault values, bundle contents, raw
-GitHub API responses containing credentials, or raw Secret data.
+GitHub API responses containing credentials, the name of a private repository
+used for the refused read, or raw Secret data.
