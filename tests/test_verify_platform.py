@@ -6,6 +6,7 @@ import copy
 import importlib.util
 import io
 import json
+import struct
 import sys
 import tempfile
 import unittest
@@ -25,6 +26,7 @@ CERTIFICATES_FIXTURE = FIXTURE_DIR / "certificates-internal-answers.json"
 STORE_PLATFORM_FIXTURE = FIXTURE_DIR / "store-platform-answers.json"
 STORE_MOUSEION_FIXTURE = FIXTURE_DIR / "store-mouseion-answers.json"
 TAILSCALE_OPERATOR_FIXTURE = FIXTURE_DIR / "tailscale-operator-answers.json"
+PRIVATE_DNS_FIXTURE = FIXTURE_DIR / "private-dns-answers.json"
 TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
@@ -106,6 +108,9 @@ class VerifyPlatformTests(unittest.TestCase):
         tailnet_client = self.verify.RecordedTailnetClient(
             answers.get("probe", {}) if isinstance(answers, dict) else {}
         )
+        dns_client = self.verify.RecordedDnsClient(
+            answers.get("probe", {}) if isinstance(answers, dict) else {}
+        )
         argv = list(arguments)
         if report is not None:
             argv.extend(["--report", str(report)])
@@ -119,6 +124,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 allowlist_path=allowlist_path,
                 now=now,
                 tailnet_client=tailnet_client,
+                dns_client=dns_client,
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -1529,7 +1535,6 @@ class VerifyPlatformTests(unittest.TestCase):
     def test_platform_ready_gates_are_registered_and_stubs_withhold(self) -> None:
         expected_stub_gates = (
             "wildcard-certificate",
-            "private-dns",
             "gateway",
             "gateway-route",
             "split-dns",
@@ -1560,6 +1565,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertNotIn("store-platform", allowlist["PlatformReady"])
         self.assertNotIn("store-mouseion", allowlist["PlatformReady"])
         self.assertNotIn("tailscale-operator", allowlist["PlatformReady"])
+        self.assertNotIn("private-dns", allowlist["PlatformReady"])
         for gate in expected_stub_gates:
             self.assertEqual(
                 allowlist["PlatformReady"][gate],
@@ -1570,7 +1576,10 @@ class VerifyPlatformTests(unittest.TestCase):
         answers["requests"].update(load_json(STORE_MOUSEION_FIXTURE)["requests"])
         tailscale_answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
         answers["requests"].update(tailscale_answers["requests"])
-        answers["probe"] = tailscale_answers["probe"]
+        answers["probe"] = dict(tailscale_answers["probe"])
+        private_dns_answers = load_json(PRIVATE_DNS_FIXTURE)
+        answers["requests"].update(private_dns_answers["requests"])
+        answers["probe"].update(private_dns_answers["probe"])
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
@@ -1582,6 +1591,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("PASS store-platform", output)
         self.assertIn("PASS store-mouseion", output)
         self.assertIn("PASS tailscale-operator", output)
+        self.assertIn("PASS private-dns", output)
         self.assertIn("PlatformReady: withheld", output)
         for gate in expected_stub_gates:
             self.assertIn(f"FAIL {gate}", output)
@@ -1710,6 +1720,279 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertTrue(
             condition(bootstrap_verified=missing_time, cilium_version="1.20.2")
         )
+
+    def test_private_dns_gate_passes_for_passing_answers(self) -> None:
+        answers = load_json(PRIVATE_DNS_FIXTURE)
+        code, output, _ = self.run_command(
+            ["--gate", "private-dns"], answers=answers
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS private-dns", output)
+        self.assertIn("100.64.0.10", output)
+        self.assertIn("192.168.0.240", output)
+        self.assertIn("TTL 300", output)
+
+    def test_private_dns_gate_fails_for_failing_answers(self) -> None:
+        def mutate(mutator):
+            answers = copy.deepcopy(load_json(PRIVATE_DNS_FIXTURE))
+            mutator(answers)
+            return answers
+
+        def queries(answers):
+            return answers["probe"]["dns"]["queries"]
+
+        def wrong_address(answers):
+            for transport in ("udp", "tcp"):
+                queries(answers)[f"{transport} x.apps.justinhayes.me A"][
+                    "answers"
+                ][0]["data"] = "192.168.0.241"
+
+        def wrong_ttl(answers):
+            for transport in ("udp", "tcp"):
+                queries(answers)[f"{transport} x.apps.justinhayes.me A"][
+                    "answers"
+                ][0]["ttl"] = 299
+
+        def aaaa_answer(answers):
+            for transport in ("udp", "tcp"):
+                queries(answers)[f"{transport} x.apps.justinhayes.me AAAA"][
+                    "answers"
+                ].append(
+                    {
+                        "name": "x.apps.justinhayes.me.",
+                        "type": "AAAA",
+                        "ttl": 300,
+                        "data": "fd7a:115c:a1e0::1",
+                    }
+                )
+
+        def aaaa_nxdomain(answers):
+            for transport in ("udp", "tcp"):
+                queries(answers)[f"{transport} x.apps.justinhayes.me AAAA"][
+                    "rcode"
+                ] = "NXDOMAIN"
+
+        def example_resolves(answers):
+            for transport in ("udp", "tcp"):
+                entry = queries(answers)[f"{transport} example.com A"]
+                entry["rcode"] = "NOERROR"
+                entry["answers"] = [
+                    {
+                        "name": "example.com.",
+                        "type": "A",
+                        "ttl": 60,
+                        "data": "203.0.113.10",
+                    }
+                ]
+
+        def not_authoritative(answers):
+            queries(answers)["udp x.apps.justinhayes.me A"][
+                "authoritative"
+            ] = False
+
+        def offers_recursion(answers):
+            queries(answers)["tcp x.apps.justinhayes.me A"][
+                "recursion_available"
+            ] = True
+
+        def tcp_wrong_address(answers):
+            queries(answers)["tcp x.apps.justinhayes.me A"]["answers"][0][
+                "data"
+            ] = "192.168.0.241"
+
+        def missing_service_address(answers):
+            answers["requests"][
+                "GET /api/v1/namespaces/platform-dns/services/private-dns"
+            ]["body"]["status"] = {"loadBalancer": {"ingress": []}}
+
+        def missing_service(answers):
+            answers["requests"][
+                "GET /api/v1/namespaces/platform-dns/services/private-dns"
+            ] = {"status": 404, "body": {}}
+
+        cases = (
+            ("wrong-address", wrong_address, "returned 192.168.0.241"),
+            ("wrong-ttl", wrong_ttl, "returned TTL 299"),
+            ("aaaa-answer", aaaa_answer, "instead of NODATA"),
+            ("aaaa-nxdomain", aaaa_nxdomain, "AAAA returned NXDOMAIN"),
+            ("example-resolves", example_resolves, "instead of REFUSED"),
+            ("not-authoritative", not_authoritative, "not authoritative"),
+            ("offers-recursion", offers_recursion, "offered recursion"),
+            (
+                "tcp-wrong-address",
+                tcp_wrong_address,
+                "tcp x.apps.justinhayes.me A returned 192.168.0.241",
+            ),
+            ("missing-address", missing_service_address, "no Tailscale address"),
+            ("missing-service", missing_service, "Service platform-dns/private-dns missing"),
+        )
+        for name, mutator, expected in cases:
+            with self.subTest(name=name):
+                code, output, _ = self.run_command(
+                    ["--gate", "private-dns"], answers=mutate(mutator)
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL private-dns", output)
+                self.assertIn(expected, output)
+
+    def test_private_dns_probe_and_malformed_answers_are_errors(self) -> None:
+        def mutate(mutator):
+            answers = copy.deepcopy(load_json(PRIVATE_DNS_FIXTURE))
+            mutator(answers)
+            return answers
+
+        def queries(answers):
+            return answers["probe"]["dns"]["queries"]
+
+        def tcp_timeout(answers):
+            queries(answers)["tcp x.apps.justinhayes.me A"] = {
+                "error": "timeout"
+            }
+
+        def malformed_response(answers):
+            queries(answers)["udp x.apps.justinhayes.me A"] = {
+                "malformed": True
+            }
+
+        def missing_query_answer(answers):
+            del queries(answers)["tcp example.com A"]
+
+        def malformed_answer(answers):
+            queries(answers)["udp x.apps.justinhayes.me A"]["answers"] = [
+                {
+                    "name": "x.apps.justinhayes.me.",
+                    "type": "A",
+                }
+            ]
+
+        def malformed_service_status(answers):
+            answers["requests"][
+                "GET /api/v1/namespaces/platform-dns/services/private-dns"
+            ]["body"]["status"] = {"loadBalancer": {"ingress": "bad"}}
+
+        def invalid_service_address(answers):
+            answers["requests"][
+                "GET /api/v1/namespaces/platform-dns/services/private-dns"
+            ]["body"]["status"]["loadBalancer"]["ingress"][0]["ip"] = "not-an-ip"
+
+        cases = (
+            ("tcp-timeout", tcp_timeout, "ERROR private-dns"),
+            ("malformed-response", malformed_response, "ERROR private-dns"),
+            ("missing-query", missing_query_answer, "ERROR private-dns"),
+            ("malformed-answer", malformed_answer, "ERROR private-dns"),
+            ("malformed-service", malformed_service_status, "ERROR private-dns"),
+            ("invalid-address", invalid_service_address, "ERROR private-dns"),
+        )
+        for name, mutator, expected in cases:
+            with self.subTest(name=name):
+                code, output, _ = self.run_command(
+                    ["--gate", "private-dns"], answers=mutate(mutator)
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn(expected, output)
+
+    def test_dns_client_parses_wire_responses(self) -> None:
+        def encode_name(name: str) -> bytes:
+            result = bytearray()
+            for label in name.rstrip(".").split("."):
+                result.append(len(label))
+                result.extend(label.encode("ascii"))
+            result.append(0)
+            return bytes(result)
+
+        def response(
+            query_id: int,
+            flags: int,
+            answers: bytes = b"",
+            answer_count: int = 0,
+        ) -> bytes:
+            header = struct.pack(
+                "!HHHHHH", query_id, flags, 1, answer_count, 0, 0
+            )
+            question = (
+                encode_name("x.apps.justinhayes.me")
+                + struct.pack("!HH", 1, 1)
+            )
+            return header + question + answers
+
+        def answer(rtype: int, ttl: int, rdata: bytes) -> bytes:
+            return (
+                b"\xc0\x0c"
+                + struct.pack("!HHIH", rtype, 1, ttl, len(rdata))
+                + rdata
+            )
+
+        a_packet = response(
+            0x1234,
+            0x8400,
+            answer(1, 300, bytes([192, 168, 0, 240])),
+            1,
+        )
+        parsed = self.verify.parse_dns_response(a_packet, 0x1234)
+        self.assertEqual(parsed["rcode"], "NOERROR")
+        self.assertTrue(parsed["authoritative"])
+        self.assertFalse(parsed["recursion_available"])
+        self.assertEqual(
+            parsed["answers"],
+            [
+                {
+                    "name": "x.apps.justinhayes.me.",
+                    "type": "A",
+                    "ttl": 300,
+                    "data": "192.168.0.240",
+                }
+            ],
+        )
+
+        nodata = self.verify.parse_dns_response(response(0x1235, 0x8400), 0x1235)
+        self.assertEqual(nodata["rcode"], "NOERROR")
+        self.assertEqual(nodata["answers"], [])
+
+        refused = self.verify.parse_dns_response(response(0x1236, 0x8005), 0x1236)
+        self.assertEqual(refused["rcode"], "REFUSED")
+        self.assertFalse(refused["authoritative"])
+        self.assertFalse(refused["recursion_available"])
+
+        aaaa_packet = response(
+            0x1237,
+            0x8400,
+            answer(28, 300, bytes.fromhex("fd7a115ca1e000000000000000000001")),
+            1,
+        )
+        parsed_aaaa = self.verify.parse_dns_response(aaaa_packet, 0x1237)
+        self.assertEqual(parsed_aaaa["answers"][0]["type"], "AAAA")
+        self.assertEqual(
+            parsed_aaaa["answers"][0]["data"],
+            "fd7a:115c:a1e0::1",
+        )
+
+        for name, packet, expected_id in (
+            ("short", b"\x00\x01", 1),
+            ("wrong-id", response(0x1238, 0x8400), 0x9999),
+            ("not-response", response(0x1239, 0x0100), 0x1239),
+            (
+                "truncated-answer",
+                response(0x123A, 0x8400, b"\xc0\x0c\x00\x01\x00", 1),
+                0x123A,
+            ),
+            (
+                "truncated-flag",
+                response(0x123B, 0x8200),
+                0x123B,
+            ),
+        ):
+            with self.subTest(name=name):
+                with self.assertRaises(self.verify.ClusterUnreachable):
+                    self.verify.parse_dns_response(packet, expected_id)
+
+        with self.assertRaises(self.verify.ClusterUnreachable):
+            self.verify.parse_dns_response(
+                a_packet, 0x1234, expected_name="other.apps.justinhayes.me"
+            )
+        with self.assertRaises(self.verify.ClusterUnreachable):
+            self.verify.parse_dns_response(
+                a_packet, 0x1234, expected_record_type="AAAA"
+            )
 
 
 if __name__ == "__main__":

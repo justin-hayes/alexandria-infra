@@ -7,8 +7,12 @@ import argparse
 import base64
 import hashlib
 import hmac
+import ipaddress
 import json
+import os
 import re
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -72,7 +76,6 @@ PLATFORM_ISSUE_URL = "https://github.com/justin-hayes/alexandria-platform/issues
 INFRA_ISSUE_URL = "https://github.com/justin-hayes/alexandria-infra/issues/"
 PLATFORM_GATE_TICKETS = {
     "wildcard-certificate": f"{PLATFORM_ISSUE_URL}10",
-    "private-dns": f"{PLATFORM_ISSUE_URL}4",
     "gateway": f"{PLATFORM_ISSUE_URL}12",
     "gateway-route": f"{PLATFORM_ISSUE_URL}13",
     "split-dns": f"{INFRA_ISSUE_URL}61",
@@ -94,6 +97,25 @@ ROOT_DESTINATION_SERVER = "https://kubernetes.default.svc"
 TAILSCALE_OPERATOR_DEVICE = "tailscale-operator"
 TAILSCALE_OPERATOR_TAG = "tag:k8s-operator"
 TAILSCALE_PROXY_TAG = "tag:alexandria-platform"
+PRIVATE_DNS_NAMESPACE = "platform-dns"
+PRIVATE_DNS_SERVICE_NAME = "private-dns"
+PRIVATE_DNS_SERVICE_PATH = (
+    f"/api/v1/namespaces/{PRIVATE_DNS_NAMESPACE}/services/{PRIVATE_DNS_SERVICE_NAME}"
+)
+PRIVATE_DNS_APP_HOST = "x.apps.justinhayes.me"
+PRIVATE_DNS_APP_ADDRESS = "192.168.0.240"
+PRIVATE_DNS_APP_TTL = 300
+PRIVATE_DNS_OTHER_HOST = "example.com"
+DNS_RECORD_TYPES = {"A": 1, "AAAA": 28}
+DNS_TYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 16: "TXT", 28: "AAAA"}
+DNS_RCODE_NAMES = {
+    0: "NOERROR",
+    1: "FORMERR",
+    2: "SERVFAIL",
+    3: "NXDOMAIN",
+    4: "NOTIMP",
+    5: "REFUSED",
+}
 
 PEM_BLOCK = re.compile(
     r"-----BEGIN [A-Z0-9 ]+-----.*?-----END [A-Z0-9 ]+-----", re.DOTALL
@@ -329,6 +351,278 @@ class RecordedTailnetClient:
         return devices
 
 
+def _dns_name_bytes(name: str) -> bytes:
+    trimmed = name[:-1] if name.endswith(".") else name
+    result = bytearray()
+    if trimmed:
+        for label in trimmed.split("."):
+            try:
+                encoded = label.encode("ascii")
+            except UnicodeEncodeError as error:
+                raise ValueError("DNS name is not ASCII") from error
+            if not 1 <= len(encoded) <= 63:
+                raise ValueError("DNS label length is invalid")
+            result.append(len(encoded))
+            result.extend(encoded)
+    result.append(0)
+    if len(result) > 255:
+        raise ValueError("DNS name is too long")
+    return bytes(result)
+
+
+def _read_dns_name(packet: bytes, offset: int) -> tuple[str, int]:
+    labels: list[str] = []
+    position = offset
+    end_offset: int | None = None
+    visited: set[int] = set()
+    while True:
+        if position >= len(packet):
+            raise ValueError("truncated DNS name")
+        length = packet[position]
+        if length == 0:
+            position += 1
+            if end_offset is None:
+                end_offset = position
+            break
+        if length & 0xC0 == 0xC0:
+            if position + 1 >= len(packet):
+                raise ValueError("truncated DNS compression pointer")
+            pointer = ((length & 0x3F) << 8) | packet[position + 1]
+            if pointer >= len(packet) or pointer in visited:
+                raise ValueError("invalid DNS compression pointer")
+            visited.add(pointer)
+            if end_offset is None:
+                end_offset = position + 2
+            position = pointer
+            continue
+        if length & 0xC0:
+            raise ValueError("unsupported DNS label type")
+        position += 1
+        if position + length > len(packet):
+            raise ValueError("truncated DNS label")
+        try:
+            labels.append(packet[position : position + length].decode("ascii"))
+        except UnicodeDecodeError as error:
+            raise ValueError("non-ASCII DNS label") from error
+        position += length
+    assert end_offset is not None
+    name = ".".join(labels) + "." if labels else "."
+    return name, end_offset
+
+
+def _parse_dns_response(
+    packet: bytes,
+    expected_id: int,
+    expected_name: str | None = None,
+    expected_record_type: str | None = None,
+) -> dict[str, Any]:
+    if len(packet) < 12:
+        raise ValueError("shorter than DNS header")
+    query_id, flags, qdcount, ancount, nscount, arcount = struct.unpack(
+        "!HHHHHH", packet[:12]
+    )
+    if query_id != expected_id:
+        raise ValueError("response id did not match query")
+    if not flags & 0x8000:
+        raise ValueError("packet is not a DNS response")
+    if flags & 0x0200:
+        raise ValueError("DNS response was truncated")
+    if qdcount != 1:
+        raise ValueError("response must echo one question")
+    offset = 12
+    question_name, offset = _read_dns_name(packet, offset)
+    if offset + 4 > len(packet):
+        raise ValueError("truncated DNS question")
+    question_type, _question_class = struct.unpack(
+        "!HH", packet[offset : offset + 4]
+    )
+    offset += 4
+    if expected_name is not None and (
+        question_name.lower().rstrip(".") != expected_name.lower().rstrip(".")
+    ):
+        raise ValueError("response question name did not match query")
+    if (
+        expected_record_type is not None
+        and question_type != DNS_RECORD_TYPES.get(expected_record_type)
+    ):
+        raise ValueError("response question type did not match query")
+    answers: list[dict[str, Any]] = []
+    for _ in range(ancount):
+        name, offset = _read_dns_name(packet, offset)
+        if offset + 10 > len(packet):
+            raise ValueError("truncated DNS answer")
+        rtype, _rclass, ttl, rdlength = struct.unpack(
+            "!HHIH", packet[offset : offset + 10]
+        )
+        offset += 10
+        if offset + rdlength > len(packet):
+            raise ValueError("truncated DNS answer data")
+        rdata_offset = offset
+        rdata = packet[offset : offset + rdlength]
+        offset += rdlength
+        if rtype == 1 and len(rdata) == 4:
+            data = socket.inet_ntop(socket.AF_INET, rdata)
+        elif rtype == 28 and len(rdata) == 16:
+            data = socket.inet_ntop(socket.AF_INET6, rdata)
+        elif rtype == 5:
+            data, _ = _read_dns_name(packet, rdata_offset)
+        else:
+            data = rdata.hex()
+        answers.append(
+            {
+                "name": name,
+                "type": DNS_TYPE_NAMES.get(rtype, str(rtype)),
+                "ttl": ttl,
+                "data": data,
+            }
+        )
+    for _ in range(nscount + arcount):
+        _, offset = _read_dns_name(packet, offset)
+        if offset + 10 > len(packet):
+            raise ValueError("truncated DNS record")
+        _rtype, _rclass, _ttl, rdlength = struct.unpack(
+            "!HHIH", packet[offset : offset + 10]
+        )
+        offset += 10 + rdlength
+        if offset > len(packet):
+            raise ValueError("truncated DNS record data")
+    return {
+        "id": query_id,
+        "rcode": DNS_RCODE_NAMES.get(flags & 0xF, f"RCODE{flags & 0xF}"),
+        "authoritative": bool(flags & 0x0400),
+        "recursion_desired": bool(flags & 0x0100),
+        "recursion_available": bool(flags & 0x0080),
+        "truncated": False,
+        "answers": answers,
+    }
+
+
+def parse_dns_response(
+    packet: bytes,
+    expected_id: int,
+    *,
+    expected_name: str | None = None,
+    expected_record_type: str | None = None,
+) -> dict[str, Any]:
+    try:
+        return _parse_dns_response(
+            packet,
+            expected_id,
+            expected_name=expected_name,
+            expected_record_type=expected_record_type,
+        )
+    except (ValueError, struct.error, OSError) as error:
+        raise ClusterUnreachable(f"malformed DNS response: {error}") from error
+
+
+def _recv_exact_byte_count(sock: socket.socket, size: int) -> bytes:
+    chunks = bytearray()
+    while len(chunks) < size:
+        chunk = sock.recv(size - len(chunks))
+        if not chunk:
+            raise OSError("connection closed before DNS response was complete")
+        chunks.extend(chunk)
+    return bytes(chunks)
+
+
+class DnsClient:
+    """Read-only DNS probe over UDP and TCP using the standard library."""
+
+    def __init__(self, timeout: float = 5.0, port: int = 53):
+        self._timeout = timeout
+        self._port = port
+
+    def query(
+        self, server: str, name: str, record_type: str, transport: str
+    ) -> dict[str, Any]:
+        if transport not in ("udp", "tcp"):
+            raise ClusterUnreachable(f"unsupported DNS transport {transport!r}")
+        qtype = DNS_RECORD_TYPES.get(record_type)
+        if qtype is None:
+            raise ClusterUnreachable(f"unsupported DNS record type {record_type!r}")
+        try:
+            encoded_name = _dns_name_bytes(name)
+        except ValueError as error:
+            raise ClusterUnreachable(f"invalid DNS name {name!r}") from error
+        query_id = int.from_bytes(os.urandom(2), "big")
+        query = (
+            struct.pack("!HHHHHH", query_id, 0, 1, 0, 0, 0)
+            + encoded_name
+            + struct.pack("!HH", qtype, 1)
+        )
+        try:
+            if transport == "udp":
+                with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+                    sock.settimeout(self._timeout)
+                    sock.sendto(query, (server, self._port))
+                    packet, _ = sock.recvfrom(65535)
+            else:
+                with socket.create_connection(
+                    (server, self._port), timeout=self._timeout
+                ) as sock:
+                    sock.settimeout(self._timeout)
+                    sock.sendall(struct.pack("!H", len(query)) + query)
+                    length_bytes = _recv_exact_byte_count(sock, 2)
+                    length = struct.unpack("!H", length_bytes)[0]
+                    packet = _recv_exact_byte_count(sock, length)
+        except (OSError, TimeoutError) as error:
+            raise ClusterUnreachable(
+                f"DNS {transport.upper()} query to {server} failed: {type(error).__name__}"
+            ) from error
+        return parse_dns_response(
+            packet,
+            query_id,
+            expected_name=name,
+            expected_record_type=record_type,
+        )
+
+
+class RecordedDnsClient:
+    """Replays recorded DNS probe answers without network access."""
+
+    def __init__(self, answers: Any):
+        self._answers = answers
+
+    def query(
+        self, server: str, name: str, record_type: str, transport: str
+    ) -> dict[str, Any]:
+        del server
+        if not isinstance(self._answers, dict):
+            raise ClusterUnreachable("recorded probe answers must be a JSON object")
+        dns_section = self._answers.get("dns")
+        if not isinstance(dns_section, dict):
+            raise ClusterUnreachable(
+                "recorded probe answers must contain a dns object"
+            )
+        error = dns_section.get("error")
+        if error is not None:
+            raise ClusterUnreachable(f"recorded DNS probe failed: {error}")
+        queries = dns_section.get("queries")
+        if not isinstance(queries, dict):
+            raise ClusterUnreachable(
+                "recorded DNS answers must contain a queries object"
+            )
+        key = f"{transport} {name} {record_type}"
+        entry = queries.get(key)
+        if not isinstance(entry, dict):
+            raise ClusterUnreachable(f"recorded DNS answers have no answer for {key}")
+        if entry.get("malformed") is True:
+            raise ClusterUnreachable(f"recorded DNS response for {key} is malformed")
+        if "error" in entry:
+            raise ClusterUnreachable(
+                f"recorded DNS query for {key} failed: {entry.get('error')}"
+            )
+        if (
+            not isinstance(entry.get("rcode"), str)
+            or not isinstance(entry.get("authoritative"), bool)
+            or not isinstance(entry.get("recursion_available"), bool)
+            or not isinstance(entry.get("answers"), list)
+            or not all(isinstance(answer, dict) for answer in entry["answers"])
+        ):
+            raise ClusterUnreachable(f"recorded DNS response for {key} is malformed")
+        return entry
+
+
 class Evaluation:
     def __init__(
         self,
@@ -336,6 +630,7 @@ class Evaluation:
         root: Path,
         now: datetime | None = None,
         tailnet_client: Any = None,
+        dns_client: Any = None,
     ):
         self.cluster = cluster
         self.root = Path(root)
@@ -343,6 +638,7 @@ class Evaluation:
         self._vars: dict[str, Any] | None = None
         self._now = now
         self._tailnet_client = tailnet_client
+        self._dns_client = dns_client
 
     def now(self) -> datetime:
         current = self._now if self._now is not None else datetime.now(timezone.utc)
@@ -378,6 +674,13 @@ class Evaluation:
         if self._tailnet_client is None:
             self._tailnet_client = TailnetClient()
         return self._tailnet_client.list_devices(client_id, client_secret)
+
+    def dns_query(
+        self, server: str, name: str, record_type: str, transport: str
+    ) -> dict[str, Any]:
+        if self._dns_client is None:
+            self._dns_client = DnsClient()
+        return self._dns_client.query(server, name, record_type, transport)
 
 
 def sanitize_text(text: str) -> str:
@@ -1622,6 +1925,171 @@ def gate_tailscale_operator(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def _private_dns_service_address(
+    context: Evaluation,
+) -> tuple[str | None, str | None]:
+    service_name = f"Service {PRIVATE_DNS_NAMESPACE}/{PRIVATE_DNS_SERVICE_NAME}"
+    service = _get_json(
+        context,
+        PRIVATE_DNS_SERVICE_PATH,
+        service_name,
+    )
+    if service is None:
+        return None, f"{service_name} missing"
+    status = _status(service)
+    load_balancer = status.get("loadBalancer")
+    if load_balancer is None:
+        return None, f"{service_name} has no Tailscale address"
+    if not isinstance(load_balancer, dict):
+        raise ClusterUnreachable(f"malformed {service_name} status.loadBalancer")
+    ingress = load_balancer.get("ingress")
+    if ingress is None or ingress == []:
+        return None, f"{service_name} has no Tailscale address"
+    if not isinstance(ingress, list) or not all(
+        isinstance(item, dict) for item in ingress
+    ):
+        raise ClusterUnreachable(f"malformed {service_name} status.loadBalancer.ingress")
+    ipv4_addresses: list[str] = []
+    for item in ingress:
+        raw_address = item.get("ip")
+        if not isinstance(raw_address, str) or not raw_address:
+            continue
+        try:
+            parsed = ipaddress.ip_address(raw_address)
+        except ValueError as error:
+            raise ClusterUnreachable(
+                f"malformed {service_name} Tailscale address"
+            ) from error
+        if parsed.version == 4:
+            ipv4_addresses.append(str(parsed))
+    unique = sorted(set(ipv4_addresses))
+    if not unique:
+        return None, f"{service_name} has no IPv4 Tailscale address"
+    if len(unique) != 1:
+        return None, f"{service_name} has multiple Tailscale addresses: {', '.join(unique)}"
+    return unique[0], None
+
+
+def _dns_response(
+    context: Evaluation,
+    server: str,
+    name: str,
+    record_type: str,
+    transport: str,
+) -> dict[str, Any]:
+    label = f"{transport} {name} {record_type}"
+    response = context.dns_query(server, name, record_type, transport)
+    if not isinstance(response, dict):
+        raise ClusterUnreachable(f"malformed DNS response for {label}")
+    if (
+        not isinstance(response.get("rcode"), str)
+        or not isinstance(response.get("authoritative"), bool)
+        or not isinstance(response.get("recursion_available"), bool)
+        or not isinstance(response.get("answers"), list)
+    ):
+        raise ClusterUnreachable(f"malformed DNS response for {label}")
+    for answer in response["answers"]:
+        if not isinstance(answer, dict):
+            raise ClusterUnreachable(f"malformed DNS answer for {label}")
+        if (
+            not isinstance(answer.get("name"), str)
+            or not isinstance(answer.get("type"), str)
+            or not isinstance(answer.get("ttl"), int)
+            or isinstance(answer.get("ttl"), bool)
+            or not isinstance(answer.get("data"), str)
+        ):
+            raise ClusterUnreachable(f"malformed DNS answer for {label}")
+    return response
+
+
+def gate_private_dns(context: Evaluation) -> tuple[bool, str]:
+    address, address_problem = _private_dns_service_address(context)
+    if address is None:
+        assert address_problem is not None
+        return False, address_problem
+    problems: list[str] = []
+    expected_owner = f"{PRIVATE_DNS_APP_HOST}."
+    for transport in ("udp", "tcp"):
+        response = _dns_response(
+            context, address, PRIVATE_DNS_APP_HOST, "A", transport
+        )
+        if response["rcode"] != "NOERROR":
+            problems.append(
+                f"{transport} {PRIVATE_DNS_APP_HOST} A returned {response['rcode']}"
+            )
+        else:
+            if response["authoritative"] is not True:
+                problems.append(
+                    f"{transport} {PRIVATE_DNS_APP_HOST} A response was not authoritative"
+                )
+            if response["recursion_available"] is not False:
+                problems.append(
+                    f"{transport} {PRIVATE_DNS_APP_HOST} A response offered recursion"
+                )
+            answers = response["answers"]
+            if len(answers) != 1 or answers[0]["type"] != "A":
+                problems.append(
+                    f"{transport} {PRIVATE_DNS_APP_HOST} A returned {len(answers)} answer(s)"
+                )
+            else:
+                answer = answers[0]
+                if answer["name"].lower() != expected_owner:
+                    problems.append(
+                        f"{transport} {PRIVATE_DNS_APP_HOST} A answered for {answer['name']}"
+                    )
+                if answer["data"] != PRIVATE_DNS_APP_ADDRESS:
+                    problems.append(
+                        f"{transport} {PRIVATE_DNS_APP_HOST} A returned {answer['data']}"
+                    )
+                if answer["ttl"] != PRIVATE_DNS_APP_TTL:
+                    problems.append(
+                        f"{transport} {PRIVATE_DNS_APP_HOST} A returned TTL {answer['ttl']}"
+                    )
+        response = _dns_response(
+            context, address, PRIVATE_DNS_APP_HOST, "AAAA", transport
+        )
+        if response["rcode"] != "NOERROR":
+            problems.append(
+                f"{transport} {PRIVATE_DNS_APP_HOST} AAAA returned {response['rcode']}"
+            )
+        else:
+            if response["authoritative"] is not True:
+                problems.append(
+                    f"{transport} {PRIVATE_DNS_APP_HOST} AAAA response was not authoritative"
+                )
+            if response["recursion_available"] is not False:
+                problems.append(
+                    f"{transport} {PRIVATE_DNS_APP_HOST} AAAA response offered recursion"
+                )
+            if response["answers"]:
+                problems.append(
+                    f"{transport} {PRIVATE_DNS_APP_HOST} AAAA returned {len(response['answers'])} answer(s) instead of NODATA"
+                )
+        response = _dns_response(
+            context, address, PRIVATE_DNS_OTHER_HOST, "A", transport
+        )
+        if response["rcode"] != "REFUSED":
+            problems.append(
+                f"{transport} {PRIVATE_DNS_OTHER_HOST} returned {response['rcode']} instead of REFUSED"
+            )
+        if response["recursion_available"] is not False:
+            problems.append(
+                f"{transport} {PRIVATE_DNS_OTHER_HOST} response offered recursion"
+            )
+        if response["answers"]:
+            problems.append(
+                f"{transport} {PRIVATE_DNS_OTHER_HOST} returned {len(response['answers'])} answer(s)"
+            )
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"{PRIVATE_DNS_NAMESPACE}/{PRIVATE_DNS_SERVICE_NAME} address {address}: "
+        f"{PRIVATE_DNS_APP_HOST} A {PRIVATE_DNS_APP_ADDRESS} TTL {PRIVATE_DNS_APP_TTL} "
+        f"authoritative over UDP and TCP; AAAA NODATA; {PRIVATE_DNS_OTHER_HOST} REFUSED",
+    )
+
+
 def _stub_platform_gate(gate: str) -> Callable[[Evaluation], tuple[bool, str]]:
     issue_url = PLATFORM_GATE_TICKETS[gate]
 
@@ -1650,6 +2118,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "store-platform": gate_store_platform,
     "store-mouseion": gate_store_mouseion,
     "tailscale-operator": gate_tailscale_operator,
+    "private-dns": gate_private_dns,
     **{
         gate: _stub_platform_gate(gate) for gate in PLATFORM_GATE_TICKETS
     },
@@ -1845,6 +2314,7 @@ def run(
     allowlist_path: Path | None = None,
     now: datetime | None = None,
     tailnet_client: Any = None,
+    dns_client: Any = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     repository_root = Path(root) if root is not None else ROOT
@@ -1931,6 +2401,7 @@ def run(
                 repository_root,
                 now=timestamp,
                 tailnet_client=tailnet_client,
+                dns_client=dns_client,
             )
             for gate in requested_gates:
                 try:
