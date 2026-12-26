@@ -75,9 +75,16 @@ GitHub settings:
 
 - `alexandria-infra` follows Mouseion: squash merges only, merged branches
   deleted, a required check with no bypass, and an administrator bypass only
-  through pull requests.
+  through pull requests. Unlike Mouseion, it also requires a branch to be up to
+  date before merging, because its checks run only on pull requests and never on
+  `main`.
 - `alexandria-platform` keeps its stricter branch protection, which already
-  applies to administrators.
+  applies to administrators. Its required check counts only when GitHub Actions
+  reports it.
+- Both repositories run only actions pinned to a full commit SHA, and only
+  GitHub's own actions or ones listed by name in the settings.
+- Only collaborators can open pull requests in either repository. Anyone can
+  open an issue once they are public.
 - Secret scanning, push protection, code scanning, private vulnerability
   reporting and approval for outside contributors are turned on at release,
   because GitHub offers them free only for public repositories.
