@@ -17,8 +17,7 @@ Both repositories become public with their history, issues, and pull requests.
 Commits in old pull requests stay readable. That risk is accepted because they
 hold no secret.
 
-Publication cannot be undone: making a repository private again does not remove
-copies that others have made.
+Making a repository private again does not remove copies that others have made.
 
 This section replaces the word "private" in `GITOPS-01` of the
 [platform specification](../spec/k3s-platform.md). The rest of that requirement
@@ -37,7 +36,7 @@ stands.
 
 Argo CD keeps its GitHub App, so the bootstrap and readiness checks do not
 change. The App's limits are proven in two parts: a list of the repositories its
-installation can reach, and a refused read of a private repository outside the
+installation can reach, and a refused read of any private repository outside the
 installation.
 
 The proof does not depend on one fixed private repository, and the record of the
