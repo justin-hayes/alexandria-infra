@@ -166,6 +166,12 @@ class VerifyPlatformTests(unittest.TestCase):
         http_probe = self.verify.RecordedHttpProbeClient(
             answers.get("probe", {}) if isinstance(answers, dict) else {}
         )
+        split_dns_client = self.verify.RecordedTailscaleDnsStatusClient(
+            answers.get("probe", {}) if isinstance(answers, dict) else {}
+        )
+        route_probe = self.verify.RecordedRouteProbeClient(
+            answers.get("probe", {}) if isinstance(answers, dict) else {}
+        )
         argv = list(arguments)
         if report is not None:
             argv.extend(["--report", str(report)])
@@ -182,6 +188,8 @@ class VerifyPlatformTests(unittest.TestCase):
                 dns_client=dns_client,
                 resolver_client=resolver_client,
                 http_probe=http_probe,
+                split_dns_client=split_dns_client,
+                route_probe=route_probe,
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -1769,7 +1777,11 @@ class VerifyPlatformTests(unittest.TestCase):
     def test_gateway_passes_with_gateway_level_resolvedrefs_true(self) -> None:
         answers = load_json(GATEWAY_FIXTURE)
         answers["requests"][GATEWAY_PATH]["body"]["status"]["conditions"].append(
-            {"type": "ResolvedRefs", "status": "True"}
+            {
+                "type": "ResolvedRefs",
+                "status": "True",
+                "observedGeneration": 1,
+            }
         )
         code, output, _ = self.run_command(
             ["--gate", "gateway"], answers=answers
@@ -2348,7 +2360,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("FAIL smoke-path", output)
         self.assertIn(
-            "system resolver smoke.apps.justinhayes.me A returned 192.168.0.99 instead of 192.168.0.240",
+            "system resolver smoke.apps.justinhayes.me A did not return exactly 192.168.0.240",
             output,
         )
 
@@ -2629,7 +2641,7 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(code, 1, output)
         self.assertIn("FAIL smoke-denials", output)
-        self.assertIn("instead of 192.168.0.240", output)
+        self.assertIn("did not return exactly 192.168.0.240", output)
 
         missing_ip = load_json(SMOKE_DENIALS_FIXTURE)
         path = "GET /api/v1/namespaces/platform-smoke/pods"
@@ -3024,9 +3036,10 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(code, 0, output)
         self.assertIn("PASS private-dns", output)
-        self.assertIn("100.64.0.10", output)
+        self.assertIn("x.apps.justinhayes.me", output)
         self.assertIn("192.168.0.240", output)
         self.assertIn("TTL 300", output)
+        self.assertNotIn("100.64.0.10", output)
 
     def test_private_dns_gate_fails_for_failing_answers(self) -> None:
         def mutate(mutator):
@@ -3107,7 +3120,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ] = {"status": 404, "body": {}}
 
         cases = (
-            ("wrong-address", wrong_address, "returned 192.168.0.241"),
+            ("wrong-address", wrong_address, "returned an unexpected address"),
             ("wrong-ttl", wrong_ttl, "returned TTL 299"),
             ("aaaa-answer", aaaa_answer, "instead of NODATA"),
             ("aaaa-nxdomain", aaaa_nxdomain, "AAAA returned NXDOMAIN"),
@@ -3117,7 +3130,7 @@ class VerifyPlatformTests(unittest.TestCase):
             (
                 "tcp-wrong-address",
                 tcp_wrong_address,
-                "tcp x.apps.justinhayes.me A returned 192.168.0.241",
+                "tcp x.apps.justinhayes.me A returned an unexpected address",
             ),
             ("missing-address", missing_service_address, "no Tailscale address"),
             ("missing-service", missing_service, "Service platform-dns/private-dns missing"),
@@ -3196,8 +3209,9 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(code, 0, output)
         self.assertIn("PASS split-dns", output)
-        self.assertIn("100.64.0.207", output)
+        self.assertIn("apps.justinhayes.me", output)
         self.assertIn("192.168.0.240", output)
+        self.assertNotIn("100.64.0.207", output)
 
     def test_split_dns_gate_fails_for_failing_answers(self) -> None:
         root = self.repository_root_with_split_dns_tfvars("failing")
@@ -3254,7 +3268,7 @@ class VerifyPlatformTests(unittest.TestCase):
             (
                 "wrong-app-address",
                 wrong_app_address,
-                "system resolver x.apps.justinhayes.me A returned 192.168.0.241 instead of 192.168.0.240",
+                "system resolver x.apps.justinhayes.me A did not return exactly 192.168.0.240",
             ),
             (
                 "empty-app-answers",
@@ -3279,7 +3293,7 @@ class VerifyPlatformTests(unittest.TestCase):
             (
                 "service-mismatch",
                 service_mismatch,
-                "configured private DNS address 100.64.0.207 does not match live Service address 100.64.0.208",
+                "configured private DNS address does not match live Service address",
             ),
             ("missing-address", missing_service_address, "no Tailscale address"),
             (
@@ -3450,9 +3464,630 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("FAIL split-dns", output)
         self.assertIn(
-            "configured private DNS address 100.64.0.208 does not match live Service address 100.64.0.207",
+            "configured private DNS address does not match live Service address",
             output,
         )
+        self.assertNotIn("100.64.0.208", output)
+        self.assertNotIn("100.64.0.207", output)
+
+    def test_gateway_route_rejects_missing_extra_unauthorized_disabled_or_stale_devices_and_tolerates_one_replica(self) -> None:
+        def connector_devices(answers):
+            return [
+                device
+                for device in answers["probe"]["tailnet_devices"]["devices"]
+                if device["hostname"].startswith("gateway-route-")
+            ]
+
+        with self.subTest(case="one-replica"):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            devices = answers["probe"]["tailnet_devices"]["devices"]
+            connectors = connector_devices(answers)
+            devices.remove(connectors[-1])
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 0, output)
+            self.assertIn("PASS gateway-route", output)
+
+        with self.subTest(case="all-missing"):
+            answers = load_json(GATEWAY_ROUTE_FIXTURE)
+            devices = answers["probe"]["tailnet_devices"]["devices"]
+            devices[:] = [
+                device
+                for device in devices
+                if device["hostname"] != "tailscale-operator"
+                and not device["hostname"].startswith("gateway-route-")
+            ]
+            code, output, _ = self.run_command(
+                ["--gate", "gateway-route"], answers=answers
+            )
+            self.assertEqual(code, 1, output)
+            self.assertIn("FAIL gateway-route", output)
+            self.assertIn(
+                "no gateway-route Connector device advertises 192.168.0.240/32",
+                output,
+            )
+
+        failure_cases = (
+            (
+                "unauthorized",
+                lambda device: device.update({"authorized": False}),
+                "is not authorized",
+            ),
+            (
+                "missing-tag",
+                lambda device: device.update({"tags": []}),
+                "is not tagged tag:alexandria-platform",
+            ),
+            (
+                "disabled",
+                lambda device: device.update({"enabledRoutes": []}),
+                "does not enable 192.168.0.240/32",
+            ),
+            (
+                "stale-missing-route",
+                lambda device: device.update({"advertisedRoutes": []}),
+                "no gateway-route Connector device advertises 192.168.0.240/32",
+            ),
+        )
+        for name, mutator, expected in failure_cases:
+            with self.subTest(case=name):
+                answers = load_json(GATEWAY_ROUTE_FIXTURE)
+                connectors = connector_devices(answers)
+                for device in connectors:
+                    mutator(device)
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway-route"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL gateway-route", output)
+                self.assertIn(expected, output)
+
+    def test_gateway_route_requires_tailscale_route_probe(self) -> None:
+        for name, route, expected in (
+            ("missing-route", {"interface": None}, "no route to 192.168.0.240"),
+            (
+                "wrong-interface",
+                {"interface": "eth0"},
+                "does not use a tailscale interface",
+            ),
+        ):
+            with self.subTest(name=name):
+                answers = load_json(GATEWAY_ROUTE_FIXTURE)
+                answers["probe"]["route"] = route
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway-route"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL gateway-route", output)
+                self.assertIn(expected, output)
+        for route in (
+            {"error": "failed"},
+            {"malformed": True},
+            {"interface": ""},
+            "bad",
+        ):
+            with self.subTest(route=route):
+                answers = load_json(GATEWAY_ROUTE_FIXTURE)
+                answers["probe"]["route"] = route
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway-route"], answers=answers
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR gateway-route", output)
+
+    def test_gateway_rejects_stale_conditions_and_wrong_listener_sets(self) -> None:
+        def mutate(mutator):
+            answers = copy.deepcopy(load_json(GATEWAY_FIXTURE))
+            mutator(answers["requests"][GATEWAY_PATH]["body"])
+            return answers
+
+        def stale_gateway_condition(body):
+            next(
+                item
+                for item in body["status"]["conditions"]
+                if item["type"] == "Accepted"
+            )["observedGeneration"] = 0
+
+        def stale_programmed(body):
+            next(
+                item
+                for item in body["status"]["conditions"]
+                if item["type"] == "Programmed"
+            ).pop("observedGeneration")
+
+        def stale_listener_condition(body):
+            next(
+                item
+                for item in body["status"]["listeners"][0]["conditions"]
+                if item["type"] == "ResolvedRefs"
+            )["observedGeneration"] = 0
+
+        def generation_advanced(body):
+            body["metadata"]["generation"] = 2
+
+        def wrong_status_listener_name(body):
+            body["status"]["listeners"][0]["name"] = "http"
+
+        def wrong_status_listener_port(body):
+            body["status"]["listeners"][0]["port"] = 8443
+
+        def spec_listener_port(body):
+            body["spec"]["listeners"][0]["port"] = 80
+
+        def spec_extra_listener(body):
+            body["spec"]["listeners"].append(
+                {"name": "http", "protocol": "HTTP", "port": 80}
+            )
+
+        cases = (
+            ("stale-gateway-condition", stale_gateway_condition, "observedGeneration is stale"),
+            ("stale-programmed", stale_programmed, "observedGeneration is stale"),
+            ("stale-listener-condition", stale_listener_condition, "observedGeneration is stale"),
+            ("generation-advanced", generation_advanced, "observedGeneration is stale"),
+            ("wrong-status-listener-name", wrong_status_listener_name, "status listener names do not match"),
+            ("wrong-status-listener-port", wrong_status_listener_port, "status port does not match"),
+            ("spec-listener-port", spec_listener_port, "spec listeners do not match"),
+            ("spec-extra-listener", spec_extra_listener, "spec listeners do not match"),
+        )
+        for name, mutator, expected in cases:
+            with self.subTest(name=name):
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway"], answers=mutate(mutator)
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL gateway", output)
+                self.assertIn(expected, output)
+
+        answers = load_json(GATEWAY_FIXTURE)
+        answers["requests"][GATEWAY_PATH]["body"]["metadata"].pop("generation")
+        code, output, _ = self.run_command(
+            ["--gate", "gateway"], answers=answers
+        )
+        self.assertEqual(code, 2, output)
+        self.assertIn("ERROR gateway", output)
+
+    def test_smoke_denials_requires_positive_control_and_network_denial_errors(self) -> None:
+        for name, error, expected in (
+            (
+                "http-protocol-error",
+                "malformed HTTP response",
+                "failed with a protocol error",
+            ),
+            (
+                "udp-unsupported",
+                "unsupported protocol. udp",
+                "failed with a protocol error",
+            ),
+            (
+                "unknown-error",
+                "unexpected backend text",
+                "failed without a network-policy denial signature",
+            ),
+        ):
+            with self.subTest(name=name):
+                answers = load_json(SMOKE_DENIALS_FIXTURE)
+                key = (
+                    SMOKE_BACK_PORT_KEY
+                    if "udp" in error
+                    else SMOKE_INTERNET_KEY
+                )
+                answers["probe"]["http"]["https_requests"][key]["body"] = (
+                    json.dumps({"errors": [error]})
+                )
+                code, output, _ = self.run_command(
+                    ["--gate", "smoke-denials"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL smoke-denials", output)
+                self.assertIn(expected, output)
+                self.assertNotIn(error, output)
+
+        for name, body, expected in (
+            (
+                "positive-errors",
+                json.dumps({"errors": ["context deadline exceeded"]}),
+                "positive-control front /dial reported errors",
+            ),
+            (
+                "positive-wrong",
+                json.dumps({"responses": ["front-7f5c8d9b6f-aaaaa"]}),
+                "positive-control front /dial returned an unexpected response",
+            ),
+        ):
+            with self.subTest(name=name):
+                answers = load_json(SMOKE_DENIALS_FIXTURE)
+                answers["probe"]["http"]["https_requests"][SMOKE_PATH_KEY][
+                    "body"
+                ] = body
+                code, output, _ = self.run_command(
+                    ["--gate", "smoke-denials"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL smoke-denials", output)
+                self.assertIn(expected, output)
+
+        for error in (
+            "connect: connection refused",
+            "network is unreachable",
+            "context deadline exceeded",
+        ):
+            with self.subTest(denial_error=error):
+                answers = load_json(SMOKE_DENIALS_FIXTURE)
+                answers["probe"]["http"]["https_requests"][SMOKE_INTERNET_KEY][
+                    "body"
+                ] = json.dumps({"errors": [error]})
+                code, output, _ = self.run_command(
+                    ["--gate", "smoke-denials"], answers=answers
+                )
+                self.assertEqual(code, 0, output)
+                self.assertIn("PASS smoke-denials", output)
+
+        answers = load_json(SMOKE_DENIALS_FIXTURE)
+        answers["probe"]["http"]["https_requests"].pop(SMOKE_PATH_KEY)
+        code, output, _ = self.run_command(
+            ["--gate", "smoke-denials"], answers=answers
+        )
+        self.assertEqual(code, 2, output)
+        self.assertIn("ERROR smoke-denials", output)
+
+    def test_split_dns_gate_checks_live_split_dns_mapping(self) -> None:
+        root = self.repository_root_with_split_dns_tfvars("mapping")
+        for name, mapping, expected in (
+            (
+                "removed",
+                {},
+                "effective Tailscale split DNS has no route for apps.justinhayes.me",
+            ),
+            (
+                "wrong",
+                {"apps.justinhayes.me": ["100.64.0.208"]},
+                "effective Tailscale split DNS mapping for apps.justinhayes.me does not match the configured private DNS address",
+            ),
+            (
+                "stale",
+                {"apps.justinhayes.me": ["100.64.0.206"]},
+                "effective Tailscale split DNS mapping for apps.justinhayes.me does not match the configured private DNS address",
+            ),
+            (
+                "extra",
+                {"apps.justinhayes.me": ["100.64.0.207", "100.64.0.208"]},
+                "effective Tailscale split DNS mapping for apps.justinhayes.me has unexpected nameservers",
+            ),
+        ):
+            with self.subTest(name=name):
+                answers = load_json(SPLIT_DNS_FIXTURE)
+                answers["probe"]["split_dns"] = {"mapping": mapping}
+                code, output, _ = self.run_command(
+                    ["--gate", "split-dns"], answers=answers, root=root
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL split-dns", output)
+                self.assertIn(expected, output)
+                for value in ("100.64.0.206", "100.64.0.207", "100.64.0.208"):
+                    self.assertNotIn(value, output)
+
+        for name, split_dns in (
+            ("error", {"error": "failed"}),
+            ("malformed", {"malformed": True}),
+            ("missing-mapping", {}),
+            ("bad-mapping", {"mapping": {"apps.justinhayes.me": ["not-an-ip"]}}),
+        ):
+            with self.subTest(probe=name):
+                answers = load_json(SPLIT_DNS_FIXTURE)
+                answers["probe"]["split_dns"] = split_dns
+                code, output, _ = self.run_command(
+                    ["--gate", "split-dns"], answers=answers, root=root
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR split-dns", output)
+        answers = load_json(SPLIT_DNS_FIXTURE)
+        answers["probe"].pop("split_dns")
+        code, output, _ = self.run_command(
+            ["--gate", "split-dns"], answers=answers, root=root
+        )
+        self.assertEqual(code, 2, output)
+        self.assertIn("ERROR split-dns", output)
+
+    def test_split_dns_status_parser_and_client(self) -> None:
+        output = (
+            "=== 'Use Tailscale DNS' status ===\n\n"
+            "Split DNS Routes:\n"
+            "  - apps.justinhayes.me            -> 100.64.0.207\n"
+            "  - ts.net.                        -> 100.100.100.100\n\n"
+            "Search Domains:\n"
+            "  - example.ts.net\n"
+        )
+        mapping = self.verify.parse_tailscale_split_dns_status(output)
+        self.assertEqual(
+            mapping,
+            {
+                "apps.justinhayes.me": ["100.64.0.207"],
+                "ts.net": ["100.100.100.100"],
+            },
+        )
+        self.assertEqual(
+            self.verify.parse_tailscale_split_dns_status(
+                "Split DNS Routes:\n\nSearch Domains:\n"
+            ),
+            {},
+        )
+        for malformed in (
+            "no routes section\n",
+            "Split DNS Routes:\n  not a route\n",
+            "Split DNS Routes:\n  - apps.justinhayes.me -> not-an-ip\n",
+        ):
+            with self.subTest(malformed=malformed):
+                with self.assertRaises(ValueError):
+                    self.verify.parse_tailscale_split_dns_status(malformed)
+
+        result = mock.Mock(returncode=0, stdout=output)
+        client = self.verify.TailscaleDnsStatusClient(
+            runner=mock.Mock(return_value=result)
+        )
+        self.assertEqual(client.mapping(), mapping)
+        failed = self.verify.TailscaleDnsStatusClient(
+            runner=mock.Mock(return_value=mock.Mock(returncode=1, stdout=""))
+        )
+        with self.assertRaises(self.verify.ClusterUnreachable):
+            failed.mapping()
+        broken = self.verify.TailscaleDnsStatusClient(
+            runner=mock.Mock(return_value=mock.Mock(returncode=0, stdout="bad"))
+        )
+        with self.assertRaises(self.verify.ClusterUnreachable):
+            broken.mapping()
+
+        recorded = self.verify.RecordedTailscaleDnsStatusClient(
+            {"split_dns": {"output": output}}
+        )
+        self.assertEqual(recorded.mapping(), mapping)
+
+    def test_split_dns_allows_public_dns_changes_for_non_app_hosts(self) -> None:
+        answers = load_json(SPLIT_DNS_FIXTURE)
+        for host in ("justinhayes.me", "example.com"):
+            answers["probe"]["resolver"]["queries"][f"A {host}"]["answers"] = [
+                {
+                    "name": f"{host}.",
+                    "type": "A",
+                    "ttl": 0,
+                    "data": "93.184.216.34",
+                }
+            ]
+        code, output, _ = self.run_command(
+            ["--gate", "split-dns"],
+            answers=answers,
+            root=self.repository_root_with_split_dns_tfvars("public-change"),
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS split-dns", output)
+
+        answers["probe"]["resolver"]["queries"]["A example.com"]["answers"][0][
+            "data"
+        ] = "192.168.0.240"
+        code, output, _ = self.run_command(
+            ["--gate", "split-dns"],
+            answers=answers,
+            root=self.repository_root_with_split_dns_tfvars("private-app"),
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("returned the private app address", output)
+
+    def test_dns_client_requests_recursion_and_checks_response_source(self) -> None:
+        def encode_name(name: str) -> bytes:
+            result = bytearray()
+            for label in name.rstrip(".").split("."):
+                result.append(len(label))
+                result.extend(label.encode("ascii"))
+            result.append(0)
+            return bytes(result)
+
+        class FakeUdpSocket:
+            instances = []
+
+            def __init__(self, sender=("100.64.0.207", 53)):
+                self.sent = b""
+                self.sender = sender
+                self.packet = b""
+                self.__class__.instances.append(self)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def settimeout(self, timeout):
+                self.timeout = timeout
+
+            def sendto(self, data, address):
+                self.sent = data
+                self.address = address
+
+            def recvfrom(self, size):
+                del size
+                query_id = struct.unpack("!H", self.sent[:2])[0]
+                response = (
+                    struct.pack("!HHHHHH", query_id, 0x8500, 1, 0, 0, 0)
+                    + encode_name("x.apps.justinhayes.me")
+                    + struct.pack("!HH", 1, 1)
+                )
+                return response, self.sender
+
+        FakeUdpSocket.instances = []
+        with mock.patch.object(
+            self.verify.socket,
+            "socket",
+            side_effect=lambda *args: FakeUdpSocket(),
+        ):
+            result = self.verify.DnsClient(timeout=0.1).query(
+                "100.64.0.207", "x.apps.justinhayes.me", "A", "udp"
+            )
+        self.assertEqual(result["rcode"], "NOERROR")
+        sent = FakeUdpSocket.instances[0].sent
+        query_id, flags, qdcount, ancount, nscount, arcount = struct.unpack(
+            "!HHHHHH", sent[:12]
+        )
+        self.assertEqual(qdcount, 1)
+        self.assertEqual(ancount, 0)
+        self.assertEqual(flags & 0x0100, 0x0100)
+        self.assertEqual(FakeUdpSocket.instances[0].address, ("100.64.0.207", 53))
+
+        FakeUdpSocket.instances = []
+        with mock.patch.object(
+            self.verify.socket,
+            "socket",
+            side_effect=lambda *args: FakeUdpSocket(
+                sender=("100.64.0.208", 53)
+            ),
+        ):
+            with self.assertRaises(self.verify.ClusterUnreachable):
+                self.verify.DnsClient(timeout=0.1).query(
+                    "100.64.0.207", "x.apps.justinhayes.me", "A", "udp"
+                )
+
+    def test_dns_response_rejects_wrong_question_and_answer_class(self) -> None:
+        def encode_name(name: str) -> bytes:
+            result = bytearray()
+            for label in name.rstrip(".").split("."):
+                result.append(len(label))
+                result.extend(label.encode("ascii"))
+            result.append(0)
+            return bytes(result)
+
+        def packet(question_class: int, answer_class: int) -> bytes:
+            header = struct.pack("!HHHHHH", 0x1234, 0x8500, 1, 1, 0, 0)
+            question = (
+                encode_name("x.apps.justinhayes.me")
+                + struct.pack("!HH", 1, question_class)
+            )
+            answer = (
+                b"\xc0\x0c"
+                + struct.pack("!HHIH", 1, answer_class, 300, 4)
+                + bytes([192, 168, 0, 240])
+            )
+            return header + question + answer
+
+        for name, data in (
+            ("question-class", packet(3, 1)),
+            ("answer-class", packet(1, 3)),
+        ):
+            with self.subTest(name=name):
+                with self.assertRaises(self.verify.ClusterUnreachable):
+                    self.verify.parse_dns_response(data, 0x1234)
+
+    def test_sanitize_redacts_tailnet_identifiers_and_tokens(self) -> None:
+        token = "gh" + "p_" + "1234567890abcdef"
+        cleaned = self.verify.sanitize_text(
+            "address 100.64.0.207 host private-dns.example.ts.net ipv6 "
+            f"fd7a:115c:a1e0::1 token {token}"
+        )
+        for forbidden in (
+            "100.64.0.207",
+            "private-dns.example.ts.net",
+            "fd7a:115c:a1e0::1",
+            token,
+        ):
+            self.assertNotIn(forbidden, cleaned)
+        self.assertIn("[redacted tailnet address]", cleaned)
+        self.assertIn("[redacted tailnet name]", cleaned)
+
+    def test_reports_redact_private_identifiers_and_hostile_backend_text(self) -> None:
+        sentinel = "hostile-backend-response-sentinel-0006"
+        token = "gh" + "p_" + "1234567890abcdef"
+        answers = load_json(SMOKE_DENIALS_FIXTURE)
+        requests = answers["probe"]["http"]["https_requests"]
+        requests[SMOKE_INTERNET_KEY]["body"] = json.dumps(
+            {
+                "errors": [
+                    sentinel,
+                    "100.64.0.207",
+                    "private-dns.example.ts.net",
+                    "fd7a:115c:a1e0::1",
+                    token,
+                ]
+            }
+        )
+        requests[SMOKE_BACK_PORT_KEY]["body"] = json.dumps(
+            {"responses": [sentinel]}
+        )
+        report_dir = self.tmp / "hostile-smoke-report"
+        code, output, stderr = self.run_command(
+            ["--gate", "smoke-denials"],
+            answers=answers,
+            report=report_dir,
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL smoke-denials", output)
+        report_text = next(report_dir.glob("*-gates.md")).read_text(encoding="utf-8")
+        for text in (output, stderr, report_text):
+            for forbidden in (
+                sentinel,
+                "100.64.0.207",
+                "private-dns.example.ts.net",
+                "fd7a:115c:a1e0::1",
+                token,
+            ):
+                self.assertNotIn(forbidden, text)
+
+        split_answers = load_json(SPLIT_DNS_FIXTURE)
+        split_answers["probe"]["split_dns"] = {
+            "mapping": {"apps.justinhayes.me": ["100.64.0.208"]}
+        }
+        split_report_dir = self.tmp / "split-report-safe"
+        code, output, _ = self.run_command(
+            ["--gate", "split-dns"],
+            answers=split_answers,
+            root=self.repository_root_with_split_dns_tfvars("report-safe"),
+            report=split_report_dir,
+        )
+        self.assertEqual(code, 1, output)
+        split_report = next(split_report_dir.glob("*-gates.md")).read_text(
+            encoding="utf-8"
+        )
+        for text in (output, split_report):
+            for forbidden in (
+                "100.64.0.207",
+                "100.64.0.208",
+                "private-dns.example.ts.net",
+            ):
+                self.assertNotIn(forbidden, text)
+
+    def test_report_includes_observed_platform_component_pins(self) -> None:
+        answers = passing_answers()
+        pins = load_json(FIXTURE_DIR / "platform-pins-answers.json")
+        answers["requests"].update(pins["requests"])
+        report_dir = self.tmp / "observed-pins-report"
+        code, output, _ = self.run_command(
+            ["--gate", "api-reachable"],
+            answers=answers,
+            report=report_dir,
+        )
+        self.assertEqual(code, 0, output)
+        report_text = next(report_dir.glob("*-gates.md")).read_text(
+            encoding="utf-8"
+        )
+        for expected in (
+            "- Component pin cert-manager chart: v1.22.0",
+            "- Component pin External Secrets chart: 3.0.0",
+            "- Component pin cert-manager-desec-webhook chart: 2.0.2",
+            "- Component pin Tailscale Operator chart: 1.106.6",
+            "- Component pin CoreDNS image: registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
+            "- Component pin agnhost image: registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85",
+        ):
+            self.assertIn(expected, report_text)
+
+        missing_dir = self.tmp / "missing-pins-report"
+        code, output, _ = self.run_command(
+            ["--gate", "api-reachable"],
+            answers=passing_answers(),
+            report=missing_dir,
+        )
+        self.assertEqual(code, 0, output)
+        missing_text = next(missing_dir.glob("*-gates.md")).read_text(
+            encoding="utf-8"
+        )
+        for label in self.verify.PLATFORM_PIN_LABELS:
+            self.assertIn(f"- Component pin {label}: not observed", missing_text)
 
     def test_dns_client_parses_wire_responses(self) -> None:
         def encode_name(name: str) -> bytes:

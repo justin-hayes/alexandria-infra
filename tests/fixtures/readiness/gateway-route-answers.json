@@ -104,6 +104,9 @@
       "port_80": {
         "outcome": "timeout"
       }
+    },
+    "route": {
+      "interface": "tailscale0"
     }
   }
 }

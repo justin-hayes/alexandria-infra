@@ -1,0 +1,162 @@
+{
+  "requests": {
+    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications": {
+      "status": 200,
+      "body": {
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "ApplicationList",
+        "items": [
+          {
+            "metadata": {
+              "name": "cert-manager",
+              "namespace": "argocd"
+            },
+            "spec": {
+              "sources": [
+                {
+                  "repoURL": "https://charts.jetstack.io",
+                  "chart": "cert-manager",
+                  "targetRevision": "v1.22.0"
+                },
+                {
+                  "repoURL": "https://github.com/justin-hayes/alexandria-platform.git",
+                  "targetRevision": "main",
+                  "path": "components/certificates"
+                }
+              ]
+            }
+          },
+          {
+            "metadata": {
+              "name": "external-secrets",
+              "namespace": "argocd"
+            },
+            "spec": {
+              "sources": [
+                {
+                  "repoURL": "ghcr.io/external-secrets/charts",
+                  "chart": "external-secrets",
+                  "targetRevision": "3.0.0"
+                },
+                {
+                  "repoURL": "https://github.com/justin-hayes/alexandria-platform.git",
+                  "targetRevision": "main",
+                  "path": "components/external-secrets"
+                }
+              ]
+            }
+          },
+          {
+            "metadata": {
+              "name": "cert-manager-desec-webhook",
+              "namespace": "argocd"
+            },
+            "spec": {
+              "sources": [
+                {
+                  "repoURL": "ghcr.io/su541/helm",
+                  "chart": "cert-manager-desec-webhook",
+                  "targetRevision": "2.0.2"
+                },
+                {
+                  "repoURL": "https://github.com/justin-hayes/alexandria-platform.git",
+                  "targetRevision": "main",
+                  "path": "components/platform-gateway"
+                }
+              ]
+            }
+          },
+          {
+            "metadata": {
+              "name": "tailscale-operator",
+              "namespace": "argocd"
+            },
+            "spec": {
+              "sources": [
+                {
+                  "repoURL": "https://pkgs.tailscale.com/helmcharts",
+                  "chart": "tailscale-operator",
+                  "targetRevision": "1.106.6"
+                },
+                {
+                  "repoURL": "https://github.com/justin-hayes/alexandria-platform.git",
+                  "targetRevision": "main",
+                  "path": "components/tailscale"
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "GET /apis/apps/v1/namespaces/platform-dns/deployments/private-dns": {
+      "status": 200,
+      "body": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "private-dns",
+          "namespace": "platform-dns"
+        },
+        "spec": {
+          "template": {
+            "spec": {
+              "containers": [
+                {
+                  "name": "coredns",
+                  "image": "registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "GET /apis/apps/v1/namespaces/platform-smoke/deployments/front": {
+      "status": 200,
+      "body": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "front",
+          "namespace": "platform-smoke"
+        },
+        "spec": {
+          "template": {
+            "spec": {
+              "containers": [
+                {
+                  "name": "front",
+                  "image": "registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    "GET /apis/apps/v1/namespaces/platform-smoke/deployments/back": {
+      "status": 200,
+      "body": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "back",
+          "namespace": "platform-smoke"
+        },
+        "spec": {
+          "template": {
+            "spec": {
+              "containers": [
+                {
+                  "name": "back",
+                  "image": "registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85"
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  }
+}
