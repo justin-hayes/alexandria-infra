@@ -410,7 +410,12 @@ def _read_dns_name(packet: bytes, offset: int) -> tuple[str, int]:
     return name, end_offset
 
 
-def _parse_dns_response(packet: bytes, expected_id: int) -> dict[str, Any]:
+def _parse_dns_response(
+    packet: bytes,
+    expected_id: int,
+    expected_name: str | None = None,
+    expected_record_type: str | None = None,
+) -> dict[str, Any]:
     if len(packet) < 12:
         raise ValueError("shorter than DNS header")
     query_id, flags, qdcount, ancount, nscount, arcount = struct.unpack(
@@ -422,12 +427,25 @@ def _parse_dns_response(packet: bytes, expected_id: int) -> dict[str, Any]:
         raise ValueError("packet is not a DNS response")
     if flags & 0x0200:
         raise ValueError("DNS response was truncated")
+    if qdcount != 1:
+        raise ValueError("response must echo one question")
     offset = 12
-    for _ in range(qdcount):
-        _, offset = _read_dns_name(packet, offset)
-        if offset + 4 > len(packet):
-            raise ValueError("truncated DNS question")
-        offset += 4
+    question_name, offset = _read_dns_name(packet, offset)
+    if offset + 4 > len(packet):
+        raise ValueError("truncated DNS question")
+    question_type, _question_class = struct.unpack(
+        "!HH", packet[offset : offset + 4]
+    )
+    offset += 4
+    if expected_name is not None and (
+        question_name.lower().rstrip(".") != expected_name.lower().rstrip(".")
+    ):
+        raise ValueError("response question name did not match query")
+    if (
+        expected_record_type is not None
+        and question_type != DNS_RECORD_TYPES.get(expected_record_type)
+    ):
+        raise ValueError("response question type did not match query")
     answers: list[dict[str, Any]] = []
     for _ in range(ancount):
         name, offset = _read_dns_name(packet, offset)
@@ -479,9 +497,20 @@ def _parse_dns_response(packet: bytes, expected_id: int) -> dict[str, Any]:
     }
 
 
-def parse_dns_response(packet: bytes, expected_id: int) -> dict[str, Any]:
+def parse_dns_response(
+    packet: bytes,
+    expected_id: int,
+    *,
+    expected_name: str | None = None,
+    expected_record_type: str | None = None,
+) -> dict[str, Any]:
     try:
-        return _parse_dns_response(packet, expected_id)
+        return _parse_dns_response(
+            packet,
+            expected_id,
+            expected_name=expected_name,
+            expected_record_type=expected_record_type,
+        )
     except (ValueError, struct.error, OSError) as error:
         raise ClusterUnreachable(f"malformed DNS response: {error}") from error
 
@@ -540,7 +569,12 @@ class DnsClient:
             raise ClusterUnreachable(
                 f"DNS {transport.upper()} query to {server} failed: {type(error).__name__}"
             ) from error
-        return parse_dns_response(packet, query_id)
+        return parse_dns_response(
+            packet,
+            query_id,
+            expected_name=name,
+            expected_record_type=record_type,
+        )
 
 
 class RecordedDnsClient:

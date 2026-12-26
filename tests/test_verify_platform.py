@@ -1985,6 +1985,15 @@ class VerifyPlatformTests(unittest.TestCase):
                 with self.assertRaises(self.verify.ClusterUnreachable):
                     self.verify.parse_dns_response(packet, expected_id)
 
+        with self.assertRaises(self.verify.ClusterUnreachable):
+            self.verify.parse_dns_response(
+                a_packet, 0x1234, expected_name="other.apps.justinhayes.me"
+            )
+        with self.assertRaises(self.verify.ClusterUnreachable):
+            self.verify.parse_dns_response(
+                a_packet, 0x1234, expected_record_type="AAAA"
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
