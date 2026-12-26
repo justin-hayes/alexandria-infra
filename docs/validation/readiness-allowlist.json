@@ -3,7 +3,6 @@
   "PlatformReady": {
     "gateway": "https://github.com/justin-hayes/alexandria-platform/issues/12",
     "gateway-route": "https://github.com/justin-hayes/alexandria-platform/issues/13",
-    "split-dns": "https://github.com/justin-hayes/alexandria-infra/issues/61",
     "smoke-path": "https://github.com/justin-hayes/alexandria-platform/issues/5",
     "smoke-denials": "https://github.com/justin-hayes/alexandria-platform/issues/5"
   }

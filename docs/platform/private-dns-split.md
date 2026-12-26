@@ -1,0 +1,268 @@
+# Split DNS for cluster apps
+
+This runbook adds tailnet split DNS through the `tofu/external` OpenTofu root so
+that only `apps.justinhayes.me` resolves through the private DNS Tailscale
+Service. It covers `EDGE-04`, `EDGE-05`, `LIFE-02`, and `LIFE-11`.
+
+Run everything from the trusted control machine (dev01 on the current cluster),
+where the canonical checkout is `/home/justin/Code/alexandria-infra` and holds
+the OpenTofu state. The readiness gate queries the control machine's normal
+system resolver, so run it on dev01. One apply changes one external
+configuration surface, split DNS for `apps.justinhayes.me` (`LIFE-02`), and no
+other DNS setting, search path, tailnet grant, or deSEC record. Never print,
+log, or commit an API access token, state contents, or tfvars contents.
+
+## Prerequisites
+
+- Owner or Admin access to the [Tailscale admin console](https://console.tailscale.com/admin)
+  and a Tailscale API access token, created under **Settings > Keys** with a
+  1-day expiry, supplied only as `TAILSCALE_API_KEY` in the environment.
+- A deSEC administration token, supplied only as `DESEC_API_TOKEN` in the
+  environment, because the same `tofu/external` root holds the token policies
+  described in [docs/platform/desec-token.md](desec-token.md).
+- The non-secret `tofu/external/terraform.tfvars` values for this root
+  (`desec_token_id`, `tailnet_operator_login`, and `tailnet_shared_access`), as
+  described in [docs/platform/tailnet-policy.md](tailnet-policy.md).
+- `tofu` 1.12.6, `kubectl`, `curl`, `jq`, and `dig` or `getent`.
+- The live `platform-dns/private-dns` Service from the private DNS ticket
+  (`alexandria-platform#4`) with a single IPv4 Tailscale Service address. Its
+  recorded address is `100.89.187.172` (`private-dns.taildc9a7d.ts.net`), in
+  `docs/evidence/platform/20261226T090627Z-private-dns.md`.
+- Admin kubeconfig context `k3s-ansible` on the control machine.
+- The recovery share and bundle passphrase, as in
+  [docs/platform/recovery-bundle.md](recovery-bundle.md), to create a new
+  recovery bundle after the apply (`LIFE-08`).
+- A session on dev01 that does not depend on Tailscale, such as SSH to
+  `192.168.0.100`, while you apply, and the change window for this external
+  configuration mutation.
+
+## Authoritative inputs
+
+- `tofu/external/split-dns.tf`: commits the address as the single local
+  `private_dns_address = "100.89.187.172"` and declares one
+  `tailscale_dns_split_nameservers.apps` resource with
+  `domain = "apps.justinhayes.me"` and
+  `nameservers = [local.private_dns_address]`. This is the only committed source
+  for the configured address; `scripts/verify_platform.py` parses that exact
+  line and requires it to appear once as an IPv4 address.
+- The live Service address read from
+  `kubectl --context k3s-ansible -n platform-dns get service private-dns`
+  (`status.loadBalancer.ingress[*].ip`). It must be one IPv4 address equal to
+  the committed value before any apply.
+- The control machine's normal system resolver answers, which
+  `scripts/verify_platform.py --gate split-dns` compares with its committed
+  `SPLIT_DNS_*` baselines:
+  - `x.apps.justinhayes.me` A: `192.168.0.240`.
+  - `justinhayes.me` A: `185.199.108.153`, `185.199.109.153`,
+    `185.199.110.153`, `185.199.111.153`.
+  - `example.com` A: `104.20.23.154`, `172.66.147.243`.
+- `tofu/external/tailnet.tf`: the tailnet policy, grants, route approvals, and
+  `svc:private-dns` already applied by #60. This change must not alter it.
+- Public DNS baseline: `apps.justinhayes.me` and `x.apps.justinhayes.me` are
+  NXDOMAIN publicly; split DNS affects only tailnet clients, never the public
+  zone or site/mail records.
+- Environment-only provider credentials `TAILSCALE_API_KEY` and
+  `DESEC_API_TOKEN`; they are never stored in HCL, variables, tfvars, state,
+  or Git.
+
+## Commands
+
+1. Load the administration credentials without echo. Keep the same shell for
+   the remaining steps:
+
+   ```bash
+   cd /home/justin/Code/alexandria-infra
+   read -rsp "Tailscale API access token: " TAILSCALE_API_KEY; echo
+   read -rsp "deSEC administration token: " DESEC_API_TOKEN; echo
+   export TAILSCALE_API_KEY DESEC_API_TOKEN
+   ts() {
+     local path="$1"; shift
+     curl -sS -K - "$@" "https://api.tailscale.com/api/v2/${path}" \
+       <<<"header = \"Authorization: Bearer ${TAILSCALE_API_KEY}\""
+   }
+   ```
+
+2. Compare the committed address with the live Service address before
+   applying, and save the current split DNS setting as the rollback copy:
+
+   ```bash
+   live_ip="$(kubectl --context k3s-ansible -n platform-dns \
+     get service private-dns -o jsonpath='{.status.loadBalancer.ingress[0].ip}')"
+   committed_ip="$(sed -n \
+     's/^[[:space:]]*private_dns_address[[:space:]]*=[[:space:]]*"\([0-9.]*\)".*/\1/p' \
+     tofu/external/split-dns.tf)"
+   printf 'live=%s committed=%s\n' "$live_ip" "$committed_ip"
+   test -n "$live_ip" && test "$live_ip" = "$committed_ip"
+   install -d -m 0700 ~/.cache/scratch/private-dns-split
+   ts tailnet/-/dns/split-dns > ~/.cache/scratch/private-dns-split/before.json
+   jq . ~/.cache/scratch/private-dns-split/before.json
+   ```
+
+   If the Service has no single IPv4 address, or the values differ, stop and
+   follow [Rebuilt cluster or new private DNS address](#rebuilt-cluster-or-new-private-dns-address).
+   The saved copy should show `{}` before the first apply (or the existing
+   `apps.justinhayes.me` setting on a reapply).
+
+3. Initialize, plan, review, and apply. The plan must create or update only
+   `tailscale_dns_split_nameservers.apps` and change nothing else:
+
+   ```bash
+   tofu -chdir=tofu/external init -input=false
+   tofu -chdir=tofu/external plan -out=external-split-dns.plan
+   tofu -chdir=tofu/external apply external-split-dns.plan
+   rm -f tofu/external/external-split-dns.plan
+   tofu -chdir=tofu/external plan
+   tofu -chdir=tofu/external state list
+   ```
+
+4. Verify Tailscale, the normal resolver on dev01, and the readiness gate.
+   `justinhayes.me` and `example.com` must still return their public answers:
+
+   ```bash
+   ts tailnet/-/dns/split-dns | jq .
+   dig +short A x.apps.justinhayes.me
+   getent ahostsv4 x.apps.justinhayes.me
+   dig +short A justinhayes.me
+   getent ahostsv4 justinhayes.me
+   dig +short A example.com
+   getent ahostsv4 example.com
+   python3 scripts/verify_platform.py --gate split-dns --context k3s-ansible
+   ```
+
+5. Demonstrate removal and reapply, and record both results for the evidence.
+   Save the file, remove only the `tailscale_dns_split_nameservers.apps`
+   resource block from `tofu/external/split-dns.tf` (keep the locals block),
+   then apply and inspect the unset state:
+
+   ```bash
+   cp tofu/external/split-dns.tf ~/.cache/scratch/private-dns-split/split-dns.tf
+   ```
+
+   After the temporary edit:
+
+   ```bash
+   tofu -chdir=tofu/external plan -out=external-split-dns-removal.plan
+   tofu -chdir=tofu/external apply external-split-dns-removal.plan
+   rm -f tofu/external/external-split-dns-removal.plan
+   ts tailnet/-/dns/split-dns | jq .
+   dig +short A x.apps.justinhayes.me
+   ```
+
+   The removal apply must destroy only
+   `tailscale_dns_split_nameservers.apps`; the API returns `{}` and the normal
+   resolver no longer returns `192.168.0.240` for `x.apps.justinhayes.me`.
+   If the old answer is still cached, wait for its 300-second TTL or flush the
+   local resolver cache before recording the result. Restore the file and apply
+   again:
+
+   ```bash
+   cp ~/.cache/scratch/private-dns-split/split-dns.tf tofu/external/split-dns.tf
+   tofu -chdir=tofu/external plan -out=external-split-dns-restore.plan
+   tofu -chdir=tofu/external apply external-split-dns-restore.plan
+   rm -f tofu/external/external-split-dns-restore.plan
+   tofu -chdir=tofu/external plan
+   dig +short A x.apps.justinhayes.me
+   python3 scripts/verify_platform.py --gate split-dns --context k3s-ansible
+   ```
+
+6. Create and verify a recovery bundle for the accepted state change, then end
+   the shell's credentials:
+
+   ```bash
+   export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
+   python3 scripts/recovery_bundle.py create \
+     --source-root /home/justin/Code/alexandria-infra
+   python3 scripts/recovery_bundle.py verify
+   unset TAILSCALE_API_KEY DESEC_API_TOKEN
+   ```
+
+### Rebuilt cluster or new private DNS address
+
+A rebuilt cluster can get a new Tailscale Service address for
+`svc:private-dns`. Rerun step 2; when the live Service address differs from
+`private_dns_address` in `tofu/external/split-dns.tf` (or the Service is not
+ready yet), stop before applying. Once the Service has one stable IPv4
+address, update the single `private_dns_address` line in
+`tofu/external/split-dns.tf` to that address in a reviewed commit, then run
+step 3 with the administration credentials, step 4 (the gate fails on a
+committed-versus-live mismatch until they match), and step 6 to create a new
+recovery bundle containing the updated `tofu/external` state. Do not edit the
+address in the Tailscale admin console directly; OpenTofu owns it and would
+remove the edit on the next apply. If the state was lost, restore the newest
+verified recovery bundle first, then check the live Service address as above.
+
+## Expected results
+
+- The plan before apply creates or updates only
+  `tailscale_dns_split_nameservers.apps`; the next plan reports no changes.
+  `tofu/external state list` includes it beside the existing
+  `tailscale_acl.tailnet` and two `desec_token_policy` resources.
+- Tailscale's split DNS API returns only `apps.justinhayes.me` mapped to the
+  configured and live address (`100.89.187.172` for the current cluster); no
+  other domain, global nameserver, search path, or grant changes.
+- Dev01's normal resolver returns `192.168.0.240` for
+  `x.apps.justinhayes.me`. `justinhayes.me` and `example.com` return their
+  unchanged public addresses, and `python3 scripts/verify_platform.py --gate
+  split-dns --context k3s-ansible` passes.
+- Removing the resource and applying destroys only the split DNS setting:
+  Tailscale returns `{}` and dev01 no longer returns `192.168.0.240` for
+  `x.apps.justinhayes.me`. Restoring the file and applying restores both the
+  setting and the passing gate.
+- The recovery bundle is created and passes `verify`.
+
+## Hard stops
+
+- The live `platform-dns/private-dns` Service is missing, has no single IPv4
+  Tailscale address, or its address differs from the committed
+  `private_dns_address`. Stop; use the update procedure above.
+- The Tailscale admin credential or deSEC administration credential is
+  unavailable, or is requested in HCL, tfvars, state, output, or Git. Stop and
+  report the missing input; never invent a value.
+- The plan or apply would change `tailscale_acl.tailnet`, a
+  `desec_token_policy`, a tailnet search path or global nameserver, another
+  split DNS domain, or any deSEC record. Stop and do not apply.
+- A gate failure after apply, a normal-resolver answer other than
+  `192.168.0.240` for `x.apps.justinhayes.me`, or changed `justinhayes.me` or
+  `example.com` answers. Stop, inspect the split DNS response for unintended
+  domains, and roll back.
+- The removal or reapply apply changes anything other than
+  `tailscale_dns_split_nameservers.apps`.
+- A recovery bundle fails `verify` or contains `.terraform/`, `*.example`, or
+  unexpected material; stop and keep the previous verified bundle.
+- Any token, credential, state, or tfvars content appears in output, logs,
+  evidence, or Git.
+
+## Rollback or rebuild
+
+- To roll back the setting, revert `tofu/external/split-dns.tf` to the previous
+  committed version (or the saved copy from step 5) and run
+  `tofu -chdir=tofu/external plan` and `apply` so the plan changes only
+  `tailscale_dns_split_nameservers.apps`. Confirm with `ts tailnet/-/dns/split-dns`
+  that the response matches `before.json`. In an emergency, the Tailscale admin
+  console's **DNS > Nameservers > Split DNS** page can remove
+  `apps.justinhayes.me`; then revert Git and plan until no changes remain.
+- If the state is lost, restore the newest verified recovery bundle as in
+  [docs/platform/rebuild-from-empty-nodes.md](rebuild-from-empty-nodes.md). If
+  the resource exists live but is missing from restored state, import it with
+  `tofu -chdir=tofu/external import tailscale_dns_split_nameservers.apps apps.justinhayes.me`
+  and confirm the next plan reports no changes.
+- If a rebuilt cluster gets a new `svc:private-dns` address, follow
+  [Rebuilt cluster or new private DNS address](#rebuilt-cluster-or-new-private-dns-address):
+  update the committed value, apply, verify the gate, and create a new recovery
+  bundle. Never point split DNS at a guessed or stale address.
+- If public site or mail answers were changed by mistake, restore them from
+  [docs/platform/desec-token.md](desec-token.md)'s zone records outside
+  OpenTofu; this root must never manage the zone.
+
+## Retained evidence
+
+Record a sanitized file at
+`docs/evidence/platform/<UTC timestamp>-private-dns.md` (append a split DNS
+section to the existing file if it already records #4), and never record
+tokens, state, tfvars, or raw Kubernetes Secret data. Include: the UTC date and
+source revisions; the live Service address and hostname; the committed address;
+the initial, removal, restore, and next `tofu plan`/`apply` summaries and state
+list; the Tailscale split DNS response; the dev01 normal-resolver answers for
+`x.apps.justinhayes.me`, `justinhayes.me`, and `example.com`; the
+`verify_platform.py --gate split-dns` result; the recovery bundle name and
+`verify` result; and any failure or rollback action.

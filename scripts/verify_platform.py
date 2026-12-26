@@ -73,11 +73,9 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
     "MouseionOnboardingReady": (),
 }
 PLATFORM_ISSUE_URL = "https://github.com/justin-hayes/alexandria-platform/issues/"
-INFRA_ISSUE_URL = "https://github.com/justin-hayes/alexandria-infra/issues/"
 PLATFORM_GATE_TICKETS = {
     "gateway": f"{PLATFORM_ISSUE_URL}12",
     "gateway-route": f"{PLATFORM_ISSUE_URL}13",
-    "split-dns": f"{INFRA_ISSUE_URL}61",
     "smoke-path": f"{PLATFORM_ISSUE_URL}5",
     "smoke-denials": f"{PLATFORM_ISSUE_URL}5",
 }
@@ -105,6 +103,21 @@ PRIVATE_DNS_APP_HOST = "x.apps.justinhayes.me"
 PRIVATE_DNS_APP_ADDRESS = "192.168.0.240"
 PRIVATE_DNS_APP_TTL = 300
 PRIVATE_DNS_OTHER_HOST = "example.com"
+SPLIT_DNS_CONFIG_RELATIVE = Path("tofu/external/split-dns.tf")
+SPLIT_DNS_CONFIG_PATTERN = re.compile(
+    r'(?m)^\s*private_dns_address\s*=\s*"([^"]*)"\s*$'
+)
+SPLIT_DNS_APEX_HOST = "justinhayes.me"
+SPLIT_DNS_APEX_ADDRESSES = frozenset(
+    {
+        "185.199.108.153",
+        "185.199.109.153",
+        "185.199.110.153",
+        "185.199.111.153",
+    }
+)
+SPLIT_DNS_OTHER_HOST = PRIVATE_DNS_OTHER_HOST
+SPLIT_DNS_OTHER_ADDRESSES = frozenset({"104.20.23.154", "172.66.147.243"})
 WILDCARD_CERTIFICATE_NAMESPACE = "platform-gateway"
 WILDCARD_CERTIFICATE_NAME = "wildcard-apps"
 WILDCARD_CERTIFICATE_PATH = (
@@ -636,6 +649,101 @@ class RecordedDnsClient:
         return entry
 
 
+class SystemResolverClient:
+    """Read-only lookup through the control machine's normal system resolver."""
+
+    def query(self, name: str, record_type: str) -> dict[str, Any]:
+        if record_type != "A":
+            raise ClusterUnreachable(
+                f"unsupported resolver record type {record_type!r}"
+            )
+        try:
+            infos = socket.getaddrinfo(
+                name, None, family=socket.AF_INET, type=socket.SOCK_STREAM
+            )
+        except (socket.gaierror, OSError, UnicodeError) as error:
+            raise ClusterUnreachable(
+                f"system resolver query for {name} failed: {type(error).__name__}"
+            ) from error
+        addresses: set[str] = set()
+        for info in infos:
+            sockaddr = info[4]
+            if not isinstance(sockaddr, tuple) or not sockaddr:
+                continue
+            raw_address = sockaddr[0]
+            if not isinstance(raw_address, str):
+                continue
+            try:
+                parsed = ipaddress.ip_address(raw_address)
+            except ValueError as error:
+                raise ClusterUnreachable(
+                    f"system resolver returned a malformed address for {name}"
+                ) from error
+            if parsed.version == 4:
+                addresses.add(str(parsed))
+        return {
+            "rcode": "NOERROR",
+            "answers": [
+                {
+                    "name": f"{name.rstrip('.')}.",
+                    "type": "A",
+                    "ttl": 0,
+                    "data": address,
+                }
+                for address in sorted(addresses)
+            ],
+        }
+
+
+class RecordedResolverClient:
+    """Replays recorded normal-resolver answers without network access."""
+
+    def __init__(self, answers: Any):
+        self._answers = answers
+
+    def query(self, name: str, record_type: str) -> dict[str, Any]:
+        if not isinstance(self._answers, dict):
+            raise ClusterUnreachable("recorded probe answers must be a JSON object")
+        resolver = self._answers.get("resolver")
+        if not isinstance(resolver, dict):
+            raise ClusterUnreachable(
+                "recorded probe answers must contain a resolver object"
+            )
+        error = resolver.get("error")
+        if error is not None:
+            raise ClusterUnreachable(
+                f"recorded system resolver probe failed: {error}"
+            )
+        queries = resolver.get("queries")
+        if not isinstance(queries, dict):
+            raise ClusterUnreachable(
+                "recorded resolver answers must contain a queries object"
+            )
+        key = f"{record_type} {name}"
+        entry = queries.get(key)
+        if not isinstance(entry, dict):
+            raise ClusterUnreachable(
+                f"recorded resolver answers have no answer for {key}"
+            )
+        if entry.get("malformed") is True:
+            raise ClusterUnreachable(
+                f"recorded resolver response for {key} is malformed"
+            )
+        if "error" in entry:
+            raise ClusterUnreachable(
+                f"recorded resolver query for {key} failed: {entry.get('error')}"
+            )
+        if (
+            not isinstance(entry.get("rcode"), str)
+            or not isinstance(entry.get("answers"), list)
+            or not all(isinstance(answer, dict) for answer in entry["answers"])
+        ):
+            raise ClusterUnreachable(
+                f"recorded resolver response for {key} is malformed"
+            )
+        return entry
+
+
 class Evaluation:
     def __init__(
         self,
@@ -644,6 +752,7 @@ class Evaluation:
         now: datetime | None = None,
         tailnet_client: Any = None,
         dns_client: Any = None,
+        resolver_client: Any = None,
     ):
         self.cluster = cluster
         self.root = Path(root)
@@ -652,6 +761,7 @@ class Evaluation:
         self._now = now
         self._tailnet_client = tailnet_client
         self._dns_client = dns_client
+        self._resolver_client = resolver_client
 
     def now(self) -> datetime:
         current = self._now if self._now is not None else datetime.now(timezone.utc)
@@ -694,6 +804,11 @@ class Evaluation:
         if self._dns_client is None:
             self._dns_client = DnsClient()
         return self._dns_client.query(server, name, record_type, transport)
+
+    def resolver_query(self, name: str, record_type: str) -> dict[str, Any]:
+        if self._resolver_client is None:
+            self._resolver_client = SystemResolverClient()
+        return self._resolver_client.query(name, record_type)
 
 
 def sanitize_text(text: str) -> str:
@@ -2103,6 +2218,123 @@ def gate_private_dns(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def _configured_split_dns_address(context: Evaluation) -> str:
+    relative = SPLIT_DNS_CONFIG_RELATIVE.as_posix()
+    path = context.root / SPLIT_DNS_CONFIG_RELATIVE
+    try:
+        text = path.read_text(encoding="utf-8")
+    except OSError as error:
+        raise ClusterUnreachable(
+            f"cannot read configured split DNS address from {relative}: "
+            f"{type(error).__name__}"
+        ) from error
+    values = SPLIT_DNS_CONFIG_PATTERN.findall(text)
+    if len(values) != 1:
+        raise ClusterUnreachable(
+            f"{relative} must set private_dns_address exactly once"
+        )
+    raw_address = values[0].strip()
+    try:
+        parsed = ipaddress.ip_address(raw_address)
+    except ValueError as error:
+        raise ClusterUnreachable(
+            f"{relative} private_dns_address is not an IP address"
+        ) from error
+    if parsed.version != 4:
+        raise ClusterUnreachable(
+            f"{relative} private_dns_address must be an IPv4 address"
+        )
+    return str(parsed)
+
+
+def _resolver_response(
+    context: Evaluation, name: str, record_type: str
+) -> dict[str, Any]:
+    label = f"resolver {name} {record_type}"
+    response = context.resolver_query(name, record_type)
+    if not isinstance(response, dict):
+        raise ClusterUnreachable(f"malformed resolver response for {label}")
+    if not isinstance(response.get("rcode"), str) or not isinstance(
+        response.get("answers"), list
+    ):
+        raise ClusterUnreachable(f"malformed resolver response for {label}")
+    for answer in response["answers"]:
+        if not isinstance(answer, dict):
+            raise ClusterUnreachable(f"malformed resolver answer for {label}")
+        if (
+            not isinstance(answer.get("name"), str)
+            or not isinstance(answer.get("type"), str)
+            or not isinstance(answer.get("ttl"), int)
+            or isinstance(answer.get("ttl"), bool)
+            or not isinstance(answer.get("data"), str)
+        ):
+            raise ClusterUnreachable(f"malformed resolver answer for {label}")
+        if answer["type"] == "A":
+            try:
+                ipaddress.IPv4Address(answer["data"])
+            except ValueError as error:
+                raise ClusterUnreachable(
+                    f"malformed resolver answer for {label}"
+                ) from error
+    return response
+
+
+def _resolver_addresses(
+    context: Evaluation, host: str
+) -> tuple[set[str] | None, str | None]:
+    response = _resolver_response(context, host, "A")
+    if response["rcode"] != "NOERROR":
+        return None, f"system resolver {host} A returned {response['rcode']}"
+    addresses: set[str] = set()
+    for answer in response["answers"]:
+        if answer["type"] != "A":
+            return (
+                None,
+                f"system resolver {host} A returned a {answer['type']} answer",
+            )
+        addresses.add(answer["data"])
+    return addresses, None
+
+
+def gate_split_dns(context: Evaluation) -> tuple[bool, str]:
+    configured = _configured_split_dns_address(context)
+    live, live_problem = _private_dns_service_address(context)
+    problems: list[str] = []
+    if live is None:
+        assert live_problem is not None
+        problems.append(live_problem)
+    elif live != configured:
+        problems.append(
+            f"configured private DNS address {configured} does not match "
+            f"live Service address {live}"
+        )
+    expected = {
+        PRIVATE_DNS_APP_HOST: frozenset({PRIVATE_DNS_APP_ADDRESS}),
+        SPLIT_DNS_APEX_HOST: SPLIT_DNS_APEX_ADDRESSES,
+        SPLIT_DNS_OTHER_HOST: SPLIT_DNS_OTHER_ADDRESSES,
+    }
+    for host, expected_addresses in expected.items():
+        addresses, problem = _resolver_addresses(context, host)
+        if addresses is None:
+            assert problem is not None
+            problems.append(problem)
+        elif addresses != expected_addresses:
+            actual = ", ".join(sorted(addresses)) if addresses else "no addresses"
+            wanted = ", ".join(sorted(expected_addresses))
+            problems.append(
+                f"system resolver {host} A returned {actual} instead of {wanted}"
+            )
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"configured private DNS address {configured} matches "
+        f"platform-dns/private-dns Service address {live}; system resolver "
+        f"returns {PRIVATE_DNS_APP_ADDRESS} for {PRIVATE_DNS_APP_HOST}; "
+        f"{SPLIT_DNS_APEX_HOST} and {SPLIT_DNS_OTHER_HOST} unchanged",
+    )
+
+
 def gate_wildcard_certificate(context: Evaluation) -> tuple[bool, str]:
     certificate = _get_json(
         context,
@@ -2202,6 +2434,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "tailscale-operator": gate_tailscale_operator,
     "private-dns": gate_private_dns,
     "wildcard-certificate": gate_wildcard_certificate,
+    "split-dns": gate_split_dns,
     **{
         gate: _stub_platform_gate(gate) for gate in PLATFORM_GATE_TICKETS
     },
@@ -2398,6 +2631,7 @@ def run(
     now: datetime | None = None,
     tailnet_client: Any = None,
     dns_client: Any = None,
+    resolver_client: Any = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     repository_root = Path(root) if root is not None else ROOT
@@ -2485,6 +2719,7 @@ def run(
                 now=timestamp,
                 tailnet_client=tailnet_client,
                 dns_client=dns_client,
+                resolver_client=resolver_client,
             )
             for gate in requested_gates:
                 try:
