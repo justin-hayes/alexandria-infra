@@ -3,11 +3,11 @@ useDefault = true
 
 [[allowlists]]
 description = "Known fixture values and placeholders. Add exact values only, never a path."
-regexTarget = "match"
+regexTarget = "secret"
 regexes = [
-  '''test-sentinel-[a-z0-9-]+''',
-  '''dGVzdC1zZW50aW5lbC''',
-  '''cmVhZGluZXNzLWZpeHR1cmUt''',
-  '''mouseion-rotated-secret-abcdef0123456789abcdef0123456789''',
-  '''replace-with-''',
+  "^\\-\\-\\-\\-\\-BEGIN\\ OPENSSH\\ PRIVATE\\ KEY\\-\\-\\-\\-\\-\\\n\\ \\ replace\\-with\\-a\\-dedicated\\-key\\-for\\-ci01\\\n\\ \\ \\-\\-\\-\\-\\-END\\ OPENSSH\\ PRIVATE\\ KEY\\-\\-\\-\\-\\-$",
+  "^\\-\\-\\-\\-\\-BEGIN\\ PRIVATE\\ KEY\\-\\-\\-\\-\\-\\\n\\ \\ replace\\-with\\-the\\-downloaded\\-github\\-app\\-key\\\n\\ \\ \\-\\-\\-\\-\\-END\\ PRIVATE\\ KEY\\-\\-\\-\\-\\-$",
+  "^dGVzdC1zZW50aW5lbC1hcmdvY2Qtc2lnbmluZy1zZWNyZXQ=$",
+  "^mouseion\\-rotated\\-secret\\-abcdef0123456789abcdef0123456789$",
+  "^test\\-sentinel\\-private\\-key\\-0003$",
 ]
