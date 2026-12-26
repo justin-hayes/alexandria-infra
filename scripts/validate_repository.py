@@ -33,7 +33,10 @@ ALLOWED_TAILNET_IPV4_ADDRESSES = frozenset({ipaddress.ip_address("100.100.100.10
 # Split so this tracked script does not match its own identifier rule.
 TAILNET_IPV6_PREFIX = "fd7a" + ":" + "115c" + ":" + "a1e0" + ":"
 IPV6_TAILNET_TOKEN = re.compile(
-    r"(?<![0-9A-Za-z:])" + re.escape(TAILNET_IPV6_PREFIX) + r"[0-9a-f:]*(?![0-9A-Za-z:])",
+    r"(?<![0-9A-Za-z:])"
+    + re.escape(TAILNET_IPV6_PREFIX)
+    + r"(?:(?:[0-9A-Fa-f:]*:)?\d{1,3}(?:\.\d{1,3}){3}|[0-9A-Fa-f:]*)"
+    + r"(?![0-9A-Za-z:]|\.\d)",
     re.IGNORECASE,
 )
 ALLOWED_TAILNET_IPV6 = re.compile(
@@ -44,20 +47,9 @@ EMAIL_TOKEN = re.compile(
     r"(?<![A-Za-z0-9._%+-])[A-Za-z0-9._%+-]+@"
     r"[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}(?![A-Za-z0-9-])"
 )
-ALLOWED_EMAIL_DOMAINS = ("justinhayes.me", "github.com", "example.com")
-SYSTEMD_UNIT_SUFFIXES = (
-    ".service",
-    ".socket",
-    ".timer",
-    ".target",
-    ".path",
-    ".mount",
-    ".slice",
-    ".scope",
-    ".automount",
-    ".swap",
-    ".device",
-)
+ALLOWED_EMAIL_DOMAINS = ("justinhayes.me", "example.com")
+ALLOWED_EMAIL_ADDRESSES = frozenset({"git@github.com"})
+KNOWN_SYSTEMD_UNITS = frozenset({"postgresql@19-main.service"})
 SECRET_PATTERNS = (
     re.compile(r"(?:gh[pousr]|github_pat|AKIA)[A-Za-z0-9_\-]{12,}"),
     re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----"),
@@ -101,10 +93,7 @@ def tracked_files() -> list[Path]:
 
 
 def read_text(path: Path) -> str:
-    try:
-        return path.read_text(encoding="utf-8")
-    except UnicodeDecodeError:
-        return ""
+    return path.read_text(encoding="utf-8", errors="replace")
 
 
 def report(path: Path, message: str) -> str:
@@ -170,8 +159,11 @@ def identifier_kinds(line: str) -> list[str]:
         kinds.append("tailnet IPv6 address")
         break
     for match in EMAIL_TOKEN.finditer(line):
-        domain = match.group(0).rsplit("@", 1)[1].lower()
-        if domain.endswith(SYSTEMD_UNIT_SUFFIXES):
+        address = match.group(0)
+        domain = address.rsplit("@", 1)[1].lower()
+        if address in KNOWN_SYSTEMD_UNITS:
+            continue
+        if address.lower() in ALLOWED_EMAIL_ADDRESSES:
             continue
         if email_domain_allowed(domain):
             continue

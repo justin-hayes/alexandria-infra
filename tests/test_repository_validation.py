@@ -85,12 +85,15 @@ class RepositoryValidationTests(unittest.TestCase):
             "test ipv6: fd7a:115c:a1e0::1",
             "own domain: someone@justinhayes.me",
             "own subdomain: someone@mail.justinhayes.me",
-            "github: someone@github.com",
-            "github subdomain: someone@users.github.com",
+            "github: git@github.com",
+            "github url: git@github.com:justin-hayes/alexandria-infra.git",
             "example: someone@example.com",
             "example subdomain: someone@docs.example.com",
             "invalid: someone@host.invalid",
+            "invalid subdomain: someone@sub.host.invalid",
             "systemd: postgresql@19-main.service",
+            "systemd punctuation: postgresql@19-main.service.",
+            "sentence punctuation: (someone@example.com), git@github.com.",
             "lan ssh: justin@192.168.0.15",
         )
         with tempfile.TemporaryDirectory() as directory:
@@ -98,6 +101,91 @@ class RepositoryValidationTests(unittest.TestCase):
             path.write_text("\n".join(allowed_lines) + "\n", encoding="utf-8")
             result = self.run_validator("identifiers", path)
         self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_other_github_email_addresses_are_rejected_without_echoing_value(self) -> None:
+        refused_addresses = (
+            "someone" + "@" + "github.com",
+            "someone" + "@" + "users.github.com",
+            "git" + "@" + "users.github.com",
+        )
+        for refused in refused_addresses:
+            with self.subTest(address=refused):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "identifiers.txt"
+                    path.write_text(f"contact: {refused}\n", encoding="utf-8")
+                    result = self.run_validator("identifiers", path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("email address", result.stderr)
+                self.assertNotIn(refused, result.stderr)
+
+    def test_arbitrary_systemd_looking_suffix_is_rejected_without_echoing_value(self) -> None:
+        for suffix in ("service", "socket", "timer", "target"):
+            refused = "other" + "@" + f"unit.{suffix}"
+            with self.subTest(suffix=suffix):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "identifiers.txt"
+                    path.write_text(f"unit: {refused}\n", encoding="utf-8")
+                    result = self.run_validator("identifiers", path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("email address", result.stderr)
+                self.assertNotIn(refused, result.stderr)
+
+    def test_sentence_punctuation_does_not_hide_refused_email(self) -> None:
+        refused = "person" + "@" + "contractor.test"
+        for punctuation in (".", ",", ";", ")", ":"):
+            with self.subTest(punctuation=punctuation):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "identifiers.txt"
+                    path.write_text(
+                        f"Contact ({refused}){punctuation}\n", encoding="utf-8"
+                    )
+                    result = self.run_validator("identifiers", path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("email address", result.stderr)
+                self.assertNotIn(refused, result.stderr)
+
+    def test_sentence_punctuation_around_allowed_email_passes(self) -> None:
+        lines = (
+            "period: someone@example.com.",
+            "comma: someone@example.com,",
+            "semicolon: someone@example.com;",
+            "parentheses: (someone@example.com),",
+            "exact: git@github.com.",
+            "unit: postgresql@19-main.service;",
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "identifiers.txt"
+            path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+            result = self.run_validator("identifiers", path)
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_invalid_utf8_bytes_do_not_hide_refused_identifier(self) -> None:
+        refused = "person" + "@" + "contractor.test"
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "identifiers.bin"
+            path.write_bytes(
+                b"description: \xff\xfe\n"
+                + f"contact: {refused}\n".encode("utf-8")
+            )
+            result = self.run_validator("identifiers", path)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("email address", result.stderr)
+        self.assertNotIn(refused, result.stderr)
+
+    def test_dotted_tail_ipv6_addresses_are_rejected_without_echoing_value(self) -> None:
+        refused_addresses = (
+            "fd7a:115c:a1e0" + "::1" + "." + "2.3.4",
+            "fd7a:115c:a1e0" + "::ffff:" + "192.0.2" + ".1",
+        )
+        for refused in refused_addresses:
+            with self.subTest(address=refused):
+                with tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory) / "identifiers.txt"
+                    path.write_text(f"address: ({refused}).\n", encoding="utf-8")
+                    result = self.run_validator("identifiers", path)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("tailnet IPv6 address", result.stderr)
+                self.assertNotIn(refused, result.stderr)
 
     def test_mutable_component_fixture_is_rejected(self) -> None:
         result = self.run_validator("immutable", FIXTURES / "mutable-component.yml")
