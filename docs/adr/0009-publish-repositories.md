@@ -17,6 +17,11 @@ Both repositories become public with their history, issues, and pull requests.
 Commits in old pull requests stay readable. That risk is accepted because they
 hold no secret.
 
+Some of those commits, in #201 and #203, hold details that §2 forbids. They are
+known exceptions. The details describe the network but give no access to it, and
+rewriting a branch would not remove them, because GitHub keeps the commits of
+every pull request.
+
 Making a repository private again does not remove copies that others have made.
 
 This section replaces the word "private" in `GITOPS-01` of the
@@ -24,6 +29,10 @@ This section replaces the word "private" in `GITOPS-01` of the
 stands.
 
 ### §2 What may be published
+
+This applies to the current files, to every new commit, and to the text of
+issues, pull requests and comments, including their edit history. The commits
+named in §1 are the only exceptions.
 
 | May be published | Must not be published |
 | --- | --- |
@@ -66,9 +75,16 @@ GitHub settings:
 
 - `alexandria-infra` follows Mouseion: squash merges only, merged branches
   deleted, a required check with no bypass, and an administrator bypass only
-  through pull requests.
+  through pull requests. Unlike Mouseion, it also requires a branch to be up to
+  date before merging, because its checks run only on pull requests and never on
+  `main`.
 - `alexandria-platform` keeps its stricter branch protection, which already
-  applies to administrators.
+  applies to administrators. Its required check counts only when GitHub Actions
+  reports it.
+- Both repositories run only actions pinned to a full commit SHA, and only
+  GitHub's own actions or ones listed by name in the settings.
+- Only collaborators can open pull requests in either repository. Anyone can
+  open an issue once they are public.
 - Secret scanning, push protection, code scanning, private vulnerability
   reporting and approval for outside contributors are turned on at release,
   because GitHub offers them free only for public repositories.
