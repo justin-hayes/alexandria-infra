@@ -3,9 +3,11 @@ from __future__ import annotations
 import base64
 import contextlib
 import copy
+import errno
 import importlib.util
 import io
 import json
+import socket
 import struct
 import sys
 import tempfile
@@ -13,6 +15,7 @@ import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 import jinja2
 import yaml
@@ -1992,12 +1995,30 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("PASS gateway-route", output)
         self.assertIn("x.apps.justinhayes.me", output)
         self.assertIn("404", output)
+        self.assertIn("port 80 does not accept connections", output)
         self.assertIn("192.168.0.240/32", output)
         self.assertNotIn(TAILSCALE_FIXTURE_CLIENT_ID, output)
         self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, output)
         report_text = next(report_dir.glob("*-gates.md")).read_text(encoding="utf-8")
         self.assertNotIn(TAILSCALE_FIXTURE_CLIENT_ID, report_text)
         self.assertNotIn(TAILSCALE_FIXTURE_SECRET_VALUE, report_text)
+
+    def test_gateway_route_passes_for_port_80_non_connection_outcomes(self) -> None:
+        for port_80 in (
+            {"connected": False},
+            {"outcome": "refused"},
+            {"outcome": "host-unreachable"},
+            {"outcome": "network-unreachable"},
+        ):
+            with self.subTest(port_80=port_80):
+                answers = load_json(GATEWAY_ROUTE_FIXTURE)
+                answers["probe"]["http"]["port_80"] = port_80
+                code, output, _ = self.run_command(
+                    ["--gate", "gateway-route"], answers=answers
+                )
+                self.assertEqual(code, 0, output)
+                self.assertIn("PASS gateway-route", output)
+                self.assertIn("port 80 does not accept connections", output)
 
     def test_gateway_route_certificate_verification_failure(self) -> None:
         answers = load_json(GATEWAY_ROUTE_FIXTURE)
@@ -2030,11 +2051,44 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("FAIL gateway-route", output)
         self.assertIn(
-            "port 80 on 192.168.0.240 accepts connections; expected refusal",
+            "port 80 on 192.168.0.240 accepts connections; expected it not to accept connections",
             output,
         )
 
-    def test_gateway_route_probe_timeout_or_error_exits_two(self) -> None:
+    def test_http_probe_tcp_connect_treats_non_connection_outcomes_as_no_connection(
+        self,
+    ) -> None:
+        probe = self.verify.HttpProbeClient(timeout=0.1)
+        for error in (
+            ConnectionRefusedError(errno.ECONNREFUSED, "refused"),
+            TimeoutError("timed out"),
+            socket.timeout("timed out"),
+            OSError(errno.ECONNREFUSED, "refused"),
+            OSError(errno.ETIMEDOUT, "timed out"),
+            OSError(errno.EHOSTUNREACH, "host unreachable"),
+            OSError(errno.ENETUNREACH, "network unreachable"),
+        ):
+            with self.subTest(error=type(error).__name__, errno=getattr(error, "errno", None)):
+                with mock.patch.object(
+                    self.verify.socket,
+                    "create_connection",
+                    side_effect=error,
+                ):
+                    self.assertFalse(probe.tcp_connect("192.168.0.240", 80))
+        connection = mock.MagicMock()
+        with mock.patch.object(
+            self.verify.socket, "create_connection", return_value=connection
+        ):
+            self.assertTrue(probe.tcp_connect("192.168.0.240", 80))
+        with mock.patch.object(
+            self.verify.socket,
+            "create_connection",
+            side_effect=OSError(errno.EACCES, "not permitted"),
+        ):
+            with self.assertRaises(self.verify.ClusterUnreachable):
+                probe.tcp_connect("192.168.0.240", 80)
+
+    def test_gateway_route_probe_errors_exit_two(self) -> None:
         cases = (
             ("http-error", lambda probe: probe.update({"http": {"error": "timeout"}})),
             (
@@ -2046,7 +2100,13 @@ class VerifyPlatformTests(unittest.TestCase):
             (
                 "port-80-error",
                 lambda probe: probe["http"].update(
-                    {"port_80": {"error": "timeout"}}
+                    {"port_80": {"error": "unexpected"}}
+                ),
+            ),
+            (
+                "port-80-unknown-outcome",
+                lambda probe: probe["http"].update(
+                    {"port_80": {"outcome": "garbled"}}
                 ),
             ),
             (
@@ -2059,6 +2119,12 @@ class VerifyPlatformTests(unittest.TestCase):
                 "port-80-malformed",
                 lambda probe: probe["http"].update(
                     {"port_80": {"connected": "bad"}}
+                ),
+            ),
+            (
+                "port-80-malformed-flag",
+                lambda probe: probe["http"].update(
+                    {"port_80": {"malformed": True}}
                 ),
             ),
         )

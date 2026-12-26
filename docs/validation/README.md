@@ -162,15 +162,17 @@ and the controller-reported status;
 `gateway-route` sends an HTTPS GET for `https://x.apps.justinhayes.me/` to
 `192.168.0.240` (equivalent to
 `curl --resolve x.apps.justinhayes.me:443:192.168.0.240`), validates the
-certificate chain and hostname, requires HTTP 404, requires a TCP connection to
-port 80 on `192.168.0.240` to be refused, and then uses the Tailscale API to
-require at least one `gateway-route` Connector device (tagged
+certificate chain and hostname, requires HTTP 404, requires that port 80 on
+`192.168.0.240` does not accept connections (a refused, timed-out,
+host-unreachable, or network-unreachable connection attempt passes; an
+established connection fails), and then uses the Tailscale API to require at
+least one `gateway-route` Connector device (tagged
 `tag:alexandria-platform` with hostname prefix `gateway-route-`) to advertise
 exactly `192.168.0.240/32` and no cluster device to advertise or enable any
-other route; certificate verification failure, a wrong status, a port 80
-connection, missing routes, extra or wrong routes, or a missing OAuth Secret
-are failures, while probe timeouts and Tailscale API errors are evaluation
-errors; `split-dns` reads the committed
+other route; certificate verification failure, a wrong status, an accepted
+port 80 connection, missing routes, extra or wrong routes, or a missing OAuth
+Secret are failures, while HTTPS probe errors, unexpected TCP probe errors,
+and Tailscale API errors are evaluation errors; `split-dns` reads the committed
 `private_dns_address` local from `tofu/external/split-dns.tf`, compares it with
 the live `platform-dns/private-dns` Service address, and queries the control
 machine's normal system resolver: `x.apps.justinhayes.me` A must return

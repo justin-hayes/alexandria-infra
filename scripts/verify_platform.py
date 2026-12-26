@@ -468,10 +468,15 @@ class HttpProbeClient:
         try:
             with socket.create_connection((address, port), timeout=self._timeout):
                 return True
-        except ConnectionRefusedError:
+        except (ConnectionRefusedError, TimeoutError, socket.timeout):
             return False
         except OSError as error:
-            if getattr(error, "errno", None) == errno.ECONNREFUSED:
+            if getattr(error, "errno", None) in (
+                errno.ECONNREFUSED,
+                errno.ETIMEDOUT,
+                errno.EHOSTUNREACH,
+                errno.ENETUNREACH,
+            ):
                 return False
             raise ClusterUnreachable(
                 f"TCP connection to {address}:{port} failed: {type(error).__name__}"
@@ -529,6 +534,18 @@ class RecordedHttpProbeClient:
             raise ClusterUnreachable(
                 "recorded HTTP answers have no port_80 object"
             )
+        if entry.get("malformed") is True:
+            raise ClusterUnreachable("recorded port 80 answer is malformed")
+        outcome = entry.get("outcome")
+        if outcome is not None:
+            if outcome in (
+                "refused",
+                "timeout",
+                "host-unreachable",
+                "network-unreachable",
+            ):
+                return False
+            raise ClusterUnreachable(f"recorded port 80 probe failed: {outcome}")
         error = entry.get("error")
         if error is not None:
             raise ClusterUnreachable(f"recorded port 80 probe failed: {error}")
@@ -2788,7 +2805,7 @@ def gate_gateway_route(context: Evaluation) -> tuple[bool, str]:
     if context.tcp_connect(GATEWAY_ADDRESS, GATEWAY_ROUTE_HTTP_PORT):
         problems.append(
             f"port {GATEWAY_ROUTE_HTTP_PORT} on {GATEWAY_ADDRESS} accepts connections; "
-            "expected refusal"
+            "expected it not to accept connections"
         )
     credentials = _operator_oauth_credentials(context, problems)
     if credentials is not None:
@@ -2801,7 +2818,7 @@ def gate_gateway_route(context: Evaluation) -> tuple[bool, str]:
         True,
         f"HTTPS {GATEWAY_ROUTE_HOST} via {GATEWAY_ADDRESS}:{GATEWAY_ROUTE_HTTPS_PORT} "
         f"returned {GATEWAY_ROUTE_EXPECTED_STATUS} with a verified certificate; port "
-        f"{GATEWAY_ROUTE_HTTP_PORT} refused connections; cluster advertises only "
+        f"{GATEWAY_ROUTE_HTTP_PORT} does not accept connections; cluster advertises only "
         f"{GATEWAY_ROUTE_ADVERTISED}",
     )
 
