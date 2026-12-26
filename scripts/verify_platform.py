@@ -2498,9 +2498,12 @@ def gate_gateway(context: Evaluation) -> tuple[bool, str]:
                 if isinstance(name, str) and name
                 else f"#{index}"
             )
-            status = _condition_status_from(
-                listener.get("conditions"), "ResolvedRefs"
-            )
+            conditions = listener.get("conditions")
+            if conditions is not None and not isinstance(conditions, list):
+                raise ClusterUnreachable(
+                    f"malformed {label} listener {listener_label} conditions"
+                )
+            status = _condition_status_from(conditions, "ResolvedRefs")
             if status == "True":
                 continue
             if status is None:

@@ -1927,6 +1927,7 @@ class VerifyPlatformTests(unittest.TestCase):
             "missing-answer",
             "malformed",
             "malformed-listeners",
+            "malformed-listener-conditions",
             "unreachable",
         ):
             with self.subTest(scenario=scenario):
@@ -1943,6 +1944,10 @@ class VerifyPlatformTests(unittest.TestCase):
                     answers["requests"][GATEWAY_PATH]["body"]["status"][
                         "listeners"
                     ] = "bad"
+                elif scenario == "malformed-listener-conditions":
+                    answers["requests"][GATEWAY_PATH]["body"]["status"][
+                        "listeners"
+                    ][0]["conditions"] = "bad"
                 else:
                     answers["unreachable"] = True
                 code, output, _ = self.run_command(
