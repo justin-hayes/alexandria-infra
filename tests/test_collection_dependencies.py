@@ -32,7 +32,7 @@ class CollectionDependencyTests(unittest.TestCase):
         }
         (target / "MANIFEST.json").write_text(json.dumps({"collection_info": info}))
 
-    def list_requirements(self, name: str, content: str) -> None:
+    def write_collection_requirements(self, name: str, content: str) -> None:
         directory = self.path / "ansible_collections" / name.replace(".", "/") / "collections"
         directory.mkdir()
         (directory / "requirements.yml").write_text(content, encoding="utf-8")
@@ -68,7 +68,7 @@ class CollectionDependencyTests(unittest.TestCase):
 
     def test_dependency_only_in_collection_requirements_must_be_installed(self) -> None:
         self.install("example.app", "1.0.0")
-        self.list_requirements(
+        self.write_collection_requirements(
             "example.app", "collections:\n  - name: example.library\n"
         )
         result = self.run_check()
@@ -83,14 +83,14 @@ class CollectionDependencyTests(unittest.TestCase):
 
     def test_collection_requirements_may_be_plain_names(self) -> None:
         self.install("example.app", "1.0.0")
-        self.list_requirements("example.app", "collections:\n  - example.library\n")
+        self.write_collection_requirements("example.app", "collections:\n  - example.library\n")
         result = self.run_check()
         self.assertEqual(result.returncode, 1)
         self.assertIn("example.app needs example.library", result.stderr)
 
     def test_collection_requirements_version_range_is_checked(self) -> None:
         self.install("example.app", "1.0.0")
-        self.list_requirements(
+        self.write_collection_requirements(
             "example.app",
             'collections:\n  - name: example.library\n    version: ">=1.10.0"\n',
         )
