@@ -18,8 +18,12 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   install its OpenTofu state and variables first (steps 3 and 4), then use only
   a saved plan that changes the three cluster Nodes and nothing on the
   Standalone VMs `db01` or `obj01` (step 5).
-- `python3`, `kubectl`, `helm` 3.x, `ansible-playbook`, and the Ansible
+- `python3`, `kubectl`, `helm` 3.x (not 4), `ansible-playbook`, and the Ansible
   collections from `ansible/requirements.yml` on the trusted control machine.
+- The Python packages `kubernetes==32.0.1`, `ansible-core==2.19.2`, and
+  `netaddr==1.3.0`, all in the Python that runs `ansible-playbook`. The first
+  play of `site.yml` checks for the tools, `kubernetes`, and `netaddr`, and
+  stops before it changes a Node.
 - If a cluster Node VM is missing, the `tofu` CLI and the Proxmox API token
   environment variables from `docs/spec/build-spec.md`, used only in step 5
   after the recovered OpenTofu state and variables are installed.

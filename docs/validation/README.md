@@ -38,7 +38,7 @@ reuses one connection for all tasks of a run.
 Run the local equivalent from the repository root:
 
 ```bash
-python3 -m pip install kubernetes==32.0.1 ansible-core==2.19.2
+python3 -m pip install kubernetes==32.0.1 ansible-core==2.19.2 netaddr==1.3.0
 ansible-galaxy collection install --no-deps --requirements-file ansible/requirements.yml
 python3 scripts/check_collection_dependencies.py
 gitleaks git . --log-opts="-m HEAD" --redact
