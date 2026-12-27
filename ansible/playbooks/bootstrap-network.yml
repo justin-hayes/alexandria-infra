@@ -11,6 +11,7 @@
     lb_ipam_pool_stop: 192.168.0.247
     extra_cilium_values: {}
     cilium_test_namespace_labels: {}
+    trial_checks_enabled: false
     gateway_api_crd_files:
       gatewayclasses: gateway.networking.k8s.io_gatewayclasses.yaml
       gateways: gateway.networking.k8s.io_gateways.yaml
@@ -66,6 +67,13 @@
         masquerade: true
 
   tasks:
+    - name: Refuse trial checks with the live k3s-ansible context
+      ansible.builtin.assert:
+        that: not (trial_checks_enabled and kube_context == 'k3s-ansible')
+        fail_msg: >-
+          trial_checks_enabled cannot be used with the live kube_context
+          k3s-ansible.
+
     - name: Require the trusted control-machine tools
       ansible.builtin.command: "{{ item.command }}"
       loop:
@@ -465,6 +473,612 @@
             api_version: v1
             kind: Namespace
             name: cilium-test
+
+    - name: Verify trial cluster DNS, denied traffic, and a Gateway route
+      when: trial_checks_enabled
+      block:
+        - name: Create the temporary trial checks namespace
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Namespace
+              metadata:
+                name: talos-trial-checks
+                labels:
+                  pod-security.kubernetes.io/enforce: restricted
+
+        - name: Create the temporary platform Gateway namespace
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Namespace
+              metadata:
+                name: platform-gateway
+
+        - name: Create the trial server Service
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Service
+              metadata:
+                name: trial-server
+                namespace: talos-trial-checks
+              spec:
+                selector:
+                  app: trial-server
+                ports:
+                  - name: http
+                    port: 8080
+                    targetPort: 8080
+
+        - name: Create the trial route server Service
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Service
+              metadata:
+                name: trial-route-server
+                namespace: talos-trial-checks
+              spec:
+                selector:
+                  app: trial-route-server
+                ports:
+                  - name: http
+                    port: 8080
+                    targetPort: 8080
+
+        - name: Create the trial server Pod on trial02
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: trial-server
+                namespace: talos-trial-checks
+                labels:
+                  app: trial-server
+              spec:
+                nodeSelector:
+                  kubernetes.io/hostname: trial02
+                containers:
+                  - name: server
+                    image: registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85
+                    args:
+                      - netexec
+                      - --http-port=8080
+                      - --udp-port=-1
+                    ports:
+                      - name: http
+                        containerPort: 8080
+                    securityContext:
+                      runAsNonRoot: true
+                      runAsUser: 65534
+                      runAsGroup: 65534
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop:
+                          - ALL
+                      seccompProfile:
+                        type: RuntimeDefault
+
+        - name: Create the trial route server Pod on trial02
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: trial-route-server
+                namespace: talos-trial-checks
+                labels:
+                  app: trial-route-server
+              spec:
+                nodeSelector:
+                  kubernetes.io/hostname: trial02
+                containers:
+                  - name: server
+                    image: registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85
+                    args:
+                      - netexec
+                      - --http-port=8080
+                      - --udp-port=-1
+                    ports:
+                      - name: http
+                        containerPort: 8080
+                    securityContext:
+                      runAsNonRoot: true
+                      runAsUser: 65534
+                      runAsGroup: 65534
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop:
+                          - ALL
+                      seccompProfile:
+                        type: RuntimeDefault
+
+        - name: Create the trial DNS client Pod on trial01
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: trial-dns-client
+                namespace: talos-trial-checks
+                labels:
+                  app: trial-dns-client
+              spec:
+                nodeSelector:
+                  kubernetes.io/hostname: trial01
+                containers:
+                  - name: client
+                    image: registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85
+                    args:
+                      - pause
+                    securityContext:
+                      runAsNonRoot: true
+                      runAsUser: 65534
+                      runAsGroup: 65534
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop:
+                          - ALL
+                      seccompProfile:
+                        type: RuntimeDefault
+
+        - name: Create the first trial client Pod on trial01
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: trial-client-a
+                namespace: talos-trial-checks
+                labels:
+                  app: trial-client-a
+              spec:
+                nodeSelector:
+                  kubernetes.io/hostname: trial01
+                containers:
+                  - name: client
+                    image: registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85
+                    args:
+                      - pause
+                    securityContext:
+                      runAsNonRoot: true
+                      runAsUser: 65534
+                      runAsGroup: 65534
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop:
+                          - ALL
+                      seccompProfile:
+                        type: RuntimeDefault
+
+        - name: Create the second trial client Pod on trial02
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: trial-client-b
+                namespace: talos-trial-checks
+                labels:
+                  app: trial-client-b
+              spec:
+                nodeSelector:
+                  kubernetes.io/hostname: trial02
+                containers:
+                  - name: client
+                    image: registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85
+                    args:
+                      - pause
+                    securityContext:
+                      runAsNonRoot: true
+                      runAsUser: 65534
+                      runAsGroup: 65534
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop:
+                          - ALL
+                      seccompProfile:
+                        type: RuntimeDefault
+
+        - name: Wait for the trial check Pods to become Ready
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks wait
+              --for=condition=Ready pod/trial-server pod/trial-route-server
+              pod/trial-dns-client pod/trial-client-a pod/trial-client-b
+              --timeout=5m
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Resolve the trial Service name from the client Pod on trial01
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks exec
+              trial-dns-client -- curl -fsS --max-time 10
+              http://trial-server.talos-trial-checks.svc.cluster.local:8080/hostname
+          register: trial_dns_answer
+          until: >-
+            trial_dns_answer.rc == 0 and
+            trial_dns_answer.stdout | trim == 'trial-server'
+          retries: 12
+          delay: 5
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Confirm the trial DNS answers from the server Pod on trial02
+          ansible.builtin.assert:
+            that:
+              - trial_dns_answer.rc == 0
+              - trial_dns_answer.stdout | trim == 'trial-server'
+            fail_msg: >-
+              The trial DNS did not resolve the Service name to the server Pod
+              on the other Node.
+
+        - name: Resolve a missing trial Service name from the client Pod on trial01
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks exec
+              trial-dns-client -- /agnhost connect --timeout=5s
+              trial-missing.talos-trial-checks.svc.cluster.local:8080
+          register: trial_dns_missing
+          failed_when: false
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Confirm the trial DNS refuses an unknown Service name
+          ansible.builtin.assert:
+            that:
+              - trial_dns_missing.rc != 0
+              - "'DNS' in trial_dns_missing.stderr"
+            fail_msg: The trial DNS answered a Service name that does not exist.
+
+        - name: Probe the trial server before applying the denial policy
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks exec
+              trial-client-a -- curl -fsS --max-time 10
+              http://trial-server.talos-trial-checks.svc.cluster.local:8080/hostname
+          register: trial_policy_initial
+          until: >-
+            trial_policy_initial.rc == 0 and
+            trial_policy_initial.stdout | trim == 'trial-server'
+          retries: 12
+          delay: 5
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Confirm the trial server answers before denial
+          ansible.builtin.assert:
+            that:
+              - trial_policy_initial.rc == 0
+              - trial_policy_initial.stdout | trim == 'trial-server'
+            fail_msg: The trial server did not answer before the denial policy.
+
+        - name: Apply a default-deny ingress CiliumNetworkPolicy to the trial server
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: cilium.io/v2
+              kind: CiliumNetworkPolicy
+              metadata:
+                name: trial-server-default-deny
+                namespace: talos-trial-checks
+              spec:
+                endpointSelector:
+                  matchLabels:
+                    app: trial-server
+                ingress:
+                  - {}
+
+        - name: Probe the trial server after applying the default-deny policy
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks exec
+              trial-client-a -- curl -fsS --max-time 10
+              http://trial-server.talos-trial-checks.svc.cluster.local:8080/hostname
+          register: trial_policy_denied
+          failed_when: false
+          until: trial_policy_denied.rc != 0
+          retries: 12
+          delay: 5
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Confirm the default-deny policy refuses the first trial client
+          ansible.builtin.assert:
+            that:
+              - trial_policy_denied.rc != 0
+            fail_msg: The default-deny policy did not refuse the first trial client.
+
+        - name: Allow only the first trial client with a CiliumNetworkPolicy
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: cilium.io/v2
+              kind: CiliumNetworkPolicy
+              metadata:
+                name: trial-server-allow-client-a
+                namespace: talos-trial-checks
+              spec:
+                endpointSelector:
+                  matchLabels:
+                    app: trial-server
+                ingress:
+                  - fromEndpoints:
+                      - matchLabels:
+                          app: trial-client-a
+
+        - name: Probe the trial server after allowing the first client
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks exec
+              trial-client-a -- curl -fsS --max-time 10
+              http://trial-server.talos-trial-checks.svc.cluster.local:8080/hostname
+          register: trial_policy_allowed
+          until: >-
+            trial_policy_allowed.rc == 0 and
+            trial_policy_allowed.stdout | trim == 'trial-server'
+          retries: 12
+          delay: 5
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Confirm the allow policy admits the first trial client
+          ansible.builtin.assert:
+            that:
+              - trial_policy_allowed.rc == 0
+              - trial_policy_allowed.stdout | trim == 'trial-server'
+            fail_msg: The allow policy did not admit the first trial client.
+
+        - name: Probe the trial server from the second client after the allow policy
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks exec
+              trial-client-b -- curl -fsS --max-time 10
+              http://trial-server.talos-trial-checks.svc.cluster.local:8080/hostname
+          register: trial_policy_other_denied
+          failed_when: false
+          until: trial_policy_other_denied.rc != 0
+          retries: 12
+          delay: 5
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Confirm the allow policy still refuses the second trial client
+          ansible.builtin.assert:
+            that:
+              - trial_policy_other_denied.rc != 0
+            fail_msg: The allow policy admitted the second trial client.
+
+        - name: Create the temporary shared Gateway in platform-gateway
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            apply: true
+            server_side_apply:
+              field_manager: alexandria-infra
+            definition:
+              apiVersion: gateway.networking.k8s.io/v1
+              kind: Gateway
+              metadata:
+                name: shared
+                namespace: platform-gateway
+              spec:
+                gatewayClassName: cilium
+                listeners:
+                  - name: http
+                    protocol: HTTP
+                    port: 80
+                    allowedRoutes:
+                      namespaces:
+                        from: All
+
+        - name: Create the temporary trial.test HTTPRoute
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: gateway.networking.k8s.io/v1
+              kind: HTTPRoute
+              metadata:
+                name: trial-route
+                namespace: talos-trial-checks
+              spec:
+                parentRefs:
+                  - name: shared
+                    namespace: platform-gateway
+                hostnames:
+                  - trial.test
+                rules:
+                  - matches:
+                      - path:
+                          type: PathPrefix
+                          value: /
+                    backendRefs:
+                      - name: trial-route-server
+                        port: 8080
+
+        - name: Read the temporary shared Gateway address
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            api_version: gateway.networking.k8s.io/v1
+            kind: Gateway
+            namespace: platform-gateway
+            name: shared
+          register: trial_gateway
+          until: >-
+            trial_gateway.resources | length == 1 and
+            (trial_gateway.resources[0].status.addresses | default([]) | length) == 1 and
+            trial_gateway.resources[0].status.addresses[0].value == '192.168.0.248'
+          retries: 30
+          delay: 5
+
+        - name: Confirm the temporary shared Gateway receives the trial pool address
+          ansible.builtin.assert:
+            that:
+              - trial_gateway.resources | length == 1
+              - >-
+                (trial_gateway.resources[0].status.addresses | default([]) | length) == 1
+              - >-
+                trial_gateway.resources[0].status.addresses[0].value == '192.168.0.248'
+            fail_msg: >-
+              The temporary shared Gateway did not receive 192.168.0.248 from
+              the trial pool.
+
+        - name: Probe trial.test through the trial route from the client Pod on trial01
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks exec
+              trial-client-a -- curl -fsS --max-time 10 -H 'Host: trial.test'
+              http://192.168.0.248/hostname
+          register: trial_route_answer_trial01
+          until: >-
+            trial_route_answer_trial01.rc == 0 and
+            trial_route_answer_trial01.stdout | trim == 'trial-route-server'
+          retries: 30
+          delay: 5
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Confirm trial.test answers from the client Pod on trial01
+          ansible.builtin.assert:
+            that:
+              - trial_route_answer_trial01.rc == 0
+              - trial_route_answer_trial01.stdout | trim == 'trial-route-server'
+            fail_msg: The trial route did not answer trial.test from trial01.
+
+        - name: Probe trial.test through the trial route from the client Pod on trial02
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks exec
+              trial-client-b -- curl -fsS --max-time 10 -H 'Host: trial.test'
+              http://192.168.0.248/hostname
+          register: trial_route_answer_trial02
+          until: >-
+            trial_route_answer_trial02.rc == 0 and
+            trial_route_answer_trial02.stdout | trim == 'trial-route-server'
+          retries: 30
+          delay: 5
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Confirm trial.test answers from the client Pod on trial02
+          ansible.builtin.assert:
+            that:
+              - trial_route_answer_trial02.rc == 0
+              - trial_route_answer_trial02.stdout | trim == 'trial-route-server'
+            fail_msg: The trial route did not answer trial.test from trial02.
+
+        - name: Probe other.test through the trial route from the client Pod on trial01
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks exec
+              trial-client-a -- curl -sS --max-time 10 -o /dev/null
+              -w '%{http_code}' -H 'Host: other.test' http://192.168.0.248/
+          register: trial_route_unknown_trial01
+          failed_when: false
+          until: >-
+            trial_route_unknown_trial01.rc == 0 and
+            trial_route_unknown_trial01.stdout | trim == '404'
+          retries: 30
+          delay: 5
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Confirm other.test returns 404 from the client Pod on trial01
+          ansible.builtin.assert:
+            that:
+              - trial_route_unknown_trial01.rc == 0
+              - trial_route_unknown_trial01.stdout | trim == '404'
+            fail_msg: The trial route did not return 404 for the unknown host from trial01.
+
+        - name: Probe other.test through the trial route from the client Pod on trial02
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks exec
+              trial-client-b -- curl -sS --max-time 10 -o /dev/null
+              -w '%{http_code}' -H 'Host: other.test' http://192.168.0.248/
+          register: trial_route_unknown_trial02
+          failed_when: false
+          until: >-
+            trial_route_unknown_trial02.rc == 0 and
+            trial_route_unknown_trial02.stdout | trim == '404'
+          retries: 30
+          delay: 5
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Confirm other.test returns 404 from the client Pod on trial02
+          ansible.builtin.assert:
+            that:
+              - trial_route_unknown_trial02.rc == 0
+              - trial_route_unknown_trial02.stdout | trim == '404'
+            fail_msg: The trial route did not return 404 for the unknown host from trial02.
+      always:
+        - name: Remove the temporary trial checks namespace
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: absent
+            api_version: v1
+            kind: Namespace
+            name: talos-trial-checks
+
+        - name: Remove the temporary platform Gateway namespace
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: absent
+            api_version: v1
+            kind: Namespace
+            name: platform-gateway
 
     - name: Read the bootstrap verification marker
       kubernetes.core.k8s_info:
