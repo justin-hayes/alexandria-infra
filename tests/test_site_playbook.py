@@ -118,6 +118,17 @@ class SitePlaybookTests(unittest.TestCase):
             "k3s and Argo CD would both own the local-path StorageClass (BOOT-03)",
         )
 
+    def test_k3s_leaves_metrics_server_to_argo_cd(self) -> None:
+        inventory = yaml.safe_load(
+            (ROOT / "ansible/inventory.yml").read_text(encoding="utf-8")
+        )
+        cluster = inventory["all"]["children"]["k3s_cluster"]["vars"]
+        self.assertIn(
+            "--disable=metrics-server",
+            cluster["extra_server_args"].split(),
+            "k3s and Argo CD would both own the metrics APIService (BOOT-03)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
