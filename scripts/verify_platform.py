@@ -713,7 +713,7 @@ class HttpProbeClient:
     def argocd_settings_grpc_web(
         self, address: str, port: int, hostname: str
     ) -> dict[str, Any]:
-        """Call Argo CD's public settings method the way its CLI does."""
+        """Send the CLI's first gRPC-web request, over HTTP/1.1."""
         status, headers, body = self._exchange(
             address, port, hostname, "POST", ARGOCD_GRPC_WEB_PATH
         )
