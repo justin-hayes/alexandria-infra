@@ -29,7 +29,9 @@ NODES = frozenset({"192.168.0.17/32", "192.168.0.18/32"})
 PODS = frozenset({"10.42.0.0/16"})
 TRUSTED_CONTROL_MACHINE = frozenset({"192.168.0.100/32"})
 
-# Port, protocol, where, admitted from (parent spec #237 firewall table).
+# Port, protocol, where, admitted from. This is the #237 firewall table plus
+# TCP 4244 from Pods, which Cilium Hubble Relay needs on the trial (the live
+# Node ufw allows all Pods to reach Node services).
 FIREWALL_TABLE = (
     ("tcp", 6443, "control plane", NODES | PODS | TRUSTED_CONTROL_MACHINE),
     ("tcp", 50000, "both", NODES | TRUSTED_CONTROL_MACHINE),

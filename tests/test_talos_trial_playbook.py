@@ -517,6 +517,15 @@ class TalosTrialPlaybookTests(unittest.TestCase):
         )
 
         tasks = list(iter_tasks(play))
+        etcd_task = next(
+            task
+            for task in tasks
+            if task.get("name") == "Read the trial etcd members"
+        )
+        self.assertEqual(
+            etcd_task["ansible.builtin.command"]["argv"][:3],
+            ["timeout", "15", "talosctl"],
+        )
         generation_tasks = [
             task
             for task in tasks

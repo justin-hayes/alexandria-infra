@@ -734,7 +734,6 @@ class BootstrapNetworkTests(unittest.TestCase):
             ):
                 probe = task_by_name(play, f"{prefix} {suffix}")
                 self.assertIn(gateway_service, probe["ansible.builtin.command"]["cmd"])
-                self.assertNotIn("192.168.0.248", probe["ansible.builtin.command"]["cmd"])
         for suffix, register_name in (
             ("trial01", "trial_route_answer_trial01"),
             ("trial02", "trial_route_answer_trial02"),

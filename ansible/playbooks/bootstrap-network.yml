@@ -968,6 +968,9 @@
               The temporary shared Gateway did not receive 192.168.0.248 from
               the trial pool.
 
+        # Cilium 1.20.6 does not translate the Gateway LoadBalancer address for
+        # Pods, so probe the generated Service frontend while the Gateway
+        # address assertion above still requires 192.168.0.248 from the pool.
         - name: Probe trial.test through the trial route from the client Pod on trial01
           ansible.builtin.command:
             cmd: >-

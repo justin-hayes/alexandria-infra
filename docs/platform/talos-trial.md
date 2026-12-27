@@ -29,7 +29,7 @@ configuration, `talosconfig`, or kubeconfig.
 - The #239 pre-flight checks recorded on issue #239 with their date and the
   import storage name. The memory check in step 1 is repeated before the first
   start and before every later start of the trial VMs.
-- `python3`, `kubectl`, `helm` 3.x, `ansible-playbook` with the collections from
+- `python3`, `kubectl`, `helm` 3.x or 4.x, `ansible-playbook` with the collections from
   `ansible/requirements.yml`, OpenTofu 1.13.13, `jq`, `git`, `gpg`, and SSH
   access to `db01` (`192.168.0.15`, user `justin`) as configured in
   `ansible/inventory.yml`. `talosctl` 1.15.0 is installed in step 2.
