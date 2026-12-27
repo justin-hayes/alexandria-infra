@@ -88,6 +88,8 @@ TRIAL_GATES = (
     "legacy-datapath-absent",
     "cross-node-connectivity",
 )
+TRIAL_ONLY_GATES = ("node-firewall",)
+TRIAL_ALLOWED_GATES = TRIAL_GATES + TRIAL_ONLY_GATES
 CLUSTER_EXPECTATIONS: dict[str, dict[str, Any]] = {
     CLUSTER_LIVE: {
         "expected_nodes": 3,
@@ -110,7 +112,7 @@ CLUSTER_EXPECTATIONS: dict[str, dict[str, Any]] = {
         "ipam_mode": "kubernetes",
         "kubeconfig": "~/.config/alexandria/talos-trial/kubeconfig",
         "context": "admin@talos-trial",
-        "allowed_gates": TRIAL_GATES,
+        "allowed_gates": TRIAL_ALLOWED_GATES,
         "use_allowlist": False,
         "observe_platform_pins": False,
         "component_pins": (
@@ -121,6 +123,17 @@ CLUSTER_EXPECTATIONS: dict[str, dict[str, Any]] = {
             ("Argo CD chart", "vars", "argocd_chart_version"),
             ("Argo CD", "vars", "argocd_version"),
         ),
+    },
+}
+NODE_FIREWALL_PROBE_TIMEOUT = 3.0
+NODE_FIREWALL_RULES: dict[str, dict[str, tuple[int, ...]]] = {
+    "192.168.0.17": {
+        "required": (6443, 50000),
+        "forbidden": (2379, 4240, 10250, 50001),
+    },
+    "192.168.0.18": {
+        "required": (50000,),
+        "forbidden": (2379, 4240, 6443, 10250, 50001),
     },
 }
 EXPECTED_REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
@@ -609,9 +622,14 @@ class HttpProbeClient:
             "body": body_bytes.decode("utf-8", errors="replace"),
         }
 
-    def tcp_connect(self, address: str, port: int) -> bool:
+    def tcp_connect(
+        self, address: str, port: int, timeout: float | None = None
+    ) -> bool:
+        connect_timeout = self._timeout if timeout is None else timeout
         try:
-            with socket.create_connection((address, port), timeout=self._timeout):
+            with socket.create_connection(
+                (address, port), timeout=connect_timeout
+            ):
                 return True
         except (ConnectionRefusedError, TimeoutError, socket.timeout):
             return False
@@ -689,9 +707,23 @@ class RecordedHttpProbeClient:
             raise ClusterUnreachable("recorded HTTPS body is malformed")
         return {"status": status, "body": body}
 
-    def tcp_connect(self, address: str, port: int) -> bool:
-        del address, port
+    def tcp_connect(
+        self, address: str, port: int, timeout: float | None = None
+    ) -> bool:
+        del timeout
         section = self._section()
+        tcp_answers = section.get("tcp")
+        if tcp_answers is not None:
+            if not isinstance(tcp_answers, dict):
+                raise ClusterUnreachable(
+                    "recorded tcp answers must be an object"
+                )
+            key = f"{address}:{port}"
+            if key not in tcp_answers:
+                raise ClusterUnreachable(
+                    f"recorded tcp answers have no answer for {key}"
+                )
+            return _recorded_tcp_answer(tcp_answers[key], key)
         entry = section.get("port_80")
         if not isinstance(entry, dict):
             raise ClusterUnreachable(
@@ -716,6 +748,30 @@ class RecordedHttpProbeClient:
         if not isinstance(connected, bool):
             raise ClusterUnreachable("recorded port 80 answer is malformed")
         return connected
+
+
+def _recorded_tcp_answer(entry: Any, label: str) -> bool:
+    if not isinstance(entry, dict):
+        raise ClusterUnreachable(f"recorded TCP answer for {label} is malformed")
+    if entry.get("malformed") is True:
+        raise ClusterUnreachable(f"recorded TCP answer for {label} is malformed")
+    outcome = entry.get("outcome")
+    if outcome is not None:
+        if outcome in (
+            "refused",
+            "timeout",
+            "host-unreachable",
+            "network-unreachable",
+        ):
+            return False
+        raise ClusterUnreachable(f"recorded TCP probe for {label} failed")
+    error = entry.get("error")
+    if error is not None:
+        raise ClusterUnreachable(f"recorded TCP probe for {label} failed")
+    connected = entry.get("connected")
+    if not isinstance(connected, bool):
+        raise ClusterUnreachable(f"recorded TCP answer for {label} is malformed")
+    return connected
 
 
 def _dns_name_bytes(name: str) -> bytes:
@@ -1440,10 +1496,14 @@ class Evaluation:
             self._http_probe = HttpProbeClient()
         return self._http_probe.https_get(address, port, hostname, path)
 
-    def tcp_connect(self, address: str, port: int) -> bool:
+    def tcp_connect(
+        self, address: str, port: int, timeout: float | None = None
+    ) -> bool:
         if self._http_probe is None:
             self._http_probe = HttpProbeClient()
-        return self._http_probe.tcp_connect(address, port)
+        if timeout is None:
+            return self._http_probe.tcp_connect(address, port)
+        return self._http_probe.tcp_connect(address, port, timeout)
 
 
 def sanitize_text(text: str) -> str:
@@ -3892,6 +3952,53 @@ def gate_smoke_denials(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def gate_node_firewall(context: Evaluation) -> tuple[bool, str]:
+    unanswered_nodes: list[str] = []
+    problems: list[str] = []
+    for address, rules in NODE_FIREWALL_RULES.items():
+        required = rules["required"]
+        forbidden = rules["forbidden"]
+        answers = {
+            port: context.tcp_connect(
+                address, port, timeout=NODE_FIREWALL_PROBE_TIMEOUT
+            )
+            for port in (*required, *forbidden)
+        }
+        if not any(answers[port] for port in required):
+            unanswered_nodes.append(address)
+            continue
+        parts: list[str] = []
+        silent_required = [
+            str(port) for port in required if not answers[port]
+        ]
+        if silent_required:
+            parts.append(
+                f"required {', '.join(silent_required)} did not answer"
+            )
+        answering_forbidden = [
+            str(port) for port in forbidden if answers[port]
+        ]
+        if answering_forbidden:
+            parts.append(
+                "answered forbidden " + ", ".join(answering_forbidden)
+            )
+        if parts:
+            problems.append(f"{address}: " + "; ".join(parts))
+    if unanswered_nodes:
+        raise ClusterUnreachable(
+            "no required port answered on Node(s) "
+            + ", ".join(unanswered_nodes)
+            + "; Node may be off"
+        )
+    if problems:
+        return False, "; ".join(problems)
+    summary = "; ".join(
+        f"{address} answers required {', '.join(str(p) for p in rules['required'])}"
+        for address, rules in NODE_FIREWALL_RULES.items()
+    )
+    return True, summary + "; forbidden ports did not answer"
+
+
 EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "api-reachable": gate_api_reachable,
     "nodes-ready": gate_nodes_ready,
@@ -3902,6 +4009,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "hubble-relay": gate_hubble_relay,
     "legacy-datapath-absent": gate_legacy_datapath_absent,
     "cross-node-connectivity": gate_cross_node_connectivity,
+    "node-firewall": gate_node_firewall,
     "argocd-healthy": gate_argocd_healthy,
     "repository-scope": gate_repository_scope,
     "root-handoff": gate_root_handoff,
@@ -4275,12 +4383,19 @@ def run(
 
     all_known_gates = {
         gate for gates in VERDICT_GATES.values() for gate in gates
-    }
+    } | set(TRIAL_ONLY_GATES)
     requested_gates: list[str] = []
     if args.gates:
         for gate in args.gates:
             if gate not in all_known_gates:
                 print(f"ERROR: unknown gate {gate!r}", file=sys.stderr)
+                return 2
+            if gate in TRIAL_ONLY_GATES and args.cluster != CLUSTER_TRIAL:
+                print(
+                    f"ERROR: gate {gate!r} is accepted only for --cluster "
+                    f"{CLUSTER_TRIAL}",
+                    file=sys.stderr,
+                )
                 return 2
             if allowed_gates is not None and gate not in allowed_gates:
                 print(
