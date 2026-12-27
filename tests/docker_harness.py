@@ -1468,6 +1468,15 @@ class DockerHarness:
                 f"the NFS server did not start in {server}:\n{_output(started)}\n{_output(journal)}"
             )
         self.wait_for_local_port(server, 2049, timeout=30.0)
+        # Without these daemons nfsd accepts connections but never answers. A mount then
+        # hangs holding a kernel-wide lock, which blocks NFS mounts in every container.
+        for unit in ("nfs-mountd.service", "nfsdcld.service"):
+            state = self.exec_in(server, ["systemctl", "is-active", unit], check=False)
+            if state.stdout.strip() != "active":
+                journal = self.exec_in(
+                    server, ["journalctl", "--no-pager", "-n", "20", "-u", unit], check=False
+                )
+                raise RuntimeError(f"{unit} is not running in {server}:\n{_output(journal)}")
         return self._container_addresses[server], NFS_EXPORT_PATH
 
     def stop_nfs_share(

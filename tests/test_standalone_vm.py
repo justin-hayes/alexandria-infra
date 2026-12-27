@@ -531,6 +531,15 @@ class StandaloneVMBaselineTests(_DockerCommandTestCase):
             )
         self.assertEqual(harness.remaining_resources(), [])
 
+    def test_backup_share_is_refused_when_an_nfs_daemon_is_not_running(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            harness.exec_in(server, ["systemctl", "mask", "nfsdcld.service"])
+            with self.assertRaisesRegex(RuntimeError, "nfsdcld.service is not running"):
+                harness.start_nfs_share(server)
+        self.assertEqual(harness.remaining_resources(), [])
+
     def test_cleanup_leaves_preexisting_same_name_resources_untouched(self) -> None:
         suffix = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
         net_label = f"pre-net-{suffix}"
