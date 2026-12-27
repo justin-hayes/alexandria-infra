@@ -14,7 +14,9 @@ Run everything from the trusted control machine.
   `alexandria-platform` repository.
 - The admin kubeconfig at `~/.kube/config` with context `k3s-ansible`, plus
   `kubectl`, `python3`, and `ansible-playbook` with the collections pinned in
-  `ansible/requirements.yml`.
+  `ansible/requirements.yml`. `site.yml` also needs the tools and Python
+  packages in the
+  [rebuild prerequisites](rebuild-from-empty-nodes.md#prerequisites).
 - The Ansible Vault passphrase in a protected file or prompt when a Bootstrap
   playbook will run; never on a command line or in logs.
 - The Synology recovery share at `/srv/alexandria-recovery`, with the Synology

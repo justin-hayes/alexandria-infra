@@ -1,4 +1,50 @@
 ---
+# A missing tool or package would otherwise stop the run after k3s has already
+# restarted. The Python that runs this playbook also runs the localhost modules
+# and the ansible.utils filters, so the packages must be there.
+- name: Check the control machine before a Node changes
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  tasks:
+    - name: Try the required tools and Python packages
+      ansible.builtin.command:
+        argv: "{{ item.argv }}"
+      loop:
+        - need: kubectl
+          argv: [kubectl, version, --client]
+        # The pinned kubernetes.core does not support Helm 4.
+        - need: Helm 3.x
+          argv: [helm, version, --short]
+          output: 'v3\.'
+        - need: the Python package kubernetes
+          argv: ["{{ ansible_playbook_python }}", -c, import kubernetes]
+        - need: the Python package netaddr
+          argv: ["{{ ansible_playbook_python }}", -c, import netaddr]
+      loop_control:
+        label: "{{ item.need }}"
+      register: control_machine
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Require the tools and Python packages
+      ansible.builtin.assert:
+        that:
+          - item.rc == 0
+          - item.stdout is match(item.item.output | default(''))
+        fail_msg: >-
+          The control machine needs {{ item.item.need }}. See the prerequisites
+          in docs/platform/rebuild-from-empty-nodes.md.
+          "{{ item.item.argv | join(' ') }}" gave:
+          {{ (item.stdout or item.stderr or item.msg).splitlines()
+          | last | default('no output') }}
+        quiet: true
+      loop: "{{ control_machine.results }}"
+      loop_control:
+        label: "{{ item.item.need }}"
+
 - name: Harden standalone VMs
   hosts: standalone
   become: true
