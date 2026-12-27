@@ -347,7 +347,8 @@ certificate requests, exec, attach, port-forward, and the Pod, Service and Node
 proxies. A grant in one namespace or on one name would escape those reviews, so
 it also lists every binding: only the `alexandria-readonly`
 `ClusterRoleBinding` may name the user, and no `RoleBinding` may name
-`system:authenticated` or `system:unauthenticated`. `argocd-sso` resolves `argocd.apps.justinhayes.me` to `192.168.0.240`
+`system:authenticated` or `system:unauthenticated`.
+`argocd-sso` resolves `argocd.apps.justinhayes.me` to `192.168.0.240`
 and sends three HTTPS requests with certificate verification and no credential:
 a GET of `/api/v1/settings` must answer 200 and report a Dex connector of type
 `github`, a GET of `/api/v1/applications` must be refused with 401, and a
