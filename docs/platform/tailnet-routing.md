@@ -57,6 +57,8 @@ only and are never interpreted as tailnet user identity (`NET-08`).
   window.
 - The recovery share and bundle passphrase, as in
   `docs/platform/recovery-bundle.md`, for the retained evidence record.
+- The [read-only credential](readonly-credential.md), issued and unexpired: the
+  readiness commands here run without `--context`.
 
 ## Authoritative inputs
 

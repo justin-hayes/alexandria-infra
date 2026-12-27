@@ -41,6 +41,8 @@ commit an API access token, state contents, or tfvars contents.
 - A session on the trusted control machine that does not depend on Tailscale,
   such as SSH to `192.168.0.100`, while you apply, and the change window for
   this external configuration mutation.
+- The [read-only credential](readonly-credential.md), issued and unexpired: the
+  readiness commands here run without `--context`.
 
 ## Authoritative inputs
 

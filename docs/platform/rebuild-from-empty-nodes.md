@@ -32,6 +32,13 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   on a command line or in a log.
 - The operator's admin kubeconfig at `~/.kube/config` with context
   `k3s-ansible`; k3s-ansible writes this context during installation.
+- `api.github.com` reachable from the control machine. The `repository-scope`
+  gate sends one read-only `GET` there; during a GitHub outage it is an
+  evaluation error (exit 2) and no verdict is granted.
+- From step 9 on, the readiness command runs without `--context` and uses the
+  [read-only credential](readonly-credential.md), which step 8 issues.
+- For step 10, the operator with their GitHub account, a web browser and the
+  `argocd` CLI.
 
 ## Authoritative inputs
 
@@ -225,7 +232,26 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    [docs/platform/private-dns-split.md](private-dns-split.md). Never edit split
    DNS directly in the Tailscale admin console.
 
-10. If rebuild diagnosis changed the Ansible Vault or OpenTofu state as an
+10. Before relying on GitHub sign-in, the operator proves it on the rebuilt
+    cluster. The `argocd-sso` gate cannot sign in to GitHub. Sign in at
+    `https://argocd.apps.justinhayes.me` in a private browser window, then with
+    the CLI as in
+    [Sign in from the command line](argocd-oauth-app.md#sign-in-from-the-command-line).
+    Then evaluate the live policy for the operator's numeric ID and for another
+    user's, here `1`:
+
+    ```bash
+    argocd admin settings rbac can 1644362 sync applications '*/*' \
+      --namespace argocd --context k3s-ansible
+    argocd admin settings rbac can 1 get applications '*/*' \
+      --namespace argocd --context k3s-ansible
+    ```
+
+    The first answers `Yes`. The second answers `No` and exits 1. A warning
+    that `role:admin` is not in the policy is expected, because that role is
+    built in.
+
+11. If rebuild diagnosis changed the Ansible Vault or OpenTofu state as an
    accepted change, or step 9 changed git-ignored `tofu/external/terraform.tfvars`,
    create and verify a new bundle from the same checkout used for this rebuild
    (the canonical trusted checkout below; substitute its path with the checkout
@@ -271,6 +297,8 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   docs/evidence/platform/` exits 0 with `PlatformReady: granted`; all
   PlatformReady gates pass and the report is written under
   `docs/evidence/platform/`.
+- The operator's browser and CLI sign-in work, and the policy allows the
+  operator's ID and refuses user ID `1`.
 - No Vault passphrase, bundle passphrase, secret value, private key, token,
   live private address in tracked Git, or decrypted bundle content appears in
   output or is left in a temporary directory.
@@ -301,6 +329,9 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   before applying split DNS; correct the git-ignored inputs and repeat the
   pre-apply comparison and reviewed plan in
   [docs/platform/private-dns-split.md](private-dns-split.md).
+- A failed sign-in in step 10, or a policy answer other than `Yes` for the
+  operator and `No` for user ID `1`. Do not rely on GitHub sign-in; see
+  [argocd-oauth-app.md](argocd-oauth-app.md).
 - A `split-dns` gate failure after apply, or any plan outside
   `tailscale_dns_split_nameservers.apps`. Stop and follow
   [docs/platform/private-dns-split.md](private-dns-split.md).
@@ -344,7 +375,8 @@ Synology snapshot check result (`LIFE-08`), the repository revision and
 component pins, the bundle path and `verify` result, any OpenTofu plan address
 list and apply result, the `reset.yml` and both `site.yml` run summaries, the
 `git check-ignore` and `git status` results, the sanitized private DNS address
-comparison and split-DNS reapply/verification result, and the
+comparison and split-DNS reapply/verification result, the operator's browser and
+CLI sign-in results, both policy answers, and the
 `verify_platform.py` report path with the final `BootstrapReady` and
 `PlatformReady` verdicts. Record any failure and the rollback or rebuild
 action. Never record bundle contents, passphrases, Vault values, OpenTofu

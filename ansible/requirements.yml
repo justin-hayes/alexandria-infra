@@ -12,17 +12,6 @@ collections:
     source: https://github.com/ansible-collections/kubernetes.core.git
     # 5.1.0
     version: c93a7e2459b0e589f065d954799973eb16c71e7b
-  - name: ansible-collections/community.docker
-    type: git
-    source: https://github.com/ansible-collections/community.docker.git
-    # 4.7.0
-    version: 8c66e6299c460ea753cd4f24779a0e96afa13d84
-  # Required by community.docker.
-  - name: ansible-collections/community.library_inventory_filtering
-    type: git
-    source: https://github.com/ansible-collections/community.library_inventory_filtering.git
-    # 1.1.5
-    version: 5f70dd8678885157cb186e8b64382a30cab3e12f
   # Required by k3s-ansible.
   - name: ansible-collections/ansible.posix
     type: git

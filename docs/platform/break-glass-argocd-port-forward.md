@@ -15,6 +15,9 @@ recovery paths, and the first changes nothing:
    playbook fetches the Argo CD chart from GitHub Pages, so this path does not
    work when GitHub is down. Use the `kubectl` path then.
 
+If the administrator is on and the playbook cannot turn it off, use the
+[offline shutdown](#turn-the-administrator-off-without-the-playbook).
+
 Run everything from the trusted control machine, from the canonical checkout of
 this repository on `main`.
 
@@ -31,6 +34,12 @@ this repository on `main`.
   port 80. Argo CD runs with `server.insecure: "true"` from
   `ansible/playbooks/bootstrap-argocd.yml`; TLS ends at the Gateway and local
   port-forward uses plain HTTP.
+- For the gates in step 9, the [read-only credential](readonly-credential.md) is
+  not needed, because every command here names the admin context. The
+  `BootstrapReady` verdict also needs `api.github.com`: `repository-scope` sends
+  one read-only `GET` there. While GitHub is down that gate is an evaluation
+  error (exit 2) and the verdict is withheld. Record that and run it again when
+  GitHub answers.
 
 ## Authoritative inputs
 
@@ -106,15 +115,23 @@ having been issued or being unexpired.
    ```bash
    kubectl --context k3s-ansible -n argocd get secret argocd-initial-admin-secret \
      -o go-template='{{.data.password | base64decode}}{{"\n"}}'
-   argocd login 127.0.0.1:8080 --plaintext --username admin
+   argocd login 127.0.0.1:8080 --plaintext --skip-test-tls --username admin
    ```
+
+   `--skip-test-tls` is needed: the CLI's TLS test resets the connection, which
+   ends the port-forward. While the administrator is on, the normal address
+   `https://argocd.apps.justinhayes.me` also accepts its login if the Gateway
+   works.
 
    Do not change the password, and create no local account or token. Do only
    what the recovery needs.
 
 6. Sign out (`argocd logout 127.0.0.1:8080`, or in the browser), stop the
    port-forward with `Ctrl-C` in its terminal (or terminate the recorded
-   background PID), then confirm no process or listener remains:
+   background PID), then confirm no process or listener remains.
+   `argocd logout` removes the token the CLI stored. It may warn that it could
+   not reach the server, because its TLS test can end the port-forward too. The
+   token is refused anyway once the administrator is off.
 
    ```bash
    ps -C kubectl -o pid=,args= | grep -F 'port-forward svc/argocd-server' \
@@ -125,7 +142,10 @@ having been issued or being unexpired.
 ### Turn the administrator off
 
 7. Run the playbook again without the switch. It turns the administrator off,
-   removes `argocd-initial-admin-secret` and clears the password hash:
+   restores `argocd-cm` and `argocd-rbac-cm`, removes
+   `argocd-initial-admin-secret`, and clears the password hash, the
+   administrator's tokens and every local account from `argocd-secret`, before
+   it waits on anything:
 
    ```bash
    cd ansible
@@ -144,15 +164,35 @@ having been issued or being unexpired.
    ```
 
    The first reports `NotFound`. The second lists no `admin.password`,
-   `admin.passwordMtime` or `accounts.` key, and the third no `accounts.` key.
+   `admin.passwordMtime`, `admin.tokens` or `accounts.` key, and the third no
+   `accounts.` key.
 
 9. Confirm the gates. `argocd-local-access` asks the real address, so it needs
    the Gateway and split DNS to be working again:
 
    ```bash
    python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
-   python3 scripts/verify_platform.py --gate argocd-local-access
+   python3 scripts/verify_platform.py --gate argocd-local-access --context k3s-ansible
    ```
+
+### Turn the administrator off without the playbook
+
+Use this only when the playbook cannot run, for example because Helm fails or
+GitHub is down. Turn the administrator off first: Argo CD then refuses its login
+and its sessions at once, without a restart, and a restart no longer generates a
+password. Then remove what is left:
+
+```bash
+kubectl --context k3s-ansible -n argocd patch configmap argocd-cm --type=merge \
+  -p '{"data":{"admin.enabled":"false"}}'
+kubectl --context k3s-ansible -n argocd delete secret argocd-initial-admin-secret \
+  --ignore-not-found
+kubectl --context k3s-ansible -n argocd patch secret argocd-secret --type=merge \
+  -p '{"data":{"admin.password":null,"admin.passwordMtime":null,"admin.tokens":null}}'
+```
+
+Check the result with the commands in step 8. Run step 7 as soon as the playbook
+works again, then step 9.
 
 ### Drill with the Gateway route removed
 
@@ -190,9 +230,9 @@ kubectl --context k3s-ansible -n argocd wait httproute/argocd-server \
   `v3.6.7` version.
 - No Service type, Ingress, Gateway or DNS record was changed, and anonymous
   access and the web terminal stayed off.
-- Afterwards `argocd-initial-admin-secret` is absent, no password hash, local
-  account, temporary local login or port-forward remains, and the password was
-  never saved or recorded.
+- Afterwards `argocd-initial-admin-secret` is absent, no password hash,
+  administrator token, local account, temporary local login or port-forward
+  remains, and the password was never saved or recorded.
 - `verify_platform.py --verdict BootstrapReady --context k3s-ansible` exits 0
   with `BootstrapReady: granted`, and `--gate argocd-local-access` passes.
 
@@ -200,9 +240,9 @@ kubectl --context k3s-ansible -n argocd wait httproute/argocd-server \
 
 - Never leave the administrator on: finish with step 7, even when the recovery
   failed. It is not a standing recovery login (`ACCESS-06`).
-- Never turn the administrator on by patching `argocd-cm` or `argocd-secret`,
-  and never commit a value for `argocd_break_glass_admin`; Ansible owns Argo CD
-  configuration (ADR 0008 §3).
+- Never turn the administrator on by patching `argocd-cm` or `argocd-secret`
+  (the offline shutdown only turns it off), and never commit a value for
+  `argocd_break_glass_admin`; Ansible owns Argo CD configuration (ADR 0008 §3).
 - Never write the administrator password, a session token or Secret data to a
   file, chat, notes, logs or evidence.
 - Never enable anonymous access or the web terminal, or create a local account.
@@ -229,15 +269,9 @@ kubectl --context k3s-ansible -n argocd wait httproute/argocd-server \
   cd ..
   ```
 
-- If `argocd-local-access` reports a local account, remove it, replacing
-  `<name>` with the reported account, then repeat step 9:
-
-  ```bash
-  kubectl --context k3s-ansible -n argocd patch configmap argocd-cm --type=merge \
-    -p '{"data":{"accounts.<name>":null,"accounts.<name>.enabled":null}}'
-  kubectl --context k3s-ansible -n argocd patch secret argocd-secret --type=merge \
-    -p '{"data":{"accounts.<name>.password":null,"accounts.<name>.passwordMtime":null,"accounts.<name>.tokens":null}}'
-  ```
+- If `argocd-local-access` reports a local account or an administrator token,
+  run the playbook without the switch, as in step 7, then repeat step 9. It
+  restores `argocd-cm` and removes those keys from `argocd-secret`.
 
 - If Git, DNS, or sign-in remains down after restoring access, apply only the
   minimum emergency change and then follow

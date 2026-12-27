@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import copy
+import itertools
+import json
 import re
 import unittest
 from pathlib import Path
@@ -25,18 +27,21 @@ LABEL_TASK = "Give the Argo CD namespace access to the Gateway"
 COMPLETE_WAIT_TASK = (
     "Wait for the Argo CD root Application to become Healthy at the complete catalog"
 )
+DEX_EXPIRY = {"idTokens": "8h", "refreshTokens": {"absoluteLifetime": "8h"}}
 DEX_CONFIG = {
+    "expiry": DEX_EXPIRY,
     "connectors": [
         {
             "type": "github",
             "id": "github",
             "name": "GitHub",
+            "grantTypes": ["authorization_code"],
             "config": {
                 "clientID": "$argocd-dex-github:clientID",
                 "clientSecret": "$argocd-dex-github:clientSecret",
             },
         }
-    ]
+    ],
 }
 SERVER_RESTRICTION = {
     "apiVersion": "cilium.io/v2",
@@ -62,7 +67,7 @@ SERVER_RESTRICTION = {
                     }
                 ]
             },
-            {"fromEntities": ["world"]},
+            {"fromEntities": ["world", "remote-node"]},
         ],
     },
 }
@@ -264,7 +269,16 @@ def bootstrap_argocd_errors(
         errors.append(f"argocd-cm url must be {ARGOCD_URL} (ACCESS-01)")
     if cm.get("users.session.duration") != "8h":
         errors.append("argocd-cm must end sessions after 8h (ACCESS-03)")
-    if yaml.safe_load(cm.get("dex.config") or "null") != DEX_CONFIG:
+    dex = yaml.safe_load(cm.get("dex.config") or "null")
+    dex = dex if isinstance(dex, dict) else {}
+    if dex.get("expiry") != DEX_EXPIRY or any(
+        connector.get("grantTypes") != ["authorization_code"]
+        for connector in dex.get("connectors") or []
+    ):
+        errors.append(
+            "GitHub sessions must end 8h after sign-in: 8h ID tokens and no refresh (ACCESS-03)"
+        )
+    if dex != DEX_CONFIG:
         errors.append(
             "argocd-cm must declare only the Dex GitHub connector reading argocd-dex-github (ACCESS-02)"
         )
@@ -281,7 +295,7 @@ def bootstrap_argocd_errors(
         )
     if values.get("extraObjects") != [SERVER_RESTRICTION]:
         errors.append(
-            "the release must deny Pods and the outside world access to argocd-server"
+            "the release must deny Pods, other Nodes and the outside world access to argocd-server"
         )
 
     names = [task.get("name") for task in play_tasks(play)]
@@ -308,7 +322,7 @@ def bootstrap_argocd_errors(
         )
 
     restriction_assert = task_by_name(
-        play, "Confirm only the Gateway and the Nodes can reach the Argo CD server"
+        play, "Confirm only the Gateway and its own Node can reach the Argo CD server"
     )
     if (
         "argocd_server_restriction.resources[0].spec == argocd_values.extraObjects[0].spec"
@@ -613,8 +627,6 @@ class BootstrapArgocdTests(unittest.TestCase):
             remove["kubernetes.core.k8s"]["name"], "argocd-initial-admin-secret"
         )
         self.assertEqual(remove["when"], f"not {BREAK_GLASS}")
-        clear = task_by_name(play, "Clear the administrator password hash")
-        self.assertEqual(clear["when"][0], f"not {BREAK_GLASS}")
         restart = task_by_name(play, "Generate a new initial administrator password")
         self.assertEqual(restart["when"][0], BREAK_GLASS)
         names = [task.get("name") for task in play_tasks(play)]
@@ -624,9 +636,14 @@ class BootstrapArgocdTests(unittest.TestCase):
             ),
             names.index("Install the pinned Argo CD release"),
         )
+        # The cleanup follows the last change to argocd-cm and precedes every wait.
         self.assertLess(
+            names.index("Reconcile live Argo CD drift with the pinned release"),
+            names.index("Remove the initial administrator password Secret"),
+        )
+        self.assertLess(
+            names.index("Clear the administrator password, API tokens and local accounts"),
             names.index("Wait for the Argo CD controllers"),
-            names.index("Clear the administrator password hash"),
         )
         for task in play_tasks(play):
             if "Secret" in str(task.get("kubernetes.core.k8s_info", {})):
@@ -650,6 +667,93 @@ class BootstrapArgocdTests(unittest.TestCase):
                 )
                 self.assertIn(expected, "\n".join(errors))
 
+    def test_github_sessions_that_outlive_8h_are_rejected(self) -> None:
+        def dex_mutation(change):
+            def mutate(play: dict) -> None:
+                cm = play["vars"]["argocd_values"]["configs"]["cm"]
+                dex = yaml.safe_load(cm["dex.config"])
+                change(dex)
+                cm["dex.config"] = yaml.safe_dump(dex)
+
+            return mutate
+
+        cases = {
+            "no expiry": lambda dex: dex.pop("expiry"),
+            "Dex default ID tokens": lambda dex: dex["expiry"].pop("idTokens"),
+            "long ID tokens": lambda dex: dex["expiry"].update(idTokens="24h"),
+            "long refresh": lambda dex: dex["expiry"]["refreshTokens"].update(
+                absoluteLifetime="24h"
+            ),
+            "refresh allowed": lambda dex: dex["connectors"][0].pop("grantTypes"),
+            "refresh granted": lambda dex: dex["connectors"][0]["grantTypes"].append(
+                "refresh_token"
+            ),
+        }
+        for name, change in cases.items():
+            with self.subTest(name):
+                self.assertIn(
+                    "GitHub sessions must end 8h after sign-in",
+                    "\n".join(self.mutated_errors(dex_mutation(change))),
+                )
+
+    def test_normal_run_removes_all_local_access_material(self) -> None:
+        play = load_playbook()
+        pattern = play["vars"]["argocd_local_access_keys"]
+        removed = (
+            "admin.password",
+            "admin.passwordMtime",
+            "admin.tokens",
+            "accounts.robot.password",
+            "accounts.robot.passwordMtime",
+            "accounts.robot.tokens",
+        )
+        kept = ("server.secretkey", "dex.github.clientSecret", "admin.passwords")
+        self.assertEqual(
+            [key for key in removed + kept if re.match(pattern, key)], list(removed)
+        )
+
+        clear = task_by_name(
+            play, "Clear the administrator password, API tokens and local accounts"
+        )
+        environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        environment.tests["match"] = lambda value, regex: bool(re.match(regex, value))
+        environment.filters["product"] = lambda a, b: list(itertools.product(a, b))
+        environment.filters["to_json"] = json.dumps
+        keys = environment.compile_expression(
+            clear["vars"]["argocd_leftover_keys"].strip("{} \n")
+        )(
+            argocd_server_secret={
+                "resources": [{"data": dict.fromkeys(removed + kept, "")}]
+            },
+            argocd_local_access_keys=pattern,
+        )
+        argv = environment.compile_expression(
+            clear["ansible.builtin.command"]["argv"].strip("{} \n")
+        )(
+            argocd_clear_admin_password_command=play["vars"][
+                "argocd_clear_admin_password_command"
+            ],
+            argocd_leftover_keys=keys,
+            none=None,
+        )
+        self.assertEqual(
+            argv[:-1], play["vars"]["argocd_clear_admin_password_command"][:-1]
+        )
+        self.assertEqual(json.loads(argv[-1]), {"data": dict.fromkeys(removed)})
+        self.assertIs(clear["no_log"], True)
+        self.assertEqual(
+            clear["when"],
+            [f"not {BREAK_GLASS}", "argocd_leftover_keys | length > 0"],
+        )
+
+        confirm = task_by_name(
+            play, "Confirm the administrator password matches the break-glass switch"
+        )
+        self.assertIn(
+            "select('match', argocd_local_access_keys) | list | length == 0",
+            "\n".join(confirm["ansible.builtin.assert"]["that"]),
+        )
+
     def test_weaker_server_restriction_is_rejected(self) -> None:
         def same_namespace_only(spec: dict) -> None:
             spec["ingressDeny"][0]["fromEndpoints"] = [{}]
@@ -657,10 +761,18 @@ class BootstrapArgocdTests(unittest.TestCase):
         def world_allowed(spec: dict) -> None:
             spec["ingressDeny"].pop()
 
+        def other_nodes_allowed(spec: dict) -> None:
+            spec["ingressDeny"][1]["fromEntities"].remove("remote-node")
+
         def gateway_denied(spec: dict) -> None:
             spec["ingressDeny"][1]["fromEntities"].append("ingress")
 
-        for mutate in (same_namespace_only, world_allowed, gateway_denied):
+        for mutate in (
+            same_namespace_only,
+            world_allowed,
+            other_nodes_allowed,
+            gateway_denied,
+        ):
             with self.subTest(mutate=mutate.__name__):
                 errors = self.mutated_errors(
                     lambda play: mutate(
@@ -668,7 +780,7 @@ class BootstrapArgocdTests(unittest.TestCase):
                     )
                 )
                 self.assertIn(
-                    "the release must deny Pods and the outside world access to argocd-server",
+                    "the release must deny Pods, other Nodes and the outside world access to argocd-server",
                     errors,
                 )
 

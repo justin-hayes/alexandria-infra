@@ -8,7 +8,8 @@
           "namespace": "argocd"
         },
         "data": {
-          "admin.enabled": "false"
+          "admin.enabled": "false",
+          "dex.config": "expiry:\n  idTokens: 8h\n  refreshTokens:\n    absoluteLifetime: 8h\nconnectors:\n  - type: github\n    id: github\n    name: GitHub\n    grantTypes:\n      - authorization_code\n    config:\n      clientID: $argocd-dex-github:clientID\n      clientSecret: $argocd-dex-github:clientSecret\n"
         }
       }
     },
@@ -71,10 +72,6 @@
     },
     "http": {
       "https_requests": {
-        "POST https://argocd.apps.justinhayes.me:443/api/v1/session": {
-          "status": 401,
-          "body": "{\"error\":\"Invalid username or password\",\"code\":16}"
-        },
         "https://argocd.apps.justinhayes.me:443/api/v1/settings": {
           "status": 200,
           "body": "{\"url\":\"https://argocd.apps.justinhayes.me\",\"dexConfig\":{\"connectors\":[{\"name\":\"GitHub\",\"type\":\"github\"}]},\"userLoginsDisabled\":true}"

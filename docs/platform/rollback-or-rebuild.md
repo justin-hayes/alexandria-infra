@@ -25,6 +25,9 @@ Run everything from the trusted control machine.
   source revision or pull request of the change being evaluated.
 - A UTC start time. After a hard-gate failure, `LIFE-05` allows one source-level
   corrective attempt or 60 minutes of diagnosis, whichever comes first.
+- `api.github.com` reachable from the control machine. `repository-scope`, which
+  `BootstrapReady` includes, sends one read-only `GET` there; during a GitHub
+  outage it is an evaluation error (exit 2) and the verdict is withheld.
 
 ## Authoritative inputs
 
