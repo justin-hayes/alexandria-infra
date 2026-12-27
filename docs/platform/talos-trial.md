@@ -29,10 +29,12 @@ configuration, `talosconfig`, or kubeconfig.
 - The #239 pre-flight checks recorded on issue #239 with their date and the
   import storage name. The memory check in step 1 is repeated before the first
   start and before every later start of the trial VMs.
-- `python3`, `kubectl`, `helm` 3.x or 4.x, `ansible-playbook` with the collections from
+- `python3`, `kubectl`, `helm` 3.x, `ansible-playbook` with the collections from
   `ansible/requirements.yml`, OpenTofu 1.13.13, `jq`, `git`, `gpg`, and SSH
   access to `db01` (`192.168.0.15`, user `justin`) as configured in
-  `ansible/inventory.yml`. `talosctl` 1.15.0 is installed in step 2.
+  `ansible/inventory.yml`. Helm 4 removed `helm list --all`, which the pinned
+  `kubernetes.core` 5.1.0 Helm module calls on a fresh release install, so a
+  rebuild must use Helm 3.x. `talosctl` 1.15.0 is installed in step 2.
 - The Proxmox API environment variables `PROXMOX_VE_ENDPOINT`,
   `PROXMOX_VE_API_TOKEN`, and optional `PROXMOX_VE_INSECURE=true`. Never record
   the token value in a file, issue, log, or report.
