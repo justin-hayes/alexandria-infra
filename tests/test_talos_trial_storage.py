@@ -392,8 +392,10 @@ class TalosTrialStorageTests(unittest.TestCase):
         names = [task.get("name") for task in tasks]
         required = [
             "Write a 64 MiB random file to each claim and record its SHA-256",
+            "Remove the trial storage Pod before restarting the trial worker Node",
             "Restart the trial worker Node",
             "Wait for the restarted trial worker Node to become Ready",
+            "Recreate the trial storage Pod on trial02 after the restart",
             "Wait for the trial storage Pod to become Ready after the restart",
             "Read the SHA-256 checksums after the Node restart",
             "Confirm both stored files match their pre-restart SHA-256 checksums",
