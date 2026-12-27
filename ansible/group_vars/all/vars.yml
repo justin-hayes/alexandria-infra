@@ -30,3 +30,7 @@ argocd_namespace: argocd
 # GitHub App that lets Argo CD read justin-hayes/alexandria-platform.
 argocd_repository_app_id: "6392746"
 argocd_repository_app_installation_id: "197377577"
+
+# The operator's numeric GitHub user ID, the only account with rights in Argo CD.
+# Public configuration (docs/platform/argocd-oauth-app.md).
+argocd_operator_github_user_id: "1644362"

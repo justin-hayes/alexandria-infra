@@ -214,6 +214,19 @@
       "status": 200,
       "body": {"metadata": {"name": "argocd-rbac-cm", "namespace": "argocd"}}
     },
+    "GET /api/v1/namespaces/argocd": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+          "name": "argocd",
+          "labels": {
+            "alexandria.io/gateway-access": "true"
+          }
+        }
+      }
+    },
     "GET /api/v1/namespaces/external-secrets": {
       "status": 200,
       "body": {"metadata": {"name": "external-secrets"}}

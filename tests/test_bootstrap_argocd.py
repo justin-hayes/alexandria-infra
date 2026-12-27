@@ -18,6 +18,53 @@ WRONG_HEALTH_KEY = HEALTH_KEY + ".lua"
 ARGOCD_CHART_VERSION = "10.20.14"
 ARGOCD_VERSION = "v3.6.7"
 ARGOCD_NAMESPACE = "argocd"
+ARGOCD_URL = "https://argocd.apps.justinhayes.me"
+OPERATOR_GITHUB_USER_ID = "1644362"
+LABEL_TASK = "Give the Argo CD namespace access to the Gateway"
+COMPLETE_WAIT_TASK = (
+    "Wait for the Argo CD root Application to become Healthy at the complete catalog"
+)
+DEX_CONFIG = {
+    "connectors": [
+        {
+            "type": "github",
+            "id": "github",
+            "name": "GitHub",
+            "config": {
+                "clientID": "$argocd-dex-github:clientID",
+                "clientSecret": "$argocd-dex-github:clientSecret",
+            },
+        }
+    ]
+}
+SERVER_RESTRICTION = {
+    "apiVersion": "cilium.io/v2",
+    "kind": "CiliumNetworkPolicy",
+    "metadata": {"name": "argocd-server-deny", "namespace": ARGOCD_NAMESPACE},
+    "spec": {
+        "endpointSelector": {
+            "matchLabels": {
+                "app.kubernetes.io/instance": "argocd",
+                "app.kubernetes.io/name": "argocd-server",
+            }
+        },
+        "ingressDeny": [
+            {
+                "fromEndpoints": [
+                    {
+                        "matchExpressions": [
+                            {
+                                "key": "k8s:io.kubernetes.pod.namespace",
+                                "operator": "Exists",
+                            }
+                        ]
+                    }
+                ]
+            },
+            {"fromEntities": ["world"]},
+        ],
+    },
+}
 
 
 def load_playbook() -> dict:
@@ -177,6 +224,64 @@ def bootstrap_argocd_errors(
         errors.append(
             'argocd-cmd-params-cm must set server.insecure to the string "true" (ACCESS-01)'
         )
+    if cm.get("url") != ARGOCD_URL:
+        errors.append(f"argocd-cm url must be {ARGOCD_URL} (ACCESS-01)")
+    if cm.get("users.session.duration") != "8h":
+        errors.append("argocd-cm must end sessions after 8h (ACCESS-03)")
+    if yaml.safe_load(cm.get("dex.config") or "null") != DEX_CONFIG:
+        errors.append(
+            "argocd-cm must declare only the Dex GitHub connector reading argocd-dex-github (ACCESS-02)"
+        )
+    rbac = configs.get("rbac", {}) if isinstance(configs, dict) else {}
+    if rbac.get("policy.csv") != f"g, {OPERATOR_GITHUB_USER_ID}, role:admin":
+        errors.append(
+            "argocd-rbac-cm must grant role:admin to the operator's numeric ID only (ACCESS-05)"
+        )
+    if rbac.get("policy.default") != "role:none":
+        errors.append("argocd-rbac-cm must default to role:none (ACCESS-05)")
+    if rbac.get("scopes") != "[federated_claims.user_id]":
+        errors.append(
+            "argocd-rbac-cm must match on federated_claims.user_id (ACCESS-05)"
+        )
+    if values.get("extraObjects") != [SERVER_RESTRICTION]:
+        errors.append(
+            "the release must deny Pods and the outside world access to argocd-server"
+        )
+
+    names = [task.get("name") for task in play_tasks(play)]
+    label_task = task_by_name(play, LABEL_TASK) or {}
+    label = render(label_task.get("kubernetes.core.k8s", {}), variables)
+    definition = label.get("definition", {})
+    if (
+        label.get("state") != "present"
+        or definition.get("kind") != "Namespace"
+        or definition.get("metadata")
+        != {
+            "name": ARGOCD_NAMESPACE,
+            "labels": {"alexandria.io/gateway-access": "true"},
+        }
+    ):
+        errors.append("the argocd namespace must get the Gateway access label")
+    elif not (
+        names.index("Install the pinned Argo CD release")
+        < names.index(LABEL_TASK)
+        < names.index(COMPLETE_WAIT_TASK)
+    ):
+        errors.append(
+            "the Gateway label must follow the release and precede the complete catalog wait"
+        )
+
+    restriction_assert = task_by_name(
+        play, "Confirm only the Gateway and the Nodes can reach the Argo CD server"
+    )
+    if (
+        "argocd_server_restriction.resources[0].spec == argocd_values.extraObjects[0].spec"
+        not in (restriction_assert or {})
+        .get("ansible.builtin.assert", {})
+        .get("that", [])
+    ):
+        errors.append("the playbook must confirm the live server network restriction")
+
     server = values.get("server", {}) if isinstance(values, dict) else {}
     ingress = server.get("ingress", {}) if isinstance(server, dict) else {}
     service = server.get("service", {}) if isinstance(server, dict) else {}
@@ -271,6 +376,12 @@ def bootstrap_argocd_errors(
         "policy.default",
         "policy.matchMode",
         "scopes",
+        "data['url'] == 'https://argocd.apps.justinhayes.me'",
+        "data['users.session.duration'] == '8h'",
+        "data['dex.config'] == argocd_values.configs.cm['dex.config']",
+        "'g, ' ~ argocd_operator_github_user_id ~ ', role:admin'",
+        "data['policy.default'] == 'role:none'",
+        "data['scopes'] == '[federated_claims.user_id]'",
         "argocd_declared_configmap_data['argocd-cm']",
         "argocd_declared_configmap_data['argocd-cmd-params-cm']",
         "argocd_declared_configmap_data['argocd-rbac-cm']",
@@ -400,6 +511,69 @@ class BootstrapArgocdTests(unittest.TestCase):
         self.assertIn(
             "the Argo CD ConfigMap assertion must verify exact configuration (server.insecure)",
             errors,
+        )
+
+    def mutated_errors(self, mutate) -> list[str]:
+        play = copy.deepcopy(load_playbook())
+        mutate(play)
+        return bootstrap_argocd_errors(play, load_variables(), site_imports())
+
+    def test_changed_sign_in_settings_are_rejected(self) -> None:
+        cases = (
+            ("cm", "url", "https://argocd.example.com", "url must be"),
+            ("cm", "users.session.duration", "24h", "after 8h"),
+            ("cm", "dex.config", "connectors: []", "Dex GitHub connector"),
+            ("rbac", "policy.csv", "g, justin-hayes, role:admin", "numeric ID only"),
+            ("rbac", "policy.default", "role:readonly", "default to role:none"),
+            ("rbac", "scopes", "[groups]", "federated_claims.user_id"),
+        )
+        for section, key, value, expected in cases:
+            with self.subTest(key=key):
+                errors = self.mutated_errors(
+                    lambda play: play["vars"]["argocd_values"]["configs"][
+                        section
+                    ].__setitem__(key, value)
+                )
+                self.assertIn(expected, "\n".join(errors))
+
+    def test_weaker_server_restriction_is_rejected(self) -> None:
+        def same_namespace_only(spec: dict) -> None:
+            spec["ingressDeny"][0]["fromEndpoints"] = [{}]
+
+        def world_allowed(spec: dict) -> None:
+            spec["ingressDeny"].pop()
+
+        def gateway_denied(spec: dict) -> None:
+            spec["ingressDeny"][1]["fromEntities"].append("ingress")
+
+        for mutate in (same_namespace_only, world_allowed, gateway_denied):
+            with self.subTest(mutate=mutate.__name__):
+                errors = self.mutated_errors(
+                    lambda play: mutate(
+                        play["vars"]["argocd_values"]["extraObjects"][0]["spec"]
+                    )
+                )
+                self.assertIn(
+                    "the release must deny Pods and the outside world access to argocd-server",
+                    errors,
+                )
+
+    def test_missing_or_late_gateway_label_is_rejected(self) -> None:
+        def missing(play: dict) -> None:
+            play["tasks"].remove(task_by_name(play, LABEL_TASK))
+
+        def late(play: dict) -> None:
+            task = task_by_name(play, LABEL_TASK)
+            play["tasks"].remove(task)
+            play["tasks"].append(task)
+
+        self.assertIn(
+            "the argocd namespace must get the Gateway access label",
+            self.mutated_errors(missing),
+        )
+        self.assertIn(
+            "the Gateway label must follow the release and precede the complete catalog wait",
+            self.mutated_errors(late),
         )
 
 

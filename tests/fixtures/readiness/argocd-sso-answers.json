@@ -1,0 +1,32 @@
+{
+  "requests": {},
+  "probe": {
+    "resolver": {
+      "queries": {
+        "A argocd.apps.justinhayes.me": {
+          "rcode": "NOERROR",
+          "answers": [
+            {
+              "name": "argocd.apps.justinhayes.me.",
+              "type": "A",
+              "ttl": 0,
+              "data": "192.168.0.240"
+            }
+          ]
+        }
+      }
+    },
+    "http": {
+      "https_requests": {
+        "https://argocd.apps.justinhayes.me:443/api/v1/settings": {
+          "status": 200,
+          "body": "{\"url\":\"https://argocd.apps.justinhayes.me\",\"dexConfig\":{\"connectors\":[{\"name\":\"GitHub\",\"type\":\"github\"}]}}"
+        },
+        "https://argocd.apps.justinhayes.me:443/api/v1/applications": {
+          "status": 401,
+          "body": "{\"error\":\"no session information\",\"code\":16}"
+        }
+      }
+    }
+  }
+}

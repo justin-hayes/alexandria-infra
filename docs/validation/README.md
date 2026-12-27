@@ -220,8 +220,8 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 `repository-scope`, `root-handoff`, and `ownership-disjoint`. `PlatformReady`
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
-`gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, and
-`readonly-role`. All twelve are implemented: `certificates-internal`
+`gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, `readonly-role`,
+and `argocd-sso`. All thirteen are implemented: `certificates-internal`
 passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
@@ -314,7 +314,11 @@ every read the platform's read-only `ClusterRole` grants (get, list and watch on
 the named resources, and get on Pod logs) is allowed and every excluded action
 is refused: changes to those resources, Secrets, ServiceAccount tokens, RBAC,
 certificate requests, exec, attach, port-forward, and the Pod, Service and Node
-proxies.
+proxies. `argocd-sso` resolves `argocd.apps.justinhayes.me` to `192.168.0.240`
+and sends two HTTPS GETs with certificate verification and no credential:
+`/api/v1/settings` must answer 200 and report a Dex connector of type `github`,
+and `/api/v1/applications` must be refused with 401. It reads nothing through
+the Kubernetes API.
 `PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
 gates yet, so it stays withheld.
 
