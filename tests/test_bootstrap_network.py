@@ -509,6 +509,22 @@ class BootstrapNetworkTests(unittest.TestCase):
             task_names.index("Wait for the K3s API server"),
         )
 
+    def test_wait_for_cilium_lb_ipam_crd_before_applying_pool(self) -> None:
+        play = load_playbook()
+        wait_name = "Wait for the CiliumLoadBalancerIPPool CRD"
+        wait = task_by_name(play, wait_name)
+        self.assertIn(
+            "crd/ciliumloadbalancerippools.cilium.io",
+            wait["ansible.builtin.command"]["cmd"],
+        )
+        task_names = [task.get("name") for task in play.get("tasks", [])]
+        self.assertLess(
+            task_names.index(wait_name),
+            task_names.index(
+                "Restrict the LB-IPAM pool to the generated shared Gateway service"
+            ),
+        )
+
     def test_trial_checks_always_remove_both_namespaces(self) -> None:
         play = load_playbook()
         block = block_by_name(play, TRIAL_CHECKS_BLOCK)
