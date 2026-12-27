@@ -18,6 +18,13 @@ collections:
     source: https://github.com/ansible-collections/ansible.posix.git
     # 2.2.2
     version: e98d9a0756458be1ac710988498000973889075c
+  # Required by k3s-ansible, which names it only in its own
+  # collections/requirements.yml.
+  - name: ansible-collections/ansible.utils
+    type: git
+    source: https://github.com/ansible-collections/ansible.utils.git
+    # 6.0.0
+    version: eb547851578a57801dfd142984c63ab30ba5aea4
   - name: k3s-io/k3s-ansible
     type: git
     source: https://github.com/k3s-io/k3s-ansible.git
