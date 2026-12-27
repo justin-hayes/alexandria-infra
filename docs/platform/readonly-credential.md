@@ -37,6 +37,13 @@ scripts/issue-readonly-credential.sh
 python3 scripts/verify_platform.py --gate readonly-credential
 ```
 
+If the script reports that the output directory permissions are too open, close
+the directory and run it again:
+
+```bash
+chmod 700 ~/.kube
+```
+
 Use it for daily reading:
 
 ```bash
@@ -53,49 +60,70 @@ the gates that read Secrets or need other admin rights, and marks their output
 except `readonly-credential` as the administrator. Git remains the normal way to
 change the cluster.
 
-**Revocation.** A client certificate cannot be revoked. Cut it off at once by
-removing the one binding. Argo CD would restore it, so first stop Argo CD
-reconciling its Application (`skip-reconcile` is an alpha feature of Argo CD
-3.6). If Argo CD is down, the deletion alone holds until it returns.
+**Revocation.** A client certificate cannot be revoked. Cut it off by deleting
+the one binding, which ends access at once:
 
 ```bash
-kubectl --context k3s-ansible -n argocd annotate application readonly-access \
-  argocd.argoproj.io/skip-reconcile=true
 kubectl --context k3s-ansible delete clusterrolebinding alexandria-readonly
 ```
 
-Prove that the credential can read nothing. The gate fails, and the loop, which
-asks about every listable namespaced and cluster resource, prints nothing:
+Argo CD does not restore it by itself: the `readonly-access` Application does not
+self-heal. It does come back on a manual sync, on a commit to
+`alexandria-platform` that changes `components/readonly-access`, and, going by
+Argo CD's code, when the Application's source changes or Argo CD cannot compare
+the commits. So next do one of these:
+
+- Pause the Application (`skip-reconcile` is an alpha feature of Argo CD 3.6):
+
+  ```bash
+  kubectl --context k3s-ansible -n argocd annotate application readonly-access \
+    argocd.argoproj.io/skip-reconcile=true
+  ```
+
+- To keep it revoked for good, remove the binding from `alexandria-platform`
+  through a reviewed pull request, with whatever that repository's checks name
+  as depending on it.
+
+Then prove that the credential can read nothing:
 
 ```bash
 python3 scripts/verify_platform.py --gate readonly-credential
 for resource in $(kubectl --context k3s-ansible api-resources --verbs=list -o name); do
-  printf '%s %s\n' "$resource" "$(kubectl \
-    --kubeconfig ~/.kube/alexandria-readonly.config \
-    auth can-i list "$resource" --all-namespaces 2>/dev/null)"
-done | grep ' yes'
+  answer=$(kubectl --kubeconfig ~/.kube/alexandria-readonly.config \
+    auth can-i list "$resource" --all-namespaces)
+  [ "$answer" = no ] || printf '%s %s\n' "$resource" "${answer:-no answer}"
+done
+kubectl --context k3s-ansible get rolebindings,clusterrolebindings --all-namespaces \
+  -o custom-columns='KIND:.kind,NAMESPACE:.metadata.namespace,NAME:.metadata.name,SUBJECTS:.subjects[*].name' |
+  grep -E '^KIND|alexandria-readonly'
 ```
 
+The gate fails. The loop, which asks about every listable namespaced and cluster
+resource, prints no resource; `kubectl` may warn that a resource is not namespace
+scoped. Any other message means the question was not answered, so correct it and
+run the loop again. The last command prints only its header: no binding in any
+namespace names the user.
+
 The API server still answers the discovery and self-review requests that every
-signed-in user may make. To revoke permanently, also remove the binding from
-`alexandria-platform` through a reviewed pull request.
+signed-in user may make.
 
 **Loss.** If the file or the machine holding it is lost or exposed, revoke as
-above and keep the binding removed until the lost certificate has expired, at
-most 30 days after it was issued. The binding names the user, so restoring it
-sooner gives the lost copy its rights again, and a newly issued certificate
-cannot work without the lost one working too. Read with the admin file in the
-meantime. If only the file was deleted and no copy can exist elsewhere, issue a
-new one.
+above and remove the binding in Git, and keep it removed until the lost
+certificate has expired, at most 30 days after it was issued. The binding names
+the user, so restoring it sooner gives the lost copy its rights again, and a
+newly issued certificate cannot work without the lost one working too. Read with
+the admin file in the meantime. If only the file was deleted and no copy can
+exist elsewhere, issue a new one.
 
-**Restore.** Remove the annotation and wait for Argo CD to create the binding
-again:
+**Restore.** If the binding was removed in Git, revert that change through a
+reviewed pull request. If the Application was paused, remove the annotation. Then
+ask for a sync, which needs no Argo CD sign-in, and wait for the binding:
 
 ```bash
 kubectl --context k3s-ansible -n argocd annotate application readonly-access \
   argocd.argoproj.io/skip-reconcile-
-kubectl --context k3s-ansible -n argocd annotate application readonly-access \
-  argocd.argoproj.io/refresh=normal --overwrite
+kubectl --context k3s-ansible -n argocd patch application readonly-access \
+  --type=merge -p '{"operation":{"sync":{}}}'
 kubectl --context k3s-ansible wait --for=create \
   clusterrolebinding/alexandria-readonly --timeout=5m
 python3 scripts/verify_platform.py --gate readonly-credential
@@ -110,8 +138,8 @@ python3 scripts/verify_platform.py --gate readonly-credential
   proxy, creating a ServiceAccount token, and listing ClusterRoles or
   certificate requests are refused.
 - With the binding removed, the gate fails because listing Pods returns HTTP
-  403, the loop prints nothing, and the binding stays absent. After the restore
-  the gate passes again.
+  403, the loop names no resource, no binding names the user, and the binding
+  stays absent. After the restore the gate passes again.
 
 ## Hard stops
 

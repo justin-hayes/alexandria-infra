@@ -19,7 +19,12 @@ Run everything from the trusted control machine.
   git-ignored Ansible Vault and OpenTofu files present when a Bootstrap change
   will be applied.
 - The admin kubeconfig at `~/.kube/config` with context `k3s-ansible`, plus
-  `kubectl`, `python3`, and `ansible-playbook` with the pinned collections.
+  `kubectl`, `python3`, and `ansible-playbook` with the pinned collections. The
+  [read-only credential](readonly-credential.md) is not needed, because every
+  readiness command here names the admin context.
+- `api.github.com` reachable from the control machine. `repository-scope`, which
+  `BootstrapReady` includes, sends one read-only `GET` there; during a GitHub
+  outage it is an evaluation error (exit 2) and the verdict is withheld.
 - The incident record of every emergency live change (object, field, old and
   new declaration, time, and operator), with no secret values, and confirmation
   that no temporary local login or port-forward remains.
@@ -118,19 +123,19 @@ been issued or being unexpired.
    present.
 
 4. Confirm nothing is left of the incident. If the built-in administrator was
-   turned on, first turn it off as in
-   [break-glass access](break-glass-argocd-port-forward.md), which the
-   playbook run in step 1 also does:
+   turned on and is still on, first turn it off as in
+   [break-glass access](break-glass-argocd-port-forward.md). A `site.yml` run in
+   step 2 has already done so:
 
    ```bash
    ps -C kubectl -o pid=,args= | grep -F 'port-forward svc/argocd-server' \
      || echo 'no port-forward process'
-   python3 scripts/verify_platform.py --gate argocd-local-access
+   python3 scripts/verify_platform.py --gate argocd-local-access --context k3s-ansible
    ```
 
    No port-forward process may remain. `argocd-local-access` passes only when
-   the administrator is off and no local account, password hash or
-   `argocd-initial-admin-secret` exists.
+   the administrator is off and no local account, password hash, administrator
+   or project token, project role or `argocd-initial-admin-secret` exists.
 
 5. Run the local and end-to-end gates and write the sanitized report:
 
