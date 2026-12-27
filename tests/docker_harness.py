@@ -1699,7 +1699,14 @@ class DockerHarness:
         for group, hosts in groups.items():
             lines.append(f"[{group}]")
             for host in hosts:
-                lines.append(f"{host} ansible_host={host}")
+                if group == "k3s_cluster":
+                    # Node firewall rules need the address in ansible_host.
+                    address = self._container_addresses[host]
+                    lines.append(
+                        f"{host} ansible_host={address} ansible_docker_host={host}"
+                    )
+                else:
+                    lines.append(f"{host} ansible_host={host}")
             lines.append("")
         return "\n".join(lines)
 

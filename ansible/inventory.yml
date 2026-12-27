@@ -25,6 +25,9 @@ all:
         ansible_user: justin
         k3s_version: v1.36.8+k3s1
         api_endpoint: "{{ kube_api_endpoint }}"
+        # site.yml owns the Node firewall. The collection would open the kubelet
+        # and VXLAN ports to every address.
+        manage_firewall: false
         extra_server_args: >-
           --flannel-backend=none
           --disable-network-policy
