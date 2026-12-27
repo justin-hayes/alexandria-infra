@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import posixpath
 import re
 import subprocess
@@ -12,10 +13,12 @@ ROOT = Path(__file__).parents[1]
 DOCS = ROOT / "docs/platform"
 SPECIFICATION = ROOT / "docs/spec/k3s-platform.md"
 VALIDATOR = ROOT / "scripts/validate_repository.py"
+VERIFY_PLATFORM = ROOT / "scripts/verify_platform.py"
 
 REQUIRED_RUNBOOKS = (
     "rollback-or-rebuild.md",
     "rebuild-from-empty-nodes.md",
+    "talos-trial.md",
     "break-glass-argocd-port-forward.md",
     "rotate-bootstrap-credentials.md",
     "return-to-git.md",
@@ -48,6 +51,12 @@ RUNBOOK_REQUIREMENTS = {
         "BOOT-08",
         "LIFE-05",
         "LIFE-06",
+        "LIFE-11",
+    ),
+    "talos-trial.md": (
+        "LIFE-04",
+        "LIFE-07",
+        "LIFE-08",
         "LIFE-11",
     ),
     "break-glass-argocd-port-forward.md": ("ACCESS-06", "LIFE-11"),
@@ -100,6 +109,15 @@ EXPECTED_REFERENCES = {
     "ansible/playbooks/bootstrap-argocd.yml",
     "ansible/playbooks/bootstrap-credentials.yml",
 }
+TALOS_TRIAL_REFERENCES = {
+    "scripts/talos_config.py",
+    "scripts/verify_platform.py",
+    "scripts/recovery_bundle.py",
+    "scripts/validate_repository.py",
+    "ansible/playbooks/talos-trial.yml",
+    "ansible/playbooks/talos-trial-storage.yml",
+    "ansible/playbooks/bootstrap-network.yml",
+}
 REFERENCE_PATTERN = re.compile(
     r"(?:ansible/)?playbooks/[A-Za-z0-9_./-]+\.yml"
     r"|scripts/[A-Za-z0-9_.-]+\.(?:py|sh)"
@@ -149,6 +167,16 @@ def normalize_reference(reference: str) -> str:
     if reference.startswith("playbooks/"):
         return f"ansible/{reference}"
     return reference
+
+
+def load_verify_platform_module():
+    spec = importlib.util.spec_from_file_location(
+        "verify_platform_runbook_tests", VERIFY_PLATFORM
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 class PlatformRunbookTests(unittest.TestCase):
@@ -219,6 +247,114 @@ class PlatformRunbookTests(unittest.TestCase):
                 (ROOT / reference).is_file(),
                 f"runbook names {reference}, which does not exist",
             )
+
+    def test_talos_trial_runbook_names_existing_scripts_and_playbooks(self) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        found = {
+            normalize_reference(match.group(0))
+            for match in REFERENCE_PATTERN.finditer(talos)
+        }
+        self.assertTrue(
+            TALOS_TRIAL_REFERENCES.issubset(found),
+            TALOS_TRIAL_REFERENCES - found,
+        )
+        for reference in sorted(found):
+            self.assertTrue(
+                (ROOT / reference).is_file(),
+                f"talos-trial runbook names {reference}, which does not exist",
+            )
+
+    def test_talos_trial_runbook_gates_exist_in_the_readiness_command(self) -> None:
+        verify = load_verify_platform_module()
+        known_gates = (
+            set(verify.EVALUATORS)
+            | {
+                gate
+                for gates in verify.VERDICT_GATES.values()
+                for gate in gates
+            }
+            | set(verify.TRIAL_ONLY_GATES)
+        )
+        talos = self.runbook_texts["talos-trial.md"]
+        named_gates = set(re.findall(r"--gate\s+([a-z0-9-]+)", talos))
+        flattened = re.sub(r"\s+", " ", talos)
+        gate_sentence = re.search(r"The ten trial gates are (.+?)\.", flattened)
+        self.assertIsNotNone(gate_sentence, "missing ten-trial-gates sentence")
+        named_gates.update(
+            re.findall(r"`([a-z0-9-]+)`", gate_sentence.group(1))
+        )
+        named_gates.update(
+            re.findall(
+                r"(?m)^\| ([a-z][a-z0-9-]+) \| PASS or FAIL \|", talos
+            )
+        )
+        self.assertTrue(named_gates)
+        self.assertEqual(
+            named_gates - known_gates,
+            set(),
+            "talos-trial runbook names gates missing from the readiness command: "
+            f"{sorted(named_gates - known_gates)}",
+        )
+        self.assertEqual(named_gates, set(verify.TRIAL_ALLOWED_GATES))
+
+    def test_talos_trial_runbook_orders_steps_and_covers_the_report_template(
+        self,
+    ) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        markers = (
+            "### 1. Memory check before every start",
+            "### 2. Install talosctl, create secrets once, store them in Vault, and make a bundle",
+            "### 3. Create the VMs and review the plan",
+            "### 4. Run both playbooks and the ten trial gates",
+            "### 5. Probe from db01",
+            "### 6. Stop and start the VMs",
+            "### 7. Rebuild from a clean clone with a restored bundle",
+            "### 8. Removal for #251",
+            "### 9. When a condition fails",
+        )
+        positions = [talos.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+        for expected in (
+            "vault_talos_trial_secrets",
+            "talosctl version --client",
+            "609de34d0484df86edd70c75b6718e5de7260f11ca7b55cd68bc629d8fccd8da",
+            "ansible/playbooks/talos-trial.yml",
+            "ansible/playbooks/talos-trial-storage.yml",
+            "0c8ba7661f9a09dab11e89f9587019b19ddf5feb",
+            "--cluster trial",
+            "ansible.builtin.wait_for",
+            "port=6443",
+            "port=50000",
+            "timeout=5",
+            "60 of 62",
+            "8 GiB",
+            "64 GiB",
+            "192.168.0.17",
+            "192.168.0.18",
+            "192.168.0.248",
+            "docs/platform/recovery-bundle.md",
+            "docs/evidence/platform/",
+            "Largest host memory use",
+            "Image space on `trial01`",
+            "Image space on `trial02`",
+            "Source revisions:",
+            "Duration:",
+            "Component pin Talos:",
+            "Component pin Kubernetes:",
+            "Component pin `talosctl`:",
+            "Component pin Talos image:",
+            "Component pin Cilium:",
+            "Component pin Gateway API:",
+            "Component pin local-path component:",
+            "1. Both VMs rebuilt from empty",
+            "2. Cilium passes traffic",
+            "3. A `local-path` StorageClass binds",
+            "4. The Node firewall refuses",
+            "5. A Node is rebuilt with Talos secrets restored",
+            "Trial result:",
+            "#63 basis:",
+        ):
+            self.assertIn(expected, talos)
 
     def test_runbooks_link_existing_platform_documents(self) -> None:
         self.assertIn("docs/platform/recovery-bundle.md", self.text)
