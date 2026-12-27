@@ -150,6 +150,40 @@ provisioners never own one class.
    kubectl --context k3s-ansible -n kube-system get deployment local-path-provisioner
    ```
 
+### Give Metrics Server back to k3s
+
+Argo CD supplies Metrics Server, and k3s runs with `--disable=metrics-server`
+(`BOOT-03`, ADR 0010 §6). Both copies use the same `APIService` and
+ClusterRoles, so going back takes the Argo CD package out before k3s puts its own
+copy back. `kubectl top` does not work in between; nothing else uses metrics.
+
+1. In `alexandria-platform`, revert the commit that added the `metrics-server`
+   Application, but keep the destination `metrics-server` of the `platform`
+   project in `clusters/homelab/bootstrap/projects.yaml`. Argo CD refuses the
+   confirmation in step 2 when the project no longer permits the Application's
+   destination. Merge the pull request.
+2. In Argo CD, confirm the pruning on the `root` Application. Then open the
+   `metrics-server` Application and confirm its deletion too. `Prune=confirm`
+   asks once for each. Wait until all three answers are `NotFound`:
+
+   ```bash
+   kubectl --context k3s-ansible -n argocd get application metrics-server
+   kubectl --context k3s-ansible get namespace metrics-server
+   kubectl --context k3s-ansible get apiservice v1beta1.metrics.k8s.io
+   ```
+
+3. Remove the project destination in a second `alexandria-platform` pull request.
+4. In this repository, revert the commit that added `--disable=metrics-server`.
+   If `metrics` has left `docs/validation/readiness-allowlist.json`, put it back
+   with an open issue, because that gate looks for the Argo CD package. Merge,
+   then run the playbook as above.
+5. Confirm that the bundled copy is back:
+
+   ```bash
+   kubectl --context k3s-ansible -n kube-system get deployment metrics-server
+   kubectl --context k3s-ansible top nodes
+   ```
+
 ### Check the result
 
 Rerun the local and end-to-end gates after the rollback:
