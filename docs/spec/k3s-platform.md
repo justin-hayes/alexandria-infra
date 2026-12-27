@@ -62,7 +62,7 @@ to the stable requirement IDs defined here.
 | Repository or authority | Owns | Must not own |
 | --- | --- | --- |
 | `alexandria-infra` | OpenTofu infrastructure, Node and Standalone VM configuration, K3s, Gateway API CRDs, Cilium/Hubble, Argo CD controllers and configuration (including `argocd-cm`, `argocd-cmd-params-cm`, and `argocd-rbac-cm`), the root Application, pre-ESO credentials, recovery bundle, the readiness command (the live verifier for all three verdicts), PostgreSQL procedures | Reconciled platform resources or Mouseion application releases |
-| `alexandria-platform` | Projects, platform child Applications, Argo CD's route, cert-manager, ESO, Tailscale Operator resources, private DNS, Gateway and routes, Workload boundaries | K3s, Cilium/Hubble, Gateway API CRDs, Argo CD controllers or configuration, root Application, pre-ESO credentials |
+| `alexandria-platform` | Projects, platform child Applications, Argo CD's route, cert-manager, ESO, Tailscale Operator resources, private DNS, Gateway and routes, the local storage provisioner and its `local-path` StorageClass, Workload boundaries | K3s, Cilium/Hubble, Gateway API CRDs, Argo CD controllers or configuration, root Application, pre-ESO credentials |
 | `mouseion` | Application source, two runtime images, versioned OCI Helm chart, separately versioned dictionary index image, release metadata, runtime health behavior | Homelab-specific values, namespace guardrails, platform credentials, PostgreSQL deployment |
 | Bitwarden Secrets Manager | Runtime platform and Mouseion secret values | Bootstrap-only credentials or a second recovery export |
 | Synology | Encrypted infrastructure recovery bundles, the PostgreSQL backup repository, and the object storage backup repository | Live PostgreSQL data or a second runtime-secret authority |
@@ -82,8 +82,9 @@ to the stable requirement IDs defined here.
   untouched.
 - **BOOT-03:** K3s is pinned to `v1.36.8+k3s1`, uses IPv4 Pod CIDR
   `10.42.0.0/16` and Service CIDR `10.43.0.0/16`, and disables Flannel, the
-  bundled network-policy controller, kube-proxy, Traefik, and ServiceLB while
-  retaining CoreDNS.
+  bundled network-policy controller, kube-proxy, Traefik, ServiceLB, and the
+  bundled local storage provisioner while retaining CoreDNS. Argo CD supplies
+  local storage instead (`WORKLOAD-07`, ADR 0010 §6).
 - **BOOT-04:** Ansible installs standard Gateway API `v1.6.3` CRDs for
   `GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`,
   `BackendTLSPolicy`, and `ReferenceGrant`; it installs no experimental CRDs,
@@ -297,7 +298,9 @@ to the stable requirement IDs defined here.
   They are disposable reproducible caches, receive no backup promise, and are
   not created or resized by Mouseion. The dictionary index is an immutable
   published public image with its own version, mounted read-only, not mutable
-  storage (ADR 0008 §5).
+  storage (ADR 0008 §5). The `local-path` StorageClass and its provisioner are
+  the `local-path-storage` package in `alexandria-platform`, and it is the only
+  default StorageClass (ADR 0010 §6).
 - **WORKLOAD-08:** `platform-smoke` is subject to the same boundary with zero
   PVCs, at most 3 Pods and 2 Services, aggregate requests of `250m` CPU and
   `256Mi` memory, and aggregate limits of `500m` CPU and `512Mi` memory.

@@ -107,6 +107,17 @@ class SitePlaybookTests(unittest.TestCase):
             f"--cluster-cidr={variables['pod_cidr']}", cluster["extra_server_args"]
         )
 
+    def test_k3s_leaves_local_storage_to_argo_cd(self) -> None:
+        inventory = yaml.safe_load(
+            (ROOT / "ansible/inventory.yml").read_text(encoding="utf-8")
+        )
+        cluster = inventory["all"]["children"]["k3s_cluster"]["vars"]
+        self.assertIn(
+            "--disable=local-storage",
+            cluster["extra_server_args"].split(),
+            "k3s and Argo CD would both own the local-path StorageClass (BOOT-03)",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
