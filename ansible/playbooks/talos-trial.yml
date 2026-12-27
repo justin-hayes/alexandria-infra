@@ -12,6 +12,8 @@
     talos_control_plane_address: 192.168.0.17
     talos_maintenance_apply_retries: 30
     talos_maintenance_apply_delay: 5
+    talos_bootstrap_retries: 60
+    talos_bootstrap_delay: 5
     talos_trial_nodes:
       - name: trial01
         address: 192.168.0.17
@@ -140,6 +142,10 @@
           - --nodes
           - "{{ talos_control_plane_address }}"
           - bootstrap
+      register: talos_bootstrap
+      until: talos_bootstrap.rc == 0
+      retries: "{{ talos_bootstrap_retries }}"
+      delay: "{{ talos_bootstrap_delay }}"
       when: talos_control_plane_address not in talos_etcd_members.stdout
 
     - name: Fetch the trial kubeconfig without merging it into the default kubeconfig

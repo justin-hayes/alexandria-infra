@@ -221,6 +221,13 @@ if "etcd" in args and "members" in args:
     raise SystemExit(0)
 
 if "bootstrap" in args:
+    if (
+        os.environ.get("TALOSCTL_STUB_FAIL_BOOTSTRAP_ONCE") == "1"
+        and not state.get("bootstrap_failed_once")
+    ):
+        state["bootstrap_failed_once"] = True
+        save_state(state)
+        fail(entry)
     state["bootstrapped"] = True
     save_state(state)
     entry["returncode"] = 0
@@ -383,6 +390,8 @@ class TalosTrialPlaybookTests(unittest.TestCase):
         unreachable: str | None = None,
         fail_apply_once: str | None = None,
         apply_retries: int = 0,
+        fail_bootstrap_once: bool = False,
+        bootstrap_retries: int = 0,
     ) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         for name in (
@@ -407,6 +416,8 @@ class TalosTrialPlaybookTests(unittest.TestCase):
             environment["TALOSCTL_STUB_UNREACHABLE_NODE"] = unreachable
         if fail_apply_once:
             environment["TALOSCTL_STUB_FAIL_APPLY_ONCE_NODE"] = fail_apply_once
+        if fail_bootstrap_once:
+            environment["TALOSCTL_STUB_FAIL_BOOTSTRAP_ONCE"] = "1"
         command = [
             find_ansible_playbook(),
             "-i",
@@ -422,6 +433,10 @@ class TalosTrialPlaybookTests(unittest.TestCase):
                 f"talos_maintenance_apply_retries={apply_retries}",
                 "-e",
                 "talos_maintenance_apply_delay=0",
+                "-e",
+                f"talos_bootstrap_retries={bootstrap_retries}",
+                "-e",
+                "talos_bootstrap_delay=0",
             ]
         )
         for key, value in (extra or {}).items():
@@ -638,6 +653,18 @@ class TalosTrialPlaybookTests(unittest.TestCase):
         ]
         self.assertEqual([call["returncode"] for call in node_applies], [1, 0])
         self.assertTrue(node_applies[-1]["config_changed"])
+
+    def test_first_run_retries_bootstrap_until_etcd_is_available(self) -> None:
+        result = self.run_playbook(
+            fail_bootstrap_once=True,
+            bootstrap_retries=2,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_no_sentinel(result)
+        bootstrap_calls = [
+            call for call in self.calls() if command_kind(call["argv"]) == "bootstrap"
+        ]
+        self.assertEqual([call["returncode"] for call in bootstrap_calls], [1, 0])
 
     def test_second_run_changes_nothing_and_does_not_bootstrap_again(self) -> None:
         first = self.run_playbook()

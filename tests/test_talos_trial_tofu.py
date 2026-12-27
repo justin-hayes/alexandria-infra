@@ -113,6 +113,8 @@ class TalosTrialTofuTests(unittest.TestCase):
         self.assertEqual(attribute(self.module_call(), "address"), "each.value.address")
         vm = self.vm_resource()
         initialization = block(vm, "initialization")
+        dns = block(initialization, "dns")
+        self.assertEqual(attribute(dns, "servers"), "[var.gateway]")
         ip_config = block(initialization, "ip_config")
         ipv4 = block(ip_config, "ipv4")
         self.assertEqual(attribute(ipv4, "address"), "var.address")
