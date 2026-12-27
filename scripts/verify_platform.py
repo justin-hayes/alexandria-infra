@@ -74,6 +74,55 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
     ),
     "MouseionOnboardingReady": (),
 }
+CLUSTER_LIVE = "live"
+CLUSTER_TRIAL = "trial"
+CLUSTER_NAMES = (CLUSTER_LIVE, CLUSTER_TRIAL)
+TRIAL_GATES = (
+    "api-reachable",
+    "nodes-ready",
+    "gateway-crds",
+    "coredns-healthy",
+    "cilium-healthy",
+    "kube-proxy-replaced",
+    "hubble-relay",
+    "legacy-datapath-absent",
+    "cross-node-connectivity",
+)
+CLUSTER_EXPECTATIONS: dict[str, dict[str, Any]] = {
+    CLUSTER_LIVE: {
+        "expected_nodes": 3,
+        "ipam_mode": "cluster-pool",
+        "kubeconfig": None,
+        "context": None,
+        "allowed_gates": None,
+        "use_allowlist": True,
+        "observe_platform_pins": True,
+        "component_pins": (
+            ("K3s", "inventory", "k3s_version"),
+            ("Cilium", "vars", "cilium_version"),
+            ("Gateway API", "vars", "gateway_api_version"),
+            ("Argo CD chart", "vars", "argocd_chart_version"),
+            ("Argo CD", "vars", "argocd_version"),
+        ),
+    },
+    CLUSTER_TRIAL: {
+        "expected_nodes": 2,
+        "ipam_mode": "kubernetes",
+        "kubeconfig": "~/.config/alexandria/talos-trial/kubeconfig",
+        "context": "admin@talos-trial",
+        "allowed_gates": TRIAL_GATES,
+        "use_allowlist": False,
+        "observe_platform_pins": False,
+        "component_pins": (
+            ("Talos", "literal", "1.15.0"),
+            ("Kubernetes", "literal", "1.36.8"),
+            ("Cilium", "vars", "cilium_version"),
+            ("Gateway API", "vars", "gateway_api_version"),
+            ("Argo CD chart", "vars", "argocd_chart_version"),
+            ("Argo CD", "vars", "argocd_version"),
+        ),
+    },
+}
 EXPECTED_REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
 GITHUB_ISSUE_URL = re.compile(
     r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$"
@@ -1301,8 +1350,13 @@ class Evaluation:
         http_probe: Any = None,
         split_dns_client: Any = None,
         route_probe: Any = None,
+        cluster_name: str = CLUSTER_LIVE,
     ):
+        if cluster_name not in CLUSTER_EXPECTATIONS:
+            raise ValueError(f"unknown cluster {cluster_name!r}")
         self.cluster = cluster
+        self.cluster_name = cluster_name
+        self.expectations = CLUSTER_EXPECTATIONS[cluster_name]
         self.root = Path(root)
         self._cache: dict[Any, Response] = {}
         self._vars: dict[str, Any] | None = None
@@ -1313,6 +1367,14 @@ class Evaluation:
         self._http_probe = http_probe
         self._split_dns_client = split_dns_client
         self._route_probe = route_probe
+
+    @property
+    def expected_nodes(self) -> int:
+        return int(self.expectations["expected_nodes"])
+
+    @property
+    def ipam_mode(self) -> str:
+        return str(self.expectations["ipam_mode"])
 
     def now(self) -> datetime:
         current = self._now if self._now is not None else datetime.now(timezone.utc)
@@ -1606,12 +1668,13 @@ def gate_api_reachable(context: Evaluation) -> tuple[bool, str]:
 
 def gate_nodes_ready(context: Evaluation) -> tuple[bool, str]:
     nodes = _list_items(context, "/api/v1/nodes", "Nodes")
-    if len(nodes) != 3:
-        return False, f"expected 3 Nodes, found {len(nodes)}"
+    expected = context.expected_nodes
+    if len(nodes) != expected:
+        return False, f"expected {expected} Nodes, found {len(nodes)}"
     ready = [node for node in nodes if _has_condition(node, "Ready")]
-    if len(ready) != 3:
-        return False, f"{len(ready)}/3 Nodes Ready"
-    return True, "3/3 Nodes Ready"
+    if len(ready) != expected:
+        return False, f"{len(ready)}/{expected} Nodes Ready"
+    return True, f"{expected}/{expected} Nodes Ready"
 
 
 def gate_gateway_crds(context: Evaluation) -> tuple[bool, str]:
@@ -1679,6 +1742,7 @@ def gate_coredns_healthy(context: Evaluation) -> tuple[bool, str]:
 
 def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
     problems: list[str] = []
+    expected_nodes = context.expected_nodes
     daemonsets = {
         "cilium": "/apis/apps/v1/namespaces/kube-system/daemonsets/cilium",
         "cilium-envoy": "/apis/apps/v1/namespaces/kube-system/daemonsets/cilium-envoy",
@@ -1687,8 +1751,10 @@ def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
         daemonset = _get_json(context, path)
         if daemonset is None:
             problems.append(f"daemonset/kube-system/{name} missing")
-        elif not _daemonset_ready(daemonset, expected_nodes=3):
-            problems.append(f"daemonset/kube-system/{name} is not ready on 3 Nodes")
+        elif not _daemonset_ready(daemonset, expected_nodes=expected_nodes):
+            problems.append(
+                f"daemonset/kube-system/{name} is not ready on {expected_nodes} Nodes"
+            )
     deployments = {
         "cilium-operator": "/apis/apps/v1/namespaces/kube-system/deployments/cilium-operator",
         "hubble-relay": "/apis/apps/v1/namespaces/kube-system/deployments/hubble-relay",
@@ -1706,7 +1772,7 @@ def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
         "kube-proxy-replacement": "true",
         "routing-mode": "tunnel",
         "tunnel-protocol": "vxlan",
-        "ipam": "cluster-pool",
+        "ipam": context.ipam_mode,
         "enable-l7-proxy": "true",
         "bpf-lb-sock-hostns-only": "true",
     }
@@ -1723,7 +1789,11 @@ def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
             problems.append("cilium-config differs for " + _summarize(mismatched))
     if problems:
         return False, "; ".join(problems)
-    return True, "Cilium, Envoy, operator and Hubble Relay ready; datapath settings match; 3 Nodes covered"
+    return (
+        True,
+        "Cilium, Envoy, operator and Hubble Relay ready; datapath settings match; "
+        f"{expected_nodes} Nodes covered",
+    )
 
 
 def gate_kube_proxy_replaced(context: Evaluation) -> tuple[bool, str]:
@@ -1779,11 +1849,17 @@ def gate_hubble_relay(context: Evaluation) -> tuple[bool, str]:
             conditions = endpoint.get("conditions")
             if isinstance(conditions, dict) and conditions.get("ready") is True:
                 ready_peers += 1
-    if ready_peers != 3:
-        problems.append(f"hubble-peer has {ready_peers}/3 ready peers")
+    expected_nodes = context.expected_nodes
+    if ready_peers != expected_nodes:
+        problems.append(
+            f"hubble-peer has {ready_peers}/{expected_nodes} ready peers"
+        )
     if problems:
         return False, "; ".join(problems)
-    return True, "hubble-relay ready; hubble-peer has 3/3 ready peers"
+    return (
+        True,
+        f"hubble-relay ready; hubble-peer has {expected_nodes}/{expected_nodes} ready peers",
+    )
 
 
 def gate_legacy_datapath_absent(context: Evaluation) -> tuple[bool, str]:
@@ -1832,8 +1908,11 @@ def _current_cilium_connectivity_problems(context: Evaluation) -> list[str]:
     agents = [
         pod for pod in pods if _labels(pod).get("k8s-app") == "cilium"
     ]
-    if len(agents) != 3:
-        problems.append(f"expected 3 Cilium agent Pods, found {len(agents)}")
+    expected_nodes = context.expected_nodes
+    if len(agents) != expected_nodes:
+        problems.append(
+            f"expected {expected_nodes} Cilium agent Pods, found {len(agents)}"
+        )
     else:
         if not all(
             _status(pod).get("phase") == "Running" and _has_condition(pod, "Ready")
@@ -1843,9 +1922,11 @@ def _current_cilium_connectivity_problems(context: Evaluation) -> list[str]:
         nodes = [_spec(pod).get("nodeName") for pod in agents]
         if (
             not all(isinstance(node, str) and node for node in nodes)
-            or len(set(nodes)) != 3
+            or len(set(nodes)) != expected_nodes
         ):
-            problems.append("Cilium agent Pods do not cover 3 distinct Nodes")
+            problems.append(
+                f"Cilium agent Pods do not cover {expected_nodes} distinct Nodes"
+            )
     endpoints = _list_items(
         context,
         "/apis/cilium.io/v2/ciliumendpoints",
@@ -3927,7 +4008,8 @@ def _observed_platform_revision(context: Evaluation) -> str | None:
     return revision
 
 
-def _component_pins(root: Path) -> dict[str, str]:
+def _component_pins(root: Path, cluster: str = CLUSTER_LIVE) -> dict[str, str]:
+    expectations = CLUSTER_EXPECTATIONS[cluster]
     pins: dict[str, str] = {}
     try:
         variables = yaml.safe_load((root / VARS_RELATIVE).read_text(encoding="utf-8"))
@@ -3937,6 +4019,8 @@ def _component_pins(root: Path) -> dict[str, str]:
         inventory = yaml.safe_load((root / INVENTORY_RELATIVE).read_text(encoding="utf-8"))
     except Exception:
         inventory = {}
+    if not isinstance(variables, dict):
+        variables = {}
     k3s_vars: dict[str, Any] = {}
     if isinstance(inventory, dict):
         all_group = inventory.get("all", {})
@@ -3944,27 +4028,16 @@ def _component_pins(root: Path) -> dict[str, str]:
         k3s_group = children.get("k3s_cluster", {}) if isinstance(children, dict) else {}
         if isinstance(k3s_group, dict) and isinstance(k3s_group.get("vars"), dict):
             k3s_vars = k3s_group["vars"]
-    if isinstance(variables, dict):
-        variable_labels = (
-            ("cilium_version", "Cilium"),
-            ("gateway_api_version", "Gateway API"),
-            ("argocd_chart_version", "Argo CD chart"),
-            ("argocd_version", "Argo CD"),
-        )
-        for key, label in variable_labels:
-            value = variables.get(key)
-            pins[label] = str(value) if value is not None else "not declared yet"
-    else:
-        variables = {}
-    for key, label in (
-        ("cilium_version", "Cilium"),
-        ("gateway_api_version", "Gateway API"),
-        ("argocd_chart_version", "Argo CD chart"),
-        ("argocd_version", "Argo CD"),
-    ):
-        pins.setdefault(label, "not declared yet")
-    k3s_version = k3s_vars.get("k3s_version")
-    pins["K3s"] = str(k3s_version) if k3s_version is not None else "not declared yet"
+    sources: dict[str, dict[str, Any]] = {
+        "vars": variables,
+        "inventory": k3s_vars,
+    }
+    for label, source, key in expectations["component_pins"]:
+        if source == "literal":
+            pins[label] = key
+            continue
+        value = sources[source].get(key)
+        pins[label] = str(value) if value is not None else "not declared yet"
     return pins
 
 
@@ -4082,6 +4155,7 @@ def build_report(
     verdict_state: str | None,
     platform_revision: str | None = None,
     platform_pins: dict[str, str] | None = None,
+    cluster: str = CLUSTER_LIVE,
 ) -> str:
     if not isinstance(platform_revision, str) or not PLATFORM_REVISION.fullmatch(
         platform_revision
@@ -4096,8 +4170,8 @@ def build_report(
         f"- Duration: {duration_seconds:.2f} s",
         f"- Source revisions: alexandria-infra {_source_revision(root)}; alexandria-platform {platform_revision}",
     ]
-    pins = _component_pins(root)
-    for name in ("K3s", "Cilium", "Gateway API", "Argo CD chart", "Argo CD"):
+    pins = _component_pins(root, cluster)
+    for name, _source, _key in CLUSTER_EXPECTATIONS[cluster]["component_pins"]:
         value = sanitize_detail(pins.get(name, "not declared yet"), limit=200)
         lines.append(f"- Component pin {name}: {value}")
     observed_platform_pins = platform_pins or {}
@@ -4153,6 +4227,12 @@ def run(
         else repository_root / ALLOWLIST_RELATIVE
     )
     parser = _ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--cluster",
+        choices=CLUSTER_NAMES,
+        default=CLUSTER_LIVE,
+        help="cluster to check (default: live)",
+    )
     parser.add_argument("--verdict", choices=VERDICTS)
     parser.add_argument("--gate", action="append", dest="gates", metavar="GATE")
     parser.add_argument("--report", type=Path, metavar="DIRECTORY")
@@ -4174,6 +4254,16 @@ def run(
         )
         return 2
 
+    expectations = CLUSTER_EXPECTATIONS[args.cluster]
+    allowed_gates = expectations["allowed_gates"]
+    if args.verdict is not None and allowed_gates is not None:
+        print(
+            f"ERROR: --cluster {args.cluster} does not accept --verdict "
+            f"{args.verdict}: the trial stops before the root Application",
+            file=sys.stderr,
+        )
+        return 2
+
     all_known_gates = {
         gate for gates in VERDICT_GATES.values() for gate in gates
     }
@@ -4183,24 +4273,36 @@ def run(
             if gate not in all_known_gates:
                 print(f"ERROR: unknown gate {gate!r}", file=sys.stderr)
                 return 2
+            if allowed_gates is not None and gate not in allowed_gates:
+                print(
+                    f"ERROR: gate {gate!r} is not accepted for --cluster {args.cluster}: "
+                    f"only {', '.join(allowed_gates)} run against the trial",
+                    file=sys.stderr,
+                )
+                return 2
             if gate not in requested_gates:
                 requested_gates.append(gate)
     else:
         requested_gates = list(VERDICT_GATES[args.verdict])
 
-    try:
-        allowlist_document = json.loads(allowlist_file.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as error:
-        print(
-            f"ERROR: cannot read readiness allowlist {allowlist_file}: {error}",
-            file=sys.stderr,
-        )
-        return 2
-    allowlist_errors = validate_allowlist(allowlist_document)
-    if allowlist_errors:
-        for error in allowlist_errors:
-            print(f"ERROR: {error}", file=sys.stderr)
-        return 2
+    if expectations["use_allowlist"]:
+        try:
+            allowlist_document = json.loads(
+                allowlist_file.read_text(encoding="utf-8")
+            )
+        except (OSError, json.JSONDecodeError) as error:
+            print(
+                f"ERROR: cannot read readiness allowlist {allowlist_file}: {error}",
+                file=sys.stderr,
+            )
+            return 2
+        allowlist_errors = validate_allowlist(allowlist_document)
+        if allowlist_errors:
+            for error in allowlist_errors:
+                print(f"ERROR: {error}", file=sys.stderr)
+            return 2
+    else:
+        allowlist_document = {}
 
     started = time.monotonic()
     timestamp = now if now is not None else datetime.now(timezone.utc)
@@ -4213,9 +4315,19 @@ def run(
     if requested_gates:
         cluster_error: str | None = None
         if cluster is None:
+            kubeconfig = (
+                args.kubeconfig
+                if args.kubeconfig is not None
+                else expectations["kubeconfig"]
+            )
+            context = (
+                args.context
+                if args.context is not None
+                else expectations["context"]
+            )
             try:
                 cluster = KubernetesCluster(
-                    kubeconfig=args.kubeconfig, context=args.context
+                    kubeconfig=kubeconfig, context=context
                 )
             except ClusterUnreachable as error:
                 cluster_error = str(error)
@@ -4235,6 +4347,7 @@ def run(
                 http_probe=http_probe,
                 split_dns_client=split_dns_client,
                 route_probe=route_probe,
+                cluster_name=args.cluster,
             )
             for gate in requested_gates:
                 try:
@@ -4309,11 +4422,16 @@ def run(
     if args.report is not None:
         duration_seconds = time.monotonic() - started
         label = args.verdict or "gates"
-        platform_revision = (
-            _observed_platform_revision(evaluation)
-            if evaluation is not None
-            else None
-        )
+        if expectations["observe_platform_pins"]:
+            platform_revision = (
+                _observed_platform_revision(evaluation)
+                if evaluation is not None
+                else None
+            )
+            platform_pins = _platform_component_pins(evaluation)
+        else:
+            platform_revision = None
+            platform_pins = None
         report_text = build_report(
             label=label,
             timestamp=timestamp,
@@ -4323,7 +4441,8 @@ def run(
             verdict=args.verdict,
             verdict_state=verdict_state,
             platform_revision=platform_revision,
-            platform_pins=_platform_component_pins(evaluation),
+            platform_pins=platform_pins,
+            cluster=args.cluster,
         )
         report_name = f"{timestamp.strftime('%Y%m%dT%H%M%SZ')}-{label}.md"
         report_path = args.report / report_name
