@@ -53,6 +53,7 @@ GATEWAY_ROUTE_DEPLOYMENT_PATH = "GET /apis/apps/v1/namespaces/tailscale/deployme
 TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
+NODE_FIREWALL_FIXTURE = FIXTURE_DIR / "node-firewall-answers.json"
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
 REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
@@ -4416,6 +4417,189 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("- Component pin Kubernetes: 1.36.8", report_text)
         self.assertIn("- Component pin Cilium:", report_text)
         self.assertNotIn("- Component pin K3s:", report_text)
+
+    def node_firewall_answers(self):
+        return load_json(NODE_FIREWALL_FIXTURE)
+
+    def test_node_firewall_passes_when_required_and_forbidden_ports_match(
+        self,
+    ) -> None:
+        code, output, stderr = self.run_command(
+            ["--cluster", "trial", "--gate", "node-firewall"],
+            answers=self.node_firewall_answers(),
+        )
+        self.assertEqual(code, 0, output + stderr)
+        self.assertIn("PASS node-firewall", output)
+        self.assertIn("192.168.0.17 answers required 6443, 50000", output)
+        self.assertIn("192.168.0.18 answers required 50000", output)
+        self.assertIn("forbidden ports did not answer", output)
+
+    def test_node_firewall_probes_with_three_second_timeout_and_not_udp(
+        self,
+    ) -> None:
+        recorded = self.node_firewall_answers()["probe"]["http"]["tcp"]
+        calls: list[tuple[str, int, float | None]] = []
+
+        def tcp_connect(address, port, timeout=None):
+            calls.append((address, port, timeout))
+            entry = recorded[f"{address}:{port}"]
+            if entry.get("outcome") in (
+                "refused",
+                "timeout",
+                "host-unreachable",
+                "network-unreachable",
+            ):
+                return False
+            return entry["connected"]
+
+        context = mock.MagicMock()
+        context.tcp_connect.side_effect = tcp_connect
+        passed, detail = self.verify.gate_node_firewall(context)
+        self.assertTrue(passed, detail)
+        expected = {
+            ("192.168.0.17", 6443),
+            ("192.168.0.17", 50000),
+            ("192.168.0.17", 2379),
+            ("192.168.0.17", 4240),
+            ("192.168.0.17", 10250),
+            ("192.168.0.17", 50001),
+            ("192.168.0.18", 50000),
+            ("192.168.0.18", 2379),
+            ("192.168.0.18", 4240),
+            ("192.168.0.18", 6443),
+            ("192.168.0.18", 10250),
+            ("192.168.0.18", 50001),
+        }
+        self.assertEqual({(address, port) for address, port, _ in calls}, expected)
+        self.assertTrue(all(timeout == 3.0 for _, _, timeout in calls))
+
+    def test_node_firewall_answering_forbidden_port_fails(self) -> None:
+        answers = self.node_firewall_answers()
+        tcp = answers["probe"]["http"]["tcp"]
+        for port in (2379, 4240, 10250, 50001):
+            tcp[f"192.168.0.17:{port}"] = {"connected": True}
+        for port in (2379, 4240, 6443, 10250, 50001):
+            tcp[f"192.168.0.18:{port}"] = {"connected": True}
+        code, output, _ = self.run_command(
+            ["--cluster", "trial", "--gate", "node-firewall"],
+            answers=answers,
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL node-firewall", output)
+        self.assertIn(
+            "192.168.0.17: answered forbidden 2379, 4240, 10250, 50001",
+            output,
+        )
+        self.assertIn(
+            "192.168.0.18: answered forbidden 2379, 4240, 6443, 10250, 50001",
+            output,
+        )
+
+    def test_node_firewall_silent_required_port_fails(self) -> None:
+        for outcome in ("refused", "timeout"):
+            with self.subTest(outcome=outcome):
+                answers = self.node_firewall_answers()
+                answers["probe"]["http"]["tcp"]["192.168.0.17:6443"] = {
+                    "outcome": outcome
+                }
+                code, output, _ = self.run_command(
+                    ["--cluster", "trial", "--gate", "node-firewall"],
+                    answers=answers,
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL node-firewall", output)
+                self.assertIn(
+                    "192.168.0.17: required 6443 did not answer", output
+                )
+
+    def test_node_firewall_node_off_is_evaluation_error(self) -> None:
+        cases = (
+            (
+                "trial01-off",
+                {
+                    "192.168.0.17:6443": {"outcome": "refused"},
+                    "192.168.0.17:50000": {"outcome": "timeout"},
+                },
+                ("192.168.0.17",),
+            ),
+            (
+                "trial02-off",
+                {"192.168.0.18:50000": {"outcome": "refused"}},
+                ("192.168.0.18",),
+            ),
+            (
+                "both-off",
+                {
+                    "192.168.0.17:6443": {"outcome": "refused"},
+                    "192.168.0.17:50000": {"outcome": "refused"},
+                    "192.168.0.18:50000": {"outcome": "refused"},
+                },
+                ("192.168.0.17", "192.168.0.18"),
+            ),
+        )
+        for name, overrides, nodes in cases:
+            with self.subTest(name=name):
+                answers = self.node_firewall_answers()
+                answers["probe"]["http"]["tcp"].update(overrides)
+                code, output, _ = self.run_command(
+                    ["--cluster", "trial", "--gate", "node-firewall"],
+                    answers=answers,
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR node-firewall", output)
+                self.assertIn("may be off", output)
+                for node in nodes:
+                    self.assertIn(node, output)
+
+    def test_node_firewall_malformed_recorded_answers_exit_two(self) -> None:
+        cases = (
+            (
+                "missing",
+                lambda tcp: tcp.pop("192.168.0.18:50000"),
+            ),
+            (
+                "unknown-outcome",
+                lambda tcp: tcp.update(
+                    {"192.168.0.17:2379": {"outcome": "garbled"}}
+                ),
+            ),
+            (
+                "malformed-connected",
+                lambda tcp: tcp.update(
+                    {"192.168.0.17:2379": {"connected": "yes"}}
+                ),
+            ),
+        )
+        for name, mutate in cases:
+            with self.subTest(name=name):
+                answers = self.node_firewall_answers()
+                mutate(answers["probe"]["http"]["tcp"])
+                code, output, _ = self.run_command(
+                    ["--cluster", "trial", "--gate", "node-firewall"],
+                    answers=answers,
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR node-firewall", output)
+
+    def test_node_firewall_requires_trial_cluster(self) -> None:
+        verdict_gates = {
+            gate
+            for gates in self.verify.VERDICT_GATES.values()
+            for gate in gates
+        }
+        self.assertNotIn("node-firewall", verdict_gates)
+        for arguments in (
+            ["--gate", "node-firewall"],
+            ["--cluster", "live", "--gate", "node-firewall"],
+        ):
+            with self.subTest(arguments=arguments):
+                code, _, stderr = self.run_command(
+                    arguments, answers=self.node_firewall_answers()
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR", stderr)
+                self.assertIn("node-firewall", stderr)
+                self.assertIn("trial", stderr)
 
     def test_trial_gate_run_does_not_consult_allowlist(self) -> None:
         missing_allowlist = self.tmp / "missing-allowlist.json"
