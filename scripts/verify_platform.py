@@ -75,6 +75,8 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
         "argocd-sso",
         "argocd-local-access",
         "readonly-credential",
+        "metrics",
+        "storage",
     ),
     "MouseionOnboardingReady": (),
 }
@@ -211,11 +213,30 @@ GATEWAY_ROUTE_EXPECTED_STATUS = 404
 GATEWAY_ROUTE_ADVERTISED = f"{GATEWAY_ADDRESS}/32"
 GATEWAY_ROUTE_DEVICE_PREFIX = "gateway-route-"
 GATEWAY_CONDITIONS = ("Accepted", "Programmed")
+STORAGE_NAMESPACE = "local-path-storage"
+STORAGE_DEPLOYMENT_NAME = "local-path-provisioner"
+STORAGE_DEPLOYMENT_PATH = (
+    f"/apis/apps/v1/namespaces/{STORAGE_NAMESPACE}"
+    f"/deployments/{STORAGE_DEPLOYMENT_NAME}"
+)
+STORAGE_CLASSES_PATH = "/apis/storage.k8s.io/v1/storageclasses"
+STORAGE_CLASS_NAME = "local-path"
+STORAGE_CLASS_PROVISIONER = "rancher.io/local-path"
+STORAGE_CLASS_DEFAULT_ANNOTATIONS = (
+    "storageclass.kubernetes.io/is-default-class",
+    "storageclass.beta.kubernetes.io/is-default-class",
+)
 # The only condition types a report may name; any other is backend text.
 GATEWAY_LISTENER_CONDITIONS = ("Accepted", "Conflicted", "Programmed", "ResolvedRefs")
 GATEWAY_LISTENER_NAME = "https"
 GATEWAY_LISTENER_PORT = 443
 GATEWAY_LISTENER_PROTOCOL = "HTTPS"
+METRICS_APISERVICE_PATH = (
+    "/apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io"
+)
+METRICS_NODE_METRICS_PATH = "/apis/metrics.k8s.io/v1beta1/nodes"
+METRICS_SERVICE_NAME = "metrics-server"
+METRICS_SERVICE_NAMESPACE = "metrics-server"
 ARGOCD_HOST = "argocd.apps.justinhayes.me"
 ARGOCD_HTTPS_PORT = 443
 ARGOCD_SETTINGS_PATH = "/api/v1/settings"
@@ -328,6 +349,8 @@ READONLY_RESOURCES = tuple(
             "ciliumendpoints ciliumidentities ciliumnetworkpolicies ciliumnodes",
         ),
         ("tailscale.com", "connectors proxyclasses proxygroups"),
+        ("metrics.k8s.io", "nodes pods"),
+        ("storage.k8s.io", "storageclasses"),
     )
     for resource in resources.split()
 )
@@ -2268,6 +2291,27 @@ def _replicas_ready(obj: dict[str, Any]) -> bool:
         return False
 
 
+def _int_count(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _deployment_available(
+    deployment: dict[str, Any], *, require_available_replica: bool = False
+) -> bool:
+    status = _status(deployment)
+    if _int_count(status.get("readyReplicas", 0)) < 1:
+        return False
+    if (
+        require_available_replica
+        and _int_count(status.get("availableReplicas", 0)) < 1
+    ):
+        return False
+    return _has_condition(deployment, "Available")
+
+
 def _daemonset_ready(obj: dict[str, Any], expected_nodes: int | None = None) -> bool:
     status = _status(obj)
     try:
@@ -2384,14 +2428,70 @@ def gate_coredns_healthy(context: Evaluation) -> tuple[bool, str]:
     )
     if deployment is None:
         return False, "deployment/kube-system/coredns not found"
-    ready = _status(deployment).get("readyReplicas", 0)
-    try:
-        ready_count = int(ready)
-    except (TypeError, ValueError):
-        ready_count = 0
-    if ready_count < 1 or not _has_condition(deployment, "Available"):
+    if not _deployment_available(deployment):
         return False, "deployment/kube-system/coredns is not available with a ready replica"
     return True, "deployment/kube-system/coredns available with 1 ready replica"
+
+
+def gate_storage(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    try:
+        deployment = _get_json(context, STORAGE_DEPLOYMENT_PATH)
+    except GateFailed as error:
+        problems.append(str(error))
+    else:
+        if deployment is None:
+            problems.append(
+                f"deployment/{STORAGE_NAMESPACE}/{STORAGE_DEPLOYMENT_NAME} not found"
+            )
+        elif not _deployment_available(
+            deployment, require_available_replica=True
+        ):
+            problems.append(
+                f"deployment/{STORAGE_NAMESPACE}/{STORAGE_DEPLOYMENT_NAME} is not "
+                "available with a ready replica"
+            )
+    try:
+        storage_classes = _list_items(
+            context, STORAGE_CLASSES_PATH, "StorageClasses"
+        )
+    except GateFailed as error:
+        problems.append(str(error))
+        storage_classes = None
+    if storage_classes is not None:
+        defaults = [
+            storage_class
+            for storage_class in storage_classes
+            if any(
+                _annotations(storage_class).get(annotation) == "true"
+                for annotation in STORAGE_CLASS_DEFAULT_ANNOTATIONS
+            )
+        ]
+        if not defaults:
+            problems.append("no default StorageClass")
+        elif len(defaults) > 1:
+            problems.append(
+                f"expected exactly one default StorageClass, found "
+                f"{len(defaults)} default StorageClasses"
+            )
+        else:
+            default = defaults[0]
+            if _name(default) != STORAGE_CLASS_NAME:
+                problems.append(
+                    f"default StorageClass is not {STORAGE_CLASS_NAME!r}"
+                )
+            if default.get("provisioner") != STORAGE_CLASS_PROVISIONER:
+                problems.append(
+                    "default StorageClass does not have provisioner "
+                    f"{STORAGE_CLASS_PROVISIONER!r}"
+                )
+    if problems:
+        return False, "; ".join(problems)
+    return True, (
+        f"deployment/{STORAGE_NAMESPACE}/{STORAGE_DEPLOYMENT_NAME} available with "
+        f"1 ready and available replica; {STORAGE_CLASS_NAME} is the only default "
+        f"StorageClass with provisioner {STORAGE_CLASS_PROVISIONER}"
+    )
 
 
 def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
@@ -5018,6 +5118,64 @@ def gate_readonly_credential(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def gate_metrics(context: Evaluation) -> tuple[bool, str]:
+    apiservice = _get_json(
+        context, METRICS_APISERVICE_PATH, "APIService v1beta1.metrics.k8s.io"
+    )
+    if apiservice is None:
+        return False, "APIService v1beta1.metrics.k8s.io not found"
+    if not _has_condition(apiservice, "Available"):
+        return False, "APIService v1beta1.metrics.k8s.io is not Available"
+    service = _spec(apiservice).get("service")
+    if not isinstance(service, dict):
+        service = {}
+    name = service.get("name")
+    namespace = service.get("namespace")
+    if name != METRICS_SERVICE_NAME or namespace != METRICS_SERVICE_NAMESPACE:
+        actual_name = name if isinstance(name, str) and name else "missing"
+        actual_namespace = (
+            namespace if isinstance(namespace, str) and namespace else "missing"
+        )
+        return False, (
+            "APIService v1beta1.metrics.k8s.io points to "
+            f"service/{actual_namespace}/{actual_name}, expected "
+            f"service/{METRICS_SERVICE_NAMESPACE}/{METRICS_SERVICE_NAME}"
+        )
+    nodes = _list_items(context, "/api/v1/nodes", "Nodes")
+    if not nodes:
+        return False, "no Nodes listed"
+    metrics = _list_items(context, METRICS_NODE_METRICS_PATH, "Node metrics")
+    by_name: dict[str, dict[str, Any]] = {}
+    for item in metrics:
+        item_name = _name(item)
+        if item_name:
+            by_name[item_name] = item
+    missing: list[str] = []
+    for node in nodes:
+        node_name = _name(node) or "(unnamed Node)"
+        item = by_name.get(node_name)
+        usage = item.get("usage") if isinstance(item, dict) else None
+        if not isinstance(usage, dict):
+            usage = {}
+        cpu = usage.get("cpu")
+        memory = usage.get("memory")
+        if (
+            not isinstance(cpu, str)
+            or not cpu.strip()
+            or not isinstance(memory, str)
+            or not memory.strip()
+        ):
+            missing.append(node_name)
+    if missing:
+        return False, (
+            "missing CPU or memory metrics for Node " + _summarize(sorted(missing))
+        )
+    return (
+        True,
+        f"metrics API Available with CPU and memory for {len(nodes)} Nodes",
+    )
+
+
 EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "api-reachable": gate_api_reachable,
     "nodes-ready": gate_nodes_ready,
@@ -5048,6 +5206,8 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "argocd-sso": gate_argocd_sso,
     "argocd-local-access": gate_argocd_local_access,
     "readonly-credential": gate_readonly_credential,
+    "metrics": gate_metrics,
+    "storage": gate_storage,
 }
 
 
