@@ -59,6 +59,9 @@ def jinja_environment() -> jinja2.Environment:
     environment.tests["match"] = (
         lambda value, pattern: re.match(pattern, str(value)) is not None
     )
+    environment.filters["intersect"] = (
+        lambda first, second: [item for item in first if item in second]
+    )
     return environment
 
 
@@ -304,6 +307,144 @@ class TalosTrialStorageTests(unittest.TestCase):
         self.assertIn("only admin@talos-trial is allowed", output)
         self.assertFalse((home / ".config/alexandria/talos-trial").exists())
 
+    def test_refuses_alternative_kubeconfig_and_wrong_server_before_cluster_tasks(
+        self,
+    ) -> None:
+        play = load_play()
+        variables = resolve_variables(play)
+        pre_tasks = play.get("pre_tasks") or []
+        pre_task_names = [task.get("name") for task in pre_tasks]
+
+        path_task = task_by_name(
+            play, "Refuse any trial storage kubeconfig other than the fixed trial path"
+        )
+        self.assertIn(path_task, pre_tasks)
+        self.assertTrue(assertion_passes(path_task, **variables))
+        for alternative in (
+            "/test-home/.kube/config",
+            "/tmp/other-kubeconfig",
+            "/test-home/.config/alexandria/talos-trial/other-kubeconfig",
+        ):
+            with self.subTest(alternative=alternative):
+                self.assertFalse(
+                    assertion_passes(
+                        path_task, **{**variables, "kubeconfig_path": alternative}
+                    )
+                )
+
+        read_task = task_by_name(
+            play, "Read the trial storage kubeconfig server for the fixed context"
+        )
+        self.assertIn(read_task, pre_tasks)
+        self.assertIs(read_task.get("changed_when"), False)
+        self.assertIs(read_task.get("failed_when"), False)
+        argv = [
+            render(item, variables)
+            for item in read_task["ansible.builtin.command"]["argv"]
+        ]
+        self.assertEqual(
+            argv,
+            [
+                "kubectl",
+                "--kubeconfig",
+                variables["kubeconfig_path"],
+                "config",
+                "view",
+                "--minify",
+                "--context",
+                "admin@talos-trial",
+                "-o",
+                "jsonpath={.clusters[0].cluster.server}",
+            ],
+        )
+        self.assertNotIn("--raw", argv)
+
+        server_assert = task_by_name(
+            play, "Require the trial storage kubeconfig server to be the control plane"
+        )
+        self.assertIn(server_assert, pre_tasks)
+        self.assertTrue(
+            assertion_passes(
+                server_assert,
+                **variables,
+                trial_storage_kubeconfig_server={
+                    "rc": 0,
+                    "stdout": "https://192.168.0.17:6443\n",
+                },
+            )
+        )
+        self.assertFalse(
+            assertion_passes(
+                server_assert,
+                **variables,
+                trial_storage_kubeconfig_server={
+                    "rc": 0,
+                    "stdout": "https://192.168.0.18:6443\n",
+                },
+            )
+        )
+        self.assertFalse(
+            assertion_passes(
+                server_assert,
+                **variables,
+                trial_storage_kubeconfig_server={"rc": 1, "stdout": ""},
+            )
+        )
+        self.assertLess(
+            pre_task_names.index(path_task["name"]),
+            pre_task_names.index(read_task["name"]),
+        )
+        self.assertLess(
+            pre_task_names.index(read_task["name"]),
+            pre_task_names.index(server_assert["name"]),
+        )
+
+    def test_ansible_playbook_refuses_an_alternative_kubeconfig(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            home = work / "home"
+            home.mkdir()
+            environment = os.environ.copy()
+            for name in (
+                "ANSIBLE_VAULT_PASSWORD_FILE",
+                "ANSIBLE_CONFIG",
+                "ANSIBLE_INVENTORY",
+            ):
+                environment.pop(name, None)
+            keep_ansible_collections(environment)
+            environment.update(
+                {
+                    "HOME": str(home),
+                    "ANSIBLE_NOCOLOR": "1",
+                    "ANSIBLE_RETRY_FILES_ENABLED": "0",
+                    "ANSIBLE_LOCAL_TEMP": str(work / "ansible-local"),
+                    "ANSIBLE_REMOTE_TEMP": str(work / "ansible-remote"),
+                }
+            )
+            result = subprocess.run(
+                [
+                    find_ansible_playbook(),
+                    "-i",
+                    "localhost,",
+                    "-c",
+                    "local",
+                    "-e",
+                    "kubeconfig_path=/tmp/other-kubeconfig",
+                    str(PLAYBOOK),
+                ],
+                cwd=work,
+                env=environment,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=180,
+            )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("kubeconfig_path", output)
+        self.assertIn("only", output)
+        self.assertFalse((home / ".config/alexandria/talos-trial").exists())
+
     def test_claims_are_ten_and_five_gib_on_local_path_read_write_once(
         self,
     ) -> None:
@@ -477,22 +618,158 @@ class TalosTrialStorageTests(unittest.TestCase):
                 )
             )
 
+    def test_records_each_bound_volume_and_cleans_up_partial_binds(self) -> None:
+        play = load_play()
+        variables = resolve_variables(play)
+        block = storage_block(play)
+        main_tasks = block["block"]
+        main_names = [task.get("name") for task in main_tasks]
+
+        read_first = task_by_name(play, "Read the first bound trial storage claim")
+        record_first = task_by_name(
+            play, "Record the first bound trial storage volume name"
+        )
+        read_second = task_by_name(play, "Read the second bound trial storage claim")
+        record_second = task_by_name(
+            play, "Record the second bound trial storage volume name"
+        )
+        self.assertIn("volumeName", str(read_first["until"]))
+        self.assertIn("volumeName", str(read_second["until"]))
+        self.assertLess(
+            main_names.index(read_first["name"]),
+            main_names.index(record_first["name"]),
+        )
+        self.assertLess(
+            main_names.index(record_first["name"]),
+            main_names.index(read_second["name"]),
+        )
+        self.assertLess(
+            main_names.index(read_second["name"]),
+            main_names.index(record_second["name"]),
+        )
+
+        first_expression = record_first["ansible.builtin.set_fact"][
+            "storage_volume_names"
+        ]
+        self.assertEqual(
+            render(
+                first_expression,
+                {
+                    **variables,
+                    "storage_volume_names": [],
+                    "trial_storage_claim_first": {
+                        "resources": [
+                            {
+                                "status": {"phase": "Bound"},
+                                "spec": {"volumeName": "pv-first"},
+                            }
+                        ]
+                    },
+                },
+            ),
+            ["pv-first"],
+        )
+        second_expression = record_second["ansible.builtin.set_fact"][
+            "storage_volume_names"
+        ]
+        self.assertEqual(
+            render(
+                second_expression,
+                {
+                    **variables,
+                    "storage_volume_names": ["pv-first"],
+                    "trial_storage_claim_second": {
+                        "resources": [
+                            {
+                                "status": {"phase": "Bound"},
+                                "spec": {"volumeName": "pv-second"},
+                            }
+                        ]
+                    },
+                },
+            ),
+            ["pv-first", "pv-second"],
+        )
+
+        wait = task_by_name(
+            play, "Wait for both recorded trial storage PersistentVolumes to be gone"
+        )
+        until_expression = jinja_environment().compile_expression(wait["until"])
+        confirm = task_by_name(
+            play, "Confirm both recorded trial storage PersistentVolumes are gone"
+        )
+        partial_vars = {**variables, "storage_volume_names": ["pv-first"]}
+        self.assertTrue(
+            until_expression(
+                remaining_trial_storage_volumes={"resources": []}, **partial_vars
+            )
+        )
+        self.assertTrue(
+            until_expression(
+                remaining_trial_storage_volumes={
+                    "resources": [{"metadata": {"name": "pv-unrelated"}}]
+                },
+                **partial_vars,
+            )
+        )
+        self.assertFalse(
+            until_expression(
+                remaining_trial_storage_volumes={
+                    "resources": [{"metadata": {"name": "pv-first"}}]
+                },
+                **partial_vars,
+            )
+        )
+        self.assertTrue(
+            assertion_passes(
+                confirm,
+                **partial_vars,
+                remaining_trial_storage_volumes={"resources": []},
+            )
+        )
+        self.assertTrue(
+            assertion_passes(
+                confirm,
+                **partial_vars,
+                remaining_trial_storage_volumes={
+                    "resources": [{"metadata": {"name": "pv-unrelated"}}]
+                },
+            )
+        )
+        self.assertFalse(
+            assertion_passes(
+                confirm,
+                **partial_vars,
+                remaining_trial_storage_volumes={
+                    "resources": [{"metadata": {"name": "pv-first"}}]
+                },
+            )
+        )
+
     def test_namespace_and_volume_cleanup_are_in_the_always_section(self) -> None:
         play = load_play()
         variables = resolve_variables(play)
         block = storage_block(play)
         self.assertIn("always", block)
-        always = block["always"]
+        outer_always = block["always"]
+        self.assertEqual(len(outer_always), 1)
+        outer_cleanup = outer_always[0]
+        self.assertIn("block", outer_cleanup)
+        self.assertIn("always", outer_cleanup)
 
         create = task_by_name(
             play, "Create the temporary trial storage namespace"
         )
         self.assertIn(create, block["block"])
 
+        inner_cleanup = outer_cleanup["block"][0]
+        self.assertIn("block", inner_cleanup)
+        self.assertIn("always", inner_cleanup)
+
         delete = task_by_name(
             play, "Remove the temporary trial storage namespace"
         )
-        self.assertIn(delete, always)
+        self.assertIn(delete, inner_cleanup["block"])
         self.assertEqual(delete["kubernetes.core.k8s"]["state"], "absent")
         self.assertEqual(delete["kubernetes.core.k8s"]["kind"], "Namespace")
         self.assertEqual(
@@ -502,7 +779,7 @@ class TalosTrialStorageTests(unittest.TestCase):
         wait = task_by_name(
             play, "Wait for both recorded trial storage PersistentVolumes to be gone"
         )
-        self.assertIn(wait, always)
+        self.assertIn(wait, inner_cleanup["always"])
         self.assertEqual(
             wait["kubernetes.core.k8s_info"]["kind"], "PersistentVolume"
         )
@@ -511,7 +788,7 @@ class TalosTrialStorageTests(unittest.TestCase):
         confirm = task_by_name(
             play, "Confirm both recorded trial storage PersistentVolumes are gone"
         )
-        self.assertIn(confirm, always)
+        self.assertIn(confirm, inner_cleanup["always"])
         self.assertIn(
             "storage_volume_names", " ".join(assertion_conditions(confirm))
         )
@@ -519,7 +796,7 @@ class TalosTrialStorageTests(unittest.TestCase):
         remove_temp = task_by_name(
             play, "Remove the temporary platform checkout"
         )
-        self.assertIn(remove_temp, always)
+        self.assertIn(remove_temp, outer_cleanup["always"])
         self.assertEqual(remove_temp["ansible.builtin.file"]["state"], "absent")
 
     def test_syntax_check_is_in_the_validate_job_and_docs(self) -> None:

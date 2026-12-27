@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 import os
@@ -11,6 +12,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import jinja2
 import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -77,8 +79,16 @@ log_path = state_dir / "calls.jsonl"
 
 def load_state():
     if state_path.exists():
-        return json.loads(state_path.read_text(encoding="utf-8"))
-    return {"configured": [], "applied": {}, "bootstrapped": False, "failed_once": []}
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        state.setdefault("etcd_members_failed", 0)
+        return state
+    return {
+        "configured": [],
+        "applied": {},
+        "bootstrapped": False,
+        "failed_once": [],
+        "etcd_members_failed": 0,
+    }
 
 
 def save_state(state):
@@ -217,11 +227,17 @@ if "apply-config" in args:
     raise SystemExit(0)
 
 if "etcd" in args and "members" in args:
-    if not state["bootstrapped"]:
+    fail_setting = os.environ.get("TALOSCTL_STUB_FAIL_ETCD_MEMBERS", "")
+    always_fail = fail_setting == "always"
+    fail_times = int(fail_setting) if fail_setting.isdigit() else 0
+    if always_fail or state.get("etcd_members_failed", 0) < fail_times:
+        state["etcd_members_failed"] = state.get("etcd_members_failed", 0) + 1
+        save_state(state)
         fail(entry)
     entry["returncode"] = 0
     log(entry)
-    print("192.168.0.17")
+    if state["bootstrapped"]:
+        print("192.168.0.17")
     raise SystemExit(0)
 
 if "bootstrap" in args:
@@ -313,6 +329,59 @@ def find_ansible_playbook() -> str:
     raise AssertionError("ansible-playbook is required to run Talos trial tests")
 
 
+def jinja_environment() -> jinja2.Environment:
+    environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    environment.globals["lookup"] = lambda *args, **kwargs: "/test-home"
+    return environment
+
+
+def render(value, variables: dict):
+    environment = jinja_environment()
+    if isinstance(value, str):
+        stripped = value.strip()
+        if (
+            stripped.startswith("{{")
+            and stripped.endswith("}}")
+            and stripped.count("{{") == 1
+        ):
+            return environment.compile_expression(stripped[2:-2].strip())(**variables)
+        return environment.from_string(value).render(**variables)
+    if isinstance(value, list):
+        return [render(item, variables) for item in value]
+    if isinstance(value, dict):
+        return {key: render(item, variables) for key, item in value.items()}
+    return value
+
+
+def resolve_play_variables(play: dict) -> dict:
+    variables: dict = {}
+    for key, value in play.get("vars", {}).items():
+        variables[key] = render(value, variables)
+    return variables
+
+
+def assertion_conditions(task: dict) -> list[str]:
+    that = task.get("ansible.builtin.assert", {}).get("that", [])
+    if isinstance(that, str):
+        return [that]
+    return [str(condition) for condition in that]
+
+
+def assertion_passes(task: dict, **variables) -> bool:
+    environment = jinja_environment()
+    return all(
+        bool(environment.compile_expression(condition)(**variables))
+        for condition in assertion_conditions(task)
+    )
+
+
+def pre_task_by_name(play: dict, name: str) -> dict:
+    for task in play.get("pre_tasks") or []:
+        if task.get("name") == name:
+            return task
+    raise AssertionError(f"missing pre_task: {name}")
+
+
 def iter_tasks(play: dict):
     for section in ("pre_tasks", "tasks", "post_tasks"):
         for task in play.get(section, []) or []:
@@ -396,6 +465,8 @@ class TalosTrialPlaybookTests(unittest.TestCase):
         apply_retries: int = 0,
         fail_bootstrap_once: bool = False,
         bootstrap_retries: int = 0,
+        fail_etcd_members: str | None = None,
+        etcd_members_retries: int = 0,
     ) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         for name in (
@@ -423,6 +494,8 @@ class TalosTrialPlaybookTests(unittest.TestCase):
             environment["TALOSCTL_STUB_FAIL_APPLY_ONCE_NODE"] = fail_apply_once
         if fail_bootstrap_once:
             environment["TALOSCTL_STUB_FAIL_BOOTSTRAP_ONCE"] = "1"
+        if fail_etcd_members:
+            environment["TALOSCTL_STUB_FAIL_ETCD_MEMBERS"] = fail_etcd_members
         command = [
             find_ansible_playbook(),
             "-i",
@@ -442,6 +515,10 @@ class TalosTrialPlaybookTests(unittest.TestCase):
                 f"talos_bootstrap_retries={bootstrap_retries}",
                 "-e",
                 "talos_bootstrap_delay=0",
+                "-e",
+                f"talos_etcd_members_retries={etcd_members_retries}",
+                "-e",
+                "talos_etcd_members_delay=0",
             ]
         )
         for key, value in (extra or {}).items():
@@ -617,6 +694,7 @@ class TalosTrialPlaybookTests(unittest.TestCase):
             call for call in calls if command_kind(call["argv"]) == "bootstrap"
         ]
         self.assertEqual(len(etcd_calls), 1)
+        self.assertEqual(etcd_calls[0]["returncode"], 0)
         self.assertEqual(len(bootstrap_calls), 1)
         self.assertEqual(node_value(command_argv(etcd_calls[0])), "192.168.0.17")
         self.assertEqual(node_value(command_argv(bootstrap_calls[0])), "192.168.0.17")
@@ -631,7 +709,10 @@ class TalosTrialPlaybookTests(unittest.TestCase):
         self.assertIn("--merge=false", argv)
         self.assertIn("--force", argv)
         self.assertEqual(option_value(argv, "--force-context-name"), "admin@talos-trial")
-        self.assertIn(str(self.config_dir / "kubeconfig"), argv)
+        temp_kubeconfig = option_value(argv, "kubeconfig")
+        self.assertNotEqual(temp_kubeconfig, str(self.config_dir / "kubeconfig"))
+        self.assertNotIn(str(self.repo), temp_kubeconfig)
+        self.assertFalse(Path(temp_kubeconfig).exists())
 
         network = json.loads(self.network_record.read_text(encoding="utf-8"))
         self.assertEqual(
@@ -695,7 +776,12 @@ class TalosTrialPlaybookTests(unittest.TestCase):
                 (self.config_dir / name).read_bytes(),
                 (self.config_dir / name).stat().st_mtime_ns,
             )
-            for name in ("trial01.yaml", "trial02.yaml", "talosconfig")
+            for name in (
+                "trial01.yaml",
+                "trial02.yaml",
+                "talosconfig",
+                "kubeconfig",
+            )
         }
         call_count = len(first_calls)
 
@@ -736,10 +822,146 @@ class TalosTrialPlaybookTests(unittest.TestCase):
             call for call in second_calls if command_kind(call["argv"]) == "kubeconfig"
         ]
         self.assertEqual(len(kubeconfig_calls), 1)
+        self.assertNotEqual(
+            option_value(command_argv(kubeconfig_calls[0]), "kubeconfig"),
+            str(self.config_dir / "kubeconfig"),
+        )
         network = json.loads(self.network_record.read_text(encoding="utf-8"))
         self.assertEqual(network["kube_context"], "admin@talos-trial")
         self.assertEqual(network["kube_api_endpoint"], "192.168.0.17")
         self.assertFalse((self.home / ".kube/config").exists())
+
+    def test_kubeconfig_is_written_when_missing_or_changed(self) -> None:
+        first = self.run_playbook()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        final = self.config_dir / "kubeconfig"
+        original = final.read_bytes()
+
+        final.unlink()
+        restarted_missing = self.run_playbook()
+        self.assertEqual(
+            restarted_missing.returncode,
+            0,
+            restarted_missing.stdout + restarted_missing.stderr,
+        )
+        self.assertEqual(final.read_bytes(), original)
+        self.assertEqual(stat.S_IMODE(final.stat().st_mode), 0o600)
+
+        final.write_text("tampered kubeconfig\n", encoding="utf-8")
+        restarted_changed = self.run_playbook()
+        self.assertEqual(
+            restarted_changed.returncode,
+            0,
+            restarted_changed.stdout + restarted_changed.stderr,
+        )
+        self.assertEqual(final.read_bytes(), original)
+        self.assertEqual(stat.S_IMODE(final.stat().st_mode), 0o600)
+
+    def test_requires_fixed_trial_isolation_parameters_before_writing(self) -> None:
+        document = yaml.safe_load(PLAYBOOK.read_text(encoding="utf-8"))
+        play = document[0]
+        variables = resolve_play_variables(play)
+        task = pre_task_by_name(play, "Require the fixed trial isolation parameters")
+        self.assertTrue(assertion_passes(task, **variables))
+
+        overrides = (
+            {"talos_config_dir": "/tmp/other-trial"},
+            {"kubeconfig_path": "/tmp/other-trial/kubeconfig"},
+            {"talosconfig_path": "/tmp/other-trial/talosconfig"},
+            {"kube_context": "other-context"},
+            {"kube_api_endpoint": "192.168.0.18"},
+            {"talos_control_plane_address": "192.168.0.18"},
+        )
+        for override in overrides:
+            with self.subTest(override=override):
+                self.assertFalse(
+                    assertion_passes(task, **{**variables, **override})
+                )
+
+        mutated_nodes = copy.deepcopy(variables["talos_trial_nodes"])
+        mutated_nodes[0]["address"] = "192.168.0.18"
+        self.assertFalse(
+            assertion_passes(task, **{**variables, "talos_trial_nodes": mutated_nodes})
+        )
+        mutated_nodes = copy.deepcopy(variables["talos_trial_nodes"])
+        mutated_nodes[1]["name"] = "trial03"
+        self.assertFalse(
+            assertion_passes(task, **{**variables, "talos_trial_nodes": mutated_nodes})
+        )
+        extra_node = {
+            "name": "trial03",
+            "address": "192.168.0.19",
+            "config": f"{variables['talos_config_dir']}/trial03.yaml",
+        }
+        self.assertFalse(
+            assertion_passes(
+                task,
+                **{
+                    **variables,
+                    "talos_trial_nodes": [*variables["talos_trial_nodes"], extra_node],
+                },
+            )
+        )
+
+        for override in (
+            {"kube_context": "other-context"},
+            {"kubeconfig_path": str(self.work / "other-kubeconfig")},
+            {"talos_control_plane_address": "192.168.0.18"},
+        ):
+            with self.subTest(subprocess_override=override):
+                result = self.run_playbook(extra=override)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertIn(
+                    "Refusing to run the Talos trial with overridden isolation parameters",
+                    output,
+                )
+                self.assertFalse(self.config_dir.exists())
+                self.assertFalse(self.network_record.exists())
+                self.assertEqual(self.calls(), [])
+
+    def test_initialized_node_with_transient_etcd_query_failure_does_not_bootstrap(
+        self,
+    ) -> None:
+        first = self.run_playbook()
+        self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
+        call_count = len(self.calls())
+
+        second = self.run_playbook(fail_etcd_members="1", etcd_members_retries=3)
+        output = second.stdout + second.stderr
+        self.assertEqual(second.returncode, 0, output)
+        second_calls = self.calls()[call_count:]
+        etcd_calls = [
+            call for call in second_calls if command_kind(call["argv"]) == "etcd-members"
+        ]
+        self.assertEqual([call["returncode"] for call in etcd_calls], [1, 0])
+        bootstrap_calls = [
+            call for call in second_calls if command_kind(call["argv"]) == "bootstrap"
+        ]
+        self.assertEqual(bootstrap_calls, [])
+
+    def test_persistently_failed_etcd_query_stops_without_bootstrap(self) -> None:
+        result = self.run_playbook(
+            fail_etcd_members="always",
+            etcd_members_retries=2,
+        )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        calls = self.calls()
+        etcd_calls = [
+            call for call in calls if command_kind(call["argv"]) == "etcd-members"
+        ]
+        self.assertGreaterEqual(len(etcd_calls), 2)
+        self.assertTrue(all(call["returncode"] != 0 for call in etcd_calls))
+        self.assertEqual(
+            [call for call in calls if command_kind(call["argv"]) == "bootstrap"],
+            [],
+        )
+        self.assertEqual(
+            [call for call in calls if command_kind(call["argv"]) == "kubeconfig"],
+            [],
+        )
+        self.assertFalse(self.network_record.exists())
 
     def test_playbook_stops_when_a_node_does_not_answer_at_all(self) -> None:
         result = self.run_playbook(unreachable="192.168.0.18")
