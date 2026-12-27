@@ -86,6 +86,7 @@ jobs:
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/reset.yml
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/database.yml
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/object-store.yml
+          ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/talos-trial.yml
 
       - name: Run automated tests
         working-directory: tests

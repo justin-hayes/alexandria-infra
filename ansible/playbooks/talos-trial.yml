@@ -1,0 +1,196 @@
+---
+- name: Start the trial Talos cluster
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    talos_config_dir: "{{ lookup('env', 'HOME') }}/.config/alexandria/talos-trial"
+    talosconfig_path: "{{ talos_config_dir }}/talosconfig"
+    kubeconfig_path: "{{ talos_config_dir }}/kubeconfig"
+    kube_context: admin@talos-trial
+    kube_api_endpoint: 192.168.0.17
+    talos_control_plane_address: 192.168.0.17
+    talos_trial_nodes:
+      - name: trial01
+        address: 192.168.0.17
+        config: "{{ talos_config_dir }}/trial01.yaml"
+      - name: trial02
+        address: 192.168.0.18
+        config: "{{ talos_config_dir }}/trial02.yaml"
+
+  pre_tasks:
+    - name: Initialize missing Talos trial secret variable facts
+      ansible.builtin.set_fact:
+        missing_talos_trial_secret_vars: []
+      no_log: true
+
+    - name: Find missing Talos trial secret variables
+      ansible.builtin.set_fact:
+        missing_talos_trial_secret_vars: >-
+          {{ missing_talos_trial_secret_vars + ['vault_talos_trial_secrets'] }}
+      when: >-
+        'vault_talos_trial_secrets' not in vars or
+        vars['vault_talos_trial_secrets'] is none or
+        (vars['vault_talos_trial_secrets'] | string | trim | length) == 0
+      no_log: true
+
+    - name: Require the Talos trial secret variable
+      ansible.builtin.fail:
+        msg: >-
+          Missing required Ansible Vault variable(s):
+          {{ missing_talos_trial_secret_vars | unique | join(', ') }}
+      when: missing_talos_trial_secret_vars | length > 0
+
+  tasks:
+    - name: Create the trial Talos configuration directory
+      ansible.builtin.file:
+        path: "{{ talos_config_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Generate the trial Talos machine configuration from the Vault secrets
+      ansible.builtin.command:
+        argv:
+          - python3
+          - scripts/talos_config.py
+          - --output
+          - "{{ talos_config_dir }}"
+        chdir: "{{ playbook_dir }}/../.."
+        stdin: "{{ vault_talos_trial_secrets }}"
+        stdin_add_newline: false
+      register: talos_config_result
+      changed_when: "'wrote ' in talos_config_result.stdout"
+      no_log: true
+
+    - name: Ask the Talos API of each trial Node
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --talosconfig
+          - "{{ talosconfig_path }}"
+          - --nodes
+          - "{{ item.address }}"
+          - version
+      loop: "{{ talos_trial_nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: talos_api_query
+      changed_when: false
+      failed_when: false
+
+    - name: Apply the trial machine configuration over the authenticated Talos API
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --talosconfig
+          - "{{ talosconfig_path }}"
+          - --nodes
+          - "{{ item.item.address }}"
+          - apply-config
+          - --file
+          - "{{ item.item.config }}"
+      loop: "{{ talos_api_query.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: item.rc == 0
+      no_log: true
+
+    - name: Apply the trial machine configuration through the insecure maintenance API
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --nodes
+          - "{{ item.item.address }}"
+          - apply-config
+          - --insecure
+          - --file
+          - "{{ item.item.config }}"
+      loop: "{{ talos_api_query.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: item.rc != 0
+      no_log: true
+
+    - name: Read the trial etcd members
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --talosconfig
+          - "{{ talosconfig_path }}"
+          - --nodes
+          - "{{ talos_control_plane_address }}"
+          - etcd
+          - members
+      register: talos_etcd_members
+      changed_when: false
+      failed_when: false
+
+    - name: Bootstrap etcd on the trial control plane once
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --talosconfig
+          - "{{ talosconfig_path }}"
+          - --nodes
+          - "{{ talos_control_plane_address }}"
+          - bootstrap
+      when: talos_control_plane_address not in talos_etcd_members.stdout
+
+    - name: Fetch the trial kubeconfig without merging it into the default kubeconfig
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --talosconfig
+          - "{{ talosconfig_path }}"
+          - --nodes
+          - "{{ talos_control_plane_address }}"
+          - kubeconfig
+          - "{{ kubeconfig_path }}"
+          - --merge=false
+          - --force
+          - --force-context-name
+          - "{{ kube_context }}"
+      no_log: true
+
+    - name: Restrict the trial kubeconfig permissions
+      ansible.builtin.file:
+        path: "{{ kubeconfig_path }}"
+        state: file
+        mode: "0600"
+
+- name: Install and verify the trial network
+  ansible.builtin.import_playbook: bootstrap-network.yml
+  vars:
+    kubeconfig_path: "{{ lookup('env', 'HOME') }}/.config/alexandria/talos-trial/kubeconfig"
+    kube_context: admin@talos-trial
+    kube_api_endpoint: 192.168.0.17
+    expected_nodes: 2
+    ipam_mode: kubernetes
+    lb_ipam_pool_start: 192.168.0.248
+    lb_ipam_pool_stop: 192.168.0.248
+    extra_cilium_values:
+      cgroup:
+        autoMount:
+          enabled: false
+        hostRoot: /sys/fs/cgroup
+      securityContext:
+        capabilities:
+          cleanCiliumState:
+            - NET_ADMIN
+            - SYS_ADMIN
+            - SYS_RESOURCE
+          ciliumAgent:
+            - CHOWN
+            - KILL
+            - NET_ADMIN
+            - NET_RAW
+            - IPC_LOCK
+            - SYS_ADMIN
+            - SYS_RESOURCE
+            - DAC_OVERRIDE
+            - FOWNER
+            - SETGID
+            - SETUID
+    cilium_test_namespace_labels:
+      pod-security.kubernetes.io/enforce: privileged
+    trial_checks_enabled: true
