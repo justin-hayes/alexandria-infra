@@ -749,7 +749,7 @@
           ansible.builtin.command:
             cmd: >-
               kubectl --context {{ kube_context }} -n talos-trial-checks exec
-              trial-dns-client -- /agnhost connect --timeout=5
+              trial-dns-client -- /agnhost connect --timeout=5s
               trial-missing.talos-trial-checks.svc.cluster.local:8080
           register: trial_dns_missing
           failed_when: false
@@ -1063,7 +1063,6 @@
             fail_msg: The trial route did not return 404 for the unknown host from trial02.
       always:
         - name: Remove the temporary trial checks namespace
-          when: trial_checks_enabled
           kubernetes.core.k8s:
             kubeconfig: "{{ kubeconfig_path }}"
             context: "{{ kube_context }}"
@@ -1073,7 +1072,6 @@
             name: talos-trial-checks
 
         - name: Remove the temporary platform Gateway namespace
-          when: trial_checks_enabled
           kubernetes.core.k8s:
             kubeconfig: "{{ kubeconfig_path }}"
             context: "{{ kube_context }}"

@@ -529,7 +529,6 @@ class BootstrapNetworkTests(unittest.TestCase):
                 and module.get("api_version") == "v1"
                 and module.get("kind") == "Namespace"
             ):
-                self.assertIn("trial_checks_enabled", str(task.get("when", "")))
                 removed.add(module.get("name"))
         self.assertEqual(removed, set(TRIAL_NAMESPACES))
 
