@@ -4197,6 +4197,247 @@ class VerifyPlatformTests(unittest.TestCase):
                 a_packet, 0x1234, expected_record_type="AAAA"
             )
 
+    def trial_answers(self):
+        answers = load_json(FIXTURE_DIR / "trial-answers.json")
+        variables = yaml.safe_load(
+            (ROOT / "ansible/group_vars/all/vars.yml").read_text(encoding="utf-8")
+        )
+        gateway_version = variables["gateway_api_version"]
+        cilium_version = str(variables["cilium_version"])
+        requests = answers["requests"]
+        for crd in requests[
+            "GET /apis/apiextensions.k8s.io/v1/customresourcedefinitions"
+        ]["body"]["items"]:
+            if crd["metadata"]["name"].endswith(".gateway.networking.k8s.io"):
+                crd["metadata"]["annotations"][
+                    "gateway.networking.k8s.io/bundle-version"
+                ] = gateway_version
+        image_tag = (
+            cilium_version
+            if cilium_version.startswith("v")
+            else f"v{cilium_version}"
+        )
+        requests[
+            "GET /apis/apps/v1/namespaces/kube-system/daemonsets/cilium"
+        ]["body"]["spec"]["template"]["spec"]["containers"][0]["image"] = (
+            f"quay.io/cilium/cilium:{image_tag}"
+        )
+        requests[
+            "GET /api/v1/namespaces/kube-system/configmaps/alexandria-bootstrap-verified"
+        ]["body"]["data"]["cilium-version"] = cilium_version
+        return answers
+
+    def test_trial_all_nine_gates_pass_for_two_nodes(self) -> None:
+        self.assertEqual(
+            self.verify.TRIAL_GATES,
+            (
+                "api-reachable",
+                "nodes-ready",
+                "gateway-crds",
+                "coredns-healthy",
+                "cilium-healthy",
+                "kube-proxy-replaced",
+                "hubble-relay",
+                "legacy-datapath-absent",
+                "cross-node-connectivity",
+            ),
+        )
+        arguments = ["--cluster", "trial"]
+        for gate in self.verify.TRIAL_GATES:
+            arguments.extend(["--gate", gate])
+        code, output, stderr = self.run_command(
+            arguments, answers=self.trial_answers()
+        )
+        self.assertEqual(code, 0, output + stderr)
+        for gate in self.verify.TRIAL_GATES:
+            self.assertIn(f"PASS {gate}", output)
+
+    def test_trial_rejects_three_node_answers_and_live_is_default(self) -> None:
+        default_code, default_output, _ = self.run_command(
+            ["--gate", "nodes-ready"], answers=self.trial_answers()
+        )
+        self.assertEqual(default_code, 1)
+        self.assertIn("expected 3 Nodes, found 2", default_output)
+
+        three_nodes = self.trial_answers()
+        requests = three_nodes["requests"]
+        requests["GET /api/v1/nodes"]["body"]["items"].append(
+            {
+                "metadata": {"name": "trial03"},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            }
+        )
+        for name in ("cilium", "cilium-envoy"):
+            status = requests[
+                f"GET /apis/apps/v1/namespaces/kube-system/daemonsets/{name}"
+            ]["body"]["status"]
+            status["desiredNumberScheduled"] = 3
+            status["numberReady"] = 3
+        requests[
+            "GET /apis/discovery.k8s.io/v1/namespaces/kube-system/endpointslices"
+        ]["body"]["items"][0]["endpoints"].append(
+            {"conditions": {"ready": True}}
+        )
+        third_pod = copy.deepcopy(
+            requests["GET /api/v1/namespaces/kube-system/pods"]["body"]["items"][0]
+        )
+        third_pod["metadata"]["name"] = "cilium-trial03"
+        third_pod["spec"]["nodeName"] = "trial03"
+        requests["GET /api/v1/namespaces/kube-system/pods"]["body"]["items"].append(
+            third_pod
+        )
+        for gate, expected in (
+            ("nodes-ready", "expected 2 Nodes, found 3"),
+            ("cilium-healthy", "is not ready on 2 Nodes"),
+            ("hubble-relay", "hubble-peer has 3/2 ready peers"),
+            ("cross-node-connectivity", "expected 2 Cilium agent Pods, found 3"),
+        ):
+            with self.subTest(gate=gate):
+                code, output, _ = self.run_command(
+                    ["--cluster", "trial", "--gate", gate],
+                    answers=three_nodes,
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(f"FAIL {gate}", output)
+                self.assertIn(expected, output)
+
+    def test_trial_rejects_cluster_pool_ipam(self) -> None:
+        answers = self.trial_answers()
+        answers["requests"][
+            "GET /api/v1/namespaces/kube-system/configmaps/cilium-config"
+        ]["body"]["data"]["ipam"] = "cluster-pool"
+        code, output, _ = self.run_command(
+            ["--cluster", "trial", "--gate", "cilium-healthy"],
+            answers=answers,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL cilium-healthy", output)
+        self.assertIn("ipam", output)
+
+    def test_trial_refuses_verdicts_and_other_gates(self) -> None:
+        for verdict in self.verify.VERDICTS:
+            with self.subTest(verdict=verdict):
+                code, _, stderr = self.run_command(
+                    ["--cluster", "trial", "--verdict", verdict],
+                    answers=self.trial_answers(),
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR", stderr)
+                self.assertIn("verdict", stderr)
+                self.assertIn("root Application", stderr)
+        known_gates = {
+            gate
+            for gates in self.verify.VERDICT_GATES.values()
+            for gate in gates
+        }
+        for gate in sorted(known_gates - set(self.verify.TRIAL_GATES)):
+            with self.subTest(gate=gate):
+                code, _, stderr = self.run_command(
+                    ["--cluster", "trial", "--gate", gate],
+                    answers=self.trial_answers(),
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR", stderr)
+                self.assertIn(gate, stderr)
+                self.assertIn("trial", stderr)
+
+    def test_trial_kubeconfig_and_context_defaults_and_overrides(self) -> None:
+        calls: list[tuple[str | None, str | None]] = []
+
+        def invoke(arguments, answers):
+            recorded = self.verify.RecordedCluster(answers)
+
+            def fake_cluster(kubeconfig=None, context=None):
+                calls.append((kubeconfig, context))
+                return recorded
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(
+                self.verify, "KubernetesCluster", fake_cluster
+            ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                stderr
+            ):
+                code = self.verify.run(
+                    arguments,
+                    root=ROOT,
+                    allowlist_path=self.write_allowlist({"BootstrapReady": {}}),
+                )
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        code, output, stderr = invoke(
+            ["--cluster", "trial", "--gate", "api-reachable"],
+            self.trial_answers(),
+        )
+        self.assertEqual(code, 0, output + stderr)
+        self.assertEqual(
+            calls,
+            [("~/.config/alexandria/talos-trial/kubeconfig", "admin@talos-trial")],
+        )
+
+        calls.clear()
+        code, output, stderr = invoke(
+            [
+                "--cluster",
+                "trial",
+                "--gate",
+                "api-reachable",
+                "--kubeconfig",
+                "/tmp/other-kubeconfig",
+                "--context",
+                "other-context",
+            ],
+            self.trial_answers(),
+        )
+        self.assertEqual(code, 0, output + stderr)
+        self.assertEqual(calls, [("/tmp/other-kubeconfig", "other-context")])
+
+        calls.clear()
+        code, output, stderr = invoke(
+            ["--gate", "api-reachable"], passing_answers()
+        )
+        self.assertEqual(code, 0, output + stderr)
+        self.assertEqual(calls, [(None, None)])
+
+    def test_trial_report_replaces_k3s_pin_with_talos_and_kubernetes(self) -> None:
+        report_dir = self.tmp / "trial-report"
+        fixed_now = datetime(2026, 12, 25, 12, 34, 56, tzinfo=timezone.utc)
+        code, output, _ = self.run_command(
+            ["--cluster", "trial", "--gate", "api-reachable"],
+            answers=self.trial_answers(),
+            report=report_dir,
+            now=fixed_now,
+        )
+        self.assertEqual(code, 0, output)
+        report_path = report_dir / "20261225T123456Z-gates.md"
+        self.assertTrue(report_path.exists())
+        report_text = report_path.read_text(encoding="utf-8")
+        self.assertIn("- Component pin Talos: 1.15.0", report_text)
+        self.assertIn("- Component pin Kubernetes: 1.36.8", report_text)
+        self.assertIn("- Component pin Cilium:", report_text)
+        self.assertNotIn("- Component pin K3s:", report_text)
+
+    def test_trial_gate_run_does_not_consult_allowlist(self) -> None:
+        missing_allowlist = self.tmp / "missing-allowlist.json"
+        invalid_allowlist = self.tmp / "invalid-allowlist.json"
+        invalid_allowlist.write_text("{not json", encoding="utf-8")
+        answers = self.trial_answers()
+        for allowlist_path in (missing_allowlist, invalid_allowlist):
+            with self.subTest(allowlist=str(allowlist_path)):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                    stderr
+                ):
+                    code = self.verify.run(
+                        ["--cluster", "trial", "--gate", "api-reachable"],
+                        cluster=self.verify.RecordedCluster(answers),
+                        root=ROOT,
+                        allowlist_path=allowlist_path,
+                    )
+                self.assertEqual(code, 0, stdout.getvalue() + stderr.getvalue())
+                self.assertIn("PASS api-reachable", stdout.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

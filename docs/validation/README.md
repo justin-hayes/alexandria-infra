@@ -235,9 +235,23 @@ smoke `/dial` requests, and never changes the cluster, the tailnet, either
 service, or port state; OAuth credentials and tokens are never printed or
 written to reports.
 
+`--cluster live|trial` selects the cluster to check; `live` is the default and
+keeps today's behaviour. The expectations live in one table by cluster:
+`live` expects 3 Nodes, Cilium `cluster-pool` IPAM, and the K3s pin; `trial`
+expects 2 Nodes, Cilium `kubernetes` IPAM, uses
+`~/.config/alexandria/talos-trial/kubeconfig` and context `admin@talos-trial`
+unless `--kubeconfig` or `--context` overrides them, and reports the Talos
+`1.15.0` and Kubernetes `1.36.8` pins instead of K3s. `--cluster trial` accepts
+only `api-reachable`, `nodes-ready`, `gateway-crds`, `coredns-healthy`,
+`cilium-healthy`, `kube-proxy-replaced`, `hubble-relay`,
+`legacy-datapath-absent`, and `cross-node-connectivity`; any `--verdict` or any
+other gate exits `2` naming the reason, and trial gate selections do not consult
+`docs/validation/readiness-allowlist.json`.
+
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
 python3 scripts/verify_platform.py --gate cilium-healthy
+python3 scripts/verify_platform.py --cluster trial --gate nodes-ready --gate cilium-healthy
 ```
 
 Use exactly one of `--verdict BootstrapReady|PlatformReady|MouseionOnboardingReady`
