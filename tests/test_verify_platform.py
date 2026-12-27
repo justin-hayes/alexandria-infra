@@ -52,6 +52,7 @@ SMOKE_BACK_PORT_KEY = (
 GATEWAY_ROUTE_DEPLOYMENT_PATH = "GET /apis/apps/v1/namespaces/tailscale/deployments/operator"
 TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
+READONLY_ROLE_FIXTURE = FIXTURE_DIR / "readonly-role-answers.json"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -2809,6 +2810,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 "split-dns",
                 "smoke-path",
                 "smoke-denials",
+                "readonly-role",
             ),
         )
         allowlist = load_json(ALLOWLIST)
@@ -2828,9 +2830,12 @@ class VerifyPlatformTests(unittest.TestCase):
             GATEWAY_ROUTE_FIXTURE,
             SMOKE_PATH_FIXTURE,
             SMOKE_DENIALS_FIXTURE,
+            READONLY_ROLE_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
+            if "access_reviews" in fixture_answers:
+                answers["access_reviews"] = fixture_answers["access_reviews"]
             if "probe" in fixture_answers:
                 probe = answers.setdefault("probe", {})
                 merge_mapping(probe, fixture_answers["probe"])
@@ -2903,13 +2908,150 @@ class VerifyPlatformTests(unittest.TestCase):
             GATEWAY_ROUTE_FIXTURE,
             SMOKE_PATH_FIXTURE,
             SMOKE_DENIALS_FIXTURE,
+            READONLY_ROLE_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
+            if "access_reviews" in fixture_answers:
+                answers["access_reviews"] = fixture_answers["access_reviews"]
             if "probe" in fixture_answers:
                 probe = answers.setdefault("probe", {})
                 merge_mapping(probe, fixture_answers["probe"])
         return answers
+
+    def test_readonly_role_passes_when_reads_allowed_and_the_rest_refused(self) -> None:
+        answers = load_json(READONLY_ROLE_FIXTURE)
+        answers["requests"] = {}
+        code, output, _ = self.run_command(
+            ["--gate", "readonly-role"], answers=answers
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS readonly-role", output)
+
+    def test_readonly_role_fails_on_an_excess_or_a_missing_right(self) -> None:
+        for action in (
+            "get /secrets",
+            "create /pods/exec",
+            "get /nodes/proxy",
+            "create /serviceaccounts/token",
+            "list rbac.authorization.k8s.io/clusterroles",
+            "list certificates.k8s.io/certificatesigningrequests",
+            "patch apps/deployments",
+        ):
+            with self.subTest(allowed=action):
+                answers = load_json(READONLY_ROLE_FIXTURE)
+                answers["access_reviews"]["allowed"].append(action)
+                code, output, _ = self.run_command(
+                    ["--gate", "readonly-role"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"excluded actions allowed: {action}", output)
+        for action in ("get /pods/log", "watch cilium.io/ciliumendpoints"):
+            with self.subTest(refused=action):
+                answers = load_json(READONLY_ROLE_FIXTURE)
+                answers["access_reviews"]["allowed"].remove(action)
+                code, output, _ = self.run_command(
+                    ["--gate", "readonly-role"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"read actions refused: {action}", output)
+
+    def test_readonly_role_without_a_decision_is_an_error(self) -> None:
+        cluster = mock.Mock()
+        cluster.access_review.return_value = self.verify.Response(201, {"status": {}})
+        stdout = io.StringIO()
+        with contextlib.redirect_stdout(stdout):
+            code = self.verify.run(["--gate", "readonly-role"], cluster=cluster)
+        self.assertEqual(code, 2)
+        self.assertIn("ERROR readonly-role", stdout.getvalue())
+
+    def test_kubernetes_adapter_sends_only_get_and_access_reviews(self) -> None:
+        cluster = object.__new__(self.verify.KubernetesCluster)
+        cluster._api = mock.Mock()
+        cluster._api.call_api.return_value = {"status": {"allowed": False}}
+        cluster.get("/api/v1/nodes")
+        cluster.access_review(
+            "alexandria-readonly",
+            ("system:authenticated",),
+            {"verb": "get", "group": "", "resource": "secrets"},
+        )
+        sent = [call.args[:2] for call in cluster._api.call_api.call_args_list]
+        self.assertEqual(
+            sent,
+            [
+                ("/api/v1/nodes", "GET"),
+                (self.verify.SUBJECT_ACCESS_REVIEW_PATH, "POST"),
+            ],
+        )
+        self.assertEqual(
+            cluster._api.call_api.call_args.kwargs["body"]["spec"],
+            {
+                "user": "alexandria-readonly",
+                "groups": ["system:authenticated"],
+                "resourceAttributes": {
+                    "verb": "get",
+                    "group": "",
+                    "resource": "secrets",
+                },
+            },
+        )
+        cluster._api.reset_mock()
+        for method, path in (
+            ("POST", "/api/v1/namespaces/default/configmaps"),
+            ("PUT", self.verify.SUBJECT_ACCESS_REVIEW_PATH),
+            ("PATCH", "/api/v1/nodes/one"),
+            ("DELETE", "/api/v1/namespaces/default/pods/one"),
+        ):
+            with self.subTest(method=method, path=path):
+                with self.assertRaises(ValueError):
+                    cluster._send(method, path, {})
+        cluster._api.call_api.assert_not_called()
+        self.assertEqual(SCRIPT.read_text(encoding="utf-8").count("call_api("), 1)
+
+    def test_readonly_role_covers_every_read_of_the_non_admin_gates(self) -> None:
+        # These gates read Secrets or need other admin rights.
+        admin_gates = {
+            "repository-scope",
+            "ownership-disjoint",
+            "tailscale-operator",
+            "gateway-route",
+            "readonly-role",
+        }
+        paths: set[str] = set()
+        recorded_get = self.verify.RecordedCluster.get
+
+        def recording_get(cluster, path, headers=None):
+            paths.add(path)
+            return recorded_get(cluster, path, headers)
+
+        for verdict, answers in (
+            ("BootstrapReady", passing_answers()),
+            ("PlatformReady", self.build_platform_ready_answers()),
+        ):
+            arguments = []
+            for gate in self.verify.VERDICT_GATES[verdict]:
+                if gate not in admin_gates:
+                    arguments.extend(["--gate", gate])
+            with mock.patch.object(self.verify.RecordedCluster, "get", recording_get):
+                code, output, _ = self.run_command(
+                    arguments,
+                    answers=answers,
+                    root=self.repository_root_with_split_dns_tfvars(verdict),
+                    now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+                )
+            self.assertEqual(code, 0, output)
+        self.assertGreater(len(paths), 30)
+        for path in sorted(paths - {"/readyz"}):
+            parts = path.split("?")[0].strip("/").split("/")
+            with self.subTest(path=path):
+                self.assertIn(parts[0], ("api", "apis"), "not a resource path")
+            group = "" if parts[0] == "api" else parts[1]
+            rest = parts[2:] if parts[0] == "api" else parts[3:]
+            if rest[0] == "namespaces" and len(rest) > 2:
+                rest = rest[2:]
+            with self.subTest(path=path):
+                self.assertIn((group, rest[0]), self.verify.READONLY_RESOURCES)
+                self.assertLessEqual(len(rest), 2, "subresource reads are not granted")
 
     def test_mouseion_onboarding_verdict_is_withheld_without_gates(self) -> None:
         verdict = "MouseionOnboardingReady"
