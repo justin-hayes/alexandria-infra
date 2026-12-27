@@ -1,4 +1,5 @@
 terraform {
+  # OpenTofu enforces this only in a .tofu file. In a .tf file it is ignored.
   required_version = "1.13.13"
   required_providers {
     desec = {

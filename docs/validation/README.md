@@ -46,6 +46,17 @@ authentication is only read from the environment at plan or apply time. The
 tailnet policy's own tests run at Tailscale during a plan, so this check does
 not run them.
 
+Both roots require one exact OpenTofu version, set in their `versions.tofu`
+files, and `tofu` refuses to run with any other. On the trusted control machine,
+hold the package so that `apt upgrade` does not move it. After merging an
+OpenTofu update, install that version:
+
+```bash
+sudo apt-mark unhold tofu
+sudo apt-get install tofu=<version>
+sudo apt-mark hold tofu
+```
+
 The two playbook suites are excluded from that fast gate check; run them with
 the shard or parallel commands below.
 
