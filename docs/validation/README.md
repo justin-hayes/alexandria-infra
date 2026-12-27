@@ -250,8 +250,8 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, `readonly-role`,
-`argocd-sso`, `argocd-local-access`, and `readonly-credential`. All fifteen are
-implemented:
+`argocd-sso`, `argocd-local-access`, `readonly-credential`, and `storage`. All
+sixteen are implemented:
 `certificates-internal` passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
@@ -381,6 +381,15 @@ requests that would change something are server-side dry runs or name an object
 that does not exist, with a new random suffix on every run, so nothing changes
 whatever the answer. A 401 or server error on one of them is an evaluation
 error.
+`storage` uses the read-only credential, reads the
+`local-path-storage/local-path-provisioner` Deployment and the StorageClasses,
+and passes when the Deployment reports the `Available` condition with at least
+one ready replica and exactly one StorageClass carries the standard default
+annotation `storageclass.kubernetes.io/is-default-class: "true"`, named
+`local-path`, with provisioner `rancher.io/local-path`; other non-default
+StorageClasses are allowed. An authorization or server error is an evaluation
+error. Its failure is on the allowlist linked to
+https://github.com/justin-hayes/alexandria-infra/issues/255.
 In `BootstrapReady`, `repository-scope` passes when `argocd` holds exactly one
 repository Secret with only the declared GitHub App fields and no credential
 template; GitHub confirms the credential; and the root Application proves the
@@ -393,8 +402,9 @@ installation must belong to the declared App, not be suspended, cover selected
 repositories only, and permit exactly `contents:read` and `metadata:read`. HTTP
 401, 403 or 404 fails the gate; a network or server error is an evaluation
 error.
-`PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
-gates yet, so it stays withheld.
+`PlatformReady` has one allowlist entry, `storage`, linked to
+https://github.com/justin-hayes/alexandria-infra/issues/255;
+`MouseionOnboardingReady` has no gates yet, so it stays withheld.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a

@@ -76,6 +76,11 @@ TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 READONLY_ROLE_FIXTURE = FIXTURE_DIR / "readonly-role-answers.json"
 READONLY_CREDENTIAL_FIXTURE = FIXTURE_DIR / "readonly-credential-answers.json"
+STORAGE_FIXTURE = FIXTURE_DIR / "storage-answers.json"
+STORAGE_DEPLOYMENT_PATH = (
+    "GET /apis/apps/v1/namespaces/local-path-storage/deployments/local-path-provisioner"
+)
+STORAGE_CLASSES_PATH = "GET /apis/storage.k8s.io/v1/storageclasses"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -314,6 +319,100 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertIn("FAIL coredns-healthy", output)
+
+    def test_storage_gate_passes(self) -> None:
+        code, output, _ = self.run_command(
+            ["--gate", "storage"], answers=load_json(STORAGE_FIXTURE)
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS storage", output)
+
+    def test_storage_gate_fails_when_deployment_missing(self) -> None:
+        answers = load_json(STORAGE_FIXTURE)
+        answers["requests"][STORAGE_DEPLOYMENT_PATH] = {"status": 404, "body": {}}
+        code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL storage", output)
+        self.assertIn(
+            "deployment/local-path-storage/local-path-provisioner not found", output
+        )
+
+    def test_storage_gate_fails_when_deployment_not_available(self) -> None:
+        answers = load_json(STORAGE_FIXTURE)
+        deployment = answers["requests"][STORAGE_DEPLOYMENT_PATH]["body"]
+        deployment["status"]["readyReplicas"] = 1
+        deployment["status"]["conditions"] = []
+        code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL storage", output)
+        self.assertIn(
+            "deployment/local-path-storage/local-path-provisioner is not "
+            "available with a ready replica",
+            output,
+        )
+
+    def test_storage_gate_fails_without_default_storage_class(self) -> None:
+        answers = load_json(STORAGE_FIXTURE)
+        storage_class = answers["requests"][STORAGE_CLASSES_PATH]["body"]["items"][0]
+        storage_class["metadata"]["annotations"].pop(
+            "storageclass.kubernetes.io/is-default-class"
+        )
+        code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL storage", output)
+        self.assertIn("no default StorageClass", output)
+
+    def test_storage_gate_fails_with_second_default_storage_class(self) -> None:
+        answers = load_json(STORAGE_FIXTURE)
+        items = answers["requests"][STORAGE_CLASSES_PATH]["body"]["items"]
+        items.append(
+            {
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "StorageClass",
+                "metadata": {
+                    "name": "second-default",
+                    "annotations": {
+                        "storageclass.kubernetes.io/is-default-class": "true"
+                    },
+                },
+                "provisioner": "rancher.io/local-path",
+            }
+        )
+        code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL storage", output)
+        self.assertIn("expected exactly one default StorageClass, found 2", output)
+
+    def test_storage_gate_fails_with_wrong_provisioner(self) -> None:
+        answers = load_json(STORAGE_FIXTURE)
+        storage_class = answers["requests"][STORAGE_CLASSES_PATH]["body"]["items"][0]
+        storage_class["provisioner"] = "example.com/other"
+        code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL storage", output)
+        self.assertIn("provisioner 'example.com/other'", output)
+        self.assertIn("rancher.io/local-path", output)
+
+    def test_storage_gate_fails_with_wrong_default_storage_class_name(self) -> None:
+        answers = load_json(STORAGE_FIXTURE)
+        storage_class = answers["requests"][STORAGE_CLASSES_PATH]["body"]["items"][0]
+        storage_class["metadata"]["name"] = "other-path"
+        code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL storage", output)
+        self.assertIn("default StorageClass is 'other-path'", output)
+        self.assertIn("local-path", output)
+
+    def test_storage_gate_error_answer_exits_two(self) -> None:
+        for path in (STORAGE_DEPLOYMENT_PATH, STORAGE_CLASSES_PATH):
+            with self.subTest(path=path):
+                answers = load_json(STORAGE_FIXTURE)
+                answers["requests"][path]["status"] = 403
+                code, output, _ = self.run_command(
+                    ["--gate", "storage"], answers=answers
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR storage", output)
 
     def test_unreachable_api_exits_two(self) -> None:
         answers = load_json(UNREACHABLE_FIXTURE)
@@ -3469,11 +3568,19 @@ class VerifyPlatformTests(unittest.TestCase):
                 "argocd-sso",
                 "argocd-local-access",
                 "readonly-credential",
+                "storage",
             ),
         )
         allowlist = load_json(ALLOWLIST)
-        self.assertEqual(allowlist["PlatformReady"], {})
-        self.assertEqual(allowlist["BootstrapReady"], {})
+        self.assertEqual(
+            allowlist,
+            {
+                "BootstrapReady": {},
+                "PlatformReady": {
+                    "storage": "https://github.com/justin-hayes/alexandria-infra/issues/255"
+                },
+            },
+        )
         self.assertEqual(self.verify.validate_allowlist(allowlist), [])
 
         answers = load_json(CERTIFICATES_FIXTURE)
@@ -3492,6 +3599,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ARGOCD_SSO_FIXTURE,
             ARGOCD_LOCAL_ACCESS_FIXTURE,
             READONLY_CREDENTIAL_FIXTURE,
+            STORAGE_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
@@ -3503,7 +3611,7 @@ class VerifyPlatformTests(unittest.TestCase):
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
-            allowlist=allowlist,
+            allowlist={"BootstrapReady": {}, "PlatformReady": {}},
             root=self.repository_root_with_split_dns_tfvars("verdict-pass"),
             now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
         )
@@ -3520,7 +3628,7 @@ class VerifyPlatformTests(unittest.TestCase):
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
-            allowlist=load_json(ALLOWLIST),
+            allowlist={"BootstrapReady": {}, "PlatformReady": {}},
             root=self.repository_root_with_split_dns_tfvars("withheld"),
             now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
         )
@@ -3573,6 +3681,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ARGOCD_SSO_FIXTURE,
             ARGOCD_LOCAL_ACCESS_FIXTURE,
             READONLY_CREDENTIAL_FIXTURE,
+            STORAGE_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
