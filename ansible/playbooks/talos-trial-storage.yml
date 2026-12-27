@@ -1,0 +1,436 @@
+---
+- name: Prove trial storage survives a Node restart
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    talos_config_dir: "{{ lookup('env', 'HOME') }}/.config/alexandria/talos-trial"
+    kubeconfig_path: "{{ talos_config_dir }}/kubeconfig"
+    talosconfig_path: "{{ talos_config_dir }}/talosconfig"
+    kube_context: admin@talos-trial
+    local_path_platform_repo: https://github.com/justin-hayes/alexandria-platform.git
+    local_path_platform_commit: 0c8ba7661f9a09dab11e89f9587019b19ddf5feb
+    local_path_component_path: components/local-path-storage
+    storage_namespace: talos-trial-storage
+    storage_pod_name: talos-trial-storage-writer
+    storage_file_mib: 64
+    storage_agnhost_image: registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85
+    storage_worker_name: trial02
+    storage_worker_address: 192.168.0.18
+    storage_claims:
+      - name: local-path-10gi
+        size: 10Gi
+        mount_path: /data/10gi
+      - name: local-path-5gi
+        size: 5Gi
+        mount_path: /data/5gi
+    storage_volume_names: []
+
+  pre_tasks:
+    - name: Refuse any trial storage context other than admin@talos-trial
+      ansible.builtin.assert:
+        that:
+          - kube_context == 'admin@talos-trial'
+        fail_msg: >-
+          Refusing to run trial storage checks with context
+          {{ kube_context }}; only admin@talos-trial is allowed.
+
+    - name: Require a full 40-character lowercase platform commit SHA
+      ansible.builtin.assert:
+        that:
+          - local_path_platform_commit is defined
+          - local_path_platform_commit | string | length == 40
+          - local_path_platform_commit | string is match('^[0-9a-f]{40}$')
+        fail_msg: >-
+          local_path_platform_commit must be a full 40-character lowercase
+          hexadecimal commit SHA.
+
+  tasks:
+    - name: Write, restart, and verify trial storage
+      block:
+        - name: Create a temporary platform directory
+          ansible.builtin.tempfile:
+            state: directory
+          register: storage_temp_dir
+
+        - name: Restrict the temporary platform directory permissions
+          ansible.builtin.file:
+            path: "{{ storage_temp_dir.path }}"
+            state: directory
+            mode: "0700"
+
+        - name: Clone the public platform repository
+          ansible.builtin.command:
+            argv:
+              - git
+              - clone
+              - --no-checkout
+              - "{{ local_path_platform_repo }}"
+              - "{{ storage_temp_dir.path }}/platform"
+          changed_when: false
+
+        - name: Check out the pinned platform commit
+          ansible.builtin.command:
+            argv:
+              - git
+              - -C
+              - "{{ storage_temp_dir.path }}/platform"
+              - checkout
+              - --detach
+              - "{{ local_path_platform_commit }}"
+
+        - name: Read the checked-out platform commit
+          ansible.builtin.command:
+            argv:
+              - git
+              - -C
+              - "{{ storage_temp_dir.path }}/platform"
+              - rev-parse
+              - HEAD
+          register: local_path_checkout_commit
+          changed_when: false
+
+        - name: Confirm the platform checkout matches the pinned commit
+          ansible.builtin.assert:
+            that:
+              - local_path_checkout_commit.stdout | trim == local_path_platform_commit
+
+        - name: Render the pinned local-path storage component
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - kustomize
+              - "{{ storage_temp_dir.path }}/platform/{{ local_path_component_path }}"
+          register: local_path_manifest
+          changed_when: false
+
+        - name: Apply the pinned local-path storage component to the trial
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --context
+              - "{{ kube_context }}"
+              - apply
+              - -f
+              - "-"
+            stdin: "{{ local_path_manifest.stdout }}"
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Wait for the local-path provisioner to become Ready
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --context
+              - "{{ kube_context }}"
+              - --namespace
+              - local-path-storage
+              - rollout
+              - status
+              - deployment/local-path-provisioner
+              - --timeout=5m
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Create the temporary trial storage namespace
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Namespace
+              metadata:
+                name: "{{ storage_namespace }}"
+                labels:
+                  pod-security.kubernetes.io/enforce: restricted
+
+        - name: Create the trial storage claims
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: PersistentVolumeClaim
+              metadata:
+                name: "{{ item.name }}"
+                namespace: "{{ storage_namespace }}"
+              spec:
+                accessModes:
+                  - ReadWriteOnce
+                storageClassName: local-path
+                resources:
+                  requests:
+                    storage: "{{ item.size }}"
+          loop: "{{ storage_claims }}"
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Create the trial storage Pod on trial02
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: "{{ storage_pod_name }}"
+                namespace: "{{ storage_namespace }}"
+                labels:
+                  app: talos-trial-storage
+              spec:
+                nodeSelector:
+                  kubernetes.io/hostname: trial02
+                containers:
+                  - name: writer
+                    image: "{{ storage_agnhost_image }}"
+                    args:
+                      - pause
+                    volumeMounts:
+                      - name: local-path-10gi
+                        mountPath: /data/10gi
+                      - name: local-path-5gi
+                        mountPath: /data/5gi
+                    securityContext:
+                      runAsNonRoot: true
+                      runAsUser: 65534
+                      runAsGroup: 65534
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop:
+                          - ALL
+                      seccompProfile:
+                        type: RuntimeDefault
+                volumes:
+                  - name: local-path-10gi
+                    persistentVolumeClaim:
+                      claimName: local-path-10gi
+                  - name: local-path-5gi
+                    persistentVolumeClaim:
+                      claimName: local-path-5gi
+
+        - name: Read the bound trial storage claims
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            api_version: v1
+            kind: PersistentVolumeClaim
+            namespace: "{{ storage_namespace }}"
+          register: trial_storage_claims
+          until: >-
+            trial_storage_claims.resources | length == 2 and
+            (trial_storage_claims.resources
+             | selectattr('status.phase', 'defined')
+             | selectattr('status.phase', 'equalto', 'Bound')
+             | list | length) == 2 and
+            (trial_storage_claims.resources
+             | selectattr('spec.volumeName', 'defined')
+             | map(attribute='spec.volumeName')
+             | select | list | length) == 2
+          retries: 60
+          delay: 5
+
+        - name: Record the bound trial storage volume names
+          ansible.builtin.set_fact:
+            storage_volume_names: >-
+              {{ trial_storage_claims.resources
+                 | selectattr('status.phase', 'defined')
+                 | selectattr('status.phase', 'equalto', 'Bound')
+                 | map(attribute='spec.volumeName')
+                 | select | list }}
+
+        - name: Confirm both trial storage claims are bound
+          ansible.builtin.assert:
+            that:
+              - trial_storage_claims.resources | length == 2
+              - storage_volume_names | length == 2
+              - storage_volume_names | unique | length == 2
+            fail_msg: Both trial storage claims must be Bound with distinct volumes.
+
+        - name: Wait for the trial storage Pod to become Ready
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --context
+              - "{{ kube_context }}"
+              - --namespace
+              - "{{ storage_namespace }}"
+              - wait
+              - --for=condition=Ready
+              - "pod/{{ storage_pod_name }}"
+              - --timeout=5m
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Write a 64 MiB random file to each claim and record its SHA-256
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --context
+              - "{{ kube_context }}"
+              - --namespace
+              - "{{ storage_namespace }}"
+              - exec
+              - "{{ storage_pod_name }}"
+              - --
+              - sh
+              - -c
+              - >-
+                dd if=/dev/urandom of={{ item.mount_path }}/payload.bin
+                bs=1M count={{ storage_file_mib }} 2>/dev/null &&
+                sha256sum {{ item.mount_path }}/payload.bin
+          loop: "{{ storage_claims }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: storage_write_results
+          changed_when: true
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Initialize the recorded pre-restart SHA-256 checksums
+          ansible.builtin.set_fact:
+            storage_checksums_before: {}
+
+        - name: Record the pre-restart SHA-256 checksums
+          ansible.builtin.set_fact:
+            storage_checksums_before: >-
+              {{ storage_checksums_before | combine({
+                   item.item.name: item.stdout.split()[0]
+                 }) }}
+          loop: "{{ storage_write_results.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Restart the trial worker Node
+          ansible.builtin.command:
+            argv:
+              - talosctl
+              - --talosconfig
+              - "{{ talosconfig_path }}"
+              - --nodes
+              - "{{ storage_worker_address }}"
+              - reboot
+              - --wait
+          changed_when: true
+
+        - name: Wait for the restarted trial worker Node to become Ready
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --context
+              - "{{ kube_context }}"
+              - wait
+              - --for=condition=Ready
+              - "node/{{ storage_worker_name }}"
+              - --timeout=10m
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Wait for the trial storage Pod to become Ready after the restart
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --context
+              - "{{ kube_context }}"
+              - --namespace
+              - "{{ storage_namespace }}"
+              - wait
+              - --for=condition=Ready
+              - "pod/{{ storage_pod_name }}"
+              - --timeout=10m
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Read the SHA-256 checksums after the Node restart
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --context
+              - "{{ kube_context }}"
+              - --namespace
+              - "{{ storage_namespace }}"
+              - exec
+              - "{{ storage_pod_name }}"
+              - --
+              - sha256sum
+              - "{{ item.mount_path }}/payload.bin"
+          loop: "{{ storage_claims }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: storage_read_results
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Initialize the recorded post-restart SHA-256 checksums
+          ansible.builtin.set_fact:
+            storage_checksums_after: {}
+
+        - name: Record the post-restart SHA-256 checksums
+          ansible.builtin.set_fact:
+            storage_checksums_after: >-
+              {{ storage_checksums_after | combine({
+                   item.item.name: item.stdout.split()[0]
+                 }) }}
+          loop: "{{ storage_read_results.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Confirm both stored files match their pre-restart SHA-256 checksums
+          ansible.builtin.assert:
+            that:
+              - storage_checksums_before | length == storage_claims | length
+              - storage_checksums_after | length == storage_claims | length
+              - storage_checksums_after == storage_checksums_before
+            fail_msg: >-
+              Stored file checksums changed across the Node restart:
+              before {{ storage_checksums_before }}, after {{ storage_checksums_after }}.
+
+      always:
+        - name: Remove the temporary trial storage namespace
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: absent
+            api_version: v1
+            kind: Namespace
+            name: "{{ storage_namespace }}"
+
+        - name: Wait for both recorded trial storage PersistentVolumes to be gone
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            api_version: v1
+            kind: PersistentVolume
+          register: remaining_trial_storage_volumes
+          until: >-
+            remaining_trial_storage_volumes.resources
+            | map(attribute='metadata.name')
+            | intersect(storage_volume_names) | length == 0
+          retries: 60
+          delay: 5
+
+        - name: Confirm both recorded trial storage PersistentVolumes are gone
+          ansible.builtin.assert:
+            that:
+              - >-
+                (remaining_trial_storage_volumes.resources | default([])
+                 | map(attribute='metadata.name') | list)
+                | intersect(storage_volume_names) | length == 0
+            fail_msg: >-
+              The temporary trial storage PersistentVolumes were not removed:
+              {{ storage_volume_names | intersect(
+                   remaining_trial_storage_volumes.resources | default([])
+                   | map(attribute='metadata.name') | list) }}
+
+        - name: Remove the temporary platform checkout
+          ansible.builtin.file:
+            path: "{{ storage_temp_dir.path }}"
+            state: absent
+          when: storage_temp_dir is defined and storage_temp_dir.path is defined
