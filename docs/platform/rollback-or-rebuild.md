@@ -141,8 +141,8 @@ rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
   transition is inseparable (`BOOT-08`).
 - Never run `site.yml` without `--limit k3s_cluster,localhost`; `db01` and
   `obj01` are out of scope.
-- Never delete `argocd-initial-admin-secret`; it remains until #197 updates the
-  break-glass runbook after SSO validation.
+- Never leave the built-in Argo CD administrator on; turn it on only as in
+  [break-glass access](break-glass-argocd-port-forward.md), and off again.
 - Never pass the Vault passphrase on a command line, print a secret, or leave a
   temporary local account or port-forward behind.
 - Never delete or overwrite the newest good recovery bundle while restoring

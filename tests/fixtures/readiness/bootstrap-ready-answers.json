@@ -295,26 +295,6 @@
         "spec": {"type": "ClusterIP"}
       }
     },
-    "GET /api/v1/namespaces/argocd/secrets/argocd-secret": {
-      "status": 200,
-      "body": {
-        "metadata": {"name": "argocd-secret", "namespace": "argocd"},
-        "data": {
-          "server.secretkey": "dGVzdC1zZW50aW5lbC1hcmdvY2Qtc2lnbmluZy1zZWNyZXQ="
-        }
-      }
-    },
-    "GET /api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories?forceRefresh=true": {
-      "status": 200,
-      "body": {
-        "items": [
-          {
-            "repo": "https://github.com/justin-hayes/alexandria-platform.git",
-            "connectionState": {"status": "Successful"}
-          }
-        ]
-      }
-    },
     "GET /apis/argoproj.io/v1alpha1/applications": {
       "status": 200,
       "body": {
@@ -389,6 +369,7 @@
           }
         },
         "status": {
+          "reconciledAt": "2026-12-25T12:00:00Z",
           "sync": {
             "status": "Synced",
             "revision": "93ea104cd3d0822211ce684bd0d913f62076842b",

@@ -6,12 +6,11 @@ from __future__ import annotations
 import argparse
 import base64
 import errno
-import hashlib
-import hmac
 import ipaddress
 import json
 import os
 import re
+import secrets
 import socket
 import ssl
 import struct
@@ -21,7 +20,6 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -73,6 +71,7 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
         "smoke-denials",
         "readonly-role",
         "argocd-sso",
+        "argocd-local-access",
         "readonly-credential",
     ),
     "MouseionOnboardingReady": (),
@@ -87,6 +86,7 @@ ADMIN_GATES = frozenset(
         "tailscale-operator",
         "gateway-route",
         "readonly-role",
+        "argocd-local-access",
     }
 )
 ADMIN_KUBECONFIG = "~/.kube/config"
@@ -156,6 +156,13 @@ ARGOCD_HOST = "argocd.apps.justinhayes.me"
 ARGOCD_HTTPS_PORT = 443
 ARGOCD_SETTINGS_PATH = "/api/v1/settings"
 ARGOCD_APPLICATIONS_PATH = "/api/v1/applications"
+ARGOCD_SESSION_PATH = "/api/v1/session"
+ARGOCD_INITIAL_ADMIN_PATH = (
+    "/api/v1/namespaces/argocd/secrets/argocd-initial-admin-secret"
+)
+# How old the root Application's last reconciliation may be for the repository
+# connection to count as live.
+ROOT_RECONCILE_MAXIMUM_AGE = timedelta(minutes=15)
 PLATFORM_PIN_APPLICATIONS = (
     ("cert-manager", "cert-manager", "cert-manager chart"),
     ("external-secrets", "external-secrets", "External Secrets chart"),
@@ -423,8 +430,8 @@ class KubernetesCluster:
             ) from error
         self._api = client.ApiClient(configuration)
 
-    def get(self, path: str, headers: dict[str, str] | None = None) -> Response:
-        return self._send("GET", path, headers or {})
+    def get(self, path: str) -> Response:
+        return self._send("GET", path, {})
 
     def probe(
         self, method: str, path: str, body: dict[str, Any] | None = None
@@ -507,8 +514,7 @@ class RecordedCluster:
     def __init__(self, answers: Any):
         self._answers = answers
 
-    def get(self, path: str, headers: dict[str, str] | None = None) -> Response:
-        del headers
+    def get(self, path: str) -> Response:
         return self._recorded("GET", path)
 
     def probe(
@@ -692,13 +698,38 @@ class TlsCertificateError(Exception):
 
 
 class HttpProbeClient:
-    """Read-only HTTP/TLS probe: one HTTPS GET and one TCP connect test."""
+    """HTTP/TLS probe: an HTTPS GET, a TCP connect test, and one POST.
+
+    The POST is the Argo CD administrator login with a random wrong password,
+    which proves that the login is refused.
+    """
 
     def __init__(self, timeout: float = 10.0):
         self._timeout = timeout
 
     def https_get(
         self, address: str, port: int, hostname: str, path: str = "/"
+    ) -> dict[str, Any]:
+        return self._exchange(address, port, hostname, "GET", path, b"")
+
+    def https_admin_login(
+        self, address: str, port: int, hostname: str
+    ) -> dict[str, Any]:
+        body = json.dumps(
+            {"username": "admin", "password": secrets.token_urlsafe(32)}
+        ).encode("ascii")
+        return self._exchange(
+            address, port, hostname, "POST", ARGOCD_SESSION_PATH, body
+        )
+
+    def _exchange(
+        self,
+        address: str,
+        port: int,
+        hostname: str,
+        method: str,
+        path: str,
+        body: bytes,
     ) -> dict[str, Any]:
         context = ssl.create_default_context()
         context.minimum_version = ssl.TLSVersion.TLSv1_2
@@ -722,16 +753,23 @@ class HttpProbeClient:
                         f"HTTPS connection to {hostname} via {address}:{port} failed: {type(error).__name__}"
                     ) from error
                 with tls:
+                    entity = (
+                        "Content-Type: application/json\r\n"
+                        f"Content-Length: {len(body)}\r\n"
+                        if body
+                        else ""
+                    )
                     request = (
-                        f"GET {path} HTTP/1.1\r\n"
+                        f"{method} {path} HTTP/1.1\r\n"
                         f"Host: {hostname}\r\n"
                         "User-Agent: alexandria-verify-platform\r\n"
                         "Accept: */*\r\n"
+                        f"{entity}"
                         "Connection: close\r\n"
                         "\r\n"
                     )
                     try:
-                        tls.sendall(request.encode("ascii"))
+                        tls.sendall(request.encode("ascii") + body)
                         response = bytearray()
                         while len(response) < 1048576:
                             chunk = tls.recv(65536)
@@ -847,10 +885,20 @@ class RecordedHttpProbeClient:
         self, address: str, port: int, hostname: str, path: str = "/"
     ) -> dict[str, Any]:
         del address
+        return self._recorded(f"https://{hostname}:{port}{path}")
+
+    def https_admin_login(
+        self, address: str, port: int, hostname: str
+    ) -> dict[str, Any]:
+        del address
+        return self._recorded(
+            f"POST https://{hostname}:{port}{ARGOCD_SESSION_PATH}"
+        )
+
+    def _recorded(self, key: str) -> dict[str, Any]:
         section = self._section()
         requests = section.get("https_requests")
         entry: Any = None
-        key = f"https://{hostname}:{port}{path}"
         if requests is not None:
             if not isinstance(requests, dict):
                 raise ClusterUnreachable(
@@ -1567,13 +1615,10 @@ class Evaluation:
             current = current.replace(tzinfo=timezone.utc)
         return current.astimezone(timezone.utc)
 
-    def get(self, path: str, headers: dict[str, str] | None = None) -> Response:
-        cache_key: Any = (
-            path if headers is None else (path, tuple(sorted(headers.items())))
-        )
-        if cache_key not in self._cache:
-            self._cache[cache_key] = self.cluster.get(path, headers)
-        return self._cache[cache_key]
+    def get(self, path: str) -> Response:
+        if path not in self._cache:
+            self._cache[path] = self.cluster.get(path)
+        return self._cache[path]
 
     def access_review(
         self, user: str, groups: tuple[str, ...], attributes: dict[str, str]
@@ -1634,6 +1679,13 @@ class Evaluation:
         if self._http_probe is None:
             self._http_probe = HttpProbeClient()
         return self._http_probe.https_get(address, port, hostname, path)
+
+    def https_admin_login(
+        self, address: str, port: int, hostname: str
+    ) -> dict[str, Any]:
+        if self._http_probe is None:
+            self._http_probe = HttpProbeClient()
+        return self._http_probe.https_admin_login(address, port, hostname)
 
     def tcp_connect(self, address: str, port: int) -> bool:
         if self._http_probe is None:
@@ -1780,10 +1832,9 @@ def _get_json(
     context: Evaluation,
     path: str,
     what: str | None = None,
-    headers: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
     label = what or path
-    response = context.get(path, headers)
+    response = context.get(path)
     if response.status == 404:
         return None
     if response.status in (401, 403):
@@ -2307,58 +2358,6 @@ def _decode_secret_field(data: dict[str, Any], key: str) -> str | None:
     return decoded
 
 
-def _base64url(data: bytes) -> str:
-    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
-
-
-def _argocd_auth_headers(context: Evaluation) -> dict[str, str]:
-    """Mint a short-lived local Argo CD session cookie using GET-only reads.
-
-    The Kubernetes API proxy strips Authorization headers, while the Argo CD
-    server accepts its session JWT in the AuthCookieName cookie. The JWT is
-    signed locally with the signing key Argo CD holds in argocd-secret; the key
-    and token are never printed.
-    """
-    secret = _get_json(
-        context,
-        "/api/v1/namespaces/argocd/secrets/argocd-secret",
-        "Argo CD server signing Secret",
-    )
-    if secret is None:
-        raise ClusterUnreachable("Argo CD server signing Secret not found")
-    data = secret.get("data", {})
-    if not isinstance(data, dict):
-        raise ClusterUnreachable("malformed Argo CD server signing Secret data")
-    signing_key = _decode_secret_field(data, "server.secretkey")
-    if not signing_key:
-        raise ClusterUnreachable("Argo CD server signing key is missing")
-    now = int(time.time())
-    issued = now - 60
-    header = _base64url(
-        json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode(
-            "utf-8"
-        )
-    )
-    claims = _base64url(
-        json.dumps(
-            {
-                "iss": "argocd",
-                "sub": "admin:login",
-                "iat": issued,
-                "nbf": issued,
-                "exp": now + 300,
-                "jti": uuid.uuid4().hex,
-            },
-            separators=(",", ":"),
-        ).encode("utf-8")
-    )
-    signing_input = f"{header}.{claims}".encode("utf-8")
-    signature = _base64url(
-        hmac.new(signing_key.encode("utf-8"), signing_input, hashlib.sha256).digest()
-    )
-    return {"Cookie": f"argocd.token={header}.{claims}.{signature}"}
-
-
 def _declared_github_app_identifier(context: Evaluation, key: str) -> str:
     value = context.variables().get(key)
     if isinstance(value, bool) or not isinstance(value, (str, int)):
@@ -2443,37 +2442,49 @@ def gate_repository_scope(context: Evaluation) -> tuple[bool, str]:
             False,
             "repository Secret GitHub App installation ID does not match the declared installation ID",
         )
-    repositories_document = _get_json(
-        context,
-        "/api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories?forceRefresh=true",
-        "Argo CD repositories API",
-        headers=_argocd_auth_headers(context),
-    )
-    if repositories_document is None:
-        return False, "Argo CD repositories API not found"
-    if "items" not in repositories_document:
-        raise ClusterUnreachable(
-            "malformed Argo CD repositories response: missing items"
-        )
-    items = repositories_document["items"]
-    if not isinstance(items, list) or not all(isinstance(item, dict) for item in items):
-        raise ClusterUnreachable("malformed Argo CD repositories response")
-    if len(items) != 1:
-        return (
-            False,
-            f"Argo CD reports {len(items)} repositories, expected 1",
-        )
-    repository = items[0]
-    repo_url = repository.get("repo", repository.get("url"))
-    if repo_url != EXPECTED_REPOSITORY_URL:
-        return False, "Argo CD repository URL does not match alexandria-platform.git"
-    connection = repository.get("connectionState")
-    if not isinstance(connection, dict) or connection.get("status") != "Successful":
-        return False, "Argo CD repository connection state is not Successful"
+    connection_problem = _root_connection_problem(context)
+    if connection_problem is not None:
+        return False, connection_problem
     return (
         True,
-        "one repository Secret with only the declared GitHub App keys and IDs; connection state Successful",
+        "one repository Secret with only the declared GitHub App keys and IDs; "
+        "the root Application reconciled recently from it without errors",
     )
+
+
+def _root_connection_problem(context: Evaluation) -> str | None:
+    """Why the root Application does not prove a live repository connection."""
+    application = _get_json(
+        context,
+        "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root",
+        "root Application",
+    )
+    if application is None:
+        return "root Application not found"
+    status = _status(application)
+    conditions = status.get("conditions", [])
+    if not isinstance(conditions, list) or not all(
+        isinstance(condition, dict) for condition in conditions
+    ):
+        raise ClusterUnreachable("malformed root Application conditions")
+    errors = sorted(
+        str(condition.get("type"))
+        for condition in conditions
+        if str(condition.get("type")).endswith("Error")
+    )
+    if errors:
+        return "root Application reports " + _summarize(errors)
+    sync = status.get("sync")
+    revision = sync.get("revision") if isinstance(sync, dict) else None
+    if not isinstance(revision, str) or not PLATFORM_REVISION.fullmatch(revision):
+        return "root Application has no synchronized commit revision"
+    reconciled = _parse_rfc3339(status.get("reconciledAt"))
+    if reconciled is None:
+        return "root Application has no reconciliation time"
+    if context.now() - reconciled > ROOT_RECONCILE_MAXIMUM_AGE:
+        minutes = int(ROOT_RECONCILE_MAXIMUM_AGE.total_seconds() // 60)
+        return f"root Application was not reconciled in the last {minutes} minutes"
+    return None
 
 
 def gate_root_handoff(context: Evaluation) -> tuple[bool, str]:
@@ -4194,6 +4205,98 @@ def gate_argocd_sso(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def gate_argocd_local_access(context: Evaluation) -> tuple[bool, str]:
+    addresses, problem = _resolver_addresses(context, ARGOCD_HOST)
+    if addresses is None:
+        return False, str(problem)
+    if addresses != {GATEWAY_ADDRESS}:
+        return False, (
+            f"system resolver {ARGOCD_HOST} A did not return exactly {GATEWAY_ADDRESS}"
+        )
+    try:
+        login = context.https_admin_login(
+            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST
+        )
+        settings = context.https_get(
+            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST, ARGOCD_SETTINGS_PATH
+        )
+        applications = context.https_get(
+            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST, ARGOCD_APPLICATIONS_PATH
+        )
+    except TlsCertificateError as error:
+        return False, f"HTTPS {ARGOCD_HOST} certificate verification failed: {error}"
+    problems: list[str] = []
+    if login.get("status") != 401:
+        problems.append(
+            f"login as admin returned HTTP {login.get('status')}, expected 401"
+        )
+    if applications.get("status") != 401:
+        problems.append(
+            f"anonymous {ARGOCD_APPLICATIONS_PATH} returned HTTP "
+            f"{applications.get('status')}, expected 401"
+        )
+    document = None
+    if settings.get("status") == 200:
+        try:
+            document = json.loads(settings.get("body", ""))
+        except json.JSONDecodeError:
+            pass
+    if not isinstance(document, dict):
+        problems.append(f"{ARGOCD_SETTINGS_PATH} did not return the public settings")
+    else:
+        # Argo CD v3.6.7 omits a false boolean from this answer.
+        if document.get("userLoginsDisabled") is not True:
+            problems.append("a local account can sign in")
+        if document.get("execEnabled", False) is not False:
+            problems.append("the web terminal is enabled")
+    problems.extend(_local_account_problems(context))
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "admin login and anonymous API request refused; web terminal and local "
+        "logins off; no local account, password hash, initial password Secret or "
+        "project role",
+    )
+
+
+def _local_account_problems(context: Evaluation) -> list[str]:
+    """Login material left in the cluster. No value is ever reported."""
+    base = "/api/v1/namespaces/argocd"
+    problems: list[str] = []
+    for path, what in (
+        (f"{base}/configmaps/argocd-cm", "configmap/argocd-cm"),
+        (f"{base}/secrets/argocd-secret", "secret/argocd-secret"),
+    ):
+        document = _get_json(context, path, what)
+        if document is None:
+            problems.append(f"{what} is missing")
+            continue
+        data = document.get("data") or {}
+        if not isinstance(data, dict):
+            raise ClusterUnreachable(f"malformed {what} data")
+        accounts = sorted(key for key in data if key.startswith("accounts."))
+        if accounts:
+            problems.append(f"{what} has " + _summarize(accounts))
+        if "admin.password" in data:
+            problems.append(f"{what} holds an administrator password hash")
+    initial = _get_json(context, ARGOCD_INITIAL_ADMIN_PATH, "initial password Secret")
+    if initial is not None:
+        problems.append("secret/argocd-initial-admin-secret exists")
+    with_roles = sorted(
+        _name(project)
+        for project in _list_items(
+            context,
+            "/apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects",
+            "AppProjects",
+        )
+        if _spec(project).get("roles")
+    )
+    if with_roles:
+        problems.append("AppProject roles defined by " + _summarize(with_roles))
+    return problems
+
+
 def gate_readonly_credential(context: Evaluation) -> tuple[bool, str]:
     expiry = readonly_certificate_expiry(context.readonly_kubeconfig)
     expires = expiry.isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -4264,6 +4367,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "smoke-denials": gate_smoke_denials,
     "readonly-role": gate_readonly_role,
     "argocd-sso": gate_argocd_sso,
+    "argocd-local-access": gate_argocd_local_access,
     "readonly-credential": gate_readonly_credential,
 }
 

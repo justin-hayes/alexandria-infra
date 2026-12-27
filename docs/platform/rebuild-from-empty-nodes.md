@@ -313,7 +313,10 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
 - Never leave `$RESTORE_DIR` or decrypted bundle files behind, never print
   restored contents, never commit the recovered vault or OpenTofu files, and
   never pass a passphrase on a command line or in an environment variable.
-- Never delete `argocd-initial-admin-secret`; it remains until #197.
+- Never turn the built-in Argo CD administrator on during a rebuild: the
+  playbook leaves it off with no `argocd-initial-admin-secret`, and sign-in is
+  through GitHub. Recovery uses
+  [break-glass access](break-glass-argocd-port-forward.md).
 
 ## Rollback or rebuild
 

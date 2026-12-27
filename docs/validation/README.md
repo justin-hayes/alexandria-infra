@@ -193,7 +193,8 @@ verdicts (`docs/adr/0008-cilium-gateway-and-readiness-command.md` §4). It runs
 on the trusted control machine with the
 [read-only credential](../platform/readonly-credential.md)
 (`~/.kube/alexandria-readonly.config`). The gates `repository-scope`,
-`ownership-disjoint`, `tailscale-operator`, `gateway-route` and `readonly-role`
+`ownership-disjoint`, `tailscale-operator`, `gateway-route`, `readonly-role` and
+`argocd-local-access`
 need more, so they use the admin context named by `kube_context` in
 `group_vars` from `~/.kube/config`, and mark their output
 `[admin context <name>]`. With `--kubeconfig` or `--context`, every gate uses
@@ -232,7 +233,8 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, `readonly-role`,
-`argocd-sso`, and `readonly-credential`. All fourteen are implemented:
+`argocd-sso`, `argocd-local-access`, and `readonly-credential`. All fifteen are
+implemented:
 `certificates-internal` passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
@@ -330,6 +332,15 @@ and sends two HTTPS GETs with certificate verification and no credential:
 `/api/v1/settings` must answer 200 and report a Dex connector of type `github`,
 and `/api/v1/applications` must be refused with 401. It reads nothing through
 the Kubernetes API.
+`argocd-local-access` uses the admin context because it reads Secrets. At the
+same address it sends one login as `admin` with a random wrong password, which
+must be refused with 401; an anonymous `/api/v1/applications`, which must be
+refused with 401; and `/api/v1/settings`, which must report
+`userLoginsDisabled` true and no `execEnabled` (Argo CD leaves out a false
+value). In the cluster it requires no `accounts.` key in `argocd-cm` or
+`argocd-secret`, no administrator password hash, no
+`argocd-initial-admin-secret`, and no AppProject role, which could issue
+automation tokens. It fails while the break-glass administrator is on.
 `readonly-credential` uses the read-only file for real requests, and passes when
 its certificate has at least 7 days left, listing Pods and reading a Pod log
 work, and these are refused with HTTP 403: reading a Secret, creating or
@@ -337,6 +348,10 @@ deleting a ConfigMap, exec, attach, port-forward, Node proxy, creating a
 ServiceAccount token, and listing ClusterRoles or certificate requests. The
 requests that would change something are server-side dry runs or name an object
 that does not exist, so nothing changes whatever the answer.
+In `BootstrapReady`, `repository-scope` passes when `argocd` holds exactly one
+repository Secret with only the declared GitHub App fields and no credential
+template, and the root Application proves the connection: reconciled in the
+last 15 minutes, synchronized to a commit revision, with no error condition.
 `PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
 gates yet, so it stays withheld.
 

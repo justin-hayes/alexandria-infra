@@ -43,6 +43,17 @@ SMOKE_DENIALS_FIXTURE = FIXTURE_DIR / "smoke-denials-answers.json"
 ARGOCD_SSO_FIXTURE = FIXTURE_DIR / "argocd-sso-answers.json"
 ARGOCD_SETTINGS_KEY = "https://argocd.apps.justinhayes.me:443/api/v1/settings"
 ARGOCD_APPLICATIONS_KEY = "https://argocd.apps.justinhayes.me:443/api/v1/applications"
+ARGOCD_SESSION_KEY = "POST https://argocd.apps.justinhayes.me:443/api/v1/session"
+ARGOCD_LOCAL_ACCESS_FIXTURE = FIXTURE_DIR / "argocd-local-access-answers.json"
+ARGOCD_CM_PATH = "GET /api/v1/namespaces/argocd/configmaps/argocd-cm"
+ARGOCD_SECRET_PATH = "GET /api/v1/namespaces/argocd/secrets/argocd-secret"
+ARGOCD_INITIAL_SECRET_PATH = (
+    "GET /api/v1/namespaces/argocd/secrets/argocd-initial-admin-secret"
+)
+ARGOCD_PROJECTS_PATH = "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects"
+ROOT_APPLICATION_PATH = (
+    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root"
+)
 SMOKE_PATH_KEY = (
     "https://smoke.apps.justinhayes.me:443/dial?host=back&port=8080&request=hostname"
 )
@@ -146,6 +157,9 @@ def passing_answers():
     requests[
         "GET /api/v1/namespaces/kube-system/configmaps/alexandria-bootstrap-verified"
     ]["body"]["data"]["cilium-version"] = cilium_version
+    requests[ROOT_APPLICATION_PATH]["body"]["status"]["reconciledAt"] = (
+        datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    )
     return answers
 
 
@@ -427,12 +441,12 @@ class VerifyPlatformTests(unittest.TestCase):
         ]["body"]["status"]["sync"].pop("revision")
         report_dir = self.tmp / "unavailable-revision-reports"
         code, output, _ = self.run_command(
-            ["--verdict", "BootstrapReady"],
+            ["--gate", "api-reachable"],
             answers=answers,
             report=report_dir,
         )
         self.assertEqual(code, 0, output)
-        report_text = next(report_dir.glob("*-BootstrapReady.md")).read_text(
+        report_text = next(report_dir.glob("*-gates.md")).read_text(
             encoding="utf-8"
         )
         self.assertIn(
@@ -468,27 +482,66 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("FAIL cross-node-connectivity", output)
         self.assertIn("| cross-node-connectivity | FAIL |", report_text)
 
-    def test_repository_scope_requires_argocd_signing_secret(self) -> None:
+    def test_repository_scope_needs_no_session_or_signing_key(self) -> None:
         answers = passing_answers()
-        answers["requests"].pop(
-            "GET /api/v1/namespaces/argocd/secrets/argocd-secret"
-        )
+        self.assertNotIn(ARGOCD_SECRET_PATH, answers["requests"])
+        self.assertFalse([key for key in answers["requests"] if "/proxy/" in key])
         code, output, _ = self.run_command(
             ["--gate", "repository-scope"], answers=answers
         )
-        self.assertEqual(code, 2)
-        self.assertIn("ERROR repository-scope", output)
+        self.assertEqual(code, 0, output)
+        self.assertFalse(hasattr(self.verify, "_argocd_auth_headers"))
 
-    def test_repository_scope_requires_argocd_signing_key(self) -> None:
-        answers = passing_answers()
-        answers["requests"][
-            "GET /api/v1/namespaces/argocd/secrets/argocd-secret"
-        ]["body"]["data"] = {}
-        code, output, _ = self.run_command(
-            ["--gate", "repository-scope"], answers=answers
+    def test_repository_scope_requires_a_live_root_connection(self) -> None:
+        now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+
+        def run(mutate):
+            answers = passing_answers()
+            status = answers["requests"][ROOT_APPLICATION_PATH]["body"]["status"]
+            status["reconciledAt"] = "2026-12-27T11:45:00Z"
+            mutate(status)
+            return self.run_command(
+                ["--gate", "repository-scope"], answers=answers, now=now
+            )
+
+        code, output, _ = run(lambda status: None)
+        self.assertEqual(code, 0, output)
+        code, output, _ = run(
+            lambda status: status.update(
+                conditions=[{"type": "OrphanedResourceWarning"}]
+            )
         )
-        self.assertEqual(code, 2)
-        self.assertIn("Argo CD server signing key is missing", output)
+        self.assertEqual(code, 0, output)
+        cases = (
+            (
+                lambda status: status.update(reconciledAt="2026-12-27T11:44:59Z"),
+                "not reconciled in the last 15 minutes",
+            ),
+            (lambda status: status.pop("reconciledAt"), "no reconciliation time"),
+            (lambda status: status["sync"].pop("revision"), "no synchronized commit"),
+            (
+                lambda status: status["sync"].update(revision="main"),
+                "no synchronized commit",
+            ),
+            (
+                lambda status: status.update(
+                    conditions=[{"type": "ComparisonError"}]
+                ),
+                "reports ComparisonError",
+            ),
+            (
+                lambda status: status.update(
+                    conditions=[{"type": "InvalidSpecError"}]
+                ),
+                "reports InvalidSpecError",
+            ),
+        )
+        for mutate, expected in cases:
+            with self.subTest(expected=expected):
+                code, output, _ = run(mutate)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL repository-scope", output)
+                self.assertIn(expected, output)
 
     def test_repository_scope_negative_cases(self) -> None:
         path = "GET /api/v1/namespaces/argocd/secrets"
@@ -518,12 +571,6 @@ class VerifyPlatformTests(unittest.TestCase):
             }
         )
         cases.append(("repo-creds present", repo_creds, "repo-creds"))
-
-        failed_connection = passing_answers()
-        failed_connection["requests"][
-            "GET /api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories?forceRefresh=true"
-        ]["body"]["items"][0]["connectionState"]["status"] = "Failed"
-        cases.append(("connection not successful", failed_connection, "not Successful"))
 
         for forbidden_field in ("project", "username", "password", "sshPrivateKey"):
             extra = passing_answers()
@@ -2141,6 +2188,151 @@ class VerifyPlatformTests(unittest.TestCase):
             self.assertEqual(code, 2, output)
             self.assertIn("ERROR argocd-sso", output)
 
+    def run_argocd_local_access(self, mutate=None):
+        answers = load_json(ARGOCD_LOCAL_ACCESS_FIXTURE)
+        if mutate is not None:
+            mutate(answers)
+        return self.run_command(["--gate", "argocd-local-access"], answers=answers)
+
+    def test_argocd_local_access_passes_and_is_a_platform_admin_gate(self) -> None:
+        code, output, _ = self.run_argocd_local_access()
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS argocd-local-access", output)
+        self.assertIn(
+            "argocd-local-access", self.verify.VERDICT_GATES["PlatformReady"]
+        )
+        self.assertIn("argocd-local-access", self.verify.ADMIN_GATES)
+
+    def test_argocd_local_access_failing_answers(self) -> None:
+        def answer(key: str, **changes):
+            return lambda answers: answers["probe"]["http"]["https_requests"][
+                key
+            ].update(changes)
+
+        def settings(**changes):
+            def mutate(answers):
+                entry = answers["probe"]["http"]["https_requests"][ARGOCD_SETTINGS_KEY]
+                document = json.loads(entry["body"])
+                document.update(changes)
+                entry["body"] = json.dumps(
+                    {k: v for k, v in document.items() if v is not None}
+                )
+
+            return mutate
+
+        def data(path: str, key: str):
+            return lambda answers: answers["requests"][path]["body"]["data"].update(
+                {key: "canary-value"}
+            )
+
+        cases = (
+            (answer(ARGOCD_SESSION_KEY, status=200), "login as admin returned HTTP 200"),
+            (answer(ARGOCD_SESSION_KEY, status=404), "expected 401"),
+            (
+                answer(ARGOCD_APPLICATIONS_KEY, status=200),
+                "anonymous /api/v1/applications returned HTTP 200",
+            ),
+            (answer(ARGOCD_SETTINGS_KEY, status=500), "did not return the public"),
+            (answer(ARGOCD_SETTINGS_KEY, body="<html>"), "did not return the public"),
+            # Argo CD omits userLoginsDisabled when a local account can sign in.
+            (settings(userLoginsDisabled=None), "a local account can sign in"),
+            (settings(execEnabled=True), "the web terminal is enabled"),
+            (answer(ARGOCD_SESSION_KEY, error="certificate"), "verification failed"),
+            (data(ARGOCD_CM_PATH, "accounts.robot"), "has accounts.robot"),
+            (
+                data(ARGOCD_SECRET_PATH, "accounts.robot.tokens"),
+                "has accounts.robot.tokens",
+            ),
+            (
+                data(ARGOCD_SECRET_PATH, "admin.password"),
+                "holds an administrator password hash",
+            ),
+            (
+                lambda answers: answers["requests"][ARGOCD_INITIAL_SECRET_PATH].update(
+                    status=200,
+                    body={"data": {"password": "canary-value"}},
+                ),
+                "secret/argocd-initial-admin-secret exists",
+            ),
+            (
+                lambda answers: answers["requests"][ARGOCD_PROJECTS_PATH]["body"][
+                    "items"
+                ][1]["spec"].update(roles=[{"name": "deployer"}]),
+                "AppProject roles defined by platform",
+            ),
+        )
+        for mutate, expected in cases:
+            with self.subTest(expected=expected):
+                code, output, _ = self.run_argocd_local_access(mutate)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL argocd-local-access", output)
+                self.assertIn(expected, output)
+                self.assertNotIn("canary-value", output)
+
+    def test_argocd_local_access_unanswered_requests_exit_two(self) -> None:
+        cases = (
+            lambda answers: answers["probe"]["http"]["https_requests"].pop(
+                ARGOCD_SESSION_KEY
+            ),
+            lambda answers: answers["requests"].pop(ARGOCD_INITIAL_SECRET_PATH),
+            lambda answers: answers["requests"][ARGOCD_SECRET_PATH].update(status=403),
+        )
+        for mutate in cases:
+            code, output, _ = self.run_argocd_local_access(mutate)
+            self.assertEqual(code, 2, output)
+            self.assertIn("ERROR argocd-local-access", output)
+
+    def test_http_probe_only_posts_a_random_admin_login(self) -> None:
+        sent: list[bytes] = []
+
+        class Connection:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def sendall(self, data: bytes) -> None:
+                sent.append(data)
+                self.answer = [b"HTTP/1.1 401 Unauthorized\r\n\r\n", b""]
+
+            def recv(self, size: int) -> bytes:
+                return self.answer.pop(0)
+
+        context = mock.Mock()
+        context.wrap_socket.return_value = Connection()
+        probe = self.verify.HttpProbeClient(timeout=0.1)
+        with mock.patch.object(
+            self.verify.socket, "create_connection", return_value=Connection()
+        ), mock.patch.object(
+            self.verify.ssl, "create_default_context", return_value=context
+        ):
+            for _ in range(2):
+                result = probe.https_admin_login(
+                    "192.168.0.240", 443, "argocd.apps.justinhayes.me"
+                )
+                self.assertEqual(result["status"], 401)
+            probe.https_get("192.168.0.240", 443, "argocd.apps.justinhayes.me")
+        passwords = []
+        for request in sent[:2]:
+            head, body = request.split(b"\r\n\r\n", 1)
+            self.assertTrue(head.startswith(b"POST /api/v1/session HTTP/1.1\r\n"))
+            self.assertIn(b"Content-Type: application/json\r\n", head)
+            self.assertIn(f"Content-Length: {len(body)}".encode(), head)
+            document = json.loads(body)
+            self.assertEqual(document["username"], "admin")
+            passwords.append(document["password"])
+        self.assertNotEqual(passwords[0], passwords[1])
+        self.assertTrue(sent[2].startswith(b"GET / HTTP/1.1\r\n"))
+        self.assertEqual(
+            {
+                name
+                for name in vars(self.verify.HttpProbeClient)
+                if not name.startswith("_")
+            },
+            {"https_get", "https_admin_login", "tcp_connect"},
+        )
+
     def test_gateway_route_passes(self) -> None:
         answers = load_json(GATEWAY_ROUTE_FIXTURE)
         report_dir = self.tmp / "gateway-route-report"
@@ -2919,6 +3111,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 "smoke-denials",
                 "readonly-role",
                 "argocd-sso",
+                "argocd-local-access",
                 "readonly-credential",
             ),
         )
@@ -2941,6 +3134,7 @@ class VerifyPlatformTests(unittest.TestCase):
             SMOKE_DENIALS_FIXTURE,
             READONLY_ROLE_FIXTURE,
             ARGOCD_SSO_FIXTURE,
+            ARGOCD_LOCAL_ACCESS_FIXTURE,
             READONLY_CREDENTIAL_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
@@ -3021,6 +3215,7 @@ class VerifyPlatformTests(unittest.TestCase):
             SMOKE_DENIALS_FIXTURE,
             READONLY_ROLE_FIXTURE,
             ARGOCD_SSO_FIXTURE,
+            ARGOCD_LOCAL_ACCESS_FIXTURE,
             READONLY_CREDENTIAL_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
@@ -3379,9 +3574,9 @@ class VerifyPlatformTests(unittest.TestCase):
         paths: set[str] = set()
         recorded_get = self.verify.RecordedCluster.get
 
-        def recording_get(cluster, path, headers=None):
+        def recording_get(cluster, path):
             paths.add(path)
-            return recorded_get(cluster, path, headers)
+            return recorded_get(cluster, path)
 
         for verdict, answers in (
             ("BootstrapReady", passing_answers()),

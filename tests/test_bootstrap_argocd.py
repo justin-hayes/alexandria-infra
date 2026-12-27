@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import unittest
 from pathlib import Path
 from typing import Any
@@ -143,6 +144,40 @@ def helm_values(play: dict, variables: dict) -> dict:
     return render(values, play_vars)
 
 
+BREAK_GLASS = "argocd_break_glass_admin"
+BREAK_GLASS_DEFINITION = re.compile(BREAK_GLASS + r"""["']?\s*[:=]""")
+
+
+def committed_break_glass_definitions() -> list[str]:
+    """Every place under ansible/ that gives the break-glass switch a value."""
+    return [
+        f"{path.relative_to(ROOT)}: {line.strip()}"
+        for path in sorted((ROOT / "ansible").rglob("*"))
+        if path.is_file()
+        for line in path.read_text(errors="replace").splitlines()
+        if BREAK_GLASS_DEFINITION.search(line) and "-e '" not in line
+    ]
+
+
+def local_access_errors(play: dict, variables: dict) -> list[str]:
+    """ACCESS-03 and ACCESS-06: normal values never turn local access on."""
+    errors: list[str] = []
+    if play.get("vars", {}).get(BREAK_GLASS) is not False:
+        errors.append("the play must default the break-glass switch to false")
+    first = next(iter(play.get("pre_tasks", [])), {})
+    if first.get("ansible.builtin.assert", {}).get("that") != [
+        f"{BREAK_GLASS} is boolean"
+    ]:
+        errors.append("the play must first require a boolean break-glass switch")
+    cm = helm_values(play, variables).get("configs", {}).get("cm", {})
+    for key in ("admin.enabled", "users.anonymous.enabled", "exec.enabled"):
+        if cm.get(key) != "false":
+            errors.append(f"argocd-cm must set {key} to false (ACCESS-03)")
+    if any(key.startswith("accounts.") for key in cm):
+        errors.append("argocd-cm must declare no local account (ACCESS-03)")
+    return errors
+
+
 def bootstrap_argocd_errors(
     play: dict, variables: dict, imports: list[str]
 ) -> list[str]:
@@ -201,6 +236,7 @@ def bootstrap_argocd_errors(
             if resolved.get(key) != value:
                 errors.append(f"Helm release {key} must be {value!r}")
 
+    errors.extend(local_access_errors(play, variables))
     values = helm_values(play, variables)
     configs = values.get("configs", {})
     cm = configs.get("cm", {}) if isinstance(configs, dict) else {}
@@ -370,6 +406,10 @@ def bootstrap_argocd_errors(
     for required in (
         "resource.customizations.health.argoproj.io_Application",
         "resource.customizations.health.argoproj.io_Application.lua",
+        "data['admin.enabled'] == argocd_values.configs.cm['admin.enabled']",
+        "data['users.anonymous.enabled'] == 'false'",
+        "data['exec.enabled'] == 'false'",
+        "select('match', 'accounts[.]') | list | length == 0",
         "application.resourceTrackingMethod",
         "server.insecure",
         "policy.csv",
@@ -517,6 +557,80 @@ class BootstrapArgocdTests(unittest.TestCase):
         play = copy.deepcopy(load_playbook())
         mutate(play)
         return bootstrap_argocd_errors(play, load_variables(), site_imports())
+
+    def test_normal_values_cannot_turn_the_administrator_on(self) -> None:
+        play = load_playbook()
+        # No extra vars: the play default wins over every committed value.
+        for committed in ({}, {BREAK_GLASS: True}):
+            with self.subTest(committed=committed):
+                values = helm_values(play, {**load_variables(), **committed})
+                self.assertEqual(values["configs"]["cm"]["admin.enabled"], "false")
+        self.assertEqual(
+            committed_break_glass_definitions(),
+            [f"ansible/playbooks/bootstrap-argocd.yml: {BREAK_GLASS}: false"],
+        )
+        switched_on = helm_values(
+            {**play, "vars": {**play["vars"], BREAK_GLASS: True}}, load_variables()
+        )
+        self.assertEqual(switched_on["configs"]["cm"]["admin.enabled"], "true")
+
+    def test_values_that_turn_local_access_on_are_rejected(self) -> None:
+        def value(key: str, setting: str):
+            return lambda play: play["vars"]["argocd_values"]["configs"][
+                "cm"
+            ].__setitem__(key, setting)
+
+        cases = (
+            (value("admin.enabled", "true"), "set admin.enabled to false"),
+            (value("users.anonymous.enabled", "true"), "users.anonymous.enabled"),
+            (value("exec.enabled", "true"), "set exec.enabled to false"),
+            (value("accounts.robot", "apiKey"), "no local account"),
+            (
+                lambda play: play["vars"].__setitem__(BREAK_GLASS, True),
+                "default the break-glass switch to false",
+            ),
+            (
+                lambda play: play["vars"].__setitem__(BREAK_GLASS, "false"),
+                "default the break-glass switch to false",
+            ),
+            (lambda play: play["pre_tasks"].pop(0), "require a boolean"),
+        )
+        for mutate, expected in cases:
+            with self.subTest(expected=expected):
+                self.assertIn(expected, "\n".join(self.mutated_errors(mutate)))
+
+    def test_each_run_leaves_the_password_state_of_its_switch(self) -> None:
+        play = load_playbook()
+        self.assertEqual(
+            play["vars"]["argocd_clear_admin_password_command"][-1],
+            '''{"data":{"admin.password":null,"admin.passwordMtime":null}}''',
+        )
+        remove = task_by_name(
+            play, "Remove the initial administrator password Secret"
+        )
+        self.assertEqual(remove["kubernetes.core.k8s"]["state"], "absent")
+        self.assertEqual(
+            remove["kubernetes.core.k8s"]["name"], "argocd-initial-admin-secret"
+        )
+        self.assertEqual(remove["when"], f"not {BREAK_GLASS}")
+        clear = task_by_name(play, "Clear the administrator password hash")
+        self.assertEqual(clear["when"][0], f"not {BREAK_GLASS}")
+        restart = task_by_name(play, "Generate a new initial administrator password")
+        self.assertEqual(restart["when"][0], BREAK_GLASS)
+        names = [task.get("name") for task in play_tasks(play)]
+        self.assertLess(
+            names.index(
+                "Clear a leftover administrator password before turning the administrator on"
+            ),
+            names.index("Install the pinned Argo CD release"),
+        )
+        self.assertLess(
+            names.index("Wait for the Argo CD controllers"),
+            names.index("Clear the administrator password hash"),
+        )
+        for task in play_tasks(play):
+            if "Secret" in str(task.get("kubernetes.core.k8s_info", {})):
+                self.assertIs(task.get("no_log"), True, task["name"])
 
     def test_changed_sign_in_settings_are_rejected(self) -> None:
         cases = (

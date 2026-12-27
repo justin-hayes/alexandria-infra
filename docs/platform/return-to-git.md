@@ -117,22 +117,20 @@ been issued or being unexpired.
    Healthy at `clusters/homelab`, with `platform` and `mouseion` AppProjects
    present.
 
-4. Confirm every temporary local login and port-forward from the incident is
-   gone, and leave the built-in administrator Secret in place until #197:
+4. Confirm nothing is left of the incident. If the built-in administrator was
+   turned on, first turn it off as in
+   [break-glass access](break-glass-argocd-port-forward.md), which the
+   playbook run in step 1 also does:
 
    ```bash
-   kubectl --context k3s-ansible -n argocd get configmap argocd-cm -o json \
-     | jq -r '.data | keys[] | select(startswith("accounts."))'
-   kubectl --context k3s-ansible -n argocd get secret argocd-secret -o json \
-     | jq -r '.data | keys[] | select(startswith("accounts."))'
    ps -C kubectl -o pid=,args= | grep -F 'port-forward svc/argocd-server' \
      || echo 'no port-forward process'
-   kubectl --context k3s-ansible -n argocd get secret argocd-initial-admin-secret
+   python3 scripts/verify_platform.py --gate argocd-local-access
    ```
 
-   The `accounts.*` checks must print nothing, no port-forward process may
-   remain, and `argocd-initial-admin-secret` must still exist. Never read,
-   print, or record its value.
+   No port-forward process may remain. `argocd-local-access` passes only when
+   the administrator is off and no local account, password hash or
+   `argocd-initial-admin-secret` exists.
 
 5. Run the local and end-to-end gates and write the sanitized report:
 
@@ -172,8 +170,7 @@ been issued or being unexpired.
   Synced and Healthy, as the only Application in project `default`; both
   AppProjects exist; `repository-scope` and `root-handoff` pass.
 - No temporary local account, password hash, CLI login, extra Secret, or
-  port-forward remains; `argocd-initial-admin-secret` remains present until
-  #197 and was never displayed.
+  port-forward remains, and `argocd-initial-admin-secret` is absent.
 - `python3 scripts/validate_repository.py all` exits 0, no secret material is
   committed, and the new report under `docs/evidence/platform/` grants
   `BootstrapReady` with the empty allowlist.
@@ -187,9 +184,9 @@ been issued or being unexpired.
 - Never merge directly to `alexandria-platform` `main`, bypass its protected
   `validate` check, disable branch protection, or commit unvalidated
   declarations (`GITOPS-10`).
-- Never leave a live-only change or temporary local login in place; never
-  delete `argocd-initial-admin-secret` before #197, and never display or record
-  an admin password, token, private key, or Secret data.
+- Never leave a live-only change, a temporary local login or the built-in
+  administrator in place, and never record an admin password, token, private
+  key, or Secret data.
 - Never run `playbooks/site.yml` without `--limit k3s_cluster,localhost`; do not
   touch the Standalone VMs `db01` or `obj01`.
 - Never commit Vault files, OpenTofu state, private keys, or tokens; keep the
@@ -225,8 +222,8 @@ summary and which emergency changes were captured or reverted (without secret
 values), the `alexandria-infra` and `alexandria-platform` pull request and
 commit references, the commands run, the `site.yml` and second-run results, the
 `repository-scope` and `root-handoff` results, confirmation that no temporary
-local login, extra Secret, or port-forward remains and that
-`argocd-initial-admin-secret` is still present without its value, the
+local login, extra Secret, or port-forward remains, the `argocd-local-access`
+result, the
 `validate_repository.py all` result, and the `verify_platform.py` report path
 with the final `BootstrapReady` verdict. Never record admin passwords, tokens,
 private keys, passphrases, Vault values, OpenTofu state, kubeconfig contents,
