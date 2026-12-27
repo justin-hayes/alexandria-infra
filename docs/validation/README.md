@@ -22,6 +22,18 @@ joins a shard automatically; add its duration to `TEST_SECONDS` in
 `tests/test_database_playbook.py` or `tests/test_object_store_playbook.py` to
 keep the shards balanced. A new commit cancels the pull request's older run.
 
+Each of these jobs also runs four tests at a time with
+`scripts/run_parallel_tests.py`. It builds each class's fixture images once, then
+runs every test in its own process, longest first by `TEST_SECONDS`, and prints
+each test's output when that test ends. One test spends most of its time waiting
+for Ansible, so four fit on a four-CPU runner. A job cannot finish sooner than
+its longest test.
+
+The test harness runs the playbooks over SSH, as production does, with a
+throwaway key per test. It needs the OpenSSH client and ignores your own SSH
+configuration and keys. SSH is also faster than `docker exec`, because Ansible
+reuses one connection for all tasks of a run.
+
 Run the local equivalent from the repository root:
 
 ```bash
@@ -75,19 +87,18 @@ new test value, add its exact value, anchored and escaped for regex, to the
 `regexes` list in `.gitleaks.toml`; do not add path allowlists, prefixes, or
 broad patterns.
 
-To run one object-store shard locally, select it with the same environment
-variable the CI jobs use and keep verbose output so each test is named with its
-duration:
+To run one object-store shard locally as CI does, select it with the same
+environment variable:
 
 ```bash
-OBJECT_STORE_TEST_SHARD=1/4 python3 -m unittest discover -s tests -p test_object_store_playbook.py -v --durations 0
+OBJECT_STORE_TEST_SHARD=1/4 python3 scripts/run_parallel_tests.py test_object_store_playbook --jobs 4
 ```
 
-Every documented test command passes `-v --durations 0`; on Python 3.13,
-`--durations 0` prints every test's duration. Use those numbers to update
+It ends with every test's duration. The `unittest` commands print them too, with
+`-v --durations 0` on Python 3.13. Use the durations from CI to update
 `TEST_SECONDS` in `tests/test_object_store_playbook.py` so the four shards stay
-balanced. The same selector works for the database suite:
-`DATABASE_TEST_SHARD=1/4 python3 -m unittest discover -s tests -p test_database_playbook.py -v --durations 0`.
+balanced. The same works for the database suite:
+`DATABASE_TEST_SHARD=1/4 python3 scripts/run_parallel_tests.py test_database_playbook --jobs 4`.
 
 For routine work, iterate on a single test with verbose output instead of
 running a whole suite or shard:
@@ -99,8 +110,8 @@ python3 -m unittest discover -s tests -p test_database_playbook.py -k test_missi
 Use sharded runs for a subset of a suite while working on it:
 
 ```bash
-DATABASE_TEST_SHARD=2/4 python3 -m unittest discover -s tests -p test_database_playbook.py -v --durations 0
-OBJECT_STORE_TEST_SHARD=3/4 python3 -m unittest discover -s tests -p test_object_store_playbook.py -v --durations 0
+DATABASE_TEST_SHARD=2/4 python3 scripts/run_parallel_tests.py test_database_playbook
+OBJECT_STORE_TEST_SHARD=3/4 python3 scripts/run_parallel_tests.py test_object_store_playbook
 ```
 
 For full local validation, run all four database shards and all four
@@ -110,8 +121,11 @@ object-store shards concurrently:
 python3 scripts/run_validation.py
 ```
 
-Each shard runs in its own process with its own `TMPDIR` work directory and
-writes a verbose (`-v --durations 0`) log under
+Each shard runs in its own process with its own `TMPDIR` work directory. Shards
+run one test at a time here, because all eight share one machine. Every server container uses about 10 inotify instances, and Linux
+allows root 128 by default (`fs.inotify.max_user_instances`) across all
+containers. Beyond that, services in new containers fail to start with `Too many
+open files`. Each shard writes a verbose log with test durations under
 `.validation-logs/<UTC timestamp>/`, named after the shard (for example
 `database-1-of-4.log` and `object-store-1-of-4.log`). Work directories live on
 disk under `/var/tmp/alexandria-validation-<UTC timestamp>/`, not in `/tmp`,

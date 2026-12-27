@@ -21,6 +21,10 @@ LOG_ROOT = ROOT / ".validation-logs"
 # issue-postgresql-certificate.sh refuses to write the tests' keys.
 WORK_ROOT = Path("/var/tmp")
 SHARD_COUNT = 4
+# Tests at a time in each shard. CI runs 4, but gives every shard its
+# own machine. Here all eight shards share one, and each server container uses about
+# 10 of the 128 inotify instances that Linux allows root by default.
+JOBS_PER_SHARD = 1
 
 
 @dataclass(frozen=True)
@@ -53,9 +57,9 @@ def default_shards() -> list[Shard]:
     """Return the four database and four object-store shard commands."""
     python = sys.executable
     shards: list[Shard] = []
-    for suite, variable, pattern in (
-        ("database", "DATABASE_TEST_SHARD", "test_database_playbook.py"),
-        ("object-store", "OBJECT_STORE_TEST_SHARD", "test_object_store_playbook.py"),
+    for suite, variable, module in (
+        ("database", "DATABASE_TEST_SHARD", "test_database_playbook"),
+        ("object-store", "OBJECT_STORE_TEST_SHARD", "test_object_store_playbook"),
     ):
         for index in range(1, SHARD_COUNT + 1):
             selector = f"{index}/{SHARD_COUNT}"
@@ -65,16 +69,10 @@ def default_shards() -> list[Shard]:
                     env={variable: selector},
                     command=(
                         python,
-                        "-m",
-                        "unittest",
-                        "discover",
-                        "-s",
-                        "tests",
-                        "-p",
-                        pattern,
-                        "-v",
-                        "--durations",
-                        "0",
+                        "scripts/run_parallel_tests.py",
+                        module,
+                        "--jobs",
+                        str(JOBS_PER_SHARD),
                     ),
                 )
             )

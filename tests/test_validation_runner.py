@@ -133,20 +133,15 @@ class ValidationRunnerTests(unittest.TestCase):
         expected = {f"{index}/4" for index in range(1, 5)}
         self.assertEqual(set(database), expected)
         self.assertEqual(set(object_store), expected)
-        for shard in database.values():
-            self.assertIn("test_database_playbook.py", shard.command)
-            self.assertIn("unittest", shard.command)
-            self.assertIn("discover", shard.command)
-            self.assertIn("-v", shard.command)
-            self.assertIn("--durations", shard.command)
-            self.assertIn("0", shard.command)
-        for shard in object_store.values():
-            self.assertIn("test_object_store_playbook.py", shard.command)
-            self.assertIn("unittest", shard.command)
-            self.assertIn("discover", shard.command)
-            self.assertIn("-v", shard.command)
-            self.assertIn("--durations", shard.command)
-            self.assertIn("0", shard.command)
+        for module, suite in (
+            ("test_database_playbook", database),
+            ("test_object_store_playbook", object_store),
+        ):
+            for shard in suite.values():
+                self.assertEqual(
+                    shard.command[1:],
+                    ("scripts/run_parallel_tests.py", module, "--jobs", "1"),
+                )
 
     def test_default_log_dir_does_not_reuse_an_existing_directory(self) -> None:
         timestamp = datetime(2026, 12, 24, 20, 0, 0, tzinfo=timezone.utc)

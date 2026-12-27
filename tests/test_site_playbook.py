@@ -90,6 +90,23 @@ class SitePlaybookTests(unittest.TestCase):
                 f"site.yml must set apply.no_log true on the {role} role",
             )
 
+    def test_k3s_collection_leaves_the_node_firewall_alone(self) -> None:
+        inventory = yaml.safe_load(
+            (ROOT / "ansible/inventory.yml").read_text(encoding="utf-8")
+        )
+        cluster = inventory["all"]["children"]["k3s_cluster"]["vars"]
+        self.assertIs(
+            cluster.get("manage_firewall"),
+            False,
+            "k3s-ansible would open the kubelet and VXLAN ports to every address (NET-02)",
+        )
+        variables = yaml.safe_load(
+            (ROOT / "ansible/group_vars/all/vars.yml").read_text(encoding="utf-8")
+        )
+        self.assertIn(
+            f"--cluster-cidr={variables['pod_cidr']}", cluster["extra_server_args"]
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

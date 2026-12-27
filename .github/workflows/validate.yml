@@ -130,7 +130,7 @@ jobs:
       - name: Run database playbook tests
         env:
           DATABASE_TEST_SHARD: ${{ matrix.shard }}
-        run: python -m unittest discover -s tests -p test_database_playbook.py -v --durations 0
+        run: python scripts/run_parallel_tests.py test_database_playbook --jobs 4
 
   object-store:
     needs: changes
@@ -157,7 +157,7 @@ jobs:
       - name: Run object store playbook tests (shard ${{ matrix.shard }})
         env:
           OBJECT_STORE_TEST_SHARD: ${{ matrix.shard }}
-        run: python -m unittest discover -s tests -p test_object_store_playbook.py -v --durations 0
+        run: python scripts/run_parallel_tests.py test_object_store_playbook --jobs 4
 
   validation-complete:
     needs: [changes, validate, database, object-store]
