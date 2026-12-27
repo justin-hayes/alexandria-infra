@@ -9,6 +9,7 @@ The gate performs these checks:
 
 - exact OpenTofu formatting, backend-free initialization, and configuration validation for both the `tofu` and `tofu/external` roots;
 - installation of the pinned Ansible collections and syntax checks for the site, reset, database, and object-store playbooks;
+- installation of `talosctl` 1.15.0 from its GitHub release after checking the Linux amd64 SHA-256, for the Talos configuration tests;
 - a check that every dependency of those collections is itself pinned in `ansible/requirements.yml`, at a compatible version, so that no install needs Ansible Galaxy (locally, a collection left over from an earlier install can hide a missing pin; CI starts clean);
 - a full-history gitleaks scan of every commit reachable from the pull request, including merge-commit diffs and commit messages, with redacted output, allowing only exact known fixture values by value and never by path;
 - repository policy checks for committed secrets, private identifiers, mutable component references, and ownership overlap;
@@ -51,6 +52,20 @@ python3 -m unittest -v --durations 0 $(ls tests/test_*.py | grep -v '^tests/test
 (cd tofu && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
 (cd tofu/external && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
 ```
+
+The `validate` job installs `talosctl` 1.15.0 from the Talos release after
+checking Linux amd64 SHA-256
+`609de34d0484df86edd70c75b6718e5de7260f11ca7b55cd68bc629d8fccd8da`,
+like gitleaks above. To install the pinned tool on the trusted control machine:
+
+```bash
+curl -fsSLo /tmp/talosctl-linux-amd64 https://github.com/siderolabs/talos/releases/download/v1.15.0/talosctl-linux-amd64
+echo "609de34d0484df86edd70c75b6718e5de7260f11ca7b55cd68bc629d8fccd8da  /tmp/talosctl-linux-amd64" | sha256sum -c -
+sudo install -m 0755 /tmp/talosctl-linux-amd64 /usr/local/bin/talosctl
+talosctl version --client
+```
+
+`scripts/talos_config.py` refuses any `talosctl` version other than 1.15.0.
 
 Both OpenTofu checks are credential-free: `tofu/external` initializes and
 validates without `DESEC_API_TOKEN` or `TAILSCALE_API_KEY` because provider
