@@ -1,8 +1,8 @@
 """Reusable disposable-container harness for Standalone VM and database tests.
 
 The helper starts a privileged Debian 13 container running systemd on a
-dedicated Docker bridge network, runs repository playbooks against it with the
-``community.docker.docker`` connection plugin, and cleans up every resource it
+dedicated Docker bridge network, runs repository playbooks against it over SSH, as
+in production, and cleans up every resource it
 creates, including after a failure.
 
 Public API
@@ -76,8 +76,8 @@ hostname="standalone-vm", repo_root=None)``
       backup share. Call it before restarting or stopping the container.
     - ``run_playbook(playbook, groups=None, extra_vars=None, limit=None,
       timeout=600, extra_env=None, verbosity=0, remote_user="root")`` writes a
-      temporary inventory using the ``community.docker.docker`` connection and
-      ``ansible_user=remote_user``, includes
+      temporary inventory with ``ansible_user=remote_user``, authorizes this
+      harness's throwaway SSH key for every user of the hosts, includes
       ``ansible/group_vars/all/vars.yml`` and (when present)
       ``ansible/group_vars/database.yml`` and
       ``ansible/group_vars/object_store.yml`` as extra variables, then applies
@@ -270,6 +270,9 @@ if threads.exists() and int(threads.read_text()):
 if mounts():
     sys.exit("NFS mounts remain: " + ", ".join(mounts()))
 """
+# The harness writes its throwaway public key here. It is outside the users' home
+# directories, so it works for any remote user and leaves no trace in them.
+_SSH_AUTHORIZED_KEYS = "/etc/ssh/harness_authorized_keys"
 LABEL_KEY = "alexandria.harness"
 RUN_LABEL_KEY = "alexandria.harness.run"
 _BUILD_LABEL_KEY = "alexandria.harness.build"
@@ -579,6 +582,8 @@ class ServerImage:
             "mkdir -p /etc/systemd/system.conf.d; "
             f"printf '{_SYSTEMD_TIMEOUT_CONFIG}' > /etc/systemd/system.conf.d/harness-timeouts.conf; "
             "rm -f /etc/ssh/ssh_host_*; "
+            f"echo 'AuthorizedKeysFile {_SSH_AUTHORIZED_KEYS}' "
+            "> /etc/ssh/sshd_config.d/harness.conf; "
             "mkdir -p /etc/systemd/system/ssh.service.wants; "
             "printf '%s\\n' "
             "'[Unit]' "
@@ -1681,6 +1686,49 @@ class DockerHarness:
             return str(sibling)
         raise RuntimeError("ansible-playbook is not available on PATH or beside the Python interpreter")
 
+    def _authorize_ssh(self, hosts: Sequence[str]) -> Path:
+        """Let this harness's throwaway key log in to ``hosts``; return the private key."""
+        key = self.work_dir / "ssh-key"
+        if not key.exists():
+            _run(
+                ["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", self.label, "-f", key],
+                timeout=30,
+                check=True,
+            )
+        public_key = key.with_name("ssh-key.pub").read_text(encoding="utf-8")
+        for host in hosts:
+            self.exec_in(host, ["sh", "-c", f"cat > {_SSH_AUTHORIZED_KEYS}"], input=public_key)
+        return key
+
+    @contextmanager
+    def _ssh_environment(self, hosts: Sequence[str]) -> Iterator[dict[str, str]]:
+        """Yield the Ansible settings for one playbook run over SSH.
+
+        Connections are shared within the run only: a container restarted afterwards
+        would leave a dead one behind. Their sockets need a short path, which
+        ``work_dir`` may not have.
+        """
+        key = self._authorize_ssh(hosts)
+        sockets = Path(tempfile.mkdtemp(prefix="ai-ssh-", dir="/tmp"))
+        try:
+            yield {
+                # Ignore the developer's own SSH configuration, keys and known hosts.
+                "ANSIBLE_SSH_ARGS": (
+                    "-F /dev/null -o ControlMaster=auto -o ControlPersist=60s "
+                    "-o IdentitiesOnly=yes -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR"
+                ),
+                "ANSIBLE_SSH_CONTROL_PATH_DIR": str(sockets),
+                "ANSIBLE_HOST_KEY_CHECKING": "0",
+                "ANSIBLE_PRIVATE_KEY_FILE": str(key),
+            }
+        finally:
+            for socket_path in sockets.iterdir():
+                _run(
+                    ["ssh", "-F", "/dev/null", "-o", f"ControlPath={socket_path}", "-O", "exit", "-"],
+                    timeout=30,
+                )
+            shutil.rmtree(sockets, ignore_errors=True)
+
     def _render_inventory(self, groups: Mapping[str, Sequence[str]], remote_user: str = "root") -> str:
         if not re.match(r"^[a-z_][a-z0-9_-]*$", remote_user):
             raise RuntimeError(f"invalid remote user name {remote_user!r}")
@@ -1691,7 +1739,7 @@ class DockerHarness:
                 raise RuntimeError(f"inventory group {group!r} has no hosts")
         lines = [
             "[all:vars]",
-            "ansible_connection=community.docker.docker",
+            "ansible_connection=ssh",
             f"ansible_user={remote_user}",
             "ansible_python_interpreter=/usr/bin/python3",
             "",
@@ -1699,7 +1747,7 @@ class DockerHarness:
         for group, hosts in groups.items():
             lines.append(f"[{group}]")
             for host in hosts:
-                lines.append(f"{host} ansible_host={host}")
+                lines.append(f"{host} ansible_host={self._container_addresses[host]}")
             lines.append("")
         return "\n".join(lines)
 
@@ -1786,13 +1834,14 @@ class DockerHarness:
         )
         if extra_env:
             env.update({str(key): str(value) for key, value in extra_env.items()})
-        result = _run(
-            command,
-            timeout=timeout,
-            cwd=self.repo_root,
-            env=env,
-            secrets=tuple(str(value) for value in (extra_env or {}).values()),
-        )
+        with self._ssh_environment(all_hosts) as ssh_env:
+            result = _run(
+                command,
+                timeout=timeout,
+                cwd=self.repo_root,
+                env={**env, **ssh_env},
+                secrets=tuple(str(value) for value in (extra_env or {}).values()),
+            )
         return PlaybookResult(
             returncode=result.returncode,
             stdout=result.stdout,
