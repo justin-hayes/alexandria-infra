@@ -442,6 +442,8 @@ class VerifyPlatformTests(unittest.TestCase):
             "- Component pin K3s:",
             "- Component pin Cilium:",
             "- Component pin Gateway API:",
+            "- Component pin Argo CD chart: 10.20.14",
+            "- Component pin Argo CD: v3.6.7",
             "| Gate | Result | Ticket | Detail |",
             "BootstrapReady: granted",
         ):
@@ -5602,6 +5604,8 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("- Component pin Kubernetes: 1.36.8", report_text)
         self.assertIn("- Component pin Cilium:", report_text)
         self.assertNotIn("- Component pin K3s:", report_text)
+        self.assertNotIn("- Component pin Argo CD chart:", report_text)
+        self.assertNotIn("- Component pin Argo CD:", report_text)
 
     def node_firewall_answers(self):
         return load_json(NODE_FIREWALL_FIXTURE)

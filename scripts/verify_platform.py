@@ -124,8 +124,6 @@ CLUSTER_EXPECTATIONS: dict[str, dict[str, Any]] = {
             ("Kubernetes", "literal", "1.36.8"),
             ("Cilium", "vars", "cilium_version"),
             ("Gateway API", "vars", "gateway_api_version"),
-            ("Argo CD chart", "vars", "argocd_chart_version"),
-            ("Argo CD", "vars", "argocd_version"),
         ),
     },
 }
@@ -1243,32 +1241,20 @@ class RecordedHttpProbeClient:
             raise ClusterUnreachable(
                 "recorded HTTP answers have no port_80 object"
             )
-        if entry.get("malformed") is True:
-            raise ClusterUnreachable("recorded port 80 answer is malformed")
-        outcome = entry.get("outcome")
-        if outcome is not None:
-            if outcome in (
-                "refused",
-                "timeout",
-                "host-unreachable",
-                "network-unreachable",
-            ):
-                return False
-            raise ClusterUnreachable("recorded port 80 probe failed")
-        error = entry.get("error")
-        if error is not None:
-            raise ClusterUnreachable("recorded port 80 probe failed")
-        connected = entry.get("connected")
-        if not isinstance(connected, bool):
-            raise ClusterUnreachable("recorded port 80 answer is malformed")
-        return connected
+        return _recorded_tcp_connection(
+            entry,
+            malformed="recorded port 80 answer is malformed",
+            failed="recorded port 80 probe failed",
+        )
 
 
-def _recorded_tcp_answer(entry: Any, label: str) -> bool:
+def _recorded_tcp_connection(
+    entry: Any, *, malformed: str, failed: str
+) -> bool:
     if not isinstance(entry, dict):
-        raise ClusterUnreachable(f"recorded TCP answer for {label} is malformed")
+        raise ClusterUnreachable(malformed)
     if entry.get("malformed") is True:
-        raise ClusterUnreachable(f"recorded TCP answer for {label} is malformed")
+        raise ClusterUnreachable(malformed)
     outcome = entry.get("outcome")
     if outcome is not None:
         if outcome in (
@@ -1278,14 +1264,22 @@ def _recorded_tcp_answer(entry: Any, label: str) -> bool:
             "network-unreachable",
         ):
             return False
-        raise ClusterUnreachable(f"recorded TCP probe for {label} failed")
+        raise ClusterUnreachable(failed)
     error = entry.get("error")
     if error is not None:
-        raise ClusterUnreachable(f"recorded TCP probe for {label} failed")
+        raise ClusterUnreachable(failed)
     connected = entry.get("connected")
     if not isinstance(connected, bool):
-        raise ClusterUnreachable(f"recorded TCP answer for {label} is malformed")
+        raise ClusterUnreachable(malformed)
     return connected
+
+
+def _recorded_tcp_answer(entry: Any, label: str) -> bool:
+    return _recorded_tcp_connection(
+        entry,
+        malformed=f"recorded TCP answer for {label} is malformed",
+        failed=f"recorded TCP probe for {label} failed",
+    )
 
 
 def _dns_name_bytes(name: str) -> bytes:
