@@ -137,6 +137,15 @@
         kubeconfig: "{{ kubeconfig_path }}"
         context: "{{ kube_context }}"
 
+    - name: Wait for the CiliumLoadBalancerIPPool CRD
+      ansible.builtin.command:
+        cmd: >-
+          kubectl --context {{ kube_context }} wait --for=condition=Established
+          crd/ciliumloadbalancerippools.cilium.io --timeout=5m
+      changed_when: false
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+
     - name: Restrict the LB-IPAM pool to the generated shared Gateway service
       kubernetes.core.k8s:
         kubeconfig: "{{ kubeconfig_path }}"
