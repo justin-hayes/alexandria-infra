@@ -113,6 +113,13 @@ jobs:
           tofu init -backend=false -input=false -no-color
           tofu validate -no-color
 
+      - name: Validate trial OpenTofu root without a backend
+        working-directory: tofu/trial
+        run: |
+          tofu fmt -check -recursive
+          tofu init -backend=false -input=false -no-color
+          tofu validate -no-color
+
   database:
     needs: changes
     if: needs.changes.outputs.database == 'true'
