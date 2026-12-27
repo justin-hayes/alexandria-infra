@@ -2060,6 +2060,7 @@ class VerifyPlatformTests(unittest.TestCase):
             (answer(ARGOCD_APPLICATIONS_KEY, status=403), "expected 401"),
             (answer(ARGOCD_SETTINGS_KEY, status=404), "returned HTTP 404, expected 200"),
             (answer(ARGOCD_SETTINGS_KEY, body="{}"), "no Dex GitHub connector"),
+            (answer(ARGOCD_SETTINGS_KEY, body="<html>"), "no Dex GitHub connector"),
             (
                 answer(
                     ARGOCD_SETTINGS_KEY,
@@ -2089,9 +2090,6 @@ class VerifyPlatformTests(unittest.TestCase):
         cases = (
             lambda probe: probe["http"].update(error="connection"),
             lambda probe: probe["resolver"].update(error="timeout"),
-            lambda probe: probe["http"]["https_requests"][ARGOCD_SETTINGS_KEY].update(
-                body="<html>"
-            ),
         )
         for mutate in cases:
             code, output, _ = self.run_argocd_sso(mutate)

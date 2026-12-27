@@ -3841,15 +3841,9 @@ def gate_argocd_sso(context: Evaluation) -> tuple[bool, str]:
     else:
         try:
             document = json.loads(settings.get("body", ""))
-        except json.JSONDecodeError as error:
-            raise ClusterUnreachable(
-                f"{ARGOCD_SETTINGS_PATH} returned invalid JSON"
-            ) from error
-        if not isinstance(document, dict):
-            raise ClusterUnreachable(
-                f"{ARGOCD_SETTINGS_PATH} did not return a JSON object"
-            )
-        dex = document.get("dexConfig")
+        except json.JSONDecodeError:
+            document = None
+        dex = document.get("dexConfig") if isinstance(document, dict) else None
         connectors = dex.get("connectors") if isinstance(dex, dict) else None
         if not isinstance(connectors, list) or not any(
             isinstance(connector, dict) and connector.get("type") == "github"
