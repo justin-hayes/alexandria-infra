@@ -49,7 +49,7 @@ for `justinhayes.me` and must keep the domain delegated to deSEC's nameservers
   the shared root's git-ignored `tofu/external/terraform.tfvars` defining
   `desec_token_id`, `tailnet_hosts`, `private_dns_address`,
   `tailnet_operator_login`, and `tailnet_shared_access`.
-- `tofu/external/versions.tf`, `tofu/external/main.tf`, `tofu/external/tailnet.tf`,
+- `tofu/external/versions.tofu`, `tofu/external/main.tf`, `tofu/external/tailnet.tf`,
   and `tofu/external/split-dns.tf`: `Valodim/desec` pinned to `= 0.6.1`; one
   default `desec_token_policy` with `perm_write = false`, and one write policy
   for domain `justinhayes.me`, subname `_acme-challenge.apps`, type `TXT`,
