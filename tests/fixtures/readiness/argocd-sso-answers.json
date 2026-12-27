@@ -1,0 +1,67 @@
+{
+  "requests": {
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-cm": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "argocd-cm",
+          "namespace": "argocd"
+        },
+        "data": {
+          "admin.enabled": "false",
+          "dex.config": "expiry:\n  idTokens: 8h\n  refreshTokens:\n    absoluteLifetime: 8h\nconnectors:\n  - type: github\n    id: github\n    name: GitHub\n    grantTypes:\n      - authorization_code\n    config:\n      clientID: $argocd-dex-github:clientID\n      clientSecret: $argocd-dex-github:clientSecret\n"
+        }
+      }
+    },
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-rbac-cm": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "argocd-rbac-cm",
+          "namespace": "argocd"
+        },
+        "data": {
+          "policy.csv": "g, 1644362, role:admin",
+          "policy.default": "role:none",
+          "policy.matchMode": "glob",
+          "scopes": "[federated_claims.user_id]"
+        }
+      }
+    }
+  },
+  "probe": {
+    "resolver": {
+      "queries": {
+        "A argocd.apps.justinhayes.me": {
+          "rcode": "NOERROR",
+          "answers": [
+            {
+              "name": "argocd.apps.justinhayes.me.",
+              "type": "A",
+              "ttl": 0,
+              "data": "192.168.0.240"
+            }
+          ]
+        }
+      }
+    },
+    "http": {
+      "https_requests": {
+        "https://argocd.apps.justinhayes.me:443/api/v1/settings": {
+          "status": 200,
+          "body": "{\"url\":\"https://argocd.apps.justinhayes.me\",\"dexConfig\":{\"connectors\":[{\"name\":\"GitHub\",\"type\":\"github\"}]}}"
+        },
+        "https://argocd.apps.justinhayes.me:443/api/v1/applications": {
+          "status": 401,
+          "body": "{\"error\":\"no session information\",\"code\":16}"
+        },
+        "POST https://argocd.apps.justinhayes.me:443/cluster.SettingsService/Get": {
+          "status": 200,
+          "content_type": "application/grpc-web+proto",
+          "body_base64": "AAAAAHwKImh0dHBzOi8vYXJnb2NkLmFwcHMuanVzdGluaGF5ZXMubWUSGgoYCgZHaXRIdWISBmdpdGh1YhoGZ2l0aHViIhthcmdvY2QuYXJnb3Byb2ouaW8vaW5zdGFuY2U6AhABQgQKABIASgCSAQphbm5vdGF0aW9u6AEB+AEBgAAAABBncnBjLXN0YXR1czogMA0K"
+        }
+      },
+      "alpn": "h2"
+    }
+  }
+}

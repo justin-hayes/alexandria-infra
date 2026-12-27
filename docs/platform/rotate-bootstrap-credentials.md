@@ -32,6 +32,11 @@ files. Never print or record a key, token, passphrase, or Secret value.
   bundle passphrase, for the post-mutation bundle step.
 - The admin kubeconfig at `~/.kube/config` with context `k3s-ansible`, plus
   `kubectl` and `python3`.
+- The [read-only credential](readonly-credential.md), issued and unexpired: the
+  readiness commands here run without `--context`.
+- `api.github.com` reachable from the control machine. `repository-scope` sends
+  one read-only `GET` there with the stored key; during a GitHub outage it is an
+  evaluation error (exit 2) and `BootstrapReady` is withheld.
 
 ## Authoritative inputs
 
@@ -96,8 +101,8 @@ repository root before the next verification command.
 
    ```bash
    cd /home/justin/Code/alexandria-infra
-   python3 scripts/verify_platform.py --gate repository-scope --context k3s-ansible
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+   python3 scripts/verify_platform.py --gate repository-scope
+   python3 scripts/verify_platform.py --verdict BootstrapReady
    ```
 
    Follow the installation-token checks in
@@ -201,7 +206,7 @@ repository root before the next verification command.
    ```bash
    cd /home/justin/Code/alexandria-infra
    python3 scripts/validate_repository.py all
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+   python3 scripts/verify_platform.py --verdict BootstrapReady
    ```
 
 ## Expected results

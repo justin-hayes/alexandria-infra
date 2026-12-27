@@ -17,6 +17,8 @@ Creating the App does not turn sign-in on. That is justin-hayes/alexandria-platf
 | Expire user access tokens | On |
 | Operator's numeric GitHub user ID | `1644362` |
 
+The GitHub account must have a verified primary email address. Dex refuses the sign-in without one, even though Argo CD's permissions do not use the address.
+
 The user ID is plain configuration, not a secret. Argo CD's permissions match on it, never on the login name, because a login can be changed and then taken by someone else. Check it with:
 
 ```bash
@@ -64,11 +66,42 @@ bws_as platform secret list -o json |
 - `404`: GitHub accepted the client ID and secret, and did not find the made-up token. This is the expected result.
 - `401`: the client ID or the secret is wrong, or was pasted with a space or line break at the end. Fix the Bitwarden values before continuing.
 
+## Sign in from the command line
+
+The `argocd` CLI uses the same address and the same GitHub sign-in as the browser (`ACCESS-01`). On Linux, first accept the tailnet route to the Gateway once, otherwise the address does not answer:
+
+```bash
+tailscale set --accept-routes
+```
+
+Then sign in. The command opens the browser and receives the answer on `localhost:8085`, so run it on the machine that has the browser:
+
+```bash
+argocd login argocd.apps.justinhayes.me --sso --grpc-web
+argocd account can-i sync applications '*/*'
+```
+
+The second command must answer `yes`. Keep the pattern `*/*`: Argo CD names an application `<project>/<name>`, so it answers `no` to a plain `*` even for an administrator.
+
+A session ends 8 hours after sign-in, in the browser and in the CLI; no refresh
+token is issued, so sign in again. Restarting `argocd-dex-server` signs everyone
+out, because Dex keeps its signing keys in memory. Going by Argo CD's code,
+`argocd-server` accepts the old keys until it next meets a new one, so restart it
+too when sessions must end at once.
+
+If the first command fails, run `python3 scripts/verify_platform.py --gate cilium-healthy --gate argocd-sso`, which needs the [read-only credential](readonly-credential.md):
+
+- `server is not configured with TLS`: the Gateway does not negotiate HTTP/2. Cilium's value `gatewayAPI.enableAlpn` must be true.
+- `failed with status code 404`: the Gateway translates gRPC-web to gRPC, which `argocd-server` refuses over HTTP/1.1. The `CiliumGatewayClassConfig` `kube-system/alexandria-gateway` must set `httpOptions.grpcWebTranslation.enabled` to false.
+
+Both settings are in `ansible/playbooks/bootstrap-network.yml`. Do not work around them with `--plaintext`, `--insecure` or `--skip-test-tls`.
+
 ## Rotate every 180 days
 
 Rotate every 180 days, and also immediately after any exposure or scope change (`ACCESS-09`). An OAuth App can hold two client secrets at once, so the replacement is proven before the old one is revoked. The client ID does not change.
 
-- Last rotation: 2026-12-27 (UTC)
+- Last rotation: 2026-12-27 (UTC), after the secret was exposed in a local tool
+  output. GitHub refuses the old secret.
 - Next rotation due: 2027-06-25 (UTC)
 - Reminder: https://github.com/justin-hayes/alexandria-infra/issues/225
 
@@ -92,7 +125,7 @@ If step 3 or 4 fails, do not delete the old secret. GitHub does not show it agai
 1. If only the client secret was exposed, follow [Rotate every 180 days](#rotate-every-180-days) at once and finish by deleting the exposed secret.
 2. If user tokens may also be exposed, select **Revoke all user tokens** on the App's page. The operator must then authorize the App again at the next sign-in.
 3. If the App itself cannot be trusted, for example because its callback URL was changed, delete it on its **Advanced** page. GitHub sign-in to Argo CD stops at once. Create a new App as in [Create the App](#create-the-app), replace both Bitwarden values, and continue from step 3 of the rotation.
-4. Argo CD sessions that already exist are not ended by any of these steps. They last at most eight hours once `ACCESS-03` is in place.
+4. Argo CD sessions end at most eight hours after sign-in (`ACCESS-03`). To end them at once, restart `argocd-dex-server` and then `argocd-server`, which signs everyone out.
 5. Run `python3 scripts/validate_repository.py all`, and record the date, the reason and the result in an issue in this repository. Never record the client secret or a user token.
 
 While GitHub sign-in is unavailable, use [docs/platform/break-glass-argocd-port-forward.md](break-glass-argocd-port-forward.md).

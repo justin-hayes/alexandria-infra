@@ -15,6 +15,16 @@ SOCKET_ASSERTION = (
 )
 
 
+GRPC_WEB_ASSERTION = (
+    "((cilium_gatewayclass_config.resources[0].spec.httpOptions | default({}))"
+    ".get('grpcWebTranslation') or {}).get('enabled') is sameas false"
+)
+GATEWAY_ASSERTIONS = (
+    "cilium_config.resources[0].data['enable-gateway-api-alpn'] == 'true'",
+    "cilium_config.resources[0].data['enable-gateway-api-app-protocol'] == 'true'",
+)
+
+
 def load_playbook() -> dict:
     plays = yaml.safe_load(PLAYBOOK.read_text())
     return plays[0]
@@ -45,6 +55,39 @@ def socket_lb_errors(play: dict) -> list[str]:
             "datapath assertion must check "
             "cilium-config bpf-lb-sock-hostns-only == 'true'"
         )
+    return errors
+
+
+def assertions(play: dict) -> list[str]:
+    return [
+        str(condition)
+        for task in play.get("tasks", [])
+        for condition in task.get("ansible.builtin.assert", {}).get("that", [])
+    ]
+
+
+def grpc_web_errors(play: dict) -> list[str]:
+    """Check what the Argo CD CLI needs from the Gateway (ACCESS-01)."""
+    errors: list[str] = []
+    gateway_api = play.get("vars", {}).get("cilium_values", {}).get("gatewayAPI", {})
+    if gateway_api.get("enableAlpn") is not True:
+        errors.append("cilium_values.gatewayAPI.enableAlpn must be true")
+    config = next(
+        (
+            task["kubernetes.core.k8s"]["definition"]
+            for task in play.get("tasks", [])
+            if task.get("kubernetes.core.k8s", {}).get("definition", {}).get("kind")
+            == "CiliumGatewayClassConfig"
+        ),
+        {},
+    )
+    if config.get("spec", {}).get("httpOptions") != {
+        "grpcWebTranslation": {"enabled": False}
+    }:
+        errors.append("the GatewayClass configuration must not translate gRPC-web")
+    for required in (*GATEWAY_ASSERTIONS, GRPC_WEB_ASSERTION):
+        if required not in assertions(play):
+            errors.append(f"missing assertion: {required}")
     return errors
 
 
@@ -119,6 +162,33 @@ class BootstrapNetworkTests(unittest.TestCase):
         condition = " ".join(str(item) for item in assertion.get("that", []))
         self.assertIn("allocateLoadBalancerNodePorts", condition)
         self.assertIn("parametersRef", condition)
+
+    def test_gateway_accepts_the_argocd_cli(self) -> None:
+        self.assertEqual(grpc_web_errors(load_playbook()), [])
+
+    def test_gateway_settings_that_break_the_argocd_cli_are_rejected(self) -> None:
+        def no_alpn(play: dict) -> None:
+            play["vars"]["cilium_values"]["gatewayAPI"].pop("enableAlpn")
+
+        def translated(play: dict) -> None:
+            for task in play["tasks"]:
+                definition = task.get("kubernetes.core.k8s", {}).get("definition", {})
+                if definition.get("kind") == "CiliumGatewayClassConfig":
+                    definition["spec"].pop("httpOptions")
+
+        def unchecked(play: dict) -> None:
+            for task in play["tasks"]:
+                task.pop("ansible.builtin.assert", None)
+
+        for mutate, expected in (
+            (no_alpn, "enableAlpn must be true"),
+            (translated, "must not translate gRPC-web"),
+            (unchecked, "missing assertion"),
+        ):
+            with self.subTest(mutate=mutate.__name__):
+                play = copy.deepcopy(load_playbook())
+                mutate(play)
+                self.assertIn(expected, "\n".join(grpc_web_errors(play)))
 
     def test_missing_socket_lb_setting_is_rejected(self) -> None:
         play = copy.deepcopy(load_playbook())

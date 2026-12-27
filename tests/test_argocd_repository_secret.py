@@ -127,6 +127,8 @@ def delete_secret_tasks(play: dict) -> list[dict]:
         if isinstance(task.get("kubernetes.core.k8s"), dict)
         and task["kubernetes.core.k8s"].get("state") == "absent"
         and task["kubernetes.core.k8s"].get("kind") == "Secret"
+        and task["kubernetes.core.k8s"].get("name")
+        == "{{ argocd_repository_secret_name }}"
     ]
 
 
@@ -413,7 +415,17 @@ class ArgoCDRepositorySecretTests(unittest.TestCase):
             if isinstance(task.get("kubernetes.core.k8s_info"), dict)
             and task["kubernetes.core.k8s_info"].get("kind") == "Secret"
         ]
-        self.assertEqual(len(secret_read_tasks), 2)
+        self.assertEqual(
+            len(
+                [
+                    task
+                    for task in secret_read_tasks
+                    if task["kubernetes.core.k8s_info"].get("name")
+                    == "{{ argocd_repository_secret_name }}"
+                ]
+            ),
+            2,
+        )
         for task in secret_read_tasks:
             self.assertIs(task.get("no_log"), True)
 
