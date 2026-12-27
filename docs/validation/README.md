@@ -443,9 +443,7 @@ with provisioner `rancher.io/local-path`; other non-default StorageClasses are
 allowed. An authorization or server error is an evaluation error. `metrics` is
 allowlisted in `docs/validation/readiness-allowlist.json` until
 [justin-hayes/alexandria-infra#260](https://github.com/justin-hayes/alexandria-infra/issues/260)
-completes the Metrics Server move, and `storage` until
-[justin-hayes/alexandria-infra#259](https://github.com/justin-hayes/alexandria-infra/issues/259)
-completes the local storage move.
+completes the Metrics Server move.
 In `BootstrapReady`, `repository-scope` passes when `argocd` holds exactly one
 repository Secret with only the declared GitHub App fields and no credential
 template; GitHub confirms the credential; and the root Application proves the
