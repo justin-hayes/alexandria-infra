@@ -250,8 +250,8 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, `readonly-role`,
-`argocd-sso`, `argocd-local-access`, `readonly-credential`, and `metrics`. All
-sixteen are implemented:
+`argocd-sso`, `argocd-local-access`, `readonly-credential`, `metrics`, and
+`storage`. All seventeen are implemented:
 `certificates-internal` passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
@@ -387,10 +387,16 @@ reports `Available` `True` and points to Service `metrics-server` in namespace
 `metrics-server`, and the Node metrics API returns non-empty CPU and memory
 figures for every Node the Kubernetes API lists; it fails without asking the
 metrics API when the APIService is missing, not available, or points to another
-Service. It is allowlisted in
-`docs/validation/readiness-allowlist.json` until
+Service. `storage` uses the read-only credential, reads the
+`local-path-storage/local-path-provisioner` Deployment and the StorageClasses,
+and passes when the Deployment reports the `Available` condition with at least
+one ready replica and exactly one StorageClass carries the standard default
+annotation `storageclass.kubernetes.io/is-default-class: "true"`, named
+`local-path`, with provisioner `rancher.io/local-path`; other non-default
+StorageClasses are allowed. An authorization or server error is an evaluation
+error. Both are allowlisted in `docs/validation/readiness-allowlist.json` until
 [justin-hayes/alexandria-infra#255](https://github.com/justin-hayes/alexandria-infra/issues/255)
-moves Metrics Server out of `kube-system`.
+moves Metrics Server and local storage out of `kube-system`.
 In `BootstrapReady`, `repository-scope` passes when `argocd` holds exactly one
 repository Secret with only the declared GitHub App fields and no credential
 template; GitHub confirms the credential; and the root Application proves the
@@ -403,10 +409,10 @@ installation must belong to the declared App, not be suspended, cover selected
 repositories only, and permit exactly `contents:read` and `metadata:read`. HTTP
 401, 403 or 404 fails the gate; a network or server error is an evaluation
 error.
-`PlatformReady` allowlists `metrics` until
+`PlatformReady` allowlists `metrics` and `storage` until
 [justin-hayes/alexandria-infra#255](https://github.com/justin-hayes/alexandria-infra/issues/255)
-moves Metrics Server out of `kube-system`; `MouseionOnboardingReady` has no gates
-yet, so it stays withheld.
+moves Metrics Server and local storage out of `kube-system`;
+`MouseionOnboardingReady` has no gates yet, so it stays withheld.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a

@@ -444,7 +444,8 @@ live in [`docs/garage/`](../garage/README.md).
   holds for it to pass (ADR 0008 §4). Those gates cover healthy Bitwarden stores
   and canaries; only the Gateway `/32` advertised; healthy private DNS, split DNS,
   Connector, and ProxyGroup; an available metrics API returning CPU and memory
-  for every Node; and an Accepted, Programmed, ResolvedRefs Gateway holding only
+  for every Node; the `local-path` storage provisioner and default StorageClass;
+  and an Accepted, Programmed, ResolvedRefs Gateway holding only
   `192.168.0.240`.
 - **READY-03:** `platform-smoke` proves authorized tailnet DNS, public TLS,
   Gateway routing, cross-Node service, and default-deny policy. Negative checks

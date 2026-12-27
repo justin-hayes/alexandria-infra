@@ -76,6 +76,7 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
         "argocd-local-access",
         "readonly-credential",
         "metrics",
+        "storage",
     ),
     "MouseionOnboardingReady": (),
 }
@@ -152,6 +153,18 @@ GATEWAY_ROUTE_EXPECTED_STATUS = 404
 GATEWAY_ROUTE_ADVERTISED = f"{GATEWAY_ADDRESS}/32"
 GATEWAY_ROUTE_DEVICE_PREFIX = "gateway-route-"
 GATEWAY_CONDITIONS = ("Accepted", "Programmed")
+STORAGE_NAMESPACE = "local-path-storage"
+STORAGE_DEPLOYMENT_NAME = "local-path-provisioner"
+STORAGE_DEPLOYMENT_PATH = (
+    f"/apis/apps/v1/namespaces/{STORAGE_NAMESPACE}"
+    f"/deployments/{STORAGE_DEPLOYMENT_NAME}"
+)
+STORAGE_CLASSES_PATH = "/apis/storage.k8s.io/v1/storageclasses"
+STORAGE_CLASS_NAME = "local-path"
+STORAGE_CLASS_PROVISIONER = "rancher.io/local-path"
+DEFAULT_STORAGE_CLASS_ANNOTATION = (
+    "storageclass.kubernetes.io/is-default-class"
+)
 # The only condition types a report may name; any other is backend text.
 GATEWAY_LISTENER_CONDITIONS = ("Accepted", "Conflicted", "Programmed", "ResolvedRefs")
 GATEWAY_LISTENER_NAME = "https"
@@ -2284,6 +2297,71 @@ def gate_coredns_healthy(context: Evaluation) -> tuple[bool, str]:
     if ready_count < 1 or not _has_condition(deployment, "Available"):
         return False, "deployment/kube-system/coredns is not available with a ready replica"
     return True, "deployment/kube-system/coredns available with 1 ready replica"
+
+
+def gate_storage(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    deployment = _get_json(context, STORAGE_DEPLOYMENT_PATH)
+    if deployment is None:
+        problems.append(
+            f"deployment/{STORAGE_NAMESPACE}/{STORAGE_DEPLOYMENT_NAME} not found"
+        )
+    else:
+        ready = _status(deployment).get("readyReplicas", 0)
+        try:
+            ready_count = int(ready)
+        except (TypeError, ValueError):
+            ready_count = 0
+        if ready_count < 1 or not _has_condition(deployment, "Available"):
+            problems.append(
+                f"deployment/{STORAGE_NAMESPACE}/{STORAGE_DEPLOYMENT_NAME} is not "
+                "available with a ready replica"
+            )
+    try:
+        storage_classes = _list_items(
+            context, STORAGE_CLASSES_PATH, "StorageClasses"
+        )
+    except GateFailed as error:
+        problems.append(str(error))
+        storage_classes = None
+    if storage_classes is not None:
+        defaults = [
+            storage_class
+            for storage_class in storage_classes
+            if _annotations(storage_class).get(DEFAULT_STORAGE_CLASS_ANNOTATION)
+            == "true"
+        ]
+        if not defaults:
+            problems.append("no default StorageClass")
+        elif len(defaults) > 1:
+            names = sorted(
+                _name(storage_class) or "<unnamed>" for storage_class in defaults
+            )
+            problems.append(
+                f"expected exactly one default StorageClass, found {len(defaults)}: "
+                + _summarize(names)
+            )
+        else:
+            default = defaults[0]
+            name = _name(default)
+            provisioner = default.get("provisioner")
+            if name != STORAGE_CLASS_NAME:
+                problems.append(
+                    f"default StorageClass is {name or '<unnamed>'!r}, "
+                    f"not {STORAGE_CLASS_NAME!r}"
+                )
+            if provisioner != STORAGE_CLASS_PROVISIONER:
+                problems.append(
+                    f"default StorageClass {name or '<unnamed>'} has provisioner "
+                    f"{provisioner!r}, not {STORAGE_CLASS_PROVISIONER!r}"
+                )
+    if problems:
+        return False, "; ".join(problems)
+    return True, (
+        f"deployment/{STORAGE_NAMESPACE}/{STORAGE_DEPLOYMENT_NAME} available with "
+        f"1 ready replica; {STORAGE_CLASS_NAME} is the only default StorageClass "
+        f"with provisioner {STORAGE_CLASS_PROVISIONER}"
+    )
 
 
 def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
@@ -4933,6 +5011,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "argocd-local-access": gate_argocd_local_access,
     "readonly-credential": gate_readonly_credential,
     "metrics": gate_metrics,
+    "storage": gate_storage,
 }
 
 
