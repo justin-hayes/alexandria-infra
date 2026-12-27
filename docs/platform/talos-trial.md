@@ -162,6 +162,7 @@ them for a rebuild:
 
 ```bash
 umask 077
+install -d -m 0700 "${HOME}/.cache/scratch"
 TALOS_SECRETS_FILE="$(mktemp "${HOME}/.cache/scratch/talos-trial-secrets.XXXXXX")"
 chmod 600 "$TALOS_SECRETS_FILE"
 talosctl gen secrets -o "$TALOS_SECRETS_FILE"
@@ -258,12 +259,14 @@ python3 scripts/verify_platform.py --cluster trial \
   --gate api-reachable --gate nodes-ready --gate gateway-crds \
   --gate coredns-healthy --gate cilium-healthy --gate kube-proxy-replaced \
   --gate hubble-relay --gate legacy-datapath-absent \
-  --gate cross-node-connectivity --gate node-firewall
+  --gate cross-node-connectivity --gate node-firewall \
+  --report docs/evidence/platform/
 ```
 
-Add `--report docs/evidence/platform/` to the gate command to retain its
-sanitized report. Never use `--verdict` with `--cluster trial`; the trial stops
-before the root `Application`. Confirm the live cluster is still healthy:
+The `--report` option writes the sanitized gate report under
+`docs/evidence/platform/`. Never use `--verdict` with `--cluster trial`; the
+trial stops before the root `Application`. Confirm the live cluster is still
+healthy:
 
 ```bash
 cd /home/justin/Code/alexandria-infra
@@ -348,10 +351,12 @@ tofu destroy
 cd /home/justin/Code/alexandria-infra
 ```
 
-Create a clean clone at the canonical path from the merged revision, then
-restore the newest verified recovery bundle into a new empty mode `0700`
-directory and install its persistent files into the clean clone. Do not install
-any trial OpenTofu state; the trial state stays empty:
+Commit or push any local work first: this replaces
+`/home/justin/Code/alexandria-infra` with a clean clone. Create a clean clone at
+the canonical path from the merged revision, then restore the newest verified
+recovery bundle into a new empty mode `0700` directory and install its
+persistent files into the clean clone. Do not install any trial OpenTofu state;
+the trial state stays empty:
 
 ```bash
 cd /home/justin/Code
