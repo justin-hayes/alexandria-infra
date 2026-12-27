@@ -24,7 +24,7 @@ REQUIRED_RUNBOOKS = (
     "private-dns-split.md",
     "tailnet-routing.md",
 )
-EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md")
+EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md", "argocd-oauth-app.md")
 REQUIRED_SECTIONS = (
     "## Prerequisites",
     "## Authoritative inputs",
