@@ -36,6 +36,10 @@
         rollOutPods: true
       gatewayAPI:
         enabled: true
+        # The Argo CD CLI refuses a TLS server that does not negotiate HTTP/2.
+        # This also makes Cilium use HTTP/1.1 to every backend whose Service
+        # does not ask for another protocol through appProtocol.
+        enableAlpn: true
         # Ansible owns the GatewayClass resource and points it at the
         # CiliumGatewayClassConfig below so generated Gateway Services do not
         # allocate LAN-reachable NodePorts.
@@ -188,7 +192,9 @@
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
 
-    - name: Configure the shared GatewayClass to suppress NodePorts
+    # argocd-server answers gRPC-web itself over HTTP/1.1. Envoy's translation
+    # would turn it into gRPC, which argocd-server refuses over HTTP/1.1.
+    - name: Configure the shared GatewayClass to suppress NodePorts and pass gRPC-web through
       kubernetes.core.k8s:
         kubeconfig: "{{ kubeconfig_path }}"
         context: "{{ kube_context }}"
@@ -205,6 +211,9 @@
           spec:
             service:
               allocateLoadBalancerNodePorts: false
+            httpOptions:
+              grpcWebTranslation:
+                enabled: false
 
     - name: Register the Cilium GatewayClass with the NodePort-suppressed configuration
       kubernetes.core.k8s:
@@ -267,6 +276,15 @@
           The Cilium GatewayClass must use the alexandria-gateway configuration
           that sets allocateLoadBalancerNodePorts=false.
 
+    - name: Confirm the Cilium GatewayClass passes gRPC-web through unchanged
+      ansible.builtin.assert:
+        that:
+          - >-
+            ((cilium_gatewayclass_config.resources[0].spec.httpOptions | default({})).get('grpcWebTranslation') or {}).get('enabled') is sameas false
+        fail_msg: >-
+          The alexandria-gateway configuration must turn gRPC-web translation
+          off, otherwise the Argo CD CLI cannot sign in through the Gateway.
+
     - name: Confirm BGP and L2 announcement resources are absent
       ansible.builtin.command:
         cmd: kubectl --context {{ kube_context }} get {{ item }} --all-namespaces --ignore-not-found
@@ -300,7 +318,9 @@
           - cilium_config.resources[0].data['tunnel-protocol'] == 'vxlan'
           - cilium_config.resources[0].data['ipam'] == 'cluster-pool'
           - cilium_config.resources[0].data['enable-l7-proxy'] == 'true'
-        fail_msg: Cilium is running with a datapath configuration different from the declared pins.
+          - cilium_config.resources[0].data['enable-gateway-api-alpn'] == 'true'
+          - cilium_config.resources[0].data['enable-gateway-api-app-protocol'] == 'true'
+        fail_msg: Cilium is running with a configuration different from the declared pins.
 
     - name: Confirm Hubble Relay has a ready peer for every Node
       ansible.builtin.command:

@@ -25,6 +25,11 @@
         "https://argocd.apps.justinhayes.me:443/api/v1/applications": {
           "status": 401,
           "body": "{\"error\":\"no session information\",\"code\":16}"
+        },
+        "POST https://argocd.apps.justinhayes.me:443/cluster.SettingsService/Get": {
+          "status": 200,
+          "content_type": "application/grpc-web+proto",
+          "body_base64": "AAAAAHwKImh0dHBzOi8vYXJnb2NkLmFwcHMuanVzdGluaGF5ZXMubWUSGgoYCgZHaXRIdWISBmdpdGh1YhoGZ2l0aHViIhthcmdvY2QuYXJnb3Byb2ouaW8vaW5zdGFuY2U6AhABQgQKABIASgCSAQphbm5vdGF0aW9u6AEB+AEBgAAAABBncnBjLXN0YXR1czogMA0K"
         }
       }
     }

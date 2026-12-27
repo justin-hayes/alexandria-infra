@@ -214,7 +214,7 @@ effective Tailscale split DNS mapping with the read-only
 `tailscale dns status` command, checks that the local route to the Gateway
 address uses a `tailscale` interface, runs read-only HTTPS/TLS and TCP
 connection probes against the Gateway address `192.168.0.240` including the
-smoke `/dial` requests, and never changes the cluster, the tailnet, either
+smoke `/dial` requests and one read-only gRPC-web POST to Argo CD, and never changes the cluster, the tailnet, either
 service, or port state; OAuth credentials and tokens are never printed or
 written to reports.
 
@@ -326,10 +326,12 @@ the named resources, and get on Pod logs) is allowed and every excluded action
 is refused: changes to those resources, Secrets, ServiceAccount tokens, RBAC,
 certificate requests, exec, attach, port-forward, and the Pod, Service and Node
 proxies. `argocd-sso` resolves `argocd.apps.justinhayes.me` to `192.168.0.240`
-and sends two HTTPS GETs with certificate verification and no credential:
-`/api/v1/settings` must answer 200 and report a Dex connector of type `github`,
-and `/api/v1/applications` must be refused with 401. It reads nothing through
-the Kubernetes API.
+and sends three HTTPS requests with certificate verification and no credential:
+a GET of `/api/v1/settings` must answer 200 and report a Dex connector of type
+`github`, a GET of `/api/v1/applications` must be refused with 401, and a
+gRPC-web POST to `/cluster.SettingsService/Get`, the read-only method the
+`argocd` CLI calls first, must return the settings with gRPC status 0. It reads
+nothing through the Kubernetes API.
 `readonly-credential` uses the read-only file for real requests, and passes when
 its certificate has at least 7 days left, listing Pods and reading a Pod log
 work, and these are refused with HTTP 403: reading a Secret, creating or

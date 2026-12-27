@@ -43,6 +43,9 @@ SMOKE_DENIALS_FIXTURE = FIXTURE_DIR / "smoke-denials-answers.json"
 ARGOCD_SSO_FIXTURE = FIXTURE_DIR / "argocd-sso-answers.json"
 ARGOCD_SETTINGS_KEY = "https://argocd.apps.justinhayes.me:443/api/v1/settings"
 ARGOCD_APPLICATIONS_KEY = "https://argocd.apps.justinhayes.me:443/api/v1/applications"
+ARGOCD_GRPC_WEB_KEY = (
+    "POST https://argocd.apps.justinhayes.me:443/cluster.SettingsService/Get"
+)
 SMOKE_PATH_KEY = (
     "https://smoke.apps.justinhayes.me:443/dial?host=back&port=8080&request=hostname"
 )
@@ -121,6 +124,15 @@ def write_readonly_kubeconfig(path: Path, certificate: str) -> None:
         ),
         encoding="utf-8",
     )
+
+
+def grpc_web_body(message: bytes, trailers: bytes) -> str:
+    """Encode one gRPC-web message frame and its trailer frame."""
+    frames = b"".join(
+        bytes([flag]) + len(data).to_bytes(4, "big") + data
+        for flag, data in ((0, message), (0x80, trailers))
+    )
+    return base64.b64encode(frames).decode()
 
 
 def passing_answers():
@@ -697,6 +709,19 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(code, 1)
         self.assertIn("bpf-lb-sock-hostns-only", output)
+
+    def test_cilium_healthy_requires_gateway_alpn_and_app_protocol(self) -> None:
+        for key in ("enable-gateway-api-alpn", "enable-gateway-api-app-protocol"):
+            with self.subTest(key=key):
+                answers = passing_answers()
+                answers["requests"][
+                    "GET /api/v1/namespaces/kube-system/configmaps/cilium-config"
+                ]["body"]["data"][key] = "false"
+                code, output, _ = self.run_command(
+                    ["--gate", "cilium-healthy"], answers=answers
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(f"cilium-config differs for {key}", output)
 
     def test_malformed_list_fixture_cannot_pass_or_look_empty(self) -> None:
         answers = load_json(FIXTURE_DIR / "malformed-list-answers.json")
@@ -2087,6 +2112,63 @@ class VerifyPlatformTests(unittest.TestCase):
             mutate(answers["probe"])
         return self.run_command(["--gate", "argocd-sso"], answers=answers)
 
+    def test_https_probe_sends_only_gets_and_the_grpc_web_read(self) -> None:
+        probe = self.verify.HttpProbeClient(timeout=0.1)
+        sent = bytearray()
+
+        class Tls:
+            def __init__(self):
+                self._answer = (
+                    b"HTTP/1.1 200 OK\r\nContent-Type: application/grpc-web+proto\r\n"
+                    b"Content-Length: 5\r\n\r\n\x80\0\0\0\0"
+                )
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def sendall(self, data):
+                sent.extend(data)
+
+            def recv(self, size):
+                answer, self._answer = self._answer, b""
+                return answer
+
+        with mock.patch.object(
+            self.verify.socket, "create_connection"
+        ) as connect, mock.patch.object(
+            self.verify.ssl, "create_default_context"
+        ) as context:
+            context.return_value.wrap_socket.return_value = Tls()
+            answer = probe.argocd_settings_grpc_web("192.0.2.1", 443, "example.test")
+            connect.reset_mock()
+            for method, path in (
+                ("POST", "/api/v1/session"),
+                ("POST", "/session.SessionService/Create"),
+                ("DELETE", "/cluster.SettingsService/Get"),
+                ("PUT", "/"),
+            ):
+                with self.subTest(method=method, path=path):
+                    with self.assertRaises(ValueError):
+                        probe._exchange("192.0.2.1", 443, "example.test", method, path)
+            connect.assert_not_called()
+        self.assertEqual(
+            answer,
+            {
+                "status": 200,
+                "content_type": "application/grpc-web+proto",
+                "body": b"\x80\0\0\0\0",
+            },
+        )
+        head, _, payload = bytes(sent).partition(b"\r\n\r\n")
+        self.assertTrue(
+            head.startswith(b"POST /cluster.SettingsService/Get HTTP/1.1\r\n")
+        )
+        self.assertIn(b"\r\nContent-Type: application/grpc-web+proto\r\n", head)
+        self.assertEqual(payload, bytes(5))
+
     def test_argocd_sso_passes_without_any_kubernetes_read(self) -> None:
         code, output, _ = self.run_argocd_sso()
         self.assertEqual(code, 0, output)
@@ -2113,6 +2195,40 @@ class VerifyPlatformTests(unittest.TestCase):
                 ),
                 "no Dex GitHub connector",
             ),
+            # What the Gateway answered while it translated gRPC-web to gRPC.
+            (
+                answer(ARGOCD_GRPC_WEB_KEY, status=404, body_base64=""),
+                "gRPC-web /cluster.SettingsService/Get returned HTTP 404, expected 200",
+            ),
+            (
+                answer(ARGOCD_GRPC_WEB_KEY, content_type="text/html"),
+                "did not return a gRPC-web answer",
+            ),
+            (
+                answer(ARGOCD_GRPC_WEB_KEY, body_base64=""),
+                "ended with gRPC status missing",
+            ),
+            (
+                answer(
+                    ARGOCD_GRPC_WEB_KEY,
+                    body_base64=grpc_web_body(b"settings", b"grpc-status: 12\r\n"),
+                ),
+                "ended with gRPC status 12",
+            ),
+            (
+                answer(
+                    ARGOCD_GRPC_WEB_KEY,
+                    body_base64=grpc_web_body(b"", b"grpc-status: 0\r\n"),
+                ),
+                "returned no settings",
+            ),
+            (
+                answer(
+                    ARGOCD_GRPC_WEB_KEY,
+                    body_base64=base64.b64encode(b"\0\0\0\0\x09short").decode(),
+                ),
+                "truncated answer",
+            ),
             (
                 answer(ARGOCD_SETTINGS_KEY, error="certificate"),
                 "certificate verification failed",
@@ -2135,6 +2251,7 @@ class VerifyPlatformTests(unittest.TestCase):
         cases = (
             lambda probe: probe["http"].update(error="connection"),
             lambda probe: probe["resolver"].update(error="timeout"),
+            lambda probe: probe["http"]["https_requests"].pop(ARGOCD_GRPC_WEB_KEY),
         )
         for mutate in cases:
             code, output, _ = self.run_argocd_sso(mutate)
