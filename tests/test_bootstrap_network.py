@@ -724,6 +724,17 @@ class BootstrapNetworkTests(unittest.TestCase):
                 },
             )
         )
+        gateway_service = (
+            "cilium-gateway-shared.platform-gateway.svc.cluster.local"
+        )
+        for suffix in ("trial01", "trial02"):
+            for prefix in (
+                "Probe trial.test through the trial route from the client Pod on",
+                "Probe other.test through the trial route from the client Pod on",
+            ):
+                probe = task_by_name(play, f"{prefix} {suffix}")
+                self.assertIn(gateway_service, probe["ansible.builtin.command"]["cmd"])
+                self.assertNotIn("192.168.0.248", probe["ansible.builtin.command"]["cmd"])
         for suffix, register_name in (
             ("trial01", "trial_route_answer_trial01"),
             ("trial02", "trial_route_answer_trial02"),
