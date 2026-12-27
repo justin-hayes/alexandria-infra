@@ -29,12 +29,15 @@ NODES = frozenset({"192.168.0.17/32", "192.168.0.18/32"})
 PODS = frozenset({"10.42.0.0/16"})
 TRUSTED_CONTROL_MACHINE = frozenset({"192.168.0.100/32"})
 
-# Port, protocol, where, admitted from (parent spec #237 firewall table).
+# Port, protocol, where, admitted from. This is the #237 firewall table plus
+# TCP 4244 from Pods, which Cilium Hubble Relay needs on the trial (the live
+# Node ufw allows all Pods to reach Node services).
 FIREWALL_TABLE = (
     ("tcp", 6443, "control plane", NODES | PODS | TRUSTED_CONTROL_MACHINE),
     ("tcp", 50000, "both", NODES | TRUSTED_CONTROL_MACHINE),
     ("tcp", 50001, "control plane", NODES),
     ("tcp", 10250, "both", NODES | PODS),
+    ("tcp", 4244, "both", PODS),
     ("tcp", 4240, "both", NODES),
     ("udp", 8472, "both", NODES),
 )
@@ -143,6 +146,9 @@ class TalosConfigTests(unittest.TestCase):
         for name in ("talosconfig", "trial01.yaml", "trial02.yaml"):
             path = output / name
             self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, name)
+        talosconfig = yaml.safe_load((output / "talosconfig").read_text(encoding="utf-8"))
+        context = talosconfig["contexts"]["talos-trial"]
+        self.assertEqual(context.get("endpoints"), ["192.168.0.17"])
         for name in ("trial01.yaml", "trial02.yaml"):
             result = subprocess.run(
                 [self.talosctl, "validate", "-m", "cloud", "-c", str(output / name)],
@@ -152,6 +158,26 @@ class TalosConfigTests(unittest.TestCase):
                 timeout=120,
             )
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_existing_talosconfig_without_endpoint_is_replaced(self) -> None:
+        output = self.generate()
+        path = output / "talosconfig"
+        original = path.read_text(encoding="utf-8")
+        modified = re.sub(
+            r"(?m)^([ \t]*)endpoints:\n[ \t]*- 192\.168\.0\.17\n",
+            r"\1endpoints: []\n",
+            original,
+            count=1,
+        )
+        self.assertNotEqual(modified, original)
+        path.write_text(modified, encoding="utf-8")
+        result = self.run_script(output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        talosconfig = yaml.safe_load(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            talosconfig["contexts"]["talos-trial"].get("endpoints"),
+            ["192.168.0.17"],
+        )
 
     def test_documents_match_settings_table(self) -> None:
         output = self.generate()

@@ -49,6 +49,10 @@ resource "proxmox_virtual_environment_vm" "vm" {
   initialization {
     datastore_id = var.datastore_id
 
+    dns {
+      servers = [var.gateway]
+    }
+
     ip_config {
       ipv4 {
         address = var.address

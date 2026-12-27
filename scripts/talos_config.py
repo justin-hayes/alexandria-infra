@@ -28,6 +28,7 @@ TALOS_INSTALLER_IMAGE = (
 )
 CLUSTER_NAME = "talos-trial"
 CLUSTER_ENDPOINT = "https://192.168.0.17:6443"
+TALOS_ENDPOINT = "192.168.0.17"
 
 OUTPUT_FILES = (
     ("controlplane.yaml", "trial01.yaml"),
@@ -129,10 +130,36 @@ def _generate(talosctl: str, secret_path: Path, generated_dir: Path) -> None:
         raise TalosConfigError(
             f"talosctl gen config failed with exit status {result.returncode}"
         )
+    endpoint_command = [
+        talosctl,
+        "config",
+        "endpoint",
+        TALOS_ENDPOINT,
+        "--context",
+        CLUSTER_NAME,
+        "--talosconfig",
+        str(generated_dir / "talosconfig"),
+    ]
+    result = _run(endpoint_command)
+    if result.returncode != 0:
+        raise TalosConfigError(
+            "talosctl config endpoint failed with exit status "
+            f"{result.returncode}"
+        )
 
 
 def _talosconfig_ca(text: bytes) -> tuple[bytes, ...]:
     return tuple(re.findall(rb"(?m)^[ \t]+ca:[ \t]*(\S+)[ \t]*$", text))
+
+
+def _talosconfig_endpoints(text: bytes) -> tuple[bytes, ...]:
+    match = re.search(
+        rb"(?ms)^[ \t]+endpoints:[ \t]*(.*?)(?=^[ \t]+(?:ca|crt|key):)",
+        text,
+    )
+    if not match:
+        return ()
+    return tuple(re.findall(rb"(?m)^[ \t]*-[ \t]*(\S+)[ \t]*$", match.group(1)))
 
 
 def _keep_existing_talosconfig(output: Path, generated: bytes) -> bytes:
@@ -150,10 +177,13 @@ def _keep_existing_talosconfig(output: Path, generated: bytes) -> bytes:
     except OSError:
         return generated
     generated_ca = _talosconfig_ca(generated)
+    generated_endpoints = _talosconfig_endpoints(generated)
     if (
         generated_ca
+        and generated_endpoints
         and existing.startswith(b"context: " + CLUSTER_NAME.encode() + b"\n")
         and _talosconfig_ca(existing) == generated_ca
+        and _talosconfig_endpoints(existing) == generated_endpoints
     ):
         return existing
     return generated

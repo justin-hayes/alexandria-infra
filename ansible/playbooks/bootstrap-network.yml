@@ -968,12 +968,15 @@
               The temporary shared Gateway did not receive 192.168.0.248 from
               the trial pool.
 
+        # Cilium 1.20.6 does not translate the Gateway LoadBalancer address for
+        # Pods, so probe the generated Service frontend while the Gateway
+        # address assertion above still requires 192.168.0.248 from the pool.
         - name: Probe trial.test through the trial route from the client Pod on trial01
           ansible.builtin.command:
             cmd: >-
               kubectl --context {{ kube_context }} -n talos-trial-checks exec
               trial-client-a -- curl -fsS --max-time 10 -H 'Host: trial.test'
-              http://192.168.0.248/hostname
+              http://cilium-gateway-shared.platform-gateway.svc.cluster.local/hostname
           register: trial_route_answer_trial01
           until: >-
             trial_route_answer_trial01.rc == 0 and
@@ -996,7 +999,7 @@
             cmd: >-
               kubectl --context {{ kube_context }} -n talos-trial-checks exec
               trial-client-b -- curl -fsS --max-time 10 -H 'Host: trial.test'
-              http://192.168.0.248/hostname
+              http://cilium-gateway-shared.platform-gateway.svc.cluster.local/hostname
           register: trial_route_answer_trial02
           until: >-
             trial_route_answer_trial02.rc == 0 and
@@ -1019,7 +1022,7 @@
             cmd: >-
               kubectl --context {{ kube_context }} -n talos-trial-checks exec
               trial-client-a -- curl -sS --max-time 10 -o /dev/null
-              -w '%{http_code}' -H 'Host: other.test' http://192.168.0.248/
+              -w '%{http_code}' -H 'Host: other.test' http://cilium-gateway-shared.platform-gateway.svc.cluster.local/
           register: trial_route_unknown_trial01
           failed_when: false
           until: >-
@@ -1043,7 +1046,7 @@
             cmd: >-
               kubectl --context {{ kube_context }} -n talos-trial-checks exec
               trial-client-b -- curl -sS --max-time 10 -o /dev/null
-              -w '%{http_code}' -H 'Host: other.test' http://192.168.0.248/
+              -w '%{http_code}' -H 'Host: other.test' http://cilium-gateway-shared.platform-gateway.svc.cluster.local/
           register: trial_route_unknown_trial02
           failed_when: false
           until: >-

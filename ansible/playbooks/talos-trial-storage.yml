@@ -173,7 +173,7 @@
             kubeconfig: "{{ kubeconfig_path }}"
             context: "{{ kube_context }}"
             state: present
-            definition:
+            definition: &storage_pod_definition
               apiVersion: v1
               kind: Pod
               metadata:
@@ -305,6 +305,17 @@
           loop_control:
             label: "{{ item.item.name }}"
 
+        - name: Remove the trial storage Pod before restarting the trial worker Node
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: absent
+            api_version: v1
+            kind: Pod
+            namespace: "{{ storage_namespace }}"
+            name: "{{ storage_pod_name }}"
+            wait: true
+
         - name: Restart the trial worker Node
           ansible.builtin.command:
             argv:
@@ -330,6 +341,13 @@
           changed_when: false
           environment:
             KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Recreate the trial storage Pod on trial02 after the restart
+          kubernetes.core.k8s:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition: *storage_pod_definition
 
         - name: Wait for the trial storage Pod to become Ready after the restart
           ansible.builtin.command:

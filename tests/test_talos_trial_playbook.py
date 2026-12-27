@@ -74,7 +74,7 @@ log_path = state_dir / "calls.jsonl"
 def load_state():
     if state_path.exists():
         return json.loads(state_path.read_text(encoding="utf-8"))
-    return {"configured": [], "applied": {}, "bootstrapped": False}
+    return {"configured": [], "applied": {}, "bootstrapped": False, "failed_once": []}
 
 
 def save_state(state):
@@ -135,11 +135,29 @@ if "gen" in args and "config" in args:
         "context: talos-trial\\n"
         "contexts:\\n"
         "  talos-trial:\\n"
-        "    endpoints:\\n"
-        "      - 127.0.0.1\\n"
+        "    endpoints: []\\n"
         "    ca: c3R1Yi1jYQ==\\n",
         encoding="utf-8",
     )
+    entry["returncode"] = 0
+    log(entry)
+    raise SystemExit(0)
+
+if "config" in args and "endpoint" in args:
+    talosconfig = option("--talosconfig")
+    if not talosconfig or not Path(talosconfig).is_file():
+        fail(entry)
+    index = args.index("endpoint")
+    if index + 1 >= len(args):
+        fail(entry)
+    endpoint = args[index + 1]
+    path = Path(talosconfig)
+    text = path.read_text(encoding="utf-8")
+    text = text.replace(
+        "    endpoints: []\\n",
+        f"    endpoints:\\n      - {endpoint}\\n",
+    )
+    path.write_text(text, encoding="utf-8")
     entry["returncode"] = 0
     log(entry)
     raise SystemExit(0)
@@ -162,6 +180,15 @@ if "version" in args:
 if "apply-config" in args:
     config_path = option("--file")
     insecure = "--insecure" in args
+    fail_apply_once = os.environ.get("TALOSCTL_STUB_FAIL_APPLY_ONCE_NODE", "")
+    if (
+        insecure
+        and node == fail_apply_once
+        and node not in state.setdefault("failed_once", [])
+    ):
+        state["failed_once"].append(node)
+        save_state(state)
+        fail(entry)
     if not insecure and node not in state["configured"]:
         fail(entry)
     if not config_path or not Path(config_path).is_file():
@@ -194,6 +221,13 @@ if "etcd" in args and "members" in args:
     raise SystemExit(0)
 
 if "bootstrap" in args:
+    if (
+        os.environ.get("TALOSCTL_STUB_FAIL_BOOTSTRAP_ONCE") == "1"
+        and not state.get("bootstrap_failed_once")
+    ):
+        state["bootstrap_failed_once"] = True
+        save_state(state)
+        fail(entry)
     state["bootstrapped"] = True
     save_state(state)
     entry["returncode"] = 0
@@ -354,6 +388,10 @@ class TalosTrialPlaybookTests(unittest.TestCase):
         extra: dict[str, str] | None = None,
         raw_extra: list[str] | None = None,
         unreachable: str | None = None,
+        fail_apply_once: str | None = None,
+        apply_retries: int = 0,
+        fail_bootstrap_once: bool = False,
+        bootstrap_retries: int = 0,
     ) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         for name in (
@@ -376,6 +414,10 @@ class TalosTrialPlaybookTests(unittest.TestCase):
         )
         if unreachable:
             environment["TALOSCTL_STUB_UNREACHABLE_NODE"] = unreachable
+        if fail_apply_once:
+            environment["TALOSCTL_STUB_FAIL_APPLY_ONCE_NODE"] = fail_apply_once
+        if fail_bootstrap_once:
+            environment["TALOSCTL_STUB_FAIL_BOOTSTRAP_ONCE"] = "1"
         command = [
             find_ansible_playbook(),
             "-i",
@@ -385,6 +427,18 @@ class TalosTrialPlaybookTests(unittest.TestCase):
         ]
         if sentinel:
             command.extend(["-e", f"{VAULT_VAR}={TRIAL_SENTINEL}"])
+        command.extend(
+            [
+                "-e",
+                f"talos_maintenance_apply_retries={apply_retries}",
+                "-e",
+                "talos_maintenance_apply_delay=0",
+                "-e",
+                f"talos_bootstrap_retries={bootstrap_retries}",
+                "-e",
+                "talos_bootstrap_delay=0",
+            ]
+        )
         for key, value in (extra or {}).items():
             command.extend(["-e", f"{key}={value}"])
         for value in raw_extra or []:
@@ -463,6 +517,15 @@ class TalosTrialPlaybookTests(unittest.TestCase):
         )
 
         tasks = list(iter_tasks(play))
+        etcd_task = next(
+            task
+            for task in tasks
+            if task.get("name") == "Read the trial etcd members"
+        )
+        self.assertEqual(
+            etcd_task["ansible.builtin.command"]["argv"][:3],
+            ["timeout", "15", "talosctl"],
+        )
         generation_tasks = [
             task
             for task in tasks
@@ -581,6 +644,36 @@ class TalosTrialPlaybookTests(unittest.TestCase):
                 "trial_checks_enabled": True,
             },
         )
+
+    def test_first_run_retries_insecure_apply_until_maintenance_api_answers(
+        self,
+    ) -> None:
+        result = self.run_playbook(
+            fail_apply_once="192.168.0.18",
+            apply_retries=3,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_no_sentinel(result)
+        node_applies = [
+            call
+            for call in self.calls()
+            if command_kind(call["argv"]) == "apply-config"
+            and node_value(command_argv(call)) == "192.168.0.18"
+        ]
+        self.assertEqual([call["returncode"] for call in node_applies], [1, 0])
+        self.assertTrue(node_applies[-1]["config_changed"])
+
+    def test_first_run_retries_bootstrap_until_etcd_is_available(self) -> None:
+        result = self.run_playbook(
+            fail_bootstrap_once=True,
+            bootstrap_retries=2,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assert_no_sentinel(result)
+        bootstrap_calls = [
+            call for call in self.calls() if command_kind(call["argv"]) == "bootstrap"
+        ]
+        self.assertEqual([call["returncode"] for call in bootstrap_calls], [1, 0])
 
     def test_second_run_changes_nothing_and_does_not_bootstrap_again(self) -> None:
         first = self.run_playbook()

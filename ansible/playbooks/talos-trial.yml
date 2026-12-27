@@ -10,6 +10,10 @@
     kube_context: admin@talos-trial
     kube_api_endpoint: 192.168.0.17
     talos_control_plane_address: 192.168.0.17
+    talos_maintenance_apply_retries: 30
+    talos_maintenance_apply_delay: 5
+    talos_bootstrap_retries: 60
+    talos_bootstrap_delay: 5
     talos_trial_nodes:
       - name: trial01
         address: 192.168.0.17
@@ -109,11 +113,17 @@
       loop_control:
         label: "{{ item.item.name }}"
       when: item.rc != 0
+      register: talos_insecure_apply
+      until: talos_insecure_apply.rc == 0
+      retries: "{{ talos_maintenance_apply_retries }}"
+      delay: "{{ talos_maintenance_apply_delay }}"
       no_log: true
 
     - name: Read the trial etcd members
       ansible.builtin.command:
         argv:
+          - timeout
+          - "15"
           - talosctl
           - --talosconfig
           - "{{ talosconfig_path }}"
@@ -134,6 +144,10 @@
           - --nodes
           - "{{ talos_control_plane_address }}"
           - bootstrap
+      register: talos_bootstrap
+      until: talos_bootstrap.rc == 0
+      retries: "{{ talos_bootstrap_retries }}"
+      delay: "{{ talos_bootstrap_delay }}"
       when: talos_control_plane_address not in talos_etcd_members.stdout
 
     - name: Fetch the trial kubeconfig without merging it into the default kubeconfig
