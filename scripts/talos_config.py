@@ -202,6 +202,26 @@ def _prepare_output(output: Path) -> None:
     os.chmod(output, 0o700)
 
 
+def _cleanup_workspace(workspace: Path, *, strict: bool) -> None:
+    cleanup_error: OSError | None = None
+    try:
+        (workspace / "secrets.yaml").unlink()
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        cleanup_error = error
+    try:
+        shutil.rmtree(workspace)
+    except FileNotFoundError:
+        pass
+    except OSError as error:
+        cleanup_error = error
+    if strict and cleanup_error is not None:
+        raise TalosConfigError(
+            "could not remove the temporary Talos configuration workspace"
+        ) from cleanup_error
+
+
 def generate(output: Path) -> None:
     resolved = _resolved_output(output)
     talosctl = shutil.which("talosctl")
@@ -226,12 +246,10 @@ def generate(output: Path) -> None:
             source: (generated_dir / source).read_bytes()
             for source, _ in OUTPUT_FILES
         }
-    finally:
-        try:
-            (workspace / "secrets.yaml").unlink()
-        except OSError:
-            pass
-        shutil.rmtree(workspace, ignore_errors=True)
+    except BaseException:
+        _cleanup_workspace(workspace, strict=False)
+        raise
+    _cleanup_workspace(workspace, strict=True)
 
     contents["talosconfig"] = _keep_existing_talosconfig(
         resolved, contents["talosconfig"]
