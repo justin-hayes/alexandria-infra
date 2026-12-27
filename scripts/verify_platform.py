@@ -268,6 +268,8 @@ READONLY_RESOURCES = tuple(
             "ciliumendpoints ciliumidentities ciliumnetworkpolicies ciliumnodes",
         ),
         ("tailscale.com", "connectors proxyclasses proxygroups"),
+        ("metrics.k8s.io", "nodes pods"),
+        ("storage.k8s.io", "storageclasses"),
     )
     for resource in resources.split()
 )

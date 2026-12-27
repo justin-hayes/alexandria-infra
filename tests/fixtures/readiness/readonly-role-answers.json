@@ -125,6 +125,15 @@
       "get tailscale.com/proxygroups",
       "list tailscale.com/proxygroups",
       "watch tailscale.com/proxygroups",
+      "get metrics.k8s.io/nodes",
+      "list metrics.k8s.io/nodes",
+      "watch metrics.k8s.io/nodes",
+      "get metrics.k8s.io/pods",
+      "list metrics.k8s.io/pods",
+      "watch metrics.k8s.io/pods",
+      "get storage.k8s.io/storageclasses",
+      "list storage.k8s.io/storageclasses",
+      "watch storage.k8s.io/storageclasses",
       "get /pods/log"
     ]
   },

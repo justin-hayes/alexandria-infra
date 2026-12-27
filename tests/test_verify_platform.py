@@ -3609,7 +3609,11 @@ class VerifyPlatformTests(unittest.TestCase):
                 )
                 self.assertEqual(code, 1, output)
                 self.assertIn(f"excluded actions allowed: {action}", output)
-        for action in ("get /pods/log", "watch cilium.io/ciliumendpoints"):
+        for action in (
+            "get /pods/log",
+            "watch cilium.io/ciliumendpoints",
+            "get metrics.k8s.io/nodes",
+        ):
             with self.subTest(refused=action):
                 answers = load_json(READONLY_ROLE_FIXTURE)
                 answers["access_reviews"]["allowed"].remove(action)
