@@ -28,7 +28,7 @@ the deSEC administration credential or the limited token secret.
 - A Tailscale API access token supplied only through `TAILSCALE_API_KEY`,
   because every plan in the shared `tofu/external` root also refreshes the
   tailnet ACL and split DNS resources.
-- `tofu` 1.12.6, `curl`, `jq`, and a DNS resolver tool such as `dig`.
+- `tofu` 1.13.13, `curl`, `jq`, and a DNS resolver tool such as `dig`.
 - The Synology recovery share mounted at `/srv/alexandria-recovery` and the
   recovery bundle passphrase when a new bundle is required, as documented in
   [docs/platform/recovery-bundle.md](recovery-bundle.md).
