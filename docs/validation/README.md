@@ -29,6 +29,11 @@ each test's output when that test ends. One test spends most of its time waiting
 for Ansible, so four fit on a four-CPU runner. A job cannot finish sooner than
 its longest test.
 
+The test harness runs the playbooks over SSH, as production does, with a
+throwaway key per test. It needs the OpenSSH client and ignores your own SSH
+configuration and keys. SSH is also faster than `docker exec`, because Ansible
+reuses one connection for all tasks of a run.
+
 Run the local equivalent from the repository root:
 
 ```bash
