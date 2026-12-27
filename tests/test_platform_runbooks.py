@@ -330,7 +330,7 @@ class PlatformRunbookTests(unittest.TestCase):
             break_glass,
         )
         self.assertIn(
-            "verify_platform.py --verdict BootstrapReady",
+            "verify_platform.py --verdict BootstrapReady --context k3s-ansible",
             break_glass,
         )
         self.assertIn("argocd-initial-admin-secret", break_glass)

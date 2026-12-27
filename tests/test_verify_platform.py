@@ -3262,12 +3262,12 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 2, output)
                 self.assertIn("scripts/issue-readonly-credential.sh", output)
                 self.assertEqual(loaded, [])
-        # Admin gates alone need no read-only file.
+        # Admin gates alone do not run on the admin file without it either.
         code, output, loaded, _ = self.run_with_kubeconfigs(
             ["--gate", "readonly-role"], readonly=missing
         )
-        self.assertEqual(code, 0, output)
-        self.assertEqual(loaded, [("~/.kube/config", "k3s-ansible")])
+        self.assertEqual(code, 2, output)
+        self.assertEqual(loaded, [])
         # With flags, only the gate that needs the file errors.
         code, output, _, _ = self.run_with_kubeconfigs(
             ["--gate", "readonly-credential", "--context", "k3s-ansible"],

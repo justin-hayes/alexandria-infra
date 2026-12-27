@@ -4599,11 +4599,7 @@ def run(
     # readonly-credential. Without one there is no fallback to the admin file.
     explicit = args.kubeconfig is not None or args.context is not None
     readonly_file = Path(readonly_kubeconfig or READONLY_KUBECONFIG).expanduser()
-    if (
-        cluster is None
-        and not explicit
-        and any(gate not in ADMIN_GATES for gate in requested_gates)
-    ):
+    if cluster is None and not explicit:
         try:
             problem = (
                 f"read-only credential {readonly_file} has expired; "

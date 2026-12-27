@@ -55,10 +55,14 @@ Run everything from the trusted control machine.
 
 ## Commands
 
+The readiness command is given `--context k3s-ansible` here, so that recovery
+does not depend on the [read-only credential](readonly-credential.md) having
+been issued or being unexpired.
+
 1. Read the current state and compare it with the declared source:
 
    ```bash
-   python3 scripts/verify_platform.py --verdict BootstrapReady
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
    kubectl --context k3s-ansible -n argocd get applications -o wide
    kubectl --context k3s-ansible -n argocd get appprojects
    kubectl --context k3s-ansible -n argocd get application root \
@@ -104,8 +108,8 @@ Run everything from the trusted control machine.
 3. Confirm Git access and the handoff are healthy:
 
    ```bash
-   python3 scripts/verify_platform.py --gate repository-scope
-   python3 scripts/verify_platform.py --gate root-handoff
+   python3 scripts/verify_platform.py --gate repository-scope --context k3s-ansible
+   python3 scripts/verify_platform.py --gate root-handoff --context k3s-ansible
    kubectl --context k3s-ansible -n argocd get applications -o wide
    ```
 
@@ -134,8 +138,8 @@ Run everything from the trusted control machine.
 
    ```bash
    python3 scripts/validate_repository.py all
-   python3 scripts/verify_platform.py --verdict BootstrapReady
-   python3 scripts/verify_platform.py --verdict BootstrapReady \
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible \
      --report docs/evidence/platform/
    git status --short
    ```

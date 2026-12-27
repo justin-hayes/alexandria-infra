@@ -200,9 +200,11 @@ need more, so they use the admin context named by `kube_context` in
 that instead, except `readonly-credential`, which always uses the read-only
 file. With neither flag, a missing or expired read-only file exits `2` and names
 `scripts/issue-readonly-credential.sh`; the command never falls back to the
-admin file. It reads
-the cluster with `GET` requests and `SubjectAccessReview` creations (which
-store nothing), sends the refusal probes of `readonly-credential`, queries the Tailscale API for the tailnet
+admin file.
+
+The command reads the cluster with `GET` requests and `SubjectAccessReview`
+creations (which store nothing) and sends the refusal probes of
+`readonly-credential`. It also queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
 `tailscale/operator-oauth` Secret, sends read-only UDP and TCP DNS queries
 with recursion desired (`RD=1`) to the private DNS Tailscale Service address

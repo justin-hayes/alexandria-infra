@@ -40,6 +40,10 @@ Run everything from the trusted control machine.
 
 ## Commands
 
+The readiness command is given `--context k3s-ansible` here, so that recovery
+does not depend on the [read-only credential](readonly-credential.md) having
+been issued or being unexpired.
+
 1. Confirm the Argo CD server and its ClusterIP Service are present:
 
    ```bash
@@ -131,7 +135,7 @@ Run everything from the trusted control machine.
 8. Confirm `BootstrapReady` still passes with the empty allowlist:
 
    ```bash
-   python3 scripts/verify_platform.py --verdict BootstrapReady
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
    ```
 
 ## Expected results
@@ -147,7 +151,7 @@ Run everything from the trusted control machine.
 - `argocd-initial-admin-secret` still exists, is Opaque with one data key, and
   its value was never displayed or stored.
 - No port-forward process or listener remains on port 8080.
-- `verify_platform.py --verdict BootstrapReady` exits 0
+- `verify_platform.py --verdict BootstrapReady --context k3s-ansible` exits 0
   with `BootstrapReady: granted` and the empty allowlist.
 
 ## Hard stops
@@ -202,6 +206,6 @@ Record under `docs/evidence/platform/` the UTC date and time, kubectl context
 `<title>Argo CD</title>` match, `/api/version` result, confirmation that no
 temporary local login, account key, or extra Secret remains, confirmation that
 `argocd-initial-admin-secret` is still present without its value, and the
-`verify_platform.py --verdict BootstrapReady` result and
+`verify_platform.py --verdict BootstrapReady --context k3s-ansible` result and
 report path. Never record the admin password, any token or session, kubeconfig
 contents, or raw Secret data.
