@@ -258,7 +258,7 @@ jq . ~/.cache/scratch/private-dns-split/before.json
    getent ahostsv4 justinhayes.me
    dig +short A example.com
    getent ahostsv4 example.com
-   python3 scripts/verify_platform.py --gate split-dns --context k3s-ansible
+   python3 scripts/verify_platform.py --gate split-dns
    ```
 
 7. Demonstrate removal and reapply, and record both results for the evidence.
@@ -314,7 +314,7 @@ jq . ~/.cache/scratch/private-dns-split/before.json
    rm -f tofu/external/external-split-dns-restore.plan
    tofu -chdir=tofu/external plan
    dig +short A x.apps.justinhayes.me
-   python3 scripts/verify_platform.py --gate split-dns --context k3s-ansible
+   python3 scripts/verify_platform.py --gate split-dns
    ```
 
 8. Create and verify a recovery bundle for the accepted state change, then end
@@ -359,7 +359,7 @@ check the live Service address as above.
 - The trusted control machine's normal resolver returns `192.168.0.240` for
   `x.apps.justinhayes.me`. `justinhayes.me` and `example.com` return their
   unchanged public addresses, and `python3 scripts/verify_platform.py --gate
-  split-dns --context k3s-ansible` passes.
+  split-dns` passes.
 - Removing the resource and applying destroys only the split DNS setting:
   Tailscale returns `{}` and the trusted control machine no longer returns
   `192.168.0.240` for `x.apps.justinhayes.me`. Restoring the file and applying

@@ -23,6 +23,7 @@ REQUIRED_RUNBOOKS = (
     "tailnet-policy.md",
     "private-dns-split.md",
     "tailnet-routing.md",
+    "readonly-credential.md",
 )
 EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md", "argocd-oauth-app.md")
 REQUIRED_SECTIONS = (
@@ -88,6 +89,7 @@ RUNBOOK_REQUIREMENTS = {
         "NET-08",
         "LIFE-11",
     ),
+    "readonly-credential.md": ("ACCESS-07", "ACCESS-08", "LIFE-11"),
 }
 EXPECTED_REFERENCES = {
     "scripts/recovery_bundle.py",
@@ -328,7 +330,7 @@ class PlatformRunbookTests(unittest.TestCase):
             break_glass,
         )
         self.assertIn(
-            "verify_platform.py --verdict BootstrapReady --context k3s-ansible",
+            "verify_platform.py --verdict BootstrapReady",
             break_glass,
         )
         self.assertIn("argocd-initial-admin-secret", break_glass)
@@ -360,7 +362,8 @@ class PlatformRunbookTests(unittest.TestCase):
             "PlatformReady",
             "private_dns_address",
             "tailnet_hosts",
-            "PlatformReady --context k3s-ansible --report",
+            "scripts/issue-readonly-credential.sh",
+            "PlatformReady --report",
             "scripts/verify_platform.py --gate split-dns",
             "docs/platform/private-dns-split.md",
             "bootstrap-credentials.yml",

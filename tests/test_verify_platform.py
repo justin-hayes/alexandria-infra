@@ -9,6 +9,7 @@ import io
 import json
 import socket
 import struct
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -53,6 +54,7 @@ GATEWAY_ROUTE_DEPLOYMENT_PATH = "GET /apis/apps/v1/namespaces/tailscale/deployme
 TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 READONLY_ROLE_FIXTURE = FIXTURE_DIR / "readonly-role-answers.json"
+READONLY_CREDENTIAL_FIXTURE = FIXTURE_DIR / "readonly-credential-answers.json"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -82,6 +84,40 @@ def merge_mapping(target, source):
             merge_mapping(target[key], value)
         else:
             target[key] = copy.deepcopy(value)
+
+
+def self_signed_certificate() -> str:
+    with tempfile.TemporaryDirectory() as directory:
+        return subprocess.run(
+            [
+                "openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt",
+                "ec_paramgen_curve:prime256v1", "-nodes", "-days", "30",
+                "-subj", "/CN=alexandria-readonly",
+                "-keyout", str(Path(directory) / "key"),
+            ],
+            capture_output=True,
+            check=True,
+        ).stdout.decode("ascii")
+
+
+READONLY_CERTIFICATE = self_signed_certificate()
+
+
+def write_readonly_kubeconfig(path: Path, certificate: str) -> None:
+    name = "alexandria-readonly"
+    user = {
+        "client-certificate-data": base64.b64encode(certificate.encode()).decode()
+    }
+    path.write_text(
+        yaml.safe_dump(
+            {
+                "current-context": name,
+                "contexts": [{"name": name, "context": {"user": name}}],
+                "users": [{"name": name, "user": user}],
+            }
+        ),
+        encoding="utf-8",
+    )
 
 
 def passing_answers():
@@ -191,8 +227,16 @@ class VerifyPlatformTests(unittest.TestCase):
                 http_probe=http_probe,
                 split_dns_client=split_dns_client,
                 route_probe=route_probe,
+                readonly_kubeconfig=self.readonly_kubeconfig(),
             )
         return code, stdout.getvalue(), stderr.getvalue()
+
+    def readonly_kubeconfig(self) -> Path:
+        """A read-only kubeconfig whose certificate lasts 30 days from today."""
+        path = self.tmp / "alexandria-readonly.config"
+        if not path.exists():
+            write_readonly_kubeconfig(path, READONLY_CERTIFICATE)
+        return path
 
     def test_passing_gate_exits_zero(self) -> None:
         code, output, _ = self.run_command(["--gate", "api-reachable"])
@@ -2811,6 +2855,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 "smoke-path",
                 "smoke-denials",
                 "readonly-role",
+                "readonly-credential",
             ),
         )
         allowlist = load_json(ALLOWLIST)
@@ -2831,6 +2876,7 @@ class VerifyPlatformTests(unittest.TestCase):
             SMOKE_PATH_FIXTURE,
             SMOKE_DENIALS_FIXTURE,
             READONLY_ROLE_FIXTURE,
+            READONLY_CREDENTIAL_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
@@ -2909,6 +2955,7 @@ class VerifyPlatformTests(unittest.TestCase):
             SMOKE_PATH_FIXTURE,
             SMOKE_DENIALS_FIXTURE,
             READONLY_ROLE_FIXTURE,
+            READONLY_CREDENTIAL_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
@@ -3008,15 +3055,261 @@ class VerifyPlatformTests(unittest.TestCase):
         cluster._api.call_api.assert_not_called()
         self.assertEqual(SCRIPT.read_text(encoding="utf-8").count("call_api("), 1)
 
+    def platform_ready_time(self, days_before_expiry: float) -> datetime:
+        expiry = self.verify.readonly_certificate_expiry(self.readonly_kubeconfig())
+        return expiry - timedelta(days=days_before_expiry)
+
+    def run_readonly_credential(self, answers=None, days_before_expiry=29.0):
+        return self.run_command(
+            ["--gate", "readonly-credential"],
+            answers=load_json(READONLY_CREDENTIAL_FIXTURE)
+            if answers is None
+            else answers,
+            now=self.platform_ready_time(days_before_expiry),
+        )
+
+    def test_readonly_credential_passes_on_real_answers(self) -> None:
+        code, output, _ = self.run_readonly_credential()
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS readonly-credential", output)
+
+    def test_readonly_credential_fails_with_fewer_than_7_days_left(self) -> None:
+        code, output, _ = self.run_readonly_credential(days_before_expiry=7)
+        self.assertEqual(code, 0, output)
+        code, output, _ = self.run_readonly_credential(days_before_expiry=6.99)
+        self.assertEqual(code, 1, output)
+        self.assertIn("fewer than 7 days", output)
+        self.assertIn("scripts/issue-readonly-credential.sh", output)
+
+    def test_readonly_credential_needs_every_refusal_to_be_403(self) -> None:
+        for action, method, path, _ in self.verify.READONLY_REFUSAL_PROBES:
+            for status in (200, 201, 401, 404, 500):
+                with self.subTest(action=action, status=status):
+                    answers = load_json(READONLY_CREDENTIAL_FIXTURE)
+                    answers["requests"][f"{method} {path}"]["status"] = status
+                    code, output, _ = self.run_readonly_credential(answers)
+                    self.assertEqual(code, 1, output)
+                    self.assertIn(f"{action} not refused (HTTP {status})", output)
+
+    def test_readonly_credential_probes_what_the_ticket_forbids(self) -> None:
+        self.assertEqual(
+            [action for action, *_ in self.verify.READONLY_REFUSAL_PROBES],
+            [
+                "get a Secret",
+                "create a ConfigMap",
+                "delete a ConfigMap",
+                "exec",
+                "attach",
+                "port-forward",
+                "Node proxy",
+                "create a ServiceAccount token",
+                "list ClusterRoles",
+                "list CertificateSigningRequests",
+            ],
+        )
+        # Nothing can change: a probe that is not a GET is a server-side dry
+        # run or names an object that does not exist, and a delete is both.
+        for action, method, path, _ in self.verify.READONLY_REFUSAL_PROBES:
+            with self.subTest(action=action):
+                absent = "/alexandria-readiness-absent" in path
+                dry_run = path.endswith("?dryRun=All")
+                if method == "DELETE":
+                    self.assertTrue(absent and dry_run)
+                elif method == "POST":
+                    self.assertTrue(dry_run or absent)
+                else:
+                    self.assertEqual(method, "GET")
+
+    def test_readonly_credential_fails_when_reads_are_refused(self) -> None:
+        log = (
+            "GET /api/v1/namespaces/kube-system/pods/coredns-a/log?tailLines=1"
+        )
+        listing = f"GET {self.verify.READONLY_LOG_PODS_PATH}"
+        for key, message in (
+            (listing, "listing Pods returned HTTP 403"),
+            (log, "reading a Pod log returned HTTP 403"),
+        ):
+            with self.subTest(key=key):
+                answers = load_json(READONLY_CREDENTIAL_FIXTURE)
+                answers["requests"][key] = {"status": 403, "body": {}}
+                code, output, _ = self.run_readonly_credential(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn(message, output)
+        answers = load_json(READONLY_CREDENTIAL_FIXTURE)
+        for pod in answers["requests"][listing]["body"]["items"]:
+            pod["status"]["phase"] = "Pending"
+        code, output, _ = self.run_readonly_credential(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("no running coredns Pod", output)
+
+    def test_kubernetes_adapter_probe_reports_the_status(self) -> None:
+        from kubernetes.client.exceptions import ApiException
+
+        cluster = object.__new__(self.verify.KubernetesCluster)
+        cluster._api = mock.Mock()
+        for _, method, path, body in self.verify.READONLY_REFUSAL_PROBES:
+            with self.subTest(method=method, path=path):
+                cluster._api.call_api.side_effect = ApiException(status=403)
+                self.assertEqual(cluster.probe(method, path, body).status, 403)
+                self.assertEqual(
+                    cluster._api.call_api.call_args.args[:2], (path, method)
+                )
+        cluster._api.call_api.side_effect = ApiException(status=0)
+        with self.assertRaises(self.verify.ClusterUnreachable):
+            cluster.probe("GET", "/api/v1/nodes")
+        cluster._api.reset_mock()
+        for method, path in (
+            ("POST", "/api/v1/namespaces/default/configmaps"),
+            ("DELETE", "/api/v1/namespaces/default/configmaps/real?dryRun=All"),
+            ("POST", "/api/v1/namespaces/default/pods/real/exec?command=true"),
+        ):
+            with self.subTest(refused=path):
+                with self.assertRaises(ValueError):
+                    cluster.probe(method, path)
+        cluster._api.call_api.assert_not_called()
+
+    def run_with_kubeconfigs(self, arguments, *, readonly: Path, now=None):
+        """Run without an injected cluster, recording which credential loads."""
+        answers = self.build_platform_ready_answers()
+        loaded: list[tuple[str | None, str | None]] = []
+        used: list[tuple[str, str]] = []
+        verify = self.verify
+
+        class Cluster(verify.RecordedCluster):
+            def __init__(self, kubeconfig=None, context=None):
+                super().__init__(answers)
+                loaded.append((kubeconfig, context))
+                self.name = context
+
+            def _recorded(self, method, path):
+                used.append((self.name, path))
+                return super()._recorded(method, path)
+
+            def access_review(self, user, groups, attributes):
+                used.append((self.name, verify.SUBJECT_ACCESS_REVIEW_PATH))
+                return super().access_review(user, groups, attributes)
+
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with mock.patch.object(verify, "KubernetesCluster", Cluster), (
+            contextlib.redirect_stdout(stdout)
+        ), contextlib.redirect_stderr(stderr):
+            code = verify.run(
+                list(arguments),
+                allowlist_path=self.write_allowlist({}),
+                now=now,
+                readonly_kubeconfig=readonly,
+            )
+        return code, stdout.getvalue() + stderr.getvalue(), loaded, used
+
+    def test_default_credential_is_read_only_and_admin_gates_say_so(self) -> None:
+        readonly = self.readonly_kubeconfig()
+        code, output, loaded, used = self.run_with_kubeconfigs(
+            ["--gate", "certificates-internal", "--gate", "readonly-role"], readonly=readonly
+        )
+        self.assertEqual(code, 0, output)
+        self.assertEqual(
+            loaded,
+            [
+                (str(readonly), "alexandria-readonly"),
+                ("~/.kube/config", "k3s-ansible"),
+            ],
+        )
+        self.assertEqual(
+            {name for name, path in used if "/cert-manager/" in path},
+            {"alexandria-readonly"},
+        )
+        self.assertIn("PASS readonly-role: [admin context k3s-ansible] ", output)
+        self.assertNotIn("PASS certificates-internal: [", output)
+
+    def test_explicit_flags_apply_to_every_gate_but_readonly_credential(self) -> None:
+        readonly = self.readonly_kubeconfig()
+        for flags, expected in (
+            (["--context", "other"], (None, "other")),
+            (["--kubeconfig", "/elsewhere"], ("/elsewhere", None)),
+        ):
+            with self.subTest(flags=flags):
+                code, output, loaded, _ = self.run_with_kubeconfigs(
+                    [
+                        "--gate", "certificates-internal",
+                        "--gate", "readonly-role",
+                        "--gate", "readonly-credential",
+                        *flags,
+                    ],
+                    readonly=readonly,
+                    now=self.platform_ready_time(29),
+                )
+                self.assertEqual(code, 0, output)
+                self.assertEqual(
+                    loaded, [expected, (str(readonly), "alexandria-readonly")]
+                )
+                self.assertNotIn("[admin context", output)
+
+    def test_missing_or_expired_read_only_file_exits_2_without_admin(self) -> None:
+        missing = self.tmp / "missing.config"
+        broken = self.tmp / "broken.config"
+        broken.write_text("{}", encoding="utf-8")
+        for readonly, now in (
+            (missing, None),
+            (broken, None),
+            (self.readonly_kubeconfig(), self.platform_ready_time(0)),
+        ):
+            with self.subTest(readonly=readonly.name):
+                code, output, loaded, _ = self.run_with_kubeconfigs(
+                    ["--gate", "certificates-internal", "--gate", "readonly-role"],
+                    readonly=readonly,
+                    now=now,
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("scripts/issue-readonly-credential.sh", output)
+                self.assertEqual(loaded, [])
+        # Admin gates alone need no read-only file.
+        code, output, loaded, _ = self.run_with_kubeconfigs(
+            ["--gate", "readonly-role"], readonly=missing
+        )
+        self.assertEqual(code, 0, output)
+        self.assertEqual(loaded, [("~/.kube/config", "k3s-ansible")])
+        # With flags, only the gate that needs the file errors.
+        code, output, _, _ = self.run_with_kubeconfigs(
+            ["--gate", "readonly-credential", "--context", "k3s-ansible"],
+            readonly=missing,
+        )
+        self.assertEqual(code, 2, output)
+        self.assertIn("ERROR readonly-credential", output)
+        self.assertIn("scripts/issue-readonly-credential.sh", output)
+
+    def test_every_gate_that_reads_a_secret_or_a_proxy_is_an_admin_gate(self) -> None:
+        requested: list[str] = []
+        recorded = self.verify.RecordedCluster._recorded
+
+        def recording(cluster, method, path):
+            requested.append(path)
+            return recorded(cluster, method, path)
+
+        admin: set[str] = set()
+        for verdict, answers in (
+            ("BootstrapReady", passing_answers()),
+            ("PlatformReady", self.build_platform_ready_answers()),
+        ):
+            for gate in self.verify.VERDICT_GATES[verdict]:
+                if gate == "readonly-credential":
+                    continue
+                requested.clear()
+                with mock.patch.object(
+                    self.verify.RecordedCluster, "_recorded", recording
+                ):
+                    code, output, _ = self.run_command(
+                        ["--gate", gate],
+                        answers=answers,
+                        root=self.repository_root_with_split_dns_tfvars(gate),
+                        now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+                    )
+                self.assertEqual(code, 0, output)
+                if any("/secrets" in path or "/proxy/" in path for path in requested):
+                    admin.add(gate)
+        # readonly-role reads none: it is admin because it reviews access.
+        self.assertEqual(admin, self.verify.ADMIN_GATES - {"readonly-role"})
+
     def test_readonly_role_covers_every_read_of_the_non_admin_gates(self) -> None:
-        # These gates read Secrets or need other admin rights.
-        admin_gates = {
-            "repository-scope",
-            "ownership-disjoint",
-            "tailscale-operator",
-            "gateway-route",
-            "readonly-role",
-        }
         paths: set[str] = set()
         recorded_get = self.verify.RecordedCluster.get
 
@@ -3030,7 +3323,7 @@ class VerifyPlatformTests(unittest.TestCase):
         ):
             arguments = []
             for gate in self.verify.VERDICT_GATES[verdict]:
-                if gate not in admin_gates:
+                if gate not in self.verify.ADMIN_GATES | {"readonly-credential"}:
                     arguments.extend(["--gate", gate])
             with mock.patch.object(self.verify.RecordedCluster, "get", recording_get):
                 code, output, _ = self.run_command(
