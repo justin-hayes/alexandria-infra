@@ -1,0 +1,42 @@
+apiVersion: v1alpha1
+kind: HostnameConfig
+auto: off
+hostname: trial01
+---
+apiVersion: v1alpha1
+kind: KubeProxyConfig
+enabled: false
+---
+apiVersion: v1alpha1
+kind: KubeNodeConfig
+$patch: delete
+---
+apiVersion: v1alpha1
+kind: KubeNodeConfig
+labels:
+  node-role.kubernetes.io/control-plane: ""
+  node.kubernetes.io/exclude-from-external-load-balancers: ""
+---
+apiVersion: v1alpha1
+kind: NetworkRuleConfig
+name: ingress-kubernetes-api
+portSelector:
+  ports:
+    - 6443
+  protocol: tcp
+ingress:
+  - subnet: 192.168.0.17/32
+  - subnet: 192.168.0.18/32
+  - subnet: 10.42.0.0/16
+  - subnet: 192.168.0.100/32
+---
+apiVersion: v1alpha1
+kind: NetworkRuleConfig
+name: ingress-talos-certificates
+portSelector:
+  ports:
+    - 50001
+  protocol: tcp
+ingress:
+  - subnet: 192.168.0.17/32
+  - subnet: 192.168.0.18/32
