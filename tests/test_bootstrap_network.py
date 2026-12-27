@@ -511,19 +511,26 @@ class BootstrapNetworkTests(unittest.TestCase):
 
     def test_wait_for_cilium_lb_ipam_crd_before_applying_pool(self) -> None:
         play = load_playbook()
-        wait_name = "Wait for the CiliumLoadBalancerIPPool CRD"
-        wait = task_by_name(play, wait_name)
+        create_name = "Wait for the CiliumLoadBalancerIPPool CRD to exist"
+        established_name = "Wait for the CiliumLoadBalancerIPPool CRD"
+        pool_name = (
+            "Restrict the LB-IPAM pool to the generated shared Gateway service"
+        )
+        create = task_by_name(play, create_name)
+        create_cmd = create["ansible.builtin.command"]["cmd"]
+        self.assertIn("--for=create", create_cmd)
         self.assertIn(
-            "crd/ciliumloadbalancerippools.cilium.io",
-            wait["ansible.builtin.command"]["cmd"],
+            "crd/ciliumloadbalancerippools.cilium.io", create_cmd
+        )
+        wait = task_by_name(play, established_name)
+        established_cmd = wait["ansible.builtin.command"]["cmd"]
+        self.assertIn("--for=condition=Established", established_cmd)
+        self.assertIn(
+            "crd/ciliumloadbalancerippools.cilium.io", established_cmd
         )
         task_names = [task.get("name") for task in play.get("tasks", [])]
-        self.assertLess(
-            task_names.index(wait_name),
-            task_names.index(
-                "Restrict the LB-IPAM pool to the generated shared Gateway service"
-            ),
-        )
+        self.assertLess(task_names.index(create_name), task_names.index(established_name))
+        self.assertLess(task_names.index(established_name), task_names.index(pool_name))
 
     def test_trial_checks_always_remove_both_namespaces(self) -> None:
         play = load_playbook()
