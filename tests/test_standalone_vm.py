@@ -531,6 +531,18 @@ class StandaloneVMBaselineTests(_DockerCommandTestCase):
             )
         self.assertEqual(harness.remaining_resources(), [])
 
+    def test_server_leaves_the_host_console_alone(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            prompts = harness.exec_in(
+                server, ["sh", "-c", "ps -e -o comm= | grep getty"], check=False
+            )
+            self.assertEqual(prompts.stdout, "")
+            status = harness.exec_in(server, ["systemctl", "show", "-p", "ShowStatus"])
+            self.assertEqual(status.stdout.strip(), "ShowStatus=no")
+        self.assertEqual(harness.remaining_resources(), [])
+
     def test_backup_share_is_refused_when_an_nfs_daemon_is_not_running(self) -> None:
         harness = DockerHarness(image=self.image.name)
         with harness:
