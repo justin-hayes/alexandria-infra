@@ -35,6 +35,7 @@ FIREWALL_TABLE = (
     ("tcp", 50000, "both", NODES | TRUSTED_CONTROL_MACHINE),
     ("tcp", 50001, "control plane", NODES),
     ("tcp", 10250, "both", NODES | PODS),
+    ("tcp", 4244, "both", PODS),
     ("tcp", 4240, "both", NODES),
     ("udp", 8472, "both", NODES),
 )
