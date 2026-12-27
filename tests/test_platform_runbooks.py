@@ -333,14 +333,34 @@ class PlatformRunbookTests(unittest.TestCase):
             "verify_platform.py --verdict BootstrapReady --context k3s-ansible",
             break_glass,
         )
-        self.assertIn("argocd-initial-admin-secret", break_glass)
-        self.assertIn("#197", break_glass)
-        self.assertIn("Never delete `argocd-initial-admin-secret`", break_glass)
-        self.assertNotRegex(
-            break_glass,
-            re.compile(r"delete\s+secret\s+argocd-initial-admin-secret", re.IGNORECASE),
-        )
         self.assertIn("temporary local login", break_glass)
+
+    def test_break_glass_runbook_turns_the_administrator_on_and_off(self) -> None:
+        break_glass = self.runbook_texts["break-glass-argocd-port-forward.md"]
+        read = break_glass.index("### Read Argo CD's state with kubectl")
+        on = break_glass.index("-e '{\"argocd_break_glass_admin\": true}'")
+        off = break_glass.index("### Turn the administrator off")
+        drill = break_glass.index("### Drill with the Gateway route removed")
+        self.assertLess(read, on)
+        self.assertLess(on, off)
+        self.assertIn(
+            "ansible-playbook -i inventory.yml --ask-vault-pass "
+            "playbooks/bootstrap-argocd.yml\n",
+            break_glass[off:drill],
+        )
+        self.assertIn("--gate argocd-local-access", break_glass[off:drill])
+        for expected in (
+            "argocd.argoproj.io/skip-reconcile=true",
+            "delete httproute argocd-server",
+            "argocd.argoproj.io/skip-reconcile-",
+        ):
+            self.assertIn(expected, break_glass[drill:])
+        self.assertIn("when GitHub is down", break_glass)
+
+    def test_no_runbook_keeps_the_initial_administrator_secret(self) -> None:
+        for name, text in self.runbook_texts.items():
+            self.assertNotIn("Never delete `argocd-initial-admin-secret`", text, name)
+            self.assertNotIn("until #197", text, name)
 
     def test_rotate_runbook_names_both_credential_procedures(self) -> None:
         rotate = self.runbook_texts["rotate-bootstrap-credentials.md"]
