@@ -162,8 +162,9 @@ STORAGE_DEPLOYMENT_PATH = (
 STORAGE_CLASSES_PATH = "/apis/storage.k8s.io/v1/storageclasses"
 STORAGE_CLASS_NAME = "local-path"
 STORAGE_CLASS_PROVISIONER = "rancher.io/local-path"
-DEFAULT_STORAGE_CLASS_ANNOTATION = (
-    "storageclass.kubernetes.io/is-default-class"
+STORAGE_CLASS_DEFAULT_ANNOTATIONS = (
+    "storageclass.kubernetes.io/is-default-class",
+    "storageclass.beta.kubernetes.io/is-default-class",
 )
 # The only condition types a report may name; any other is backend text.
 GATEWAY_LISTENER_CONDITIONS = ("Accepted", "Conflicted", "Programmed", "ResolvedRefs")
@@ -2174,6 +2175,27 @@ def _replicas_ready(obj: dict[str, Any]) -> bool:
         return False
 
 
+def _int_count(value: Any) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return 0
+
+
+def _deployment_available(
+    deployment: dict[str, Any], *, require_available_replica: bool = False
+) -> bool:
+    status = _status(deployment)
+    if _int_count(status.get("readyReplicas", 0)) < 1:
+        return False
+    if (
+        require_available_replica
+        and _int_count(status.get("availableReplicas", 0)) < 1
+    ):
+        return False
+    return _has_condition(deployment, "Available")
+
+
 def _daemonset_ready(obj: dict[str, Any], expected_nodes: int | None = None) -> bool:
     status = _status(obj)
     try:
@@ -2289,30 +2311,25 @@ def gate_coredns_healthy(context: Evaluation) -> tuple[bool, str]:
     )
     if deployment is None:
         return False, "deployment/kube-system/coredns not found"
-    ready = _status(deployment).get("readyReplicas", 0)
-    try:
-        ready_count = int(ready)
-    except (TypeError, ValueError):
-        ready_count = 0
-    if ready_count < 1 or not _has_condition(deployment, "Available"):
+    if not _deployment_available(deployment):
         return False, "deployment/kube-system/coredns is not available with a ready replica"
     return True, "deployment/kube-system/coredns available with 1 ready replica"
 
 
 def gate_storage(context: Evaluation) -> tuple[bool, str]:
     problems: list[str] = []
-    deployment = _get_json(context, STORAGE_DEPLOYMENT_PATH)
-    if deployment is None:
-        problems.append(
-            f"deployment/{STORAGE_NAMESPACE}/{STORAGE_DEPLOYMENT_NAME} not found"
-        )
+    try:
+        deployment = _get_json(context, STORAGE_DEPLOYMENT_PATH)
+    except GateFailed as error:
+        problems.append(str(error))
     else:
-        ready = _status(deployment).get("readyReplicas", 0)
-        try:
-            ready_count = int(ready)
-        except (TypeError, ValueError):
-            ready_count = 0
-        if ready_count < 1 or not _has_condition(deployment, "Available"):
+        if deployment is None:
+            problems.append(
+                f"deployment/{STORAGE_NAMESPACE}/{STORAGE_DEPLOYMENT_NAME} not found"
+            )
+        elif not _deployment_available(
+            deployment, require_available_replica=True
+        ):
             problems.append(
                 f"deployment/{STORAGE_NAMESPACE}/{STORAGE_DEPLOYMENT_NAME} is not "
                 "available with a ready replica"
@@ -2328,39 +2345,35 @@ def gate_storage(context: Evaluation) -> tuple[bool, str]:
         defaults = [
             storage_class
             for storage_class in storage_classes
-            if _annotations(storage_class).get(DEFAULT_STORAGE_CLASS_ANNOTATION)
-            == "true"
+            if any(
+                _annotations(storage_class).get(annotation) == "true"
+                for annotation in STORAGE_CLASS_DEFAULT_ANNOTATIONS
+            )
         ]
         if not defaults:
             problems.append("no default StorageClass")
         elif len(defaults) > 1:
-            names = sorted(
-                _name(storage_class) or "<unnamed>" for storage_class in defaults
-            )
             problems.append(
-                f"expected exactly one default StorageClass, found {len(defaults)}: "
-                + _summarize(names)
+                f"expected exactly one default StorageClass, found "
+                f"{len(defaults)} default StorageClasses"
             )
         else:
             default = defaults[0]
-            name = _name(default)
-            provisioner = default.get("provisioner")
-            if name != STORAGE_CLASS_NAME:
+            if _name(default) != STORAGE_CLASS_NAME:
                 problems.append(
-                    f"default StorageClass is {name or '<unnamed>'!r}, "
-                    f"not {STORAGE_CLASS_NAME!r}"
+                    f"default StorageClass is not {STORAGE_CLASS_NAME!r}"
                 )
-            if provisioner != STORAGE_CLASS_PROVISIONER:
+            if default.get("provisioner") != STORAGE_CLASS_PROVISIONER:
                 problems.append(
-                    f"default StorageClass {name or '<unnamed>'} has provisioner "
-                    f"{provisioner!r}, not {STORAGE_CLASS_PROVISIONER!r}"
+                    "default StorageClass does not have provisioner "
+                    f"{STORAGE_CLASS_PROVISIONER!r}"
                 )
     if problems:
         return False, "; ".join(problems)
     return True, (
         f"deployment/{STORAGE_NAMESPACE}/{STORAGE_DEPLOYMENT_NAME} available with "
-        f"1 ready replica; {STORAGE_CLASS_NAME} is the only default StorageClass "
-        f"with provisioner {STORAGE_CLASS_PROVISIONER}"
+        f"1 ready and available replica; {STORAGE_CLASS_NAME} is the only default "
+        f"StorageClass with provisioner {STORAGE_CLASS_PROVISIONER}"
     )
 
 

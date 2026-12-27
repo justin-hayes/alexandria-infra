@@ -356,6 +356,28 @@ class VerifyPlatformTests(unittest.TestCase):
             output,
         )
 
+    def test_storage_gate_fails_when_available_replicas_is_zero(self) -> None:
+        answers = load_json(STORAGE_FIXTURE)
+        deployment = answers["requests"][STORAGE_DEPLOYMENT_PATH]["body"]
+        deployment["status"]["readyReplicas"] = 1
+        deployment["status"]["availableReplicas"] = 0
+        deployment["status"]["conditions"] = [
+            {
+                "type": "Available",
+                "status": "True",
+                "reason": "MinimumReplicasAvailable",
+                "message": "Deployment has minimum availability.",
+            }
+        ]
+        code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL storage", output)
+        self.assertIn(
+            "deployment/local-path-storage/local-path-provisioner is not "
+            "available with a ready replica",
+            output,
+        )
+
     def test_storage_gate_fails_without_default_storage_class(self) -> None:
         answers = load_json(STORAGE_FIXTURE)
         storage_class = answers["requests"][STORAGE_CLASSES_PATH]["body"]["items"][0]
@@ -386,7 +408,30 @@ class VerifyPlatformTests(unittest.TestCase):
         code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
         self.assertEqual(code, 1, output)
         self.assertIn("FAIL storage", output)
-        self.assertIn("expected exactly one default StorageClass, found 2", output)
+        self.assertIn("found 2 default StorageClasses", output)
+        self.assertNotIn("second-default", output)
+
+    def test_storage_gate_fails_with_stable_and_beta_defaults(self) -> None:
+        answers = load_json(STORAGE_FIXTURE)
+        items = answers["requests"][STORAGE_CLASSES_PATH]["body"]["items"]
+        items.append(
+            {
+                "apiVersion": "storage.k8s.io/v1",
+                "kind": "StorageClass",
+                "metadata": {
+                    "name": "beta-default",
+                    "annotations": {
+                        "storageclass.beta.kubernetes.io/is-default-class": "true"
+                    },
+                },
+                "provisioner": "rancher.io/local-path",
+            }
+        )
+        code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL storage", output)
+        self.assertIn("found 2 default StorageClasses", output)
+        self.assertNotIn("beta-default", output)
 
     def test_storage_gate_fails_with_wrong_provisioner(self) -> None:
         answers = load_json(STORAGE_FIXTURE)
@@ -395,8 +440,11 @@ class VerifyPlatformTests(unittest.TestCase):
         code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
         self.assertEqual(code, 1, output)
         self.assertIn("FAIL storage", output)
-        self.assertIn("provisioner 'example.com/other'", output)
-        self.assertIn("rancher.io/local-path", output)
+        self.assertIn(
+            "default StorageClass does not have provisioner 'rancher.io/local-path'",
+            output,
+        )
+        self.assertNotIn("example.com/other", output)
 
     def test_storage_gate_fails_with_wrong_default_storage_class_name(self) -> None:
         answers = load_json(STORAGE_FIXTURE)
@@ -405,8 +453,8 @@ class VerifyPlatformTests(unittest.TestCase):
         code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
         self.assertEqual(code, 1, output)
         self.assertIn("FAIL storage", output)
-        self.assertIn("default StorageClass is 'other-path'", output)
-        self.assertIn("local-path", output)
+        self.assertIn("default StorageClass is not 'local-path'", output)
+        self.assertNotIn("other-path", output)
 
     def test_storage_gate_error_answer_exits_two(self) -> None:
         for path in (STORAGE_DEPLOYMENT_PATH, STORAGE_CLASSES_PATH):
@@ -418,6 +466,24 @@ class VerifyPlatformTests(unittest.TestCase):
                 )
                 self.assertEqual(code, 2, output)
                 self.assertIn("ERROR storage", output)
+
+    def test_storage_gate_collects_deployment_gate_failure_before_authorization_error(
+        self,
+    ) -> None:
+        answers = load_json(STORAGE_FIXTURE)
+        answers["requests"][STORAGE_DEPLOYMENT_PATH]["status"] = 429
+        answers["requests"][STORAGE_CLASSES_PATH]["status"] = 403
+        code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
+        self.assertEqual(code, 2, output)
+        self.assertIn("ERROR storage", output)
+
+    def test_storage_gate_reports_deployment_gate_failure_and_continues(self) -> None:
+        answers = load_json(STORAGE_FIXTURE)
+        answers["requests"][STORAGE_DEPLOYMENT_PATH]["status"] = 429
+        code, output, _ = self.run_command(["--gate", "storage"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL storage", output)
+        self.assertIn("returned HTTP 429", output)
 
     def test_unreachable_api_exits_two(self) -> None:
         answers = load_json(UNREACHABLE_FIXTURE)
@@ -3681,8 +3747,8 @@ class VerifyPlatformTests(unittest.TestCase):
             {
                 "BootstrapReady": {},
                 "PlatformReady": {
-                    "metrics": "https://github.com/justin-hayes/alexandria-infra/issues/255",
-                    "storage": "https://github.com/justin-hayes/alexandria-infra/issues/255",
+                    "metrics": "https://github.com/justin-hayes/alexandria-infra/issues/260",
+                    "storage": "https://github.com/justin-hayes/alexandria-infra/issues/259",
                 },
             },
         )
