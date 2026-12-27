@@ -1,4 +1,6 @@
 {
   "BootstrapReady": {},
-  "PlatformReady": {}
+  "PlatformReady": {
+    "metrics": "https://github.com/justin-hayes/alexandria-infra/issues/255"
+  }
 }

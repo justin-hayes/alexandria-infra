@@ -75,6 +75,7 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
         "argocd-sso",
         "argocd-local-access",
         "readonly-credential",
+        "metrics",
     ),
     "MouseionOnboardingReady": (),
 }
@@ -156,6 +157,12 @@ GATEWAY_LISTENER_CONDITIONS = ("Accepted", "Conflicted", "Programmed", "Resolved
 GATEWAY_LISTENER_NAME = "https"
 GATEWAY_LISTENER_PORT = 443
 GATEWAY_LISTENER_PROTOCOL = "HTTPS"
+METRICS_APISERVICE_PATH = (
+    "/apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io"
+)
+METRICS_NODE_METRICS_PATH = "/apis/metrics.k8s.io/v1beta1/nodes"
+METRICS_SERVICE_NAME = "metrics-server"
+METRICS_SERVICE_NAMESPACE = "metrics-server"
 ARGOCD_HOST = "argocd.apps.justinhayes.me"
 ARGOCD_HTTPS_PORT = 443
 ARGOCD_SETTINGS_PATH = "/api/v1/settings"
@@ -4838,6 +4845,64 @@ def gate_readonly_credential(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def gate_metrics(context: Evaluation) -> tuple[bool, str]:
+    apiservice = _get_json(
+        context, METRICS_APISERVICE_PATH, "APIService v1beta1.metrics.k8s.io"
+    )
+    if apiservice is None:
+        return False, "APIService v1beta1.metrics.k8s.io not found"
+    if not _has_condition(apiservice, "Available"):
+        return False, "APIService v1beta1.metrics.k8s.io is not Available"
+    service = _spec(apiservice).get("service")
+    if not isinstance(service, dict):
+        service = {}
+    name = service.get("name")
+    namespace = service.get("namespace")
+    if name != METRICS_SERVICE_NAME or namespace != METRICS_SERVICE_NAMESPACE:
+        actual_name = name if isinstance(name, str) and name else "missing"
+        actual_namespace = (
+            namespace if isinstance(namespace, str) and namespace else "missing"
+        )
+        return False, (
+            "APIService v1beta1.metrics.k8s.io points to "
+            f"service/{actual_namespace}/{actual_name}, expected "
+            f"service/{METRICS_SERVICE_NAMESPACE}/{METRICS_SERVICE_NAME}"
+        )
+    nodes = _list_items(context, "/api/v1/nodes", "Nodes")
+    if not nodes:
+        return False, "no Nodes listed"
+    metrics = _list_items(context, METRICS_NODE_METRICS_PATH, "Node metrics")
+    by_name: dict[str, dict[str, Any]] = {}
+    for item in metrics:
+        item_name = _name(item)
+        if item_name:
+            by_name[item_name] = item
+    missing: list[str] = []
+    for node in nodes:
+        node_name = _name(node) or "(unnamed Node)"
+        item = by_name.get(node_name)
+        usage = item.get("usage") if isinstance(item, dict) else None
+        if not isinstance(usage, dict):
+            usage = {}
+        cpu = usage.get("cpu")
+        memory = usage.get("memory")
+        if (
+            not isinstance(cpu, str)
+            or not cpu.strip()
+            or not isinstance(memory, str)
+            or not memory.strip()
+        ):
+            missing.append(node_name)
+    if missing:
+        return False, (
+            "missing CPU or memory metrics for Node " + _summarize(sorted(missing))
+        )
+    return (
+        True,
+        f"metrics API Available with CPU and memory for {len(nodes)} Nodes",
+    )
+
+
 EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "api-reachable": gate_api_reachable,
     "nodes-ready": gate_nodes_ready,
@@ -4867,6 +4932,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "argocd-sso": gate_argocd_sso,
     "argocd-local-access": gate_argocd_local_access,
     "readonly-credential": gate_readonly_credential,
+    "metrics": gate_metrics,
 }
 
 

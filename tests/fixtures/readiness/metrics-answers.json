@@ -1,0 +1,63 @@
+{
+  "requests": {
+    "GET /apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io": {
+      "status": 200,
+      "body": {
+        "apiVersion": "apiregistration.k8s.io/v1",
+        "kind": "APIService",
+        "metadata": {
+          "name": "v1beta1.metrics.k8s.io"
+        },
+        "spec": {
+          "group": "metrics.k8s.io",
+          "version": "v1beta1",
+          "service": {
+            "name": "metrics-server",
+            "namespace": "metrics-server"
+          }
+        },
+        "status": {
+          "conditions": [
+            {
+              "type": "Available",
+              "status": "True",
+              "reason": "Passed",
+              "message": "all checks passed"
+            }
+          ]
+        }
+      }
+    },
+    "GET /api/v1/nodes": {
+      "status": 200,
+      "body": {
+        "kind": "NodeList",
+        "items": [
+          {"metadata": {"name": "node01"}},
+          {"metadata": {"name": "node02"}},
+          {"metadata": {"name": "node03"}}
+        ]
+      }
+    },
+    "GET /apis/metrics.k8s.io/v1beta1/nodes": {
+      "status": 200,
+      "body": {
+        "kind": "NodeMetricsList",
+        "items": [
+          {
+            "metadata": {"name": "node01"},
+            "usage": {"cpu": "100m", "memory": "1234Mi"}
+          },
+          {
+            "metadata": {"name": "node02"},
+            "usage": {"cpu": "250m", "memory": "0Mi"}
+          },
+          {
+            "metadata": {"name": "node03"},
+            "usage": {"cpu": "0", "memory": "5678Ki"}
+          }
+        ]
+      }
+    }
+  }
+}
