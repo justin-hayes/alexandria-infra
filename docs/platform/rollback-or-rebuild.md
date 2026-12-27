@@ -105,6 +105,51 @@ failed change was made live rather than in source, treat it as an emergency
 change and follow [return to Git](return-to-git.md); never keep the live value
 as the new declaration without a reviewed source change.
 
+### Give local storage back to k3s
+
+Argo CD supplies the `local-path` StorageClass, and k3s runs with
+`--disable=local-storage` (`BOOT-03`, `WORKLOAD-07`, ADR 0010 §6). Going back
+takes the Argo CD package out before k3s puts its own copy back, so that two
+provisioners never own one class.
+
+1. Confirm that no volume exists and that every claim is `Pending`. Stop if this
+   shows more: k3s keeps its data in another directory, so existing volumes need
+   their own plan.
+
+   ```bash
+   kubectl --context k3s-ansible get pv,pvc -A
+   ```
+
+2. In `alexandria-platform`, revert the commit that added the
+   `local-path-storage` Application, but keep its two entries in the `platform`
+   project in `clusters/homelab/bootstrap/projects.yaml`: the destination
+   `local-path-storage` and the kind `StorageClass`. Argo CD does not delete a
+   resource that the project no longer permits, so a full revert would leave the
+   StorageClass behind. Merge the pull request.
+3. In Argo CD, confirm the pruning on the `root` Application. Then open the
+   `local-path-storage` Application and confirm its deletion too. `Prune=confirm`
+   asks once for each. Wait until all three answers are `NotFound`:
+
+   ```bash
+   kubectl --context k3s-ansible -n argocd get application local-path-storage
+   kubectl --context k3s-ansible get namespace local-path-storage
+   kubectl --context k3s-ansible get storageclass local-path
+   ```
+
+4. Remove the two project entries in a second `alexandria-platform` pull request.
+5. In this repository, revert the commit that added `--disable=local-storage`.
+   If `storage` has left `docs/validation/readiness-allowlist.json`, put it back
+   with an open issue, because that gate looks for the Argo CD package. Merge,
+   then run the playbook as above.
+6. Confirm that `local-path` is back, as the only default:
+
+   ```bash
+   kubectl --context k3s-ansible get storageclass
+   kubectl --context k3s-ansible -n kube-system get deployment local-path-provisioner
+   ```
+
+### Check the result
+
 Rerun the local and end-to-end gates after the rollback:
 
 ```bash
