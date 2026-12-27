@@ -173,7 +173,9 @@ SUBJECT_ACCESS_REVIEW_PATH = "/apis/authorization.k8s.io/v1/subjectaccessreviews
 READONLY_USER = "alexandria-readonly"
 # What the API server gives a user who signs in with a client certificate.
 READONLY_GROUPS = ("system:authenticated",)
-# Every (API group, resource) the alexandria-readonly ClusterRole may read.
+# Every (API group, resource) the alexandria-readonly ClusterRole may read. The
+# role is components/readonly-access/clusterrole.yaml in alexandria-platform:
+# change both together.
 READONLY_RESOURCES = tuple(
     (group, resource)
     for group, resources in (

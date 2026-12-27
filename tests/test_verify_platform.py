@@ -3043,6 +3043,8 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertGreater(len(paths), 30)
         for path in sorted(paths - {"/readyz"}):
             parts = path.split("?")[0].strip("/").split("/")
+            with self.subTest(path=path):
+                self.assertIn(parts[0], ("api", "apis"), "not a resource path")
             group = "" if parts[0] == "api" else parts[1]
             rest = parts[2:] if parts[0] == "api" else parts[3:]
             if rest[0] == "namespaces" and len(rest) > 2:
