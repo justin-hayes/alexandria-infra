@@ -383,10 +383,11 @@ whatever the answer. A 401 or server error on one of them is an evaluation
 error.
 `metrics` reads the `v1beta1.metrics.k8s.io` APIService, the Node list, and the
 Node metrics API with the read-only credential, and passes when the APIService
-reports `Available` `True`, points to Service `metrics-server` in namespace
-`metrics-server`, and returns non-empty CPU and memory figures for every listed
-Node; it fails without asking the metrics API when the APIService is missing,
-not available, or points to another Service. It is allowlisted in
+reports `Available` `True` and points to Service `metrics-server` in namespace
+`metrics-server`, and the Node metrics API returns non-empty CPU and memory
+figures for every Node the Kubernetes API lists; it fails without asking the
+metrics API when the APIService is missing, not available, or points to another
+Service. It is allowlisted in
 `docs/validation/readiness-allowlist.json` until
 [justin-hayes/alexandria-infra#255](https://github.com/justin-hayes/alexandria-infra/issues/255)
 moves Metrics Server out of `kube-system`.
