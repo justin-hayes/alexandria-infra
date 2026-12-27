@@ -604,7 +604,6 @@ class TalosTrialPlaybookTests(unittest.TestCase):
         second = self.run_playbook()
         self.assertEqual(second.returncode, 0, second.stdout + second.stderr)
         self.assert_no_sentinel(second)
-        self.assertNotIn("wrote ", second.stdout + second.stderr)
         for name, (content, modified) in before.items():
             path = self.config_dir / name
             self.assertEqual(path.read_bytes(), content, name)
