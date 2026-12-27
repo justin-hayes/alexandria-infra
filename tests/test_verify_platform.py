@@ -77,6 +77,7 @@ TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 READONLY_ROLE_FIXTURE = FIXTURE_DIR / "readonly-role-answers.json"
 READONLY_CREDENTIAL_FIXTURE = FIXTURE_DIR / "readonly-credential-answers.json"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
+NODE_FIREWALL_FIXTURE = FIXTURE_DIR / "node-firewall-answers.json"
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
 REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
@@ -441,6 +442,8 @@ class VerifyPlatformTests(unittest.TestCase):
             "- Component pin K3s:",
             "- Component pin Cilium:",
             "- Component pin Gateway API:",
+            "- Component pin Argo CD chart: 10.20.14",
+            "- Component pin Argo CD: v3.6.7",
             "| Gate | Result | Ticket | Detail |",
             "BootstrapReady: granted",
         ):
@@ -5354,6 +5357,459 @@ class VerifyPlatformTests(unittest.TestCase):
             self.verify.parse_dns_response(
                 a_packet, 0x1234, expected_record_type="AAAA"
             )
+
+    def trial_answers(self):
+        answers = load_json(FIXTURE_DIR / "trial-answers.json")
+        variables = yaml.safe_load(
+            (ROOT / "ansible/group_vars/all/vars.yml").read_text(encoding="utf-8")
+        )
+        gateway_version = variables["gateway_api_version"]
+        cilium_version = str(variables["cilium_version"])
+        requests = answers["requests"]
+        for crd in requests[
+            "GET /apis/apiextensions.k8s.io/v1/customresourcedefinitions"
+        ]["body"]["items"]:
+            if crd["metadata"]["name"].endswith(".gateway.networking.k8s.io"):
+                crd["metadata"]["annotations"][
+                    "gateway.networking.k8s.io/bundle-version"
+                ] = gateway_version
+        image_tag = (
+            cilium_version
+            if cilium_version.startswith("v")
+            else f"v{cilium_version}"
+        )
+        requests[
+            "GET /apis/apps/v1/namespaces/kube-system/daemonsets/cilium"
+        ]["body"]["spec"]["template"]["spec"]["containers"][0]["image"] = (
+            f"quay.io/cilium/cilium:{image_tag}"
+        )
+        requests[
+            "GET /api/v1/namespaces/kube-system/configmaps/alexandria-bootstrap-verified"
+        ]["body"]["data"]["cilium-version"] = cilium_version
+        return answers
+
+    def test_trial_all_nine_gates_pass_for_two_nodes(self) -> None:
+        self.assertEqual(
+            self.verify.TRIAL_GATES,
+            (
+                "api-reachable",
+                "nodes-ready",
+                "gateway-crds",
+                "coredns-healthy",
+                "cilium-healthy",
+                "kube-proxy-replaced",
+                "hubble-relay",
+                "legacy-datapath-absent",
+                "cross-node-connectivity",
+            ),
+        )
+        arguments = ["--cluster", "trial"]
+        for gate in self.verify.TRIAL_GATES:
+            arguments.extend(["--gate", gate])
+        code, output, stderr = self.run_command(
+            arguments, answers=self.trial_answers()
+        )
+        self.assertEqual(code, 0, output + stderr)
+        for gate in self.verify.TRIAL_GATES:
+            self.assertIn(f"PASS {gate}", output)
+
+    def test_trial_rejects_three_node_answers_and_live_is_default(self) -> None:
+        default_code, default_output, _ = self.run_command(
+            ["--gate", "nodes-ready"], answers=self.trial_answers()
+        )
+        self.assertEqual(default_code, 1)
+        self.assertIn("expected 3 Nodes, found 2", default_output)
+
+        three_nodes = self.trial_answers()
+        requests = three_nodes["requests"]
+        requests["GET /api/v1/nodes"]["body"]["items"].append(
+            {
+                "metadata": {"name": "trial03"},
+                "status": {"conditions": [{"type": "Ready", "status": "True"}]},
+            }
+        )
+        for name in ("cilium", "cilium-envoy"):
+            status = requests[
+                f"GET /apis/apps/v1/namespaces/kube-system/daemonsets/{name}"
+            ]["body"]["status"]
+            status["desiredNumberScheduled"] = 3
+            status["numberReady"] = 3
+        requests[
+            "GET /apis/discovery.k8s.io/v1/namespaces/kube-system/endpointslices"
+        ]["body"]["items"][0]["endpoints"].append(
+            {"conditions": {"ready": True}}
+        )
+        third_pod = copy.deepcopy(
+            requests["GET /api/v1/namespaces/kube-system/pods"]["body"]["items"][0]
+        )
+        third_pod["metadata"]["name"] = "cilium-trial03"
+        third_pod["spec"]["nodeName"] = "trial03"
+        requests["GET /api/v1/namespaces/kube-system/pods"]["body"]["items"].append(
+            third_pod
+        )
+        for gate, expected in (
+            ("nodes-ready", "expected 2 Nodes, found 3"),
+            ("cilium-healthy", "is not ready on 2 Nodes"),
+            ("hubble-relay", "hubble-peer has 3/2 ready peers"),
+            ("cross-node-connectivity", "expected 2 Cilium agent Pods, found 3"),
+        ):
+            with self.subTest(gate=gate):
+                code, output, _ = self.run_command(
+                    ["--cluster", "trial", "--gate", gate],
+                    answers=three_nodes,
+                )
+                self.assertEqual(code, 1)
+                self.assertIn(f"FAIL {gate}", output)
+                self.assertIn(expected, output)
+
+    def test_trial_rejects_cluster_pool_ipam(self) -> None:
+        answers = self.trial_answers()
+        answers["requests"][
+            "GET /api/v1/namespaces/kube-system/configmaps/cilium-config"
+        ]["body"]["data"]["ipam"] = "cluster-pool"
+        code, output, _ = self.run_command(
+            ["--cluster", "trial", "--gate", "cilium-healthy"],
+            answers=answers,
+        )
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL cilium-healthy", output)
+        self.assertIn("ipam", output)
+
+    def test_trial_refuses_verdicts_and_other_gates(self) -> None:
+        for verdict in self.verify.VERDICTS:
+            with self.subTest(verdict=verdict):
+                code, _, stderr = self.run_command(
+                    ["--cluster", "trial", "--verdict", verdict],
+                    answers=self.trial_answers(),
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR", stderr)
+                self.assertIn("verdict", stderr)
+                self.assertIn("root Application", stderr)
+        known_gates = {
+            gate
+            for gates in self.verify.VERDICT_GATES.values()
+            for gate in gates
+        }
+        for gate in sorted(known_gates - set(self.verify.TRIAL_GATES)):
+            with self.subTest(gate=gate):
+                code, _, stderr = self.run_command(
+                    ["--cluster", "trial", "--gate", gate],
+                    answers=self.trial_answers(),
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR", stderr)
+                self.assertIn(gate, stderr)
+                self.assertIn("trial", stderr)
+
+    def test_trial_kubeconfig_and_context_defaults_and_overrides(self) -> None:
+        calls: list[tuple[str | None, str | None]] = []
+
+        # The trial must not need the live cluster's read-only credential.
+        missing = self.tmp / "missing-readonly.config"
+
+        def invoke(arguments, answers, readonly=missing):
+            recorded = self.verify.RecordedCluster(answers)
+
+            def fake_cluster(kubeconfig=None, context=None):
+                calls.append((kubeconfig, context))
+                return recorded
+
+            stdout = io.StringIO()
+            stderr = io.StringIO()
+            with mock.patch.object(
+                self.verify, "KubernetesCluster", fake_cluster
+            ), contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                stderr
+            ):
+                code = self.verify.run(
+                    arguments,
+                    root=ROOT,
+                    allowlist_path=self.write_allowlist({"BootstrapReady": {}}),
+                    readonly_kubeconfig=readonly,
+                )
+            return code, stdout.getvalue(), stderr.getvalue()
+
+        code, output, stderr = invoke(
+            ["--cluster", "trial", "--gate", "api-reachable"],
+            self.trial_answers(),
+        )
+        self.assertEqual(code, 0, output + stderr)
+        self.assertEqual(
+            calls,
+            [("~/.config/alexandria/talos-trial/kubeconfig", "admin@talos-trial")],
+        )
+
+        calls.clear()
+        code, output, stderr = invoke(
+            [
+                "--cluster",
+                "trial",
+                "--gate",
+                "api-reachable",
+                "--kubeconfig",
+                "/tmp/other-kubeconfig",
+                "--context",
+                "other-context",
+            ],
+            self.trial_answers(),
+        )
+        self.assertEqual(code, 0, output + stderr)
+        self.assertEqual(calls, [("/tmp/other-kubeconfig", "other-context")])
+
+        # One flag alone keeps the trial default for the other.
+        for flag, value, expected in (
+            (
+                "--kubeconfig",
+                "/tmp/other-kubeconfig",
+                ("/tmp/other-kubeconfig", "admin@talos-trial"),
+            ),
+            (
+                "--context",
+                "other-context",
+                ("~/.config/alexandria/talos-trial/kubeconfig", "other-context"),
+            ),
+        ):
+            with self.subTest(flag=flag):
+                calls.clear()
+                code, output, stderr = invoke(
+                    ["--cluster", "trial", "--gate", "api-reachable", flag, value],
+                    self.trial_answers(),
+                )
+                self.assertEqual(code, 0, output + stderr)
+                self.assertEqual(calls, [expected])
+
+        calls.clear()
+        readonly = self.readonly_kubeconfig()
+        code, output, stderr = invoke(
+            ["--gate", "api-reachable"], passing_answers(), readonly
+        )
+        self.assertEqual(code, 0, output + stderr)
+        self.assertEqual(calls, [(str(readonly), "alexandria-readonly")])
+
+    def test_trial_report_replaces_k3s_pin_with_talos_and_kubernetes(self) -> None:
+        report_dir = self.tmp / "trial-report"
+        fixed_now = datetime(2026, 12, 25, 12, 34, 56, tzinfo=timezone.utc)
+        code, output, _ = self.run_command(
+            ["--cluster", "trial", "--gate", "api-reachable"],
+            answers=self.trial_answers(),
+            report=report_dir,
+            now=fixed_now,
+        )
+        self.assertEqual(code, 0, output)
+        report_path = report_dir / "20261225T123456Z-gates.md"
+        self.assertTrue(report_path.exists())
+        report_text = report_path.read_text(encoding="utf-8")
+        self.assertIn("- Component pin Talos: 1.15.0", report_text)
+        self.assertIn("- Component pin Kubernetes: 1.36.8", report_text)
+        self.assertIn("- Component pin Cilium:", report_text)
+        self.assertNotIn("- Component pin K3s:", report_text)
+        self.assertNotIn("- Component pin Argo CD chart:", report_text)
+        self.assertNotIn("- Component pin Argo CD:", report_text)
+
+    def node_firewall_answers(self):
+        return load_json(NODE_FIREWALL_FIXTURE)
+
+    def test_node_firewall_passes_when_required_and_forbidden_ports_match(
+        self,
+    ) -> None:
+        code, output, stderr = self.run_command(
+            ["--cluster", "trial", "--gate", "node-firewall"],
+            answers=self.node_firewall_answers(),
+        )
+        self.assertEqual(code, 0, output + stderr)
+        self.assertIn("PASS node-firewall", output)
+        self.assertIn("192.168.0.17 answers required 6443, 50000", output)
+        self.assertIn("192.168.0.18 answers required 50000", output)
+        self.assertIn("forbidden ports did not answer", output)
+
+    def test_node_firewall_probes_with_three_second_timeout_and_not_udp(
+        self,
+    ) -> None:
+        recorded = self.node_firewall_answers()["probe"]["http"]["tcp"]
+        calls: list[tuple[str, int, float | None]] = []
+
+        def tcp_connect(address, port, timeout=None):
+            calls.append((address, port, timeout))
+            entry = recorded[f"{address}:{port}"]
+            if entry.get("outcome") in (
+                "refused",
+                "timeout",
+                "host-unreachable",
+                "network-unreachable",
+            ):
+                return False
+            return entry["connected"]
+
+        context = mock.MagicMock()
+        context.tcp_connect.side_effect = tcp_connect
+        passed, detail = self.verify.gate_node_firewall(context)
+        self.assertTrue(passed, detail)
+        expected = {
+            ("192.168.0.17", 6443),
+            ("192.168.0.17", 50000),
+            ("192.168.0.17", 2379),
+            ("192.168.0.17", 4240),
+            ("192.168.0.17", 10250),
+            ("192.168.0.17", 50001),
+            ("192.168.0.18", 50000),
+            ("192.168.0.18", 2379),
+            ("192.168.0.18", 4240),
+            ("192.168.0.18", 6443),
+            ("192.168.0.18", 10250),
+            ("192.168.0.18", 50001),
+        }
+        self.assertEqual({(address, port) for address, port, _ in calls}, expected)
+        self.assertTrue(all(timeout == 3.0 for _, _, timeout in calls))
+
+    def test_node_firewall_answering_forbidden_port_fails(self) -> None:
+        answers = self.node_firewall_answers()
+        tcp = answers["probe"]["http"]["tcp"]
+        for port in (2379, 4240, 10250, 50001):
+            tcp[f"192.168.0.17:{port}"] = {"connected": True}
+        for port in (2379, 4240, 6443, 10250, 50001):
+            tcp[f"192.168.0.18:{port}"] = {"connected": True}
+        code, output, _ = self.run_command(
+            ["--cluster", "trial", "--gate", "node-firewall"],
+            answers=answers,
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL node-firewall", output)
+        self.assertIn(
+            "192.168.0.17: answered forbidden 2379, 4240, 10250, 50001",
+            output,
+        )
+        self.assertIn(
+            "192.168.0.18: answered forbidden 2379, 4240, 6443, 10250, 50001",
+            output,
+        )
+
+    def test_node_firewall_silent_required_port_fails(self) -> None:
+        for outcome in ("refused", "timeout"):
+            with self.subTest(outcome=outcome):
+                answers = self.node_firewall_answers()
+                answers["probe"]["http"]["tcp"]["192.168.0.17:6443"] = {
+                    "outcome": outcome
+                }
+                code, output, _ = self.run_command(
+                    ["--cluster", "trial", "--gate", "node-firewall"],
+                    answers=answers,
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL node-firewall", output)
+                self.assertIn(
+                    "192.168.0.17: required 6443 did not answer", output
+                )
+
+    def test_node_firewall_node_off_is_evaluation_error(self) -> None:
+        cases = (
+            (
+                "trial01-off",
+                {
+                    "192.168.0.17:6443": {"outcome": "refused"},
+                    "192.168.0.17:50000": {"outcome": "timeout"},
+                },
+                ("192.168.0.17",),
+            ),
+            (
+                "trial02-off",
+                {"192.168.0.18:50000": {"outcome": "refused"}},
+                ("192.168.0.18",),
+            ),
+            (
+                "both-off",
+                {
+                    "192.168.0.17:6443": {"outcome": "refused"},
+                    "192.168.0.17:50000": {"outcome": "refused"},
+                    "192.168.0.18:50000": {"outcome": "refused"},
+                },
+                ("192.168.0.17", "192.168.0.18"),
+            ),
+        )
+        for name, overrides, nodes in cases:
+            with self.subTest(name=name):
+                answers = self.node_firewall_answers()
+                answers["probe"]["http"]["tcp"].update(overrides)
+                code, output, _ = self.run_command(
+                    ["--cluster", "trial", "--gate", "node-firewall"],
+                    answers=answers,
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR node-firewall", output)
+                self.assertIn("may be off", output)
+                for node in nodes:
+                    self.assertIn(node, output)
+
+    def test_node_firewall_malformed_recorded_answers_exit_two(self) -> None:
+        cases = (
+            (
+                "missing",
+                lambda tcp: tcp.pop("192.168.0.18:50000"),
+            ),
+            (
+                "unknown-outcome",
+                lambda tcp: tcp.update(
+                    {"192.168.0.17:2379": {"outcome": "garbled"}}
+                ),
+            ),
+            (
+                "malformed-connected",
+                lambda tcp: tcp.update(
+                    {"192.168.0.17:2379": {"connected": "yes"}}
+                ),
+            ),
+        )
+        for name, mutate in cases:
+            with self.subTest(name=name):
+                answers = self.node_firewall_answers()
+                mutate(answers["probe"]["http"]["tcp"])
+                code, output, _ = self.run_command(
+                    ["--cluster", "trial", "--gate", "node-firewall"],
+                    answers=answers,
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR node-firewall", output)
+
+    def test_node_firewall_requires_trial_cluster(self) -> None:
+        verdict_gates = {
+            gate
+            for gates in self.verify.VERDICT_GATES.values()
+            for gate in gates
+        }
+        self.assertNotIn("node-firewall", verdict_gates)
+        for arguments in (
+            ["--gate", "node-firewall"],
+            ["--cluster", "live", "--gate", "node-firewall"],
+        ):
+            with self.subTest(arguments=arguments):
+                code, _, stderr = self.run_command(
+                    arguments, answers=self.node_firewall_answers()
+                )
+                self.assertEqual(code, 2)
+                self.assertIn("ERROR", stderr)
+                self.assertIn("node-firewall", stderr)
+                self.assertIn("trial", stderr)
+
+    def test_trial_gate_run_does_not_consult_allowlist(self) -> None:
+        missing_allowlist = self.tmp / "missing-allowlist.json"
+        invalid_allowlist = self.tmp / "invalid-allowlist.json"
+        invalid_allowlist.write_text("{not json", encoding="utf-8")
+        answers = self.trial_answers()
+        for allowlist_path in (missing_allowlist, invalid_allowlist):
+            with self.subTest(allowlist=str(allowlist_path)):
+                stdout = io.StringIO()
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(
+                    stderr
+                ):
+                    code = self.verify.run(
+                        ["--cluster", "trial", "--gate", "api-reachable"],
+                        cluster=self.verify.RecordedCluster(answers),
+                        root=ROOT,
+                        allowlist_path=allowlist_path,
+                    )
+                self.assertEqual(code, 0, stdout.getvalue() + stderr.getvalue())
+                self.assertIn("PASS api-reachable", stdout.getvalue())
 
 
 if __name__ == "__main__":

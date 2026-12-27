@@ -1,0 +1,432 @@
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+import yaml
+
+
+ROOT = Path(__file__).parents[1]
+SCRIPT = ROOT / "scripts/talos_config.py"
+PATCHES = ROOT / "ansible" / "files" / "talos"
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from playbook_test_support import assert_secret_not_in_output  # noqa: E402
+
+
+TALOS_INSTALLER_IMAGE = (
+    "factory.talos.dev/nocloud-installer/"
+    "376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba:v1.15.0"
+)
+NODES = frozenset({"192.168.0.17/32", "192.168.0.18/32"})
+PODS = frozenset({"10.42.0.0/16"})
+TRUSTED_CONTROL_MACHINE = frozenset({"192.168.0.100/32"})
+
+# Port, protocol, where, admitted from. This is the #237 firewall table plus
+# TCP 4244 from Pods, which Cilium Hubble Relay needs on the trial (the live
+# Node ufw allows all Pods to reach Node services).
+FIREWALL_TABLE = (
+    ("tcp", 6443, "control plane", NODES | PODS | TRUSTED_CONTROL_MACHINE),
+    ("tcp", 50000, "both", NODES | TRUSTED_CONTROL_MACHINE),
+    ("tcp", 50001, "control plane", NODES),
+    ("tcp", 10250, "both", NODES | PODS),
+    ("tcp", 4244, "both", PODS),
+    ("tcp", 4240, "both", NODES),
+    ("udp", 8472, "both", NODES),
+)
+
+REMOVED_KINDS = (
+    "DiscoveryServiceConfig",
+    "DiscoveryIdentityConfig",
+    "KubePrismConfig",
+    "KubeFlannelCNIConfig",
+)
+
+
+def documents(path: Path) -> list[dict]:
+    return [
+        document
+        for document in yaml.safe_load_all(path.read_text(encoding="utf-8"))
+        if isinstance(document, dict)
+    ]
+
+
+def documents_as_strings(path: Path) -> list[dict]:
+    return [
+        document
+        for document in yaml.load_all(
+            path.read_text(encoding="utf-8"), Loader=yaml.BaseLoader
+        )
+        if isinstance(document, dict)
+    ]
+
+
+def by_kind(items: list[dict], kind: str) -> list[dict]:
+    return [item for item in items if item.get("kind") == kind]
+
+
+def leaf_values(value: object):
+    if isinstance(value, dict):
+        for item in value.values():
+            yield from leaf_values(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from leaf_values(item)
+    elif isinstance(value, str):
+        yield value
+
+
+class TalosConfigTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.talosctl = shutil.which("talosctl")
+        if cls.talosctl is None:
+            raise AssertionError("talosctl 1.15.0 must be on PATH")
+        cls.secrets_tmp = tempfile.TemporaryDirectory()
+        cls.addClassCleanup(cls.secrets_tmp.cleanup)
+        secrets_path = Path(cls.secrets_tmp.name) / "secrets.yaml"
+        result = subprocess.run(
+            [cls.talosctl, "gen", "secrets", "-o", str(secrets_path)],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+        if result.returncode != 0:
+            raise AssertionError("could not generate test Talos secrets")
+        cls.secrets = secrets_path.read_text(encoding="utf-8")
+        cls.secrets_document = yaml.safe_load(cls.secrets)
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+
+    def run_script(
+        self,
+        output: Path,
+        *,
+        secrets: str | None = None,
+        path_prefix: Path | None = None,
+        env_overrides: dict[str, str] | None = None,
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        if path_prefix is not None:
+            env["PATH"] = f"{path_prefix}{os.pathsep}{env.get('PATH', '')}"
+        if env_overrides is not None:
+            env.update(env_overrides)
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), "--output", str(output)],
+            cwd=ROOT,
+            env=env,
+            input=self.secrets if secrets is None else secrets,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=120,
+        )
+
+    def generate(self) -> Path:
+        output = self.work / "talos-config"
+        result = self.run_script(output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return output
+
+    def test_generates_valid_configs_with_modes_and_filenames(self) -> None:
+        output = self.generate()
+        self.assertEqual(
+            sorted(path.name for path in output.iterdir()),
+            ["talosconfig", "trial01.yaml", "trial02.yaml"],
+        )
+        self.assertEqual(stat.S_IMODE(output.stat().st_mode), 0o700)
+        for name in ("talosconfig", "trial01.yaml", "trial02.yaml"):
+            path = output / name
+            self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600, name)
+        talosconfig = yaml.safe_load((output / "talosconfig").read_text(encoding="utf-8"))
+        context = talosconfig["contexts"]["talos-trial"]
+        self.assertEqual(context.get("endpoints"), ["192.168.0.17"])
+        for name in ("trial01.yaml", "trial02.yaml"):
+            result = subprocess.run(
+                [self.talosctl, "validate", "-m", "cloud", "-c", str(output / name)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_existing_talosconfig_without_endpoint_is_replaced(self) -> None:
+        output = self.generate()
+        path = output / "talosconfig"
+        original = path.read_text(encoding="utf-8")
+        modified = re.sub(
+            r"(?m)^([ \t]*)endpoints:\n[ \t]*- 192\.168\.0\.17\n",
+            r"\1endpoints: []\n",
+            original,
+            count=1,
+        )
+        self.assertNotEqual(modified, original)
+        path.write_text(modified, encoding="utf-8")
+        result = self.run_script(output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        talosconfig = yaml.safe_load(path.read_text(encoding="utf-8"))
+        self.assertEqual(
+            talosconfig["contexts"]["talos-trial"].get("endpoints"),
+            ["192.168.0.17"],
+        )
+
+    def test_documents_match_settings_table(self) -> None:
+        output = self.generate()
+        for filename, hostname in (("trial01.yaml", "trial01"), ("trial02.yaml", "trial02")):
+            docs = documents(output / filename)
+            kinds = {doc.get("kind") for doc in docs}
+            for removed in REMOVED_KINDS:
+                self.assertNotIn(removed, kinds, filename)
+            self.assertNotIn("discovery.talos.dev", (output / filename).read_text())
+
+            endpoints = by_kind(docs, "StaticEndpointsConfig")
+            self.assertEqual(len(endpoints), 1, filename)
+            self.assertEqual(endpoints[0]["addresses"], ["192.168.0.17"])
+
+            cluster = by_kind(docs, "KubeClusterConfig")[0]
+            self.assertEqual(cluster["endpoint"], "https://192.168.0.17:6443")
+
+            resolver = by_kind(docs, "ResolverConfig")[0]
+            self.assertIs(resolver["hostDNS"]["enabled"], True)
+            self.assertIs(resolver["hostDNS"]["forwardKubeDNSToHost"], False)
+
+            network = by_kind(docs, "KubeNetworkConfig")[0]
+            self.assertEqual(network["podSubnets"], ["10.42.0.0/16"])
+            self.assertEqual(network["serviceSubnets"], ["10.43.0.0/16"])
+
+            install = by_kind(docs, "UnattendedInstallConfig")[0]
+            self.assertEqual(install["installer"]["image"], TALOS_INSTALLER_IMAGE)
+
+            volume = by_kind(docs, "VolumeConfig")[0]
+            self.assertEqual(volume["name"], "EPHEMERAL")
+            self.assertEqual(volume["provisioning"]["maxSize"], "11GiB")
+
+            user_volume = by_kind(docs, "UserVolumeConfig")[0]
+            self.assertEqual(user_volume["name"], "local-path-provisioner")
+            self.assertEqual(
+                user_volume["provisioning"]["diskSelector"]["match"], "system_disk"
+            )
+            self.assertEqual(user_volume["provisioning"]["minSize"], "16GiB")
+            self.assertEqual(user_volume["provisioning"]["maxSize"], "16GiB")
+
+            default_action = by_kind(docs, "NetworkDefaultActionConfig")[0]
+            self.assertEqual(default_action["ingress"], "block")
+
+            node = by_kind(docs, "KubeNodeConfig")[0]
+            self.assertNotIn(
+                "node-role.kubernetes.io/control-plane", node.get("taints", {})
+            )
+
+            hostname_doc = by_kind(
+                documents_as_strings(output / filename), "HostnameConfig"
+            )[0]
+            self.assertEqual(hostname_doc["auto"], "off")
+            self.assertEqual(hostname_doc["hostname"], hostname)
+
+            kubelet = by_kind(docs, "KubeletConfig")[0]
+            self.assertTrue(kubelet["image"].endswith(":v1.36.8"))
+
+            if filename == "trial01.yaml":
+                proxy = by_kind(docs, "KubeProxyConfig")
+                self.assertEqual(len(proxy), 1)
+                self.assertIs(proxy[0]["enabled"], False)
+                self.assertIn(
+                    "node-role.kubernetes.io/control-plane", node["labels"]
+                )
+                admission = by_kind(docs, "KubeAdmissionControlConfig")[0]
+                self.assertEqual(admission["name"], "PodSecurity")
+                self.assertEqual(
+                    admission["configuration"]["defaults"]["enforce"], "baseline"
+                )
+            else:
+                self.assertEqual(by_kind(docs, "KubeProxyConfig"), [])
+
+    def test_firewall_rules_match_spec_table(self) -> None:
+        output = self.generate()
+        expected_control_plane = {
+            (protocol, port): sources
+            for protocol, port, where, sources in FIREWALL_TABLE
+            if where in ("control plane", "both")
+        }
+        expected_worker = {
+            (protocol, port): sources
+            for protocol, port, where, sources in FIREWALL_TABLE
+            if where == "both"
+        }
+        for filename, expected in (
+            ("trial01.yaml", expected_control_plane),
+            ("trial02.yaml", expected_worker),
+        ):
+            docs = documents(output / filename)
+            actual: dict[tuple[str, int], frozenset[str]] = {}
+            for rule in by_kind(docs, "NetworkRuleConfig"):
+                selector = rule["portSelector"]
+                self.assertNotIn("except", str(rule))
+                for port in selector["ports"]:
+                    key = (selector["protocol"], int(port))
+                    self.assertNotIn(key, actual, f"{filename}: duplicate rule {key}")
+                    actual[key] = frozenset(
+                        entry["subnet"] for entry in rule["ingress"]
+                    )
+            self.assertEqual(actual, expected, filename)
+            self.assertIn(("udp", 8472), actual, filename)
+            default_action = by_kind(docs, "NetworkDefaultActionConfig")[0]
+            self.assertEqual(default_action["ingress"], "block")
+
+    def test_output_path_inside_repository_is_refused(self) -> None:
+        output = ROOT / "tests" / "talos-config-output-should-not-exist"
+        self.assertFalse(output.exists())
+        result = self.run_script(output)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("inside the repository", result.stderr)
+        self.assertFalse(output.exists())
+
+        link = self.work / "repository-link"
+        link.symlink_to(ROOT / "tests", target_is_directory=True)
+        resolved_output = link / "talos-config-output-should-not-exist"
+        result = self.run_script(resolved_output)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("inside the repository", result.stderr)
+        self.assertFalse((ROOT / "tests" / "talos-config-output-should-not-exist").exists())
+
+    def test_temporary_workspace_ignores_tmpdir_inside_repository(self) -> None:
+        def repository_paths() -> set[Path]:
+            paths: set[Path] = set()
+            for current, directories, files in os.walk(ROOT):
+                directories[:] = [name for name in directories if name != ".git"]
+                current_path = Path(current)
+                for name in (*directories, *files):
+                    paths.add((current_path / name).relative_to(ROOT))
+            return paths
+
+        output = self.work / "talos-config"
+        before = repository_paths()
+        result = self.run_script(
+            output,
+            env_overrides={
+                "TMPDIR": str(ROOT),
+                "TMP": str(ROOT),
+                "TEMP": str(ROOT),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            repository_paths(),
+            before,
+            "generated or scratch files were created inside the repository",
+        )
+        self.assertEqual(
+            sorted(path.name for path in output.iterdir()),
+            ["talosconfig", "trial01.yaml", "trial02.yaml"],
+        )
+        for name in ("trial01.yaml", "trial02.yaml"):
+            validation = subprocess.run(
+                [self.talosctl, "validate", "-m", "cloud", "-c", str(output / name)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(
+                validation.returncode, 0, validation.stdout + validation.stderr
+            )
+
+    def test_wrong_talosctl_version_is_refused(self) -> None:
+        stub_dir = self.work / "bin"
+        stub_dir.mkdir()
+        stub = stub_dir / "talosctl"
+        stub.write_text(
+            f"#!{sys.executable}\n"
+            "print('Client:')\n"
+            "print('\\tTag:\\t\\tv1.14.0')\n"
+            "print('\\tOS/Arch:\\tlinux/amd64')\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        output = self.work / "talos-config"
+        result = self.run_script(output, path_prefix=stub_dir)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("1.15.0 is required", result.stderr)
+        self.assertFalse(output.exists())
+
+    def test_empty_secrets_are_refused(self) -> None:
+        for index, secrets in enumerate(("", "  \n\t\n")):
+            output = self.work / f"talos-config-{index}"
+            result = self.run_script(output, secrets=secrets)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("empty", result.stderr)
+            self.assertFalse(output.exists())
+
+    def test_no_secret_is_printed(self) -> None:
+        output = self.work / "talos-config"
+        result = self.run_script(output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        combined = result.stdout + result.stderr
+        assert_secret_not_in_output(self, "-----BEGIN", combined)
+        for value in leaf_values(self.secrets_document):
+            stripped = value.strip()
+            if len(stripped) >= 16:
+                assert_secret_not_in_output(self, stripped, combined)
+            for line in value.splitlines():
+                stripped_line = line.strip()
+                if len(stripped_line) >= 16:
+                    assert_secret_not_in_output(self, stripped_line, combined)
+
+    def test_second_run_leaves_identical_files_unchanged(self) -> None:
+        output = self.generate()
+        names = ("trial01.yaml", "trial02.yaml", "talosconfig")
+        original_bytes = {name: (output / name).read_bytes() for name in names}
+        original_inodes = {name: (output / name).stat().st_ino for name in names}
+        old_time = 1_000_000_000
+        for name in names:
+            os.utime(output / name, (old_time, old_time))
+
+        result = self.run_script(output)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        for name in names:
+            path = output / name
+            self.assertEqual(path.read_bytes(), original_bytes[name], name)
+            self.assertEqual(path.stat().st_ino, original_inodes[name], name)
+            self.assertEqual(path.stat().st_mtime, old_time, name)
+
+        second = self.work / "talos-config-second"
+        result = self.run_script(second)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for name in ("trial01.yaml", "trial02.yaml"):
+            self.assertEqual(
+                (second / name).read_bytes(), original_bytes[name], name
+            )
+        first_ca = re.findall(
+            r"(?m)^[ \t]+ca:[ \t]*(\S+)[ \t]*$", original_bytes["talosconfig"].decode()
+        )
+        second_ca = re.findall(
+            r"(?m)^[ \t]+ca:[ \t]*(\S+)[ \t]*$",
+            (second / "talosconfig").read_text(encoding="utf-8"),
+        )
+        self.assertTrue(first_ca)
+        self.assertEqual(first_ca, second_ca)
+
+    def test_patches_are_committed_files(self) -> None:
+        for name in ("common.yaml", "controlplane.yaml", "worker.yaml"):
+            path = PATCHES / name
+            self.assertTrue(path.is_file(), name)
+        self.assertIn(
+            TALOS_INSTALLER_IMAGE, (PATCHES / "common.yaml").read_text(encoding="utf-8")
+        )
+
+
+if __name__ == "__main__":
+    unittest.main()

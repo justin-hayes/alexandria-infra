@@ -7,8 +7,9 @@ credentials, or deployment authorities.
 
 The gate performs these checks:
 
-- exact OpenTofu formatting, backend-free initialization, and configuration validation for both the `tofu` and `tofu/external` roots;
-- installation of the pinned Ansible collections and syntax checks for the site, reset, database, and object-store playbooks;
+- exact OpenTofu formatting, backend-free initialization, and configuration validation for the `tofu` and `tofu/external` roots and the `tofu/modules/talos-vm` module;
+- installation of the pinned Ansible collections and syntax checks for the site, reset, database, object-store, talos-trial, and talos-trial-storage playbooks;
+- installation of `talosctl` 1.15.0 from its GitHub release after checking the Linux amd64 SHA-256, for the Talos configuration tests;
 - a check that every dependency of those collections is itself pinned in `ansible/requirements.yml`, at a compatible version, so that no install needs Ansible Galaxy (locally, a collection left over from an earlier install can hide a missing pin; CI starts clean);
 - a full-history gitleaks scan of every commit reachable from the pull request, including merge-commit diffs and commit messages, with redacted output, allowing only exact known fixture values by value and never by path;
 - repository policy checks for committed secrets, private identifiers, mutable component references, and ownership overlap;
@@ -47,14 +48,33 @@ ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/site.
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/reset.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/database.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/object-store.yml
+ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/talos-trial.yml
+ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/talos-trial-storage.yml
 python3 -m unittest -v --durations 0 $(ls tests/test_*.py | grep -v '^tests/test_database_playbook\.py$' | grep -v '^tests/test_object_store_playbook\.py$')
 (cd tofu && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
 (cd tofu/external && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
+(cd tofu/modules/talos-vm && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
 ```
 
-Both OpenTofu checks are credential-free: `tofu/external` initializes and
+The `validate` job installs `talosctl` 1.15.0 from the Talos release after
+checking Linux amd64 SHA-256
+`609de34d0484df86edd70c75b6718e5de7260f11ca7b55cd68bc629d8fccd8da`,
+like gitleaks above. To install the pinned tool on the trusted control machine:
+
+```bash
+curl -fsSLo /tmp/talosctl-linux-amd64 https://github.com/siderolabs/talos/releases/download/v1.15.0/talosctl-linux-amd64
+echo "609de34d0484df86edd70c75b6718e5de7260f11ca7b55cd68bc629d8fccd8da  /tmp/talosctl-linux-amd64" | sha256sum -c -
+sudo install -m 0755 /tmp/talosctl-linux-amd64 /usr/local/bin/talosctl
+talosctl version --client
+```
+
+`scripts/talos_config.py` refuses any `talosctl` version other than 1.15.0.
+
+All three OpenTofu checks are credential-free: `tofu/external` initializes and
 validates without `DESEC_API_TOKEN` or `TAILSCALE_API_KEY` because provider
-authentication is only read from the environment at plan or apply time. The
+authentication is only read from the environment at plan or apply time, `tofu`
+initializes and validates without Proxmox credentials for the same reason, and
+the `tofu/modules/talos-vm` module has no provider block or credentials. The
 tailnet policy's own tests run at Tailscale during a plan, so this check does
 not run them.
 
@@ -236,9 +256,34 @@ never changes the cluster, the tailnet, either service, or port state; keys,
 OAuth credentials and tokens are never printed or written to reports.
 `--kubeconfig` and `--context` must not be empty.
 
+`--cluster live|trial` selects the cluster to check; `live` is the default and
+uses the credentials described above. The trial needs neither of them. The
+expectations live in one table by cluster:
+`live` expects 3 Nodes, Cilium `cluster-pool` IPAM, and the K3s pin; `trial`
+expects 2 Nodes, Cilium `kubernetes` IPAM, uses
+`~/.config/alexandria/talos-trial/kubeconfig` and context `admin@talos-trial`
+unless `--kubeconfig` or `--context` overrides them, and reports the Talos
+`1.15.0` and Kubernetes `1.36.8` pins instead of K3s. `--cluster trial` accepts
+the nine gates `api-reachable`, `nodes-ready`, `gateway-crds`,
+`coredns-healthy`, `cilium-healthy`, `kube-proxy-replaced`, `hubble-relay`,
+`legacy-datapath-absent`, and `cross-node-connectivity`, plus the trial-only
+`node-firewall`; any `--verdict` or any other gate exits `2` naming the reason,
+and trial gate selections do not consult
+`docs/validation/readiness-allowlist.json`. The `node-firewall` gate joins no
+verdict and is accepted only for `--cluster trial`: it opens TCP connections
+from the trusted control machine with a three-second timeout and sends no
+bytes, requiring `192.168.0.17` to answer `6443` and `50000` and
+`192.168.0.18` to answer `50000`, while neither Node may answer `2379`, `4240`,
+`10250`, or `50001` (and `192.168.0.18` must not answer `6443`). Refused and
+timed-out connections both count as no answer; a Node that answers none of its
+required ports is an evaluation error naming the Node, and otherwise every
+answering forbidden port or silent required port is a failure naming each wrong
+Node and port. UDP `8472` is not probed.
+
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
 python3 scripts/verify_platform.py --gate cilium-healthy
+python3 scripts/verify_platform.py --cluster trial --gate nodes-ready --gate cilium-healthy
 ```
 
 Use exactly one of `--verdict BootstrapReady|PlatformReady|MouseionOnboardingReady`
