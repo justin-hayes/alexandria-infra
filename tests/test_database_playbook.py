@@ -71,21 +71,23 @@ HEALTHCHECK_PATH_ID = "hc-check-id-78d3a1"
 HEALTHCHECK_PATH = f"/{HEALTHCHECK_PATH_ID}"
 HEALTHCHECK_DEFAULT_URL = "http://healthchecks.invalid/token"
 
-# Approximate seconds per test, used only to balance CI shards. A test missing
-# here still runs; it is just assumed to be of average length.
+# Approximate seconds per test, used only to balance CI shards and to start the
+# longest tests first. A test missing here still runs; it is just assumed to be of
+# average length. Values are the averages of three CI runs on 2026-12-26 with one
+# test at a time.
 TEST_SECONDS = {
-    "test_server_tls_admission_restart_and_idempotence": 280,
-    "test_mouseion_app_database_logins_and_passwords": 270,
-    "test_pgbackrest_backup_encryption_point_in_time_restore_and_share_boot": 215,
+    "test_server_tls_admission_restart_and_idempotence": 344,
+    "test_mouseion_app_database_logins_and_passwords": 324,
+    "test_pgbackrest_backup_encryption_point_in_time_restore_and_share_boot": 262,
+    "test_weekly_encrypted_logical_dumps_retention_and_failure": 189,
     "test_healthcheck_signals_pings_and_timer": 180,
-    "test_weekly_encrypted_logical_dumps_retention_and_failure": 145,
-    "test_labelled_pgdata_disk_is_mounted_without_formatting": 115,
-    "test_healthcheck_nfs_unreachable_finishes_and_fails": 85,
-    "test_bad_pgdata_mount_and_absent_disk_keep_postgres_stopped": 55,
-    "test_non_exact_client_addresses_are_refused": 30,
-    "test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere": 25,
-    "test_missing_backup_share_and_cipher_variables_are_named": 20,
-    "test_missing_certificate_vault_variables_are_named": 5,
+    "test_labelled_pgdata_disk_is_mounted_without_formatting": 137,
+    "test_healthcheck_nfs_unreachable_finishes_and_fails": 109,
+    "test_bad_pgdata_mount_and_absent_disk_keep_postgres_stopped": 79,
+    "test_non_exact_client_addresses_are_refused": 48,
+    "test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere": 43,
+    "test_missing_backup_share_and_cipher_variables_are_named": 29,
+    "test_missing_certificate_vault_variables_are_named": 6,
 }
 DEFAULT_TEST_SECONDS = 120
 

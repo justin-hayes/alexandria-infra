@@ -57,7 +57,13 @@ def _longest_first(
 ) -> list[unittest.TestCase]:
     weights = getattr(module, "TEST_SECONDS", {})
     default = getattr(module, "DEFAULT_TEST_SECONDS", 0)
-    return sorted(cases, key=lambda case: (-weights.get(_name(case), default), _name(case)))
+
+    def weight(case: unittest.TestCase) -> int:
+        # Keys are "Class.test_method", or "test_method" in a module with one class.
+        name = _name(case)
+        return weights.get(name, weights.get(name.split(".")[-1], default))
+
+    return sorted(cases, key=lambda case: (-weight(case), _name(case)))
 
 
 def _run_case(case: unittest.TestCase, log_path: Path) -> None:
