@@ -5,6 +5,12 @@
   gather_facts: false
   vars:
     kubeconfig_path: "{{ lookup('env', 'HOME') }}/.kube/config"
+    expected_nodes: 3
+    ipam_mode: cluster-pool
+    lb_ipam_pool_start: 192.168.0.240
+    lb_ipam_pool_stop: 192.168.0.247
+    extra_cilium_values: {}
+    cilium_test_namespace_labels: {}
     gateway_api_crd_files:
       gatewayclasses: gateway.networking.k8s.io_gatewayclasses.yaml
       gateways: gateway.networking.k8s.io_gateways.yaml
@@ -23,10 +29,10 @@
       tunnelProtocol: vxlan
       autoDirectNodeRoutes: false
       ipam:
-        mode: cluster-pool
+        mode: "{{ ipam_mode }}"
         operator:
           clusterPoolIPv4PodCIDRList:
-            - 10.42.0.0/16
+            - "{{ pod_cidr }}"
           clusterPoolIPv4MaskSize: 24
       enableIPv4: true
       enableIPv6: false
@@ -119,7 +125,7 @@
         create_namespace: false
         wait: true
         wait_timeout: 10m
-        values: "{{ cilium_values }}"
+        values: "{{ cilium_values | combine(extra_cilium_values, recursive=True) }}"
         kubeconfig: "{{ kubeconfig_path }}"
         context: "{{ kube_context }}"
 
@@ -138,8 +144,8 @@
             name: platform-gateway
           spec:
             blocks:
-              - start: 192.168.0.240
-                stop: 192.168.0.247
+              - start: "{{ lb_ipam_pool_start }}"
+                stop: "{{ lb_ipam_pool_stop }}"
             serviceSelector:
               matchLabels:
                 io.kubernetes.service.namespace: platform-gateway
@@ -163,8 +169,8 @@
 
     - name: Confirm the complete three-Node cluster is Ready
       ansible.builtin.assert:
-        that: cluster_nodes.resources | length == 3
-        fail_msg: The bootstrap substrate requires exactly three Nodes.
+        that: cluster_nodes.resources | length == expected_nodes
+        fail_msg: The bootstrap substrate requires exactly {{ expected_nodes }} Nodes.
 
     - name: Wait for CoreDNS, Cilium, operator, and Hubble Relay
       ansible.builtin.command:
@@ -298,7 +304,7 @@
           - cilium_config.resources[0].data['bpf-lb-sock-hostns-only'] == 'true'
           - cilium_config.resources[0].data['routing-mode'] == 'tunnel'
           - cilium_config.resources[0].data['tunnel-protocol'] == 'vxlan'
-          - cilium_config.resources[0].data['ipam'] == 'cluster-pool'
+          - cilium_config.resources[0].data['ipam'] == ipam_mode
           - cilium_config.resources[0].data['enable-l7-proxy'] == 'true'
         fail_msg: Cilium is running with a datapath configuration different from the declared pins.
 
@@ -310,7 +316,7 @@
           -o jsonpath='{range .items[*].endpoints[*]}{.conditions.ready}{"\n"}{end}'
       register: hubble_peers
       until: >-
-        (hubble_peers.stdout.split() | select('equalto', 'true') | list | length) == 3
+        (hubble_peers.stdout.split() | select('equalto', 'true') | list | length) == expected_nodes
       retries: 30
       delay: 10
       changed_when: false
@@ -430,8 +436,10 @@
             definition:
               apiVersion: v1
               kind: Namespace
-              metadata:
-                name: cilium-test
+              metadata: >-
+                {{ {'name': 'cilium-test'} | combine(
+                   {'labels': cilium_test_namespace_labels}
+                   if cilium_test_namespace_labels else {}) }}
 
         - name: Deploy the pinned Cilium connectivity checks
           ansible.builtin.command:
