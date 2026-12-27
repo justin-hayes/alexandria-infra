@@ -190,7 +190,13 @@ lease-time=10
 """
 # Tests boot the server with its backup share or data disk deliberately missing.
 # The systemd defaults would wait 90 seconds for each before finishing the boot.
-_SYSTEMD_TIMEOUT_CONFIG = r"[Manager]\nDefaultDeviceTimeoutSec=10s\nDefaultTimeoutStartSec=20s\n"
+_SYSTEMD_TIMEOUT_CONFIG = (
+    r"[Manager]\nDefaultDeviceTimeoutSec=10s\nDefaultTimeoutStartSec=20s\nShowStatus=no\n"
+)
+# The servers share the host's /dev, so login prompts and boot messages would appear on
+# the host's own console. Servers running side by side then fight over its terminals,
+# and the kernel spends its time redrawing the screen.
+_CONSOLE_UNITS = "getty.target getty@.service serial-getty@.service console-getty.service getty-static.service"
 _NFS_EXPORTS = f"{NFS_EXPORT_ROOT} *(rw,sync,no_subtree_check,no_root_squash,insecure,fsid=0)\n"
 # Runs inside a container that is about to be killed. A process that exits while
 # it holds a hard NFS mount whose server is gone waits for that server forever,
@@ -581,6 +587,8 @@ class ServerImage:
             "/etc/systemd/system/multi-user.target.wants/rpcbind.service; "
             "mkdir -p /etc/systemd/system.conf.d; "
             f"printf '{_SYSTEMD_TIMEOUT_CONFIG}' > /etc/systemd/system.conf.d/harness-timeouts.conf; "
+            f"for unit in {_CONSOLE_UNITS}; do "
+            "ln -sf /dev/null /etc/systemd/system/$unit; done; "
             "rm -f /etc/ssh/ssh_host_*; "
             f"echo 'AuthorizedKeysFile {_SSH_AUTHORIZED_KEYS}' "
             "> /etc/ssh/sshd_config.d/harness.conf; "
