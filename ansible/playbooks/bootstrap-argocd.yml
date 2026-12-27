@@ -12,6 +12,26 @@
     argocd_root_bootstrap_path: clusters/homelab/bootstrap
     argocd_root_complete_path: clusters/homelab
     argocd_root_destination_server: https://kubernetes.default.svc
+    # Break-glass switch for the built-in administrator (ACCESS-06). Turn it on
+    # only for one run, on the command line (see
+    # docs/platform/break-glass-argocd-port-forward.md). This play variable
+    # outranks every inventory and group_vars value, so no committed value can
+    # turn the administrator on.
+    argocd_break_glass_admin: false
+    argocd_clear_admin_password_command:
+      - kubectl
+      - --context
+      - "{{ kube_context }}"
+      - -n
+      - "{{ argocd_namespace }}"
+      - patch
+      - secret
+      - argocd-secret
+      - --type=merge
+      - -p
+      - '{"data":{"admin.password":null,"admin.passwordMtime":null}}'
+    # The keys of argocd-secret that a normal run removes.
+    argocd_local_access_keys: '^(admin\.(password|passwordMtime|tokens)$|accounts\.)'
     # Shared root Application fragments keep the bootstrap and complete stages
     # on the same metadata, destination, prune, and sync settings.
     argocd_root_application_metadata: &argocd_root_application_metadata
@@ -48,15 +68,81 @@
             end
             return hs
           application.resourceTrackingMethod: annotation
+          # ACCESS-03 and ACCESS-06: GitHub sign-in is the only way in. No
+          # accounts.* key is declared, so there is no local account.
+          admin.enabled: "{{ 'true' if argocd_break_glass_admin else 'false' }}"
+          users.anonymous.enabled: "false"
+          exec.enabled: "false"
+          url: "https://argocd.apps.justinhayes.me"
+          # This ends local (break-glass) sessions only. A GitHub session lives as
+          # long as the Dex ID token, set in dex.config below.
+          users.session.duration: 8h
+          # ACCESS-03: a GitHub session ends 8 hours after sign-in. Dex gives each
+          # ID token its full lifetime again on every refresh, so the connector
+          # allows no refresh_token grant, and no refresh token is ever issued.
+          # Argo CD reads both values from the Secret argocd-dex-github, which the
+          # Desired-state repository creates. Until then they stay unresolved.
+          dex.config: |
+            expiry:
+              idTokens: 8h
+              refreshTokens:
+                absoluteLifetime: 8h
+            connectors:
+              - type: github
+                id: github
+                name: GitHub
+                grantTypes:
+                  - authorization_code
+                config:
+                  clientID: $argocd-dex-github:clientID
+                  clientSecret: $argocd-dex-github:clientSecret
         params:
           server.insecure: "true"
+        rbac:
+          policy.csv: "g, {{ argocd_operator_github_user_id }}, role:admin"
+          policy.default: role:none
+          scopes: "[federated_claims.user_id]"
       server:
         ingress:
           enabled: false
         service:
           type: ClusterIP
+      # The chart's NetworkPolicy admits everything to argocd-server, so deny Pods
+      # of every namespace, every other Node and everything outside the cluster.
+      # The Gateway keeps its access from any Node, because Cilium gives its
+      # traffic the "ingress" identity. kubectl port-forward enters the Pod's own
+      # network namespace. Processes on the server Pod's own Node can still
+      # connect: kubelet probes come from there, and Cilium always admits them.
+      extraObjects:
+        - apiVersion: cilium.io/v2
+          kind: CiliumNetworkPolicy
+          metadata:
+            name: argocd-server-deny
+            namespace: "{{ argocd_namespace }}"
+          spec:
+            endpointSelector:
+              matchLabels:
+                app.kubernetes.io/instance: argocd
+                app.kubernetes.io/name: argocd-server
+            ingressDeny:
+              # An empty selector would mean only this namespace.
+              - fromEndpoints:
+                  - matchExpressions:
+                      - key: k8s:io.kubernetes.pod.namespace
+                        operator: Exists
+              - fromEntities:
+                  - world
+                  - remote-node
 
   pre_tasks:
+    - name: Require the break-glass switch to be a boolean
+      ansible.builtin.assert:
+        that:
+          - argocd_break_glass_admin is boolean
+        fail_msg: >-
+          argocd_break_glass_admin must be a boolean. Pass it as JSON:
+          -e '{"argocd_break_glass_admin": true}'
+
     - name: Initialize missing Argo CD repository variable facts
       ansible.builtin.set_fact:
         argocd_repository_missing_variables: []
@@ -100,6 +186,30 @@
         name: argo
         repo_url: https://argoproj.github.io/argo-helm
 
+    # Argo CD generates a new initial password only while no password hash
+    # exists, so clear any hash that is left before turning the administrator on.
+    - name: Read the live Argo CD configuration before turning the administrator on
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: ConfigMap
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-cm
+      register: argocd_cm_before_break_glass
+      when: argocd_break_glass_admin
+
+    - name: Clear a leftover administrator password before turning the administrator on
+      ansible.builtin.command:
+        argv: "{{ argocd_clear_admin_password_command }}"
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      when:
+        - argocd_break_glass_admin
+        - argocd_cm_before_break_glass.resources | length == 1
+        - (argocd_cm_before_break_glass.resources[0].data | default({})).get('admin.enabled') == 'false'
+      no_log: true
+
     - name: Install the pinned Argo CD release
       kubernetes.core.helm:
         name: argocd
@@ -113,6 +223,21 @@
         values: "{{ argocd_values }}"
         kubeconfig: "{{ kubeconfig_path }}"
         context: "{{ kube_context }}"
+
+    # The Gateway admits routes only from labelled namespaces. Label it before
+    # waiting on the complete catalog, which holds Argo CD's own route.
+    - name: Give the Argo CD namespace access to the Gateway
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ argocd_namespace }}"
+            labels:
+              alexandria.io/gateway-access: "true"
 
     - name: Read the live Argo CD configuration ConfigMaps
       kubernetes.core.k8s_info:
@@ -238,6 +363,49 @@
         KUBECONFIG: "{{ kubeconfig_path }}"
       when: argocd_live_diff.rc == 1
 
+    # Normal run: the administrator is off, so remove the initial password Secret
+    # and the password, API tokens and local accounts left in argocd-secret. This
+    # runs before the waits, so a later failure cannot leave them behind.
+    - name: Remove the initial administrator password Secret
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: absent
+        api_version: v1
+        kind: Secret
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-initial-admin-secret
+      when: not argocd_break_glass_admin
+      no_log: true
+
+    - name: Read the Argo CD server Secret
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Secret
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-secret
+      register: argocd_server_secret
+      when: not argocd_break_glass_admin
+      no_log: true
+
+    - name: Clear the administrator password, API tokens and local accounts
+      ansible.builtin.command:
+        argv: >-
+          {{ argocd_clear_admin_password_command[:-1]
+             + [{'data': dict(argocd_leftover_keys | product([none]))} | to_json] }}
+      vars:
+        argocd_leftover_keys: >-
+          {{ (argocd_server_secret.resources[0].data | default({})).keys()
+             | select('match', argocd_local_access_keys) | list }}
+      environment:
+        KUBECONFIG: "{{ kubeconfig_path }}"
+      when:
+        - not argocd_break_glass_admin
+        - argocd_leftover_keys | length > 0
+      no_log: true
+
     - name: Wait for the Argo CD controllers
       ansible.builtin.command:
         cmd: >-
@@ -250,6 +418,100 @@
       changed_when: false
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
+
+    # Break-glass run: the rollout above normally generates the password. When
+    # either half is missing, clear the hash and restart the server to get one.
+    - name: Read the Argo CD server Secret after the rollout
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Secret
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-secret
+      register: argocd_server_secret_rolled_out
+      when: argocd_break_glass_admin
+      no_log: true
+
+    - name: Read the initial administrator password Secret
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Secret
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-initial-admin-secret
+      register: argocd_initial_admin_secret
+      when: argocd_break_glass_admin
+      no_log: true
+
+    - name: Generate a new initial administrator password
+      when:
+        - argocd_break_glass_admin
+        - >-
+          argocd_initial_admin_secret.resources | length == 0 or
+          'admin.password' not in (argocd_server_secret_rolled_out.resources[0].data | default({}))
+      block:
+        - name: Clear the administrator password hash before the restart
+          ansible.builtin.command:
+            argv: "{{ argocd_clear_admin_password_command }}"
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+          no_log: true
+
+        - name: Restart the Argo CD server
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n {{ argocd_namespace }}
+              rollout restart deployment/argocd-server
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Wait for the restarted Argo CD server
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n {{ argocd_namespace }}
+              rollout status deployment/argocd-server --timeout=10m
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Read the administrator password state
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Secret
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-secret
+      register: argocd_server_secret_after
+      no_log: true
+
+    - name: Read the initial administrator password Secret again
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: v1
+        kind: Secret
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-initial-admin-secret
+      register: argocd_initial_admin_secret_after
+      no_log: true
+
+    - name: Confirm the administrator password matches the break-glass switch
+      ansible.builtin.assert:
+        that:
+          - (argocd_initial_admin_secret_after.resources | length == 1) == argocd_break_glass_admin
+          - >-
+            ('admin.password' in (argocd_server_secret_after.resources[0].data | default({})))
+            == argocd_break_glass_admin
+          - >-
+            argocd_break_glass_admin or
+            (argocd_server_secret_after.resources[0].data | default({})).keys()
+            | select('match', argocd_local_access_keys) | list | length == 0
+        fail_msg: >-
+          The administrator password state does not match argocd_break_glass_admin,
+          or argocd-secret still holds API tokens or local accounts.
 
     - name: Read the Argo CD repository Secret
       kubernetes.core.k8s_info:
@@ -394,7 +656,15 @@
           - (argocd_configmaps.results[0].resources[0].data['resource.customizations.health.argoproj.io_Application'] | trim | length) > 0
           - argocd_configmaps.results[0].resources[0].data['resource.customizations.health.argoproj.io_Application.lua'] is not defined
           - argocd_configmaps.results[0].resources[0].data['application.resourceTrackingMethod'] == 'annotation'
-          - argocd_configmaps.results[0].resources[0].data['admin.enabled'] == 'true'
+          - argocd_configmaps.results[0].resources[0].data['admin.enabled'] == argocd_values.configs.cm['admin.enabled']
+          - argocd_configmaps.results[0].resources[0].data['users.anonymous.enabled'] == 'false'
+          - argocd_configmaps.results[0].resources[0].data['exec.enabled'] == 'false'
+          - >-
+            argocd_configmaps.results[0].resources[0].data.keys()
+            | select('match', 'accounts[.]') | list | length == 0
+          - argocd_configmaps.results[0].resources[0].data['url'] == 'https://argocd.apps.justinhayes.me'
+          - argocd_configmaps.results[0].resources[0].data['users.session.duration'] == '8h'
+          - argocd_configmaps.results[0].resources[0].data['dex.config'] == argocd_values.configs.cm['dex.config']
           - argocd_configmaps.results[0].resources[0].data == argocd_declared_configmap_data['argocd-cm']
           - argocd_configmaps.results[1].resources | length == 1
           - argocd_configmaps.results[1].resources[0].data is mapping
@@ -403,12 +673,31 @@
           - argocd_configmaps.results[1].resources[0].data == argocd_declared_configmap_data['argocd-cmd-params-cm']
           - argocd_configmaps.results[2].resources | length == 1
           - argocd_configmaps.results[2].resources[0].data is mapping
-          - argocd_configmaps.results[2].resources[0].data['policy.csv'] == ''
-          - argocd_configmaps.results[2].resources[0].data['policy.default'] == ''
+          - >-
+            argocd_configmaps.results[2].resources[0].data['policy.csv'] ==
+            'g, ' ~ argocd_operator_github_user_id ~ ', role:admin'
+          - argocd_configmaps.results[2].resources[0].data['policy.default'] == 'role:none'
           - argocd_configmaps.results[2].resources[0].data['policy.matchMode'] == 'glob'
-          - argocd_configmaps.results[2].resources[0].data['scopes'] == '[groups]'
+          - argocd_configmaps.results[2].resources[0].data['scopes'] == '[federated_claims.user_id]'
           - argocd_configmaps.results[2].resources[0].data == argocd_declared_configmap_data['argocd-rbac-cm']
         fail_msg: Argo CD is running with configuration different from the declared pins.
+
+    - name: Read the Argo CD server network restriction
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: cilium.io/v2
+        kind: CiliumNetworkPolicy
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-server-deny
+      register: argocd_server_restriction
+
+    - name: Confirm only the Gateway and its own Node can reach the Argo CD server
+      ansible.builtin.assert:
+        that:
+          - argocd_server_restriction.resources | length == 1
+          - argocd_server_restriction.resources[0].spec == argocd_values.extraObjects[0].spec
+        fail_msg: The Argo CD server is missing the declared network restriction.
 
     - name: Read the Argo CD server Service
       kubernetes.core.k8s_info:

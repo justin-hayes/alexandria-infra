@@ -261,9 +261,10 @@ to the stable requirement IDs defined here.
 - **ACCESS-07:** A platform-owned `alexandria-readonly` ClusterRole and binding
   permit safe get/list/watch and Pod logs but deny Secret contents, token
   subresources, mutation, RBAC, CSR, exec, attach, port-forward, and Node proxy.
-- **ACCESS-08:** The trusted control machine creates and Ansible approves a
-  30-day client certificate for the read-only identity. The Ansible-held admin
-  kubeconfig remains break-glass authority; Git remains the normal write path.
+- **ACCESS-08:** The trusted control machine creates and approves, with the
+  admin kubeconfig, a 30-day client certificate for the read-only identity. The
+  Ansible-held admin kubeconfig remains break-glass authority; Git remains the
+  normal write path.
 - **ACCESS-09:** GitHub App and OAuth credentials rotate every 180 days and
   after exposure or scope changes. Replacement is proven before revocation
   where the provider supports overlap.

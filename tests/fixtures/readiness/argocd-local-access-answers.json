@@ -1,0 +1,86 @@
+{
+  "requests": {
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-cm": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "argocd-cm",
+          "namespace": "argocd"
+        },
+        "data": {
+          "admin.enabled": "false",
+          "dex.config": "expiry:\n  idTokens: 8h\n  refreshTokens:\n    absoluteLifetime: 8h\nconnectors:\n  - type: github\n    id: github\n    name: GitHub\n    grantTypes:\n      - authorization_code\n    config:\n      clientID: $argocd-dex-github:clientID\n      clientSecret: $argocd-dex-github:clientSecret\n"
+        }
+      }
+    },
+    "GET /api/v1/namespaces/argocd/secrets/argocd-secret": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "argocd-secret",
+          "namespace": "argocd"
+        },
+        "data": {
+          "server.secretkey": "eA=="
+        }
+      }
+    },
+    "GET /api/v1/namespaces/argocd/secrets/argocd-initial-admin-secret": {
+      "status": 404,
+      "body": {}
+    },
+    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects": {
+      "status": 200,
+      "body": {
+        "kind": "AppProjectList",
+        "items": [
+          {
+            "metadata": {
+              "name": "default",
+              "namespace": "argocd"
+            },
+            "spec": {}
+          },
+          {
+            "metadata": {
+              "name": "platform",
+              "namespace": "argocd"
+            },
+            "spec": {
+              "description": "Alexandria platform lifecycle units"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "probe": {
+    "resolver": {
+      "queries": {
+        "A argocd.apps.justinhayes.me": {
+          "rcode": "NOERROR",
+          "answers": [
+            {
+              "name": "argocd.apps.justinhayes.me.",
+              "type": "A",
+              "ttl": 0,
+              "data": "192.168.0.240"
+            }
+          ]
+        }
+      }
+    },
+    "http": {
+      "https_requests": {
+        "https://argocd.apps.justinhayes.me:443/api/v1/settings": {
+          "status": 200,
+          "body": "{\"url\":\"https://argocd.apps.justinhayes.me\",\"dexConfig\":{\"connectors\":[{\"name\":\"GitHub\",\"type\":\"github\"}]},\"userLoginsDisabled\":true}"
+        },
+        "https://argocd.apps.justinhayes.me:443/api/v1/applications": {
+          "status": 401,
+          "body": "{\"error\":\"no session information\",\"code\":16}"
+        }
+      }
+    }
+  }
+}

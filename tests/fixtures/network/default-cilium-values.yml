@@ -20,6 +20,7 @@ envoy:
   rollOutPods: true
 gatewayAPI:
   enabled: true
+  enableAlpn: true
   gatewayClass:
     create: false
 hubble:

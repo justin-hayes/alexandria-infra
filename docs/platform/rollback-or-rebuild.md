@@ -25,6 +25,9 @@ Run everything from the trusted control machine.
   source revision or pull request of the change being evaluated.
 - A UTC start time. After a hard-gate failure, `LIFE-05` allows one source-level
   corrective attempt or 60 minutes of diagnosis, whichever comes first.
+- `api.github.com` reachable from the control machine. `repository-scope`, which
+  `BootstrapReady` includes, sends one read-only `GET` there; during a GitHub
+  outage it is an evaluation error (exit 2) and the verdict is withheld.
 
 ## Authoritative inputs
 
@@ -46,7 +49,9 @@ Run everything from the trusted control machine.
 
 ## Commands
 
-Record the start time and read the hard gates:
+Record the start time and read the hard gates. These commands name the admin
+context so that they also work on a rebuilt cluster where the
+[read-only credential](readonly-credential.md) has not been issued yet:
 
 ```bash
 date -u +%FT%TZ
@@ -139,8 +144,8 @@ rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
   transition is inseparable (`BOOT-08`).
 - Never run `site.yml` without `--limit k3s_cluster,localhost`; `db01` and
   `obj01` are out of scope.
-- Never delete `argocd-initial-admin-secret`; it remains until #197 updates the
-  break-glass runbook after SSO validation.
+- Never leave the built-in Argo CD administrator on; turn it on only as in
+  [break-glass access](break-glass-argocd-port-forward.md), and off again.
 - Never pass the Vault passphrase on a command line, print a secret, or leave a
   temporary local account or port-forward behind.
 - Never delete or overwrite the newest good recovery bundle while restoring

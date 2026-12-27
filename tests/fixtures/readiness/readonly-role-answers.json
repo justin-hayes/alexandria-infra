@@ -1,0 +1,182 @@
+{
+  "access_reviews": {
+    "user": "alexandria-readonly",
+    "groups": [
+      "system:authenticated"
+    ],
+    "allowed": [
+      "get /configmaps",
+      "list /configmaps",
+      "watch /configmaps",
+      "get /endpoints",
+      "list /endpoints",
+      "watch /endpoints",
+      "get /events",
+      "list /events",
+      "watch /events",
+      "get /limitranges",
+      "list /limitranges",
+      "watch /limitranges",
+      "get /namespaces",
+      "list /namespaces",
+      "watch /namespaces",
+      "get /nodes",
+      "list /nodes",
+      "watch /nodes",
+      "get /pods",
+      "list /pods",
+      "watch /pods",
+      "get /resourcequotas",
+      "list /resourcequotas",
+      "watch /resourcequotas",
+      "get /serviceaccounts",
+      "list /serviceaccounts",
+      "watch /serviceaccounts",
+      "get /services",
+      "list /services",
+      "watch /services",
+      "get apps/daemonsets",
+      "list apps/daemonsets",
+      "watch apps/daemonsets",
+      "get apps/deployments",
+      "list apps/deployments",
+      "watch apps/deployments",
+      "get apps/replicasets",
+      "list apps/replicasets",
+      "watch apps/replicasets",
+      "get apps/statefulsets",
+      "list apps/statefulsets",
+      "watch apps/statefulsets",
+      "get batch/jobs",
+      "list batch/jobs",
+      "watch batch/jobs",
+      "get discovery.k8s.io/endpointslices",
+      "list discovery.k8s.io/endpointslices",
+      "watch discovery.k8s.io/endpointslices",
+      "get events.k8s.io/events",
+      "list events.k8s.io/events",
+      "watch events.k8s.io/events",
+      "get apiextensions.k8s.io/customresourcedefinitions",
+      "list apiextensions.k8s.io/customresourcedefinitions",
+      "watch apiextensions.k8s.io/customresourcedefinitions",
+      "get apiregistration.k8s.io/apiservices",
+      "list apiregistration.k8s.io/apiservices",
+      "watch apiregistration.k8s.io/apiservices",
+      "get admissionregistration.k8s.io/mutatingwebhookconfigurations",
+      "list admissionregistration.k8s.io/mutatingwebhookconfigurations",
+      "watch admissionregistration.k8s.io/mutatingwebhookconfigurations",
+      "get admissionregistration.k8s.io/validatingwebhookconfigurations",
+      "list admissionregistration.k8s.io/validatingwebhookconfigurations",
+      "watch admissionregistration.k8s.io/validatingwebhookconfigurations",
+      "get networking.k8s.io/networkpolicies",
+      "list networking.k8s.io/networkpolicies",
+      "watch networking.k8s.io/networkpolicies",
+      "get argoproj.io/applications",
+      "list argoproj.io/applications",
+      "watch argoproj.io/applications",
+      "get argoproj.io/appprojects",
+      "list argoproj.io/appprojects",
+      "watch argoproj.io/appprojects",
+      "get cert-manager.io/certificates",
+      "list cert-manager.io/certificates",
+      "watch cert-manager.io/certificates",
+      "get cert-manager.io/issuers",
+      "list cert-manager.io/issuers",
+      "watch cert-manager.io/issuers",
+      "get acme.cert-manager.io/challenges",
+      "list acme.cert-manager.io/challenges",
+      "watch acme.cert-manager.io/challenges",
+      "get acme.cert-manager.io/orders",
+      "list acme.cert-manager.io/orders",
+      "watch acme.cert-manager.io/orders",
+      "get external-secrets.io/clustersecretstores",
+      "list external-secrets.io/clustersecretstores",
+      "watch external-secrets.io/clustersecretstores",
+      "get external-secrets.io/externalsecrets",
+      "list external-secrets.io/externalsecrets",
+      "watch external-secrets.io/externalsecrets",
+      "get gateway.networking.k8s.io/gatewayclasses",
+      "list gateway.networking.k8s.io/gatewayclasses",
+      "watch gateway.networking.k8s.io/gatewayclasses",
+      "get gateway.networking.k8s.io/gateways",
+      "list gateway.networking.k8s.io/gateways",
+      "watch gateway.networking.k8s.io/gateways",
+      "get gateway.networking.k8s.io/httproutes",
+      "list gateway.networking.k8s.io/httproutes",
+      "watch gateway.networking.k8s.io/httproutes",
+      "get cilium.io/ciliumendpoints",
+      "list cilium.io/ciliumendpoints",
+      "watch cilium.io/ciliumendpoints",
+      "get cilium.io/ciliumidentities",
+      "list cilium.io/ciliumidentities",
+      "watch cilium.io/ciliumidentities",
+      "get cilium.io/ciliumnetworkpolicies",
+      "list cilium.io/ciliumnetworkpolicies",
+      "watch cilium.io/ciliumnetworkpolicies",
+      "get cilium.io/ciliumnodes",
+      "list cilium.io/ciliumnodes",
+      "watch cilium.io/ciliumnodes",
+      "get tailscale.com/connectors",
+      "list tailscale.com/connectors",
+      "watch tailscale.com/connectors",
+      "get tailscale.com/proxyclasses",
+      "list tailscale.com/proxyclasses",
+      "watch tailscale.com/proxyclasses",
+      "get tailscale.com/proxygroups",
+      "list tailscale.com/proxygroups",
+      "watch tailscale.com/proxygroups",
+      "get /pods/log"
+    ]
+  },
+  "requests": {
+    "GET /apis/rbac.authorization.k8s.io/v1/rolebindings": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "system:controller:bootstrap-signer",
+              "namespace": "kube-public"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "bootstrap-signer",
+                "namespace": "kube-system"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "GET /apis/rbac.authorization.k8s.io/v1/clusterrolebindings": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "alexandria-readonly"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "name": "alexandria-readonly"
+              }
+            ]
+          },
+          {
+            "metadata": {
+              "name": "system:basic-user"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "name": "system:authenticated"
+              }
+            ]
+          }
+        ]
+      }
+    }
+  }
+}

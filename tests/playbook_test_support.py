@@ -20,6 +20,15 @@ if TYPE_CHECKING:
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def keep_ansible_collections(environment: dict[str, str]) -> None:
+    """Pin Ansible's default collection path before a test replaces HOME."""
+    ansible_home = environment.get("ANSIBLE_HOME") or os.path.expanduser("~/.ansible")
+    environment.setdefault(
+        "ANSIBLE_COLLECTIONS_PATH",
+        f"{ansible_home}/collections:/usr/share/ansible/collections",
+    )
+
+
 def assert_secret_not_in_output(
     test_case: unittest.TestCase,
     forbidden: str,
