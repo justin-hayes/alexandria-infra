@@ -356,6 +356,17 @@ class PlatformRunbookTests(unittest.TestCase):
         ):
             self.assertIn(expected, talos)
 
+    def test_talos_trial_generates_secrets_into_a_fresh_directory(self) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        self.assertIn('TALOS_SECRETS_DIR="$(mktemp -d ', talos)
+        self.assertIn('TALOS_SECRETS_FILE="${TALOS_SECRETS_DIR}/secrets.yaml"', talos)
+        self.assertIn('talosctl gen secrets -o "$TALOS_SECRETS_FILE"', talos)
+        self.assertIn('rm -rf "$TALOS_SECRETS_DIR"', talos)
+        self.assertNotIn(
+            'mktemp "${HOME}/.cache/scratch/talos-trial-secrets.XXXXXX"',
+            talos,
+        )
+
     def test_runbooks_link_existing_platform_documents(self) -> None:
         self.assertIn("docs/platform/recovery-bundle.md", self.text)
         self.assertIn("docs/platform/github-app.md", self.text)

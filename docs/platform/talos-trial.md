@@ -157,15 +157,18 @@ talosctl version --client
 ```
 
 `talosctl version --client` must report `v1.15.0`; `scripts/talos_config.py`
-refuses any other version. Create the Trial secrets once and never regenerate
-them for a rebuild:
+refuses any other version. `talosctl gen secrets` refuses an existing output
+path, so put the file in a fresh mode-0700 temporary directory. Create the Trial
+secrets once and never regenerate them for a rebuild:
 
 ```bash
 umask 077
 install -d -m 0700 "${HOME}/.cache/scratch"
-TALOS_SECRETS_FILE="$(mktemp "${HOME}/.cache/scratch/talos-trial-secrets.XXXXXX")"
-chmod 600 "$TALOS_SECRETS_FILE"
+TALOS_SECRETS_DIR="$(mktemp -d "${HOME}/.cache/scratch/talos-trial-secrets.XXXXXX")"
+chmod 700 "$TALOS_SECRETS_DIR"
+TALOS_SECRETS_FILE="${TALOS_SECRETS_DIR}/secrets.yaml"
 talosctl gen secrets -o "$TALOS_SECRETS_FILE"
+chmod 600 "$TALOS_SECRETS_FILE"
 ```
 
 In the encrypted Vault file, set `vault_talos_trial_secrets` to the exact
@@ -175,8 +178,8 @@ Then delete the plain file:
 ```bash
 export ANSIBLE_VAULT_PASSWORD_FILE=<path-to-protected-vault-passphrase-file>
 ansible-vault edit /home/justin/Code/alexandria-infra/ansible/group_vars/all/vault.yml
-rm -f "$TALOS_SECRETS_FILE"
-unset TALOS_SECRETS_FILE
+rm -rf "$TALOS_SECRETS_DIR"
+unset TALOS_SECRETS_FILE TALOS_SECRETS_DIR
 ```
 
 Keep `ansible/group_vars/all/vault.yml` mode `0600` and git-ignored; never commit
