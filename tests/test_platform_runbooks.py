@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import importlib.util
 import posixpath
 import re
 import subprocess
@@ -12,10 +13,12 @@ ROOT = Path(__file__).parents[1]
 DOCS = ROOT / "docs/platform"
 SPECIFICATION = ROOT / "docs/spec/k3s-platform.md"
 VALIDATOR = ROOT / "scripts/validate_repository.py"
+VERIFY_PLATFORM = ROOT / "scripts/verify_platform.py"
 
 REQUIRED_RUNBOOKS = (
     "rollback-or-rebuild.md",
     "rebuild-from-empty-nodes.md",
+    "talos-trial.md",
     "break-glass-argocd-port-forward.md",
     "rotate-bootstrap-credentials.md",
     "return-to-git.md",
@@ -49,6 +52,13 @@ RUNBOOK_REQUIREMENTS = {
         "BOOT-08",
         "LIFE-05",
         "LIFE-06",
+        "LIFE-11",
+    ),
+    "talos-trial.md": (
+        "LIFE-04",
+        "LIFE-05",
+        "LIFE-07",
+        "LIFE-08",
         "LIFE-11",
     ),
     "break-glass-argocd-port-forward.md": ("ACCESS-06", "LIFE-11"),
@@ -102,6 +112,15 @@ EXPECTED_REFERENCES = {
     "ansible/playbooks/bootstrap-argocd.yml",
     "ansible/playbooks/bootstrap-credentials.yml",
 }
+TALOS_TRIAL_REFERENCES = {
+    "scripts/talos_config.py",
+    "scripts/verify_platform.py",
+    "scripts/recovery_bundle.py",
+    "scripts/validate_repository.py",
+    "ansible/playbooks/talos-trial.yml",
+    "ansible/playbooks/talos-trial-storage.yml",
+    "ansible/playbooks/bootstrap-network.yml",
+}
 REFERENCE_PATTERN = re.compile(
     r"(?:ansible/)?playbooks/[A-Za-z0-9_./-]+\.yml"
     r"|scripts/[A-Za-z0-9_.-]+\.(?:py|sh)"
@@ -151,6 +170,16 @@ def normalize_reference(reference: str) -> str:
     if reference.startswith("playbooks/"):
         return f"ansible/{reference}"
     return reference
+
+
+def load_verify_platform_module():
+    spec = importlib.util.spec_from_file_location(
+        "verify_platform_runbook_tests", VERIFY_PLATFORM
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
+    spec.loader.exec_module(module)
+    return module
 
 
 class PlatformRunbookTests(unittest.TestCase):
@@ -221,6 +250,270 @@ class PlatformRunbookTests(unittest.TestCase):
                 (ROOT / reference).is_file(),
                 f"runbook names {reference}, which does not exist",
             )
+
+    def test_talos_trial_runbook_names_existing_scripts_and_playbooks(self) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        found = {
+            normalize_reference(match.group(0))
+            for match in REFERENCE_PATTERN.finditer(talos)
+        }
+        self.assertTrue(
+            TALOS_TRIAL_REFERENCES.issubset(found),
+            TALOS_TRIAL_REFERENCES - found,
+        )
+        for reference in sorted(found):
+            self.assertTrue(
+                (ROOT / reference).is_file(),
+                f"talos-trial runbook names {reference}, which does not exist",
+            )
+
+    def test_talos_trial_runbook_gates_exist_in_the_readiness_command(self) -> None:
+        verify = load_verify_platform_module()
+        known_gates = (
+            set(verify.EVALUATORS)
+            | {
+                gate
+                for gates in verify.VERDICT_GATES.values()
+                for gate in gates
+            }
+            | set(verify.TRIAL_ONLY_GATES)
+        )
+        talos = self.runbook_texts["talos-trial.md"]
+        named_gates = set(re.findall(r"--gate\s+([a-z0-9-]+)", talos))
+        flattened = re.sub(r"\s+", " ", talos)
+        gate_sentence = re.search(r"The ten trial gates are (.+?)\.", flattened)
+        self.assertIsNotNone(gate_sentence, "missing ten-trial-gates sentence")
+        named_gates.update(
+            re.findall(r"`([a-z0-9-]+)`", gate_sentence.group(1))
+        )
+        named_gates.update(
+            re.findall(
+                r"(?m)^\| ([a-z][a-z0-9-]+) \| PASS or FAIL \|", talos
+            )
+        )
+        self.assertTrue(named_gates)
+        self.assertEqual(
+            named_gates - known_gates,
+            set(),
+            "talos-trial runbook names gates missing from the readiness command: "
+            f"{sorted(named_gates - known_gates)}",
+        )
+        self.assertEqual(named_gates, set(verify.TRIAL_ALLOWED_GATES))
+
+    def test_talos_trial_runbook_orders_steps_and_covers_the_report_template(
+        self,
+    ) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        markers = (
+            "### 1. Memory check before every start",
+            "### 2. Install talosctl, create secrets once, store them in Vault, and make a bundle",
+            "### 3. Create the VMs and review the plan",
+            "### 4. Run both playbooks and the ten trial gates",
+            "### 5. Probe from db01",
+            "### 6. Stop and start the VMs",
+            "### 7. Rebuild from a clean clone with a restored bundle",
+            "### 8. Removal for #251",
+            "### 9. When a condition fails",
+        )
+        positions = [talos.index(marker) for marker in markers]
+        self.assertEqual(positions, sorted(positions))
+        for expected in (
+            "vault_talos_trial_secrets",
+            "talosctl version --client",
+            "609de34d0484df86edd70c75b6718e5de7260f11ca7b55cd68bc629d8fccd8da",
+            "ansible/playbooks/talos-trial.yml",
+            "ansible/playbooks/talos-trial-storage.yml",
+            "0c8ba7661f9a09dab11e89f9587019b19ddf5feb",
+            "--cluster trial",
+            "ansible.builtin.wait_for",
+            "port=6443",
+            "port=50000",
+            "timeout=5",
+            "60 of 62",
+            "8 GiB",
+            "64 GiB",
+            "192.168.0.17",
+            "192.168.0.18",
+            "192.168.0.248",
+            "docs/platform/recovery-bundle.md",
+            "docs/evidence/platform/",
+            "Largest host memory use",
+            "Image space on `trial01`",
+            "Image space on `trial02`",
+            "Source revisions:",
+            "Duration:",
+            "Component pin Talos:",
+            "Component pin Kubernetes:",
+            "Component pin `talosctl`:",
+            "Component pin Talos image:",
+            "Component pin Cilium:",
+            "Component pin Gateway API:",
+            "Component pin local-path component:",
+            "1. Both VMs rebuilt from empty",
+            "2. Cilium passes traffic",
+            "3. A `local-path` StorageClass binds",
+            "4. The Node firewall refuses",
+            "5. A Node is rebuilt with Talos secrets restored",
+            "Trial result:",
+            "#63 basis:",
+        ):
+            self.assertIn(expected, talos)
+
+    def test_talos_trial_exports_tofu_endpoint_and_checks_allowed_plan_addresses(
+        self,
+    ) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        blocks = re.findall(r"```bash\n(.*?)```", talos, re.DOTALL)
+        tofu_blocks = [
+            block
+            for block in blocks
+            if re.search(r"^\s*tofu\s", block, re.MULTILINE)
+        ]
+        self.assertTrue(tofu_blocks, "no tofu command blocks found")
+        for block in tofu_blocks:
+            self.assertIn(
+                "export TF_VAR_proxmox_endpoint=https://pve:8006/",
+                block,
+                "every tofu command block must export TF_VAR_proxmox_endpoint",
+            )
+        flattened = re.sub(r"\s+", " ", talos)
+        self.assertIn(
+            "The non-no-op `resource_changes` addresses in practice are "
+            "`proxmox_download_file.talos_image`, "
+            '`module.talos_vm["trial01"].proxmox_virtual_environment_vm.vm`, and '
+            '`module.talos_vm["trial02"].proxmox_virtual_environment_vm.vm`; '
+            "stop on any other address.",
+            flattened,
+        )
+
+    def test_talos_trial_runbook_guards_removed_trial_root_and_historical_removal(
+        self,
+    ) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        flat = re.sub(r"\s+", " ", talos)
+        self.assertIn("#251 removed `tofu/trial`", flat)
+        self.assertGreaterEqual(
+            flat.lower().count("historical 2026-12-27 trial"),
+            4,
+            "steps 3, 6, 7 destroy, and 8 must be marked as historical 2026-12-27 trial commands",
+        )
+        blocks = re.findall(r"```bash\n(.*?)```", talos, re.DOTALL)
+        tofu_blocks = [
+            block
+            for block in blocks
+            if re.search(r"^\s*tofu\s", block, re.MULTILINE)
+        ]
+        self.assertTrue(tofu_blocks, "no tofu command blocks found")
+        guard = (
+            "test -d /home/justin/Code/alexandria-infra/tofu/trial && "
+            "cd /home/justin/Code/alexandria-infra/tofu/trial || "
+            '{ echo "tofu/trial is absent; #251 removed it" >&2; exit 1; }'
+        )
+        for block in tofu_blocks:
+            self.assertIn("set -euo pipefail", block)
+            self.assertIn(guard, block)
+            guard_at = block.index(guard)
+            first_tofu = re.search(r"^\s*tofu\s", block, re.MULTILINE).start()
+            self.assertLess(guard_at, first_tofu)
+            self.assertEqual(
+                block.count("cd /home/justin/Code/alexandria-infra/tofu/trial"),
+                1,
+            )
+        state_blocks = [
+            block
+            for block in tofu_blocks
+            if "rm -f tofu/trial/terraform.tfstate" in block
+        ]
+        self.assertEqual(len(state_blocks), 1)
+        state_block = state_blocks[0]
+        self.assertIn("set -euo pipefail", state_block)
+        self.assertLess(
+            state_block.index("tofu destroy"),
+            state_block.index("rm -f tofu/trial/terraform.tfstate"),
+        )
+
+    def test_talos_trial_runbook_states_life_05_and_new_decision_after_failure(
+        self,
+    ) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        flat = re.sub(r"\s+", " ", talos)
+        self.assertIn("`LIFE-05`", talos)
+        self.assertIn(
+            "one source-level corrective attempt or 60 minutes of diagnosis, "
+            "whichever comes first",
+            flat,
+        )
+        self.assertIn(
+            "If any condition in ADR 0010 §3 fails, stop. Record in the report "
+            "which condition failed and why, write and review the report under "
+            "`docs/evidence/platform/`, then perform the removal in step 8 and "
+            "leave #63 to go ahead on k3s as written.",
+            flat,
+        )
+        self.assertIn(
+            "A failed condition ends the trial; trying again, including a "
+            "source-level corrective attempt, requires a new decision.",
+            flat,
+        )
+        self.assertNotIn("correct code by pull request and run again", flat)
+        self.assertNotIn("Correct code by a pull request and rerun", flat)
+        self.assertNotIn("correct the committed code by pull request", flat)
+
+    def test_talos_trial_evidence_records_limitations_removal_and_sanitized_details(
+        self,
+    ) -> None:
+        report = (
+            ROOT / "docs/evidence/platform/2026-12-27-talos-trial.md"
+        ).read_text(encoding="utf-8")
+        gates = (
+            ROOT / "docs/evidence/platform/20261227T164654Z-gates.md"
+        ).read_text(encoding="utf-8")
+        flat = re.sub(r"\s+", " ", report)
+        for expected in (
+            "Live trial proof was at `b59520234887b89d91dd4d2060b52499c475316c`",
+            "merging main (`c506dc2`)",
+            "`cilium-healthy` gate also require the Gateway ALPN/appProtocol Cilium settings added by #187",
+            "covered by unit tests and fixtures only and was not exercised live",
+            "All five conditions PASS for the historical trial revision",
+            "no trial rerun was performed",
+            "earlier #249 recreates lacked separately recorded pre-start memory checks",
+            "#250 rebuild memory check passed",
+            "Proxmox per-VM NIC firewall was added to `tofu/modules/talos-vm`",
+            "Proxmox datacenter firewall must be enabled as a host prerequisite",
+            "covered by module tests but was not live-verified",
+            "Removal: completed 2026-12-27 under #251",
+            "Proxmox lists no `trial01` or `trial02` VM and no nocloud image",
+            "`vault_talos_trial_secrets` was removed from Ansible Vault",
+            "`~/.config/alexandria/talos-trial/` including the original copy is gone",
+            "new recovery bundle was created and verified (`10 files`; restores without `vault_talos_trial_secrets`)",
+            "older bundles were retained per #251",
+        ):
+            self.assertIn(expected, flat)
+        self.assertNotIn("Removal: pending", report)
+        for text in (report, gates):
+            self.assertNotIn("192.168.0.189", text)
+            self.assertNotIn("/srv/alexandria-recovery", text)
+            self.assertNotIn("answers required", text)
+            self.assertNotIn("forbidden ports 10250", text)
+            self.assertIn("node-firewall", text)
+        self.assertNotIn("Component pin Argo CD", gates)
+
+    def test_talos_trial_requires_helm_3(self) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        self.assertIn("`helm` 3.x", talos)
+        self.assertNotIn("3.x or 4.x", talos)
+        self.assertIn("helm list --all", talos)
+
+    def test_talos_trial_generates_secrets_into_a_fresh_directory(self) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        self.assertIn('TALOS_SECRETS_DIR="$(mktemp -d ', talos)
+        self.assertIn('TALOS_SECRETS_FILE="${TALOS_SECRETS_DIR}/secrets.yaml"', talos)
+        self.assertIn('talosctl gen secrets -o "$TALOS_SECRETS_FILE"', talos)
+        self.assertIn('rm -rf "$TALOS_SECRETS_DIR"', talos)
+        self.assertNotIn(
+            'mktemp "${HOME}/.cache/scratch/talos-trial-secrets.XXXXXX"',
+            talos,
+        )
 
     def test_runbooks_link_existing_platform_documents(self) -> None:
         self.assertIn("docs/platform/recovery-bundle.md", self.text)

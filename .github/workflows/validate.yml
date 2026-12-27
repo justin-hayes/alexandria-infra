@@ -51,6 +51,13 @@ jobs:
           sudo mv "$RUNNER_TEMP/gitleaks" /usr/local/bin/gitleaks
           gitleaks version
 
+      - name: Install pinned talosctl
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/talosctl" https://github.com/siderolabs/talos/releases/download/v1.15.0/talosctl-linux-amd64
+          echo "609de34d0484df86edd70c75b6718e5de7260f11ca7b55cd68bc629d8fccd8da  $RUNNER_TEMP/talosctl" | sha256sum -c -
+          sudo install -m 0755 "$RUNNER_TEMP/talosctl" /usr/local/bin/talosctl
+          talosctl version --client
+
       - name: Scan full history for secrets
         run: gitleaks git . --log-opts="-m HEAD" --redact
 
@@ -79,6 +86,8 @@ jobs:
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/reset.yml
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/database.yml
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/object-store.yml
+          ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/talos-trial.yml
+          ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/talos-trial-storage.yml
 
       - name: Run automated tests
         working-directory: tests
@@ -100,6 +109,13 @@ jobs:
 
       - name: Validate external OpenTofu root without a backend
         working-directory: tofu/external
+        run: |
+          tofu fmt -check -recursive
+          tofu init -backend=false -input=false -no-color
+          tofu validate -no-color
+
+      - name: Validate Talos VM OpenTofu module without a backend
+        working-directory: tofu/modules/talos-vm
         run: |
           tofu fmt -check -recursive
           tofu init -backend=false -input=false -no-color
