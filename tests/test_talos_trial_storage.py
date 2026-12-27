@@ -13,6 +13,10 @@ from typing import Any
 import jinja2
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from playbook_test_support import keep_ansible_collections  # noqa: E402
+
 
 ROOT = Path(__file__).parents[1]
 PLAYBOOK = ROOT / "ansible/playbooks/talos-trial-storage.yml"
@@ -267,6 +271,7 @@ class TalosTrialStorageTests(unittest.TestCase):
                 "ANSIBLE_INVENTORY",
             ):
                 environment.pop(name, None)
+            keep_ansible_collections(environment)
             environment.update(
                 {
                     "HOME": str(home),

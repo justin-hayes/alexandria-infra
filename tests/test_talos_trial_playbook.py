@@ -13,6 +13,10 @@ from pathlib import Path
 
 import yaml
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from playbook_test_support import keep_ansible_collections  # noqa: E402
+
 
 ROOT = Path(__file__).parents[1]
 PLAYBOOK = ROOT / "ansible/playbooks/talos-trial.yml"
@@ -400,6 +404,7 @@ class TalosTrialPlaybookTests(unittest.TestCase):
             "ANSIBLE_INVENTORY",
         ):
             environment.pop(name, None)
+        keep_ansible_collections(environment)
         environment.update(
             {
                 "HOME": str(self.home),
