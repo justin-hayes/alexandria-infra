@@ -20,6 +20,8 @@ from unittest import mock
 
 import jinja2
 import yaml
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding, rsa
 
 
 ROOT = Path(__file__).parents[1]
@@ -46,8 +48,10 @@ ARGOCD_APPLICATIONS_KEY = "https://argocd.apps.justinhayes.me:443/api/v1/applica
 ARGOCD_GRPC_WEB_KEY = (
     "POST https://argocd.apps.justinhayes.me:443/cluster.SettingsService/Get"
 )
-ARGOCD_SESSION_KEY = "POST https://argocd.apps.justinhayes.me:443/api/v1/session"
 ARGOCD_LOCAL_ACCESS_FIXTURE = FIXTURE_DIR / "argocd-local-access-answers.json"
+ARGOCD_RBAC_CM_PATH = "GET /api/v1/namespaces/argocd/configmaps/argocd-rbac-cm"
+ROLE_BINDINGS = "GET /apis/rbac.authorization.k8s.io/v1/rolebindings"
+CLUSTER_ROLE_BINDINGS = "GET /apis/rbac.authorization.k8s.io/v1/clusterrolebindings"
 ARGOCD_CM_PATH = "GET /api/v1/namespaces/argocd/configmaps/argocd-cm"
 ARGOCD_SECRET_PATH = "GET /api/v1/namespaces/argocd/secrets/argocd-secret"
 ARGOCD_INITIAL_SECRET_PATH = (
@@ -137,6 +141,18 @@ def write_readonly_kubeconfig(path: Path, certificate: str) -> None:
     )
 
 
+def rsa_private_key() -> str:
+    key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    return key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.TraditionalOpenSSL,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+
+
+GITHUB_APP_PRIVATE_KEY = rsa_private_key()
+
+
 def grpc_web_body(message: bytes, trailers: bytes) -> str:
     """Encode one gRPC-web message frame and its trailer frame."""
     frames = b"".join(
@@ -146,7 +162,7 @@ def grpc_web_body(message: bytes, trailers: bytes) -> str:
     return base64.b64encode(frames).decode()
 
 
-def passing_answers():
+def passing_answers(now: datetime | None = None):
     answers = load_json(PASSING_FIXTURE)
     variables = yaml.safe_load(
         (ROOT / "ansible/group_vars/all/vars.yml").read_text(encoding="utf-8")
@@ -170,8 +186,11 @@ def passing_answers():
         "GET /api/v1/namespaces/kube-system/configmaps/alexandria-bootstrap-verified"
     ]["body"]["data"]["cilium-version"] = cilium_version
     requests[ROOT_APPLICATION_PATH]["body"]["status"]["reconciledAt"] = (
-        datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        (now or datetime.now(timezone.utc)).strftime("%Y-%m-%dT%H:%M:%SZ")
     )
+    requests["GET /api/v1/namespaces/argocd/secrets"]["body"]["items"][0]["data"][
+        "githubAppPrivateKey"
+    ] = base64.b64encode(GITHUB_APP_PRIVATE_KEY.encode()).decode()
     return answers
 
 
@@ -238,6 +257,9 @@ class VerifyPlatformTests(unittest.TestCase):
         route_probe = self.verify.RecordedRouteProbeClient(
             answers.get("probe", {}) if isinstance(answers, dict) else {}
         )
+        github_client = self.verify.RecordedGitHubAppClient(
+            answers.get("probe", {}) if isinstance(answers, dict) else {}
+        )
         argv = list(arguments)
         if report is not None:
             argv.extend(["--report", str(report)])
@@ -257,6 +279,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 split_dns_client=split_dns_client,
                 route_probe=route_probe,
                 readonly_kubeconfig=self.readonly_kubeconfig(),
+                github_client=github_client,
             )
         return code, stdout.getvalue(), stderr.getvalue()
 
@@ -402,6 +425,7 @@ class VerifyPlatformTests(unittest.TestCase):
         fixed_now = datetime(2026, 12, 25, 12, 34, 56, tzinfo=timezone.utc)
         code, output, _ = self.run_command(
             ["--verdict", "BootstrapReady"],
+            answers=passing_answers(fixed_now),
             report=report_dir,
             now=fixed_now,
         )
@@ -422,7 +446,8 @@ class VerifyPlatformTests(unittest.TestCase):
         ):
             self.assertIn(required, report_text)
         for sentinel in (
-            "test-sentinel-private-key-0003",
+            GITHUB_APP_PRIVATE_KEY.splitlines()[1],
+            base64.b64encode(GITHUB_APP_PRIVATE_KEY.encode()).decode(),
             "test-sentinel-admin-password-0004",
             "test-sentinel-certificate-0005",
             "-----BEGIN CERTIFICATE-----",
@@ -530,6 +555,10 @@ class VerifyPlatformTests(unittest.TestCase):
                 "not reconciled in the last 15 minutes",
             ),
             (lambda status: status.pop("reconciledAt"), "no reconciliation time"),
+            (
+                lambda status: status.update(reconciledAt="2026-12-27T12:02:01Z"),
+                "reconciled in the future",
+            ),
             (lambda status: status["sync"].pop("revision"), "no synchronized commit"),
             (
                 lambda status: status["sync"].update(revision="main"),
@@ -548,8 +577,8 @@ class VerifyPlatformTests(unittest.TestCase):
                 "reports InvalidSpecError",
             ),
             (
-                lambda status: status.update(conditions=[{"type": "Unheard"}]),
-                "reports Unheard",
+                lambda status: status.update(conditions=[{"type": "Unheard-canary"}]),
+                "reports an unknown condition",
             ),
         )
         for mutate, expected in cases:
@@ -558,6 +587,119 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn("FAIL repository-scope", output)
                 self.assertIn(expected, output)
+                self.assertNotIn("canary", output)
+        code, output, _ = run(
+            lambda status: status.update(reconciledAt="2026-12-27T12:02:00Z")
+        )
+        self.assertEqual(code, 0, output)
+
+    def github_answers(self, **changes):
+        answers = passing_answers()
+        answers["probe"]["github"].update(changes)
+        return answers
+
+    def test_repository_scope_fails_when_github_does_not_confirm_the_app(self) -> None:
+        def installation(**changes):
+            body = dict(passing_answers()["probe"]["github"]["body"], **changes)
+            return {"body": body}
+
+        cases = (
+            ({"status": 401}, "refused the App credential with HTTP 401"),
+            ({"status": 403}, "with HTTP 403"),
+            ({"status": 404}, "with HTTP 404"),
+            (installation(app_id=1), "belongs to another App"),
+            (installation(suspended_at="canary"), "is suspended"),
+            (installation(repository_selection="all"), "not limited to selected"),
+            (
+                installation(permissions={"contents": "write", "metadata": "read"}),
+                "exactly contents:read and metadata:read",
+            ),
+            (
+                installation(
+                    permissions={"contents": "read", "metadata": "read", "issues": "read"}
+                ),
+                "exactly contents:read",
+            ),
+            (installation(permissions={"metadata": "read"}), "exactly contents:read"),
+        )
+        for changes, expected in cases:
+            with self.subTest(expected=expected):
+                code, output, _ = self.run_command(
+                    ["--gate", "repository-scope"],
+                    answers=self.github_answers(**changes),
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn(expected, output)
+                self.assertNotIn("canary", output)
+
+    def test_repository_scope_unanswered_github_is_an_error(self) -> None:
+        for changes in ({"status": 500}, {"status": 301}, {"error": "network"}):
+            with self.subTest(changes=changes):
+                code, output, _ = self.run_command(
+                    ["--gate", "repository-scope"],
+                    answers=self.github_answers(**changes),
+                )
+                self.assertEqual(code, 2, output)
+
+    def test_repository_scope_fails_on_an_unusable_private_key(self) -> None:
+        answers = passing_answers()
+        answers["requests"]["GET /api/v1/namespaces/argocd/secrets"]["body"]["items"][
+            0
+        ]["data"]["githubAppPrivateKey"] = base64.b64encode(b"canary-key").decode()
+        code, output, _ = self.run_command(
+            ["--gate", "repository-scope"], answers=answers
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("not a usable RSA key", output)
+        self.assertNotIn("canary", output)
+
+    def test_github_app_token_is_short_lived_and_signed_by_the_key(self) -> None:
+        now = datetime(2026, 12, 27, 12, 0, tzinfo=timezone.utc)
+        token = self.verify.github_app_token("123", GITHUB_APP_PRIVATE_KEY, now)
+        header, claims, signature = (
+            base64.urlsafe_b64decode(part + "=" * (-len(part) % 4))
+            for part in token.split(".")
+        )
+        self.assertEqual(json.loads(header), {"alg": "RS256", "typ": "JWT"})
+        claims_document = json.loads(claims)
+        self.assertEqual(claims_document["iss"], "123")
+        self.assertEqual(claims_document["iat"], int(now.timestamp()) - 60)
+        self.assertEqual(claims_document["exp"], int(now.timestamp()) + 300)
+        serialization.load_pem_private_key(
+            GITHUB_APP_PRIVATE_KEY.encode(), password=None
+        ).public_key().verify(
+            signature,
+            token.rsplit(".", 1)[0].encode(),
+            padding.PKCS1v15(),
+            hashes.SHA256(),
+        )
+
+    def test_github_client_sends_one_get_and_quotes_nothing(self) -> None:
+        requests = []
+
+        def opener(request, timeout):
+            requests.append(request)
+            raise urllib.error.HTTPError(request.full_url, 401, "canary", {}, None)
+
+        client = self.verify.GitHubAppClient(opener=opener)
+        self.assertEqual(client.installation("42", "jwt"), (401, None))
+        self.assertEqual(
+            [(r.get_method(), r.full_url, r.data) for r in requests],
+            [("GET", "https://api.github.com/app/installations/42", None)],
+        )
+
+        def broken(request, timeout):
+            raise urllib.error.URLError("canary jwt")
+
+        with self.assertRaises(self.verify.ClusterUnreachable) as raised:
+            self.verify.GitHubAppClient(opener=broken).installation("42", "jwt")
+        self.assertNotIn("canary", str(raised.exception))
+        with self.assertRaises(self.verify.ClusterUnreachable):
+            client.installation("42/../x", "jwt")
+        self.assertEqual(len(requests), 1)
+        self.assertIsNone(
+            self.verify._NoRedirect().redirect_request(None, None, 302, "", {}, "x")
+        )
 
     def test_repository_scope_negative_cases(self) -> None:
         path = "GET /api/v1/namespaces/argocd/secrets"
@@ -2122,6 +2264,16 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertIn("FAIL gateway", output)
                 self.assertIn(expected, output)
 
+    def test_gateway_reports_no_unknown_listener_condition_type(self) -> None:
+        answers = load_json(GATEWAY_FIXTURE)
+        answers["requests"][GATEWAY_PATH]["body"]["status"]["listeners"][0][
+            "conditions"
+        ].append({"type": "canary-type", "status": "True", "observedGeneration": -1})
+        code, output, _ = self.run_command(["--gate", "gateway"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("an unknown condition observedGeneration is stale", output)
+        self.assertNotIn("canary", output)
+
     def test_gateway_api_error_exits_two(self) -> None:
         for scenario in (
             "http-500",
@@ -2163,7 +2315,7 @@ class VerifyPlatformTests(unittest.TestCase):
             mutate(answers["probe"])
         return self.run_command(["--gate", "argocd-sso"], answers=answers)
 
-    def test_https_probe_allows_only_gets_and_two_named_posts(self) -> None:
+    def test_https_probe_allows_only_gets_and_one_named_post(self) -> None:
         probe = self.verify.HttpProbeClient(timeout=0.1)
         sent: list[bytes] = []
 
@@ -2204,10 +2356,10 @@ class VerifyPlatformTests(unittest.TestCase):
             grpc_web = probe.argocd_settings_grpc_web(
                 "192.0.2.1", 443, "example.test"
             )
-            login = probe.https_admin_login("192.0.2.1", 443, "example.test")
             connect.reset_mock()
             for method, path, body in (
                 ("POST", "/api/v1/session", b""),
+                ("POST", "/api/v1/session", b'{"username":"admin","password":"x"}'),
                 ("POST", "/session.SessionService/Create", b""),
                 ("DELETE", "/cluster.SettingsService/Get", b""),
                 ("DELETE", "/api/v1/session", b""),
@@ -2230,7 +2382,6 @@ class VerifyPlatformTests(unittest.TestCase):
                 "body": b"\x80\0\0\0\0",
             },
         )
-        self.assertEqual(login["status"], 401)
         get_head, _, get_body = sent[0].partition(b"\r\n\r\n")
         self.assertTrue(get_head.startswith(b"GET /api/v1/settings HTTP/1.1\r\n"))
         self.assertEqual(get_body, b"")
@@ -2240,12 +2391,35 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertIn(b"\r\nContent-Type: application/grpc-web+proto\r\n", grpc_head)
         self.assertEqual(grpc_payload, bytes(5))
-        login_head, login_body = sent[2].split(b"\r\n\r\n", 1)
-        self.assertTrue(login_head.startswith(b"POST /api/v1/session HTTP/1.1\r\n"))
-        self.assertIn(b"Content-Type: application/json\r\n", login_head)
-        self.assertEqual(json.loads(login_body)["username"], "admin")
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(
+            {
+                name
+                for name in vars(self.verify.HttpProbeClient)
+                if not name.startswith("_")
+            },
+            {"https_get", "argocd_settings_grpc_web", "negotiated_alpn", "tcp_connect"},
+        )
 
-    def test_argocd_sso_passes_without_any_kubernetes_read(self) -> None:
+    def test_https_probe_reports_the_alpn_protocol_and_sends_nothing(self) -> None:
+        context = mock.Mock()
+        tls = context.wrap_socket.return_value
+        tls.__enter__ = lambda self_: tls
+        tls.__exit__ = lambda *args: False
+        tls.selected_alpn_protocol.return_value = "h2"
+        with mock.patch.object(
+            self.verify.socket, "create_connection"
+        ), mock.patch.object(
+            self.verify.ssl, "create_default_context", return_value=context
+        ):
+            alpn = self.verify.HttpProbeClient().negotiated_alpn(
+                "192.0.2.1", 443, "example.test"
+            )
+        self.assertEqual(alpn, "h2")
+        context.set_alpn_protocols.assert_called_once_with(["h2", "http/1.1"])
+        tls.sendall.assert_not_called()
+
+    def test_argocd_sso_passes(self) -> None:
         code, output, _ = self.run_argocd_sso()
         self.assertEqual(code, 0, output)
         self.assertIn("PASS argocd-sso", output)
@@ -2263,7 +2437,7 @@ class VerifyPlatformTests(unittest.TestCase):
             (answer(ARGOCD_APPLICATIONS_KEY, status=403), "expected 401"),
             (answer(ARGOCD_SETTINGS_KEY, status=404), "returned HTTP 404, expected 200"),
             (answer(ARGOCD_SETTINGS_KEY, body="{}"), "no Dex GitHub connector"),
-            (answer(ARGOCD_SETTINGS_KEY, body="<html>"), "no Dex GitHub connector"),
+            (answer(ARGOCD_SETTINGS_KEY, body="<html>"), "did not return the public"),
             (
                 answer(
                     ARGOCD_SETTINGS_KEY,
@@ -2282,22 +2456,47 @@ class VerifyPlatformTests(unittest.TestCase):
             ),
             (
                 answer(ARGOCD_GRPC_WEB_KEY, body_base64=""),
-                "ended with gRPC status missing",
+                "ended with gRPC status missing, expected OK",
             ),
             (
                 answer(
                     ARGOCD_GRPC_WEB_KEY,
                     body_base64=grpc_web_body(b"settings", b"grpc-status: 12\r\n"),
                 ),
-                "ended with gRPC status 12",
+                "ended with gRPC status UNIMPLEMENTED",
             ),
             (
                 answer(
                     ARGOCD_GRPC_WEB_KEY,
                     body_base64=grpc_web_body(b"", b"grpc-status: 0\r\n"),
                 ),
-                "returned no settings",
+                "did not return settings with the URL",
             ),
+            (
+                answer(
+                    ARGOCD_GRPC_WEB_KEY,
+                    body_base64=grpc_web_body(b"", b"grpc-status: canary\r\n"),
+                ),
+                "ended with gRPC status unknown",
+            ),
+            (
+                answer(
+                    ARGOCD_GRPC_WEB_KEY,
+                    body_base64=grpc_web_body(b"settings", b"grpc-status: 0\r\n"),
+                ),
+                "did not return settings with the URL",
+            ),
+            (
+                answer(
+                    ARGOCD_GRPC_WEB_KEY,
+                    body_base64=grpc_web_body(
+                        b"\x0a\x15https://example.invalid", b"grpc-status: 0\r\n"
+                    ),
+                ),
+                "did not return settings with the URL",
+            ),
+            (lambda probe: probe["http"].update(alpn="http/1.1"), "HTTP/2 by ALPN"),
+            (lambda probe: probe["http"].update(alpn=None), "HTTP/2 by ALPN"),
             (
                 answer(
                     ARGOCD_GRPC_WEB_KEY,
@@ -2321,6 +2520,57 @@ class VerifyPlatformTests(unittest.TestCase):
                 code, output, _ = self.run_argocd_sso(mutate)
                 self.assertEqual(code, 1, output)
                 self.assertIn("FAIL argocd-sso", output)
+                self.assertIn(expected, output)
+                self.assertNotIn("canary", output)
+
+    def test_argocd_sso_requires_the_declared_policy_and_session_limits(self) -> None:
+        def data(path, **changes):
+            def mutate(entries):
+                for key, value in changes.items():
+                    target = entries[path]["body"]["data"]
+                    key = key.replace("__", ".")
+                    if value is None:
+                        target.pop(key)
+                    else:
+                        target[key] = value
+
+            return mutate
+
+        def dex(old, new):
+            def mutate(entries):
+                target = entries[ARGOCD_CM_PATH]["body"]["data"]
+                self.assertIn(old, target["dex.config"])
+                target["dex.config"] = target["dex.config"].replace(old, new)
+
+            return mutate
+
+        policy = "argocd-rbac-cm does not hold exactly"
+        session = "argocd-cm does not hold the declared Dex expiry"
+        cases = (
+            (data(ARGOCD_RBAC_CM_PATH, policy__csv="g, 1, role:admin"), policy),
+            (data(ARGOCD_RBAC_CM_PATH, policy__default="role:readonly"), policy),
+            (data(ARGOCD_RBAC_CM_PATH, scopes="[groups]"), policy),
+            (data(ARGOCD_RBAC_CM_PATH, scopes=None), policy),
+            (data(ARGOCD_RBAC_CM_PATH, policy__extra__csv="g, 2, role:admin"), policy),
+            (dex("idTokens: 8h", "idTokens: 24h"), session),
+            (dex("absoluteLifetime: 8h", "absoluteLifetime: 24h"), session),
+            (dex("- authorization_code", "- refresh_token"), session),
+            (dex("    grantTypes:\n      - authorization_code\n", ""), session),
+            (data(ARGOCD_CM_PATH, dex__config=None), session),
+            (data(ARGOCD_CM_PATH, dex__config=": ["), session),
+            (
+                lambda entries: entries[ARGOCD_RBAC_CM_PATH].update(status=404),
+                "configmap/argocd-rbac-cm is missing",
+            ),
+        )
+        for mutate, expected in cases:
+            with self.subTest(expected=expected):
+                answers = load_json(ARGOCD_SSO_FIXTURE)
+                mutate(answers["requests"])
+                code, output, _ = self.run_command(
+                    ["--gate", "argocd-sso"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
                 self.assertIn(expected, output)
 
     def test_argocd_sso_unanswered_probes_exit_two(self) -> None:
@@ -2372,18 +2622,16 @@ class VerifyPlatformTests(unittest.TestCase):
             )
 
         cases = (
-            (answer(ARGOCD_SESSION_KEY, status=200), "login as admin returned HTTP 200"),
-            (answer(ARGOCD_SESSION_KEY, status=404), "expected 401"),
             (
                 answer(ARGOCD_APPLICATIONS_KEY, status=200),
                 "anonymous /api/v1/applications returned HTTP 200",
             ),
-            (answer(ARGOCD_SETTINGS_KEY, status=500), "did not return the public"),
+            (answer(ARGOCD_SETTINGS_KEY, status=500), "returned HTTP 500, expected 200"),
             (answer(ARGOCD_SETTINGS_KEY, body="<html>"), "did not return the public"),
             # Argo CD omits userLoginsDisabled when a local account can sign in.
             (settings(userLoginsDisabled=None), "a local account can sign in"),
             (settings(execEnabled=True), "the web terminal is enabled"),
-            (answer(ARGOCD_SESSION_KEY, error="certificate"), "verification failed"),
+            (answer(ARGOCD_SETTINGS_KEY, error="certificate"), "verification failed"),
             (data(ARGOCD_CM_PATH, "accounts.robot"), "has accounts.robot"),
             (
                 data(ARGOCD_SECRET_PATH, "accounts.robot.tokens"),
@@ -2396,6 +2644,15 @@ class VerifyPlatformTests(unittest.TestCase):
             (
                 data(ARGOCD_SECRET_PATH, "admin.passwordMtime"),
                 "holds administrator password data",
+            ),
+            (data(ARGOCD_SECRET_PATH, "admin.tokens"), "holds administrator tokens"),
+            (
+                lambda answers: answers["requests"][ARGOCD_PROJECTS_PATH]["body"][
+                    "items"
+                ][1].update(
+                    status={"jwtTokensByRole": {"deployer": {"items": [{"iat": 1}]}}}
+                ),
+                "AppProject tokens recorded by platform",
             ),
             (
                 lambda answers: answers["requests"][ARGOCD_INITIAL_SECRET_PATH].update(
@@ -2422,7 +2679,7 @@ class VerifyPlatformTests(unittest.TestCase):
     def test_argocd_local_access_unanswered_requests_exit_two(self) -> None:
         cases = (
             lambda answers: answers["probe"]["http"]["https_requests"].pop(
-                ARGOCD_SESSION_KEY
+                ARGOCD_SETTINGS_KEY
             ),
             lambda answers: answers["requests"].pop(ARGOCD_INITIAL_SECRET_PATH),
             lambda answers: answers["requests"][ARGOCD_SECRET_PATH].update(status=403),
@@ -2431,62 +2688,6 @@ class VerifyPlatformTests(unittest.TestCase):
             code, output, _ = self.run_argocd_local_access(mutate)
             self.assertEqual(code, 2, output)
             self.assertIn("ERROR argocd-local-access", output)
-
-    def test_http_probe_admin_login_uses_a_random_wrong_password(self) -> None:
-        sent: list[bytes] = []
-
-        class Connection:
-            def __enter__(self):
-                return self
-
-            def __exit__(self, *args):
-                return False
-
-            def sendall(self, data: bytes) -> None:
-                sent.append(data)
-                self.answer = [b"HTTP/1.1 401 Unauthorized\r\n\r\n", b""]
-
-            def recv(self, size: int) -> bytes:
-                return self.answer.pop(0)
-
-        context = mock.Mock()
-        context.wrap_socket.return_value = Connection()
-        probe = self.verify.HttpProbeClient(timeout=0.1)
-        with mock.patch.object(
-            self.verify.socket, "create_connection", return_value=Connection()
-        ), mock.patch.object(
-            self.verify.ssl, "create_default_context", return_value=context
-        ):
-            for _ in range(2):
-                result = probe.https_admin_login(
-                    "192.168.0.240", 443, "argocd.apps.justinhayes.me"
-                )
-                self.assertEqual(result["status"], 401)
-            probe.https_get("192.168.0.240", 443, "argocd.apps.justinhayes.me")
-        passwords = []
-        for request in sent[:2]:
-            head, body = request.split(b"\r\n\r\n", 1)
-            self.assertTrue(head.startswith(b"POST /api/v1/session HTTP/1.1\r\n"))
-            self.assertIn(b"Content-Type: application/json\r\n", head)
-            self.assertIn(f"Content-Length: {len(body)}".encode(), head)
-            document = json.loads(body)
-            self.assertEqual(document["username"], "admin")
-            passwords.append(document["password"])
-        self.assertNotEqual(passwords[0], passwords[1])
-        self.assertTrue(sent[2].startswith(b"GET / HTTP/1.1\r\n"))
-        self.assertEqual(
-            {
-                name
-                for name in vars(self.verify.HttpProbeClient)
-                if not name.startswith("_")
-            },
-            {
-                "https_get",
-                "https_admin_login",
-                "argocd_settings_grpc_web",
-                "tcp_connect",
-            },
-        )
 
     def test_gateway_route_passes(self) -> None:
         answers = load_json(GATEWAY_ROUTE_FIXTURE)
@@ -3384,7 +3585,6 @@ class VerifyPlatformTests(unittest.TestCase):
 
     def test_readonly_role_passes_when_reads_allowed_and_the_rest_refused(self) -> None:
         answers = load_json(READONLY_ROLE_FIXTURE)
-        answers["requests"] = {}
         code, output, _ = self.run_command(
             ["--gate", "readonly-role"], answers=answers
         )
@@ -3418,6 +3618,45 @@ class VerifyPlatformTests(unittest.TestCase):
                 )
                 self.assertEqual(code, 1, output)
                 self.assertIn(f"read actions refused: {action}", output)
+
+    def test_readonly_role_fails_on_bindings_the_reviews_cannot_see(self) -> None:
+        user = {"kind": "User", "name": "alexandria-readonly"}
+        cases = (
+            (ROLE_BINDINGS, "one", [user], "also named by RoleBinding apps/one"),
+            (
+                CLUSTER_ROLE_BINDINGS,
+                "two",
+                [user],
+                "also named by ClusterRoleBinding two",
+            ),
+            (ROLE_BINDINGS, "alexandria-readonly", [user], "also named by RoleBinding"),
+            (
+                ROLE_BINDINGS,
+                "three",
+                [{"kind": "Group", "name": "system:authenticated"}],
+                "every user is named by RoleBinding apps/three",
+            ),
+            (
+                ROLE_BINDINGS,
+                "four",
+                [{"kind": "Group", "name": "system:unauthenticated"}],
+                "every user is named by RoleBinding apps/four",
+            ),
+        )
+        for path, name, subjects, expected in cases:
+            with self.subTest(expected=expected):
+                answers = load_json(READONLY_ROLE_FIXTURE)
+                answers["requests"][path]["body"]["items"].append(
+                    {
+                        "metadata": {"name": name, "namespace": "apps"},
+                        "subjects": subjects,
+                    }
+                )
+                code, output, _ = self.run_command(
+                    ["--gate", "readonly-role"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn(expected, output)
 
     def test_readonly_role_without_a_decision_is_an_error(self) -> None:
         cluster = mock.Mock()
@@ -3464,10 +3703,18 @@ class VerifyPlatformTests(unittest.TestCase):
             ("PUT", self.verify.SUBJECT_ACCESS_REVIEW_PATH),
             ("PATCH", "/api/v1/nodes/one"),
             ("DELETE", "/api/v1/namespaces/default/pods/one"),
+            ("POST", self.verify.SUBJECT_ACCESS_REVIEW_PATH),
+            ("GET", "/api/v1/namespaces/default/pods/real/exec?command=true"),
+            ("GET", "/api/v1/namespaces/default/pods/real/attach"),
+            ("GET", "/api/v1/namespaces/default/pods/real/portforward"),
+            ("GET", "/api/v1/nodes/real/proxy/healthz"),
+            ("GET", "/api/v1/namespaces/default/services/real/proxy/"),
         ):
             with self.subTest(method=method, path=path):
                 with self.assertRaises(ValueError):
                     cluster._send(method, path, {})
+        with self.assertRaises(ValueError):
+            cluster._send("GET", "/api/v1/nodes", {}, {})
         cluster._api.call_api.assert_not_called()
         self.assertEqual(SCRIPT.read_text(encoding="utf-8").count("call_api("), 1)
 
@@ -3498,8 +3745,8 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("scripts/issue-readonly-credential.sh", output)
 
     def test_readonly_credential_needs_every_refusal_to_be_403(self) -> None:
-        for action, method, path, _ in self.verify.READONLY_REFUSAL_PROBES:
-            for status in (200, 201, 401, 404, 500):
+        for action, method, path, _ in self.recorded_probes():
+            for status in (200, 201, 400, 404, 409):
                 with self.subTest(action=action, status=status):
                     answers = load_json(READONLY_CREDENTIAL_FIXTURE)
                     answers["requests"][f"{method} {path}"]["status"] = status
@@ -3507,9 +3754,31 @@ class VerifyPlatformTests(unittest.TestCase):
                     self.assertEqual(code, 1, output)
                     self.assertIn(f"{action} not refused (HTTP {status})", output)
 
+    def recorded_probes(self):
+        """The probes as a recording names them: without a random suffix."""
+        return self.verify.readonly_refusal_probes("alexandria-readiness-absent")
+
+    def test_readonly_credential_unanswered_requests_exit_two(self) -> None:
+        keys = [f"{method} {path}" for _, method, path, _ in self.recorded_probes()]
+        keys.append(f"GET {self.verify.READONLY_LOG_PODS_PATH}")
+        keys.append("GET /api/v1/namespaces/kube-system/pods/coredns-a/log?tailLines=1")
+        for key in keys:
+            for status in (401, 500, 503):
+                with self.subTest(key=key, status=status):
+                    answers = load_json(READONLY_CREDENTIAL_FIXTURE)
+                    answers["requests"][key] = {"status": status, "body": {}}
+                    code, output, _ = self.run_readonly_credential(answers)
+                    self.assertEqual(code, 2, output)
+                    self.assertIn(f"HTTP {status}", output)
+            with self.subTest(key=key, unanswered=True):
+                answers = load_json(READONLY_CREDENTIAL_FIXTURE)
+                del answers["requests"][key]
+                code, output, _ = self.run_readonly_credential(answers)
+                self.assertEqual(code, 2, output)
+
     def test_readonly_credential_probes_what_the_ticket_forbids(self) -> None:
         self.assertEqual(
-            [action for action, *_ in self.verify.READONLY_REFUSAL_PROBES],
+            [action for action, *_ in self.recorded_probes()],
             [
                 "get a Secret",
                 "create a ConfigMap",
@@ -3525,7 +3794,7 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         # Nothing can change: a probe that is not a GET is a server-side dry
         # run or names an object that does not exist, and a delete is both.
-        for action, method, path, _ in self.verify.READONLY_REFUSAL_PROBES:
+        for action, method, path, _ in self.recorded_probes():
             with self.subTest(action=action):
                 absent = "/alexandria-readiness-absent" in path
                 dry_run = path.endswith("?dryRun=All")
@@ -3563,13 +3832,18 @@ class VerifyPlatformTests(unittest.TestCase):
 
         cluster = object.__new__(self.verify.KubernetesCluster)
         cluster._api = mock.Mock()
-        for _, method, path, body in self.verify.READONLY_REFUSAL_PROBES:
+        name = self.verify.new_absent_name()
+        self.assertRegex(name, r"^alexandria-readiness-absent-[0-9a-f]{12}$")
+        self.assertNotEqual(name, self.verify.new_absent_name())
+        for _, method, path, body in self.verify.readonly_refusal_probes(name):
             with self.subTest(method=method, path=path):
                 cluster._api.call_api.side_effect = ApiException(status=403)
                 self.assertEqual(cluster.probe(method, path, body).status, 403)
                 self.assertEqual(
                     cluster._api.call_api.call_args.args[:2], (path, method)
                 )
+                if method == "DELETE":
+                    self.assertIsNone(cluster._api.call_api.call_args.kwargs["body"])
         cluster._api.call_api.side_effect = ApiException(status=0)
         with self.assertRaises(self.verify.ClusterUnreachable):
             cluster.probe("GET", "/api/v1/nodes")
@@ -3582,6 +3856,33 @@ class VerifyPlatformTests(unittest.TestCase):
             with self.subTest(refused=path):
                 with self.assertRaises(ValueError):
                     cluster.probe(method, path)
+        # A probe is refused with another body, without its dry run, with any
+        # other query, or for a name without this run's kind of suffix.
+        fixed = self.verify.readonly_refusal_probes("alexandria-readiness-absent")
+        for _, method, path, body in self.verify.readonly_refusal_probes(name):
+            if method == "GET":
+                continue
+            variants = [
+                (method, path, {"spec": {}}),
+                (method, path.replace("?dryRun=All", ""), body),
+                (method, path + ("&" if "?" in path else "?") + "extra=1", body),
+                ("PUT", path, body),
+            ]
+            if "?dryRun=All" not in path:
+                # Without a dry run to drop, that variant is the probe itself.
+                variants.remove((method, path, body))
+            if body is not None:
+                variants.append((method, path, None))
+            for variant in variants:
+                with self.subTest(variant=variant[:2], body=variant[2]):
+                    with self.assertRaises(ValueError):
+                        cluster.probe(*variant)
+        for _, method, path, body in fixed:
+            if method == "GET":
+                continue
+            with self.subTest(unsuffixed=path):
+                with self.assertRaises(ValueError):
+                    cluster.probe(method, path, body)
         cluster._api.call_api.assert_not_called()
 
     def run_with_kubeconfigs(self, arguments, *, readonly: Path, now=None):
@@ -3702,8 +4003,9 @@ class VerifyPlatformTests(unittest.TestCase):
             return recorded(cluster, method, path)
 
         admin: set[str] = set()
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
         for verdict, answers in (
-            ("BootstrapReady", passing_answers()),
+            ("BootstrapReady", passing_answers(now)),
             ("PlatformReady", self.build_platform_ready_answers()),
         ):
             for gate in self.verify.VERDICT_GATES[verdict]:
@@ -3727,6 +4029,7 @@ class VerifyPlatformTests(unittest.TestCase):
 
     def test_readonly_role_covers_every_read_of_the_non_admin_gates(self) -> None:
         paths: set[str] = set()
+        now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
         recorded_get = self.verify.RecordedCluster.get
 
         def recording_get(cluster, path):
@@ -3734,7 +4037,7 @@ class VerifyPlatformTests(unittest.TestCase):
             return recorded_get(cluster, path)
 
         for verdict, answers in (
-            ("BootstrapReady", passing_answers()),
+            ("BootstrapReady", passing_answers(now)),
             ("PlatformReady", self.build_platform_ready_answers()),
         ):
             arguments = []
@@ -3782,6 +4085,10 @@ class VerifyPlatformTests(unittest.TestCase):
             ["--verdict", "BootstrapReady", "--gate", "api-reachable"],
             ["--gate", "unknown-gate"],
             ["--verdict", "UnknownVerdict"],
+            ["--gate", "api-reachable", "--kubeconfig", ""],
+            ["--gate", "api-reachable", "--kubeconfig="],
+            ["--gate", "api-reachable", "--context", ""],
+            ["--gate", "api-reachable", "--context", " "],
         ):
             with self.subTest(arguments=arguments):
                 code, _, stderr = self.run_command(arguments)

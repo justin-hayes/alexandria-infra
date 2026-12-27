@@ -1,5 +1,34 @@
 {
-  "requests": {},
+  "requests": {
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-cm": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "argocd-cm",
+          "namespace": "argocd"
+        },
+        "data": {
+          "admin.enabled": "false",
+          "dex.config": "expiry:\n  idTokens: 8h\n  refreshTokens:\n    absoluteLifetime: 8h\nconnectors:\n  - type: github\n    id: github\n    name: GitHub\n    grantTypes:\n      - authorization_code\n    config:\n      clientID: $argocd-dex-github:clientID\n      clientSecret: $argocd-dex-github:clientSecret\n"
+        }
+      }
+    },
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-rbac-cm": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "argocd-rbac-cm",
+          "namespace": "argocd"
+        },
+        "data": {
+          "policy.csv": "g, 1644362, role:admin",
+          "policy.default": "role:none",
+          "policy.matchMode": "glob",
+          "scopes": "[federated_claims.user_id]"
+        }
+      }
+    }
+  },
   "probe": {
     "resolver": {
       "queries": {
@@ -31,7 +60,8 @@
           "content_type": "application/grpc-web+proto",
           "body_base64": "AAAAAHwKImh0dHBzOi8vYXJnb2NkLmFwcHMuanVzdGluaGF5ZXMubWUSGgoYCgZHaXRIdWISBmdpdGh1YhoGZ2l0aHViIhthcmdvY2QuYXJnb3Byb2ouaW8vaW5zdGFuY2U6AhABQgQKABIASgCSAQphbm5vdGF0aW9u6AEB+AEBgAAAABBncnBjLXN0YXR1czogMA0K"
         }
-      }
+      },
+      "alpn": "h2"
     }
   }
 }

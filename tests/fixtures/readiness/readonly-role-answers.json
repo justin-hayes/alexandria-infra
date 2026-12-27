@@ -127,5 +127,56 @@
       "watch tailscale.com/proxygroups",
       "get /pods/log"
     ]
+  },
+  "requests": {
+    "GET /apis/rbac.authorization.k8s.io/v1/rolebindings": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "system:controller:bootstrap-signer",
+              "namespace": "kube-public"
+            },
+            "subjects": [
+              {
+                "kind": "ServiceAccount",
+                "name": "bootstrap-signer",
+                "namespace": "kube-system"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "GET /apis/rbac.authorization.k8s.io/v1/clusterrolebindings": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "alexandria-readonly"
+            },
+            "subjects": [
+              {
+                "kind": "User",
+                "name": "alexandria-readonly"
+              }
+            ]
+          },
+          {
+            "metadata": {
+              "name": "system:basic-user"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "name": "system:authenticated"
+              }
+            ]
+          }
+        ]
+      }
+    }
   }
 }

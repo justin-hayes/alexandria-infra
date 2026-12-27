@@ -219,7 +219,9 @@ admin file.
 
 The command reads the cluster with `GET` requests and `SubjectAccessReview`
 creations (which store nothing) and sends the refusal probes of
-`readonly-credential`. It also queries the Tailscale API for the tailnet
+`readonly-credential`; its Kubernetes adapter refuses any other request,
+including a probe without its server-side dry run or with another body. It also
+sends one `GET` to the GitHub API about the repository credential, queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
 `tailscale/operator-oauth` Secret, sends read-only UDP and TCP DNS queries
 with recursion desired (`RD=1`) to the private DNS Tailscale Service address
@@ -229,10 +231,10 @@ effective Tailscale split DNS mapping with the read-only
 `tailscale dns status` command, checks that the local route to the Gateway
 address uses a `tailscale` interface, runs read-only HTTPS/TLS and TCP
 connection probes against the Gateway address `192.168.0.240` including the
-smoke `/dial` requests, one read-only gRPC-web POST to Argo CD and one
-administrator-login refusal POST with a random wrong password, and never
-changes the cluster, the tailnet, either service, or port state; OAuth
-credentials and tokens are never printed or written to reports.
+smoke `/dial` requests, and sends one read-only gRPC-web POST to Argo CD. It
+never changes the cluster, the tailnet, either service, or port state; keys,
+OAuth credentials and tokens are never printed or written to reports.
+`--kubeconfig` and `--context` must not be empty.
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
@@ -342,33 +344,54 @@ every read the platform's read-only `ClusterRole` grants (get, list and watch on
 the named resources, and get on Pod logs) is allowed and every excluded action
 is refused: changes to those resources, Secrets, ServiceAccount tokens, RBAC,
 certificate requests, exec, attach, port-forward, and the Pod, Service and Node
-proxies. `argocd-sso` resolves `argocd.apps.justinhayes.me` to `192.168.0.240`
+proxies. A grant in one namespace or on one name would escape those reviews, so
+it also lists every binding: only the `alexandria-readonly`
+`ClusterRoleBinding` may name the user, and no `RoleBinding` may name
+`system:authenticated` or `system:unauthenticated`. `argocd-sso` resolves `argocd.apps.justinhayes.me` to `192.168.0.240`
 and sends three HTTPS requests with certificate verification and no credential:
 a GET of `/api/v1/settings` must answer 200 and report a Dex connector of type
 `github`, a GET of `/api/v1/applications` must be refused with 401, and a
 gRPC-web POST to `/cluster.SettingsService/Get`, the read-only method the
-`argocd` CLI calls first, must return the settings with gRPC status 0. It reads
-nothing through the Kubernetes API.
+`argocd` CLI calls first, must return the settings, with the declared URL, and
+gRPC status 0. The Gateway must also negotiate HTTP/2 by ALPN, which the CLI
+needs. Through the Kubernetes API it reads two ConfigMaps and compares them with
+what `ansible/playbooks/bootstrap-argocd.yml` declares: `argocd-rbac-cm` must
+hold exactly that policy, default role and scopes, and `argocd-cm` that Dex
+expiry and connector grant types, which end a GitHub session 8 hours after
+sign-in. The gate cannot sign in to GitHub. So it proves that sign-in is set up
+as declared and that anonymous requests are refused; the operator proves the
+rest of READY-04, that their own account signs in and has its rights, and that
+another subject has none.
 `argocd-local-access` uses the admin context because it reads Secrets. At the
-same address it sends one login as `admin` with a random wrong password, which
-must be refused with 401; an anonymous `/api/v1/applications`, which must be
-refused with 401; and `/api/v1/settings`, which must report
-`userLoginsDisabled` true and no `execEnabled` (Argo CD leaves out a false
-value). In the cluster it requires no `accounts.` key in `argocd-cm` or
-`argocd-secret`, no administrator password hash or time, no
-`argocd-initial-admin-secret`, and no AppProject role, which could issue
-automation tokens. It fails while the break-glass administrator is on.
+same address an anonymous `/api/v1/applications` must be refused with 401, and
+`/api/v1/settings` must report `userLoginsDisabled` true, which Argo CD computes
+from its live accounts, and no `execEnabled` (Argo CD leaves out a false value).
+It tries no login, because Argo CD counts failed logins and that could delay a
+recovery login. In the cluster it requires no `accounts.` key in `argocd-cm` or
+`argocd-secret`, no administrator password hash, time or token, no
+`argocd-initial-admin-secret`, and no AppProject role or recorded project
+token. It fails while the break-glass administrator is on.
 `readonly-credential` uses the read-only file for real requests, and passes when
 its certificate has at least 7 days left, listing Pods and reading a Pod log
-work, and these are refused with HTTP 403: reading a Secret, creating or
+work (a 401, a server error or no answer is an evaluation error), and these are refused with HTTP 403: reading a Secret, creating or
 deleting a ConfigMap, exec, attach, port-forward, Node proxy, creating a
 ServiceAccount token, and listing ClusterRoles or certificate requests. The
 requests that would change something are server-side dry runs or name an object
-that does not exist, so nothing changes whatever the answer.
+that does not exist, with a new random suffix on every run, so nothing changes
+whatever the answer. A 401 or server error on one of them is an evaluation
+error.
 In `BootstrapReady`, `repository-scope` passes when `argocd` holds exactly one
 repository Secret with only the declared GitHub App fields and no credential
-template, and the root Application proves the connection: reconciled in the
-last 15 minutes, synchronized to a commit revision, with no condition other than a warning.
+template; GitHub confirms the credential; and the root Application proves the
+connection: reconciled in the last 15 minutes (and not more than 2 minutes in
+the future), synchronized to a commit revision, with no condition other than a
+warning. To confirm the credential, the command signs a short-lived App JWT in
+memory with the Secret's private key and sends one `GET` for the declared
+installation to `api.github.com`, creating no installation token. The
+installation must belong to the declared App, not be suspended, cover selected
+repositories only, and permit exactly `contents:read` and `metadata:read`. HTTP
+401, 403 or 404 fails the gate; a network or server error is an evaluation
+error.
 `PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
 gates yet, so it stays withheld.
 

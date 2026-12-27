@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import errno
 import ipaddress
 import json
@@ -23,7 +24,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import yaml
 
@@ -38,6 +39,7 @@ ALLOWLIST_RELATIVE = Path("docs/validation/readiness-allowlist.json")
 OWNERSHIP_RELATIVE = Path("docs/validation/ownership.json")
 VARS_RELATIVE = Path("ansible/group_vars/all/vars.yml")
 INVENTORY_RELATIVE = Path("ansible/inventory.yml")
+ARGOCD_PLAYBOOK_RELATIVE = Path("ansible/playbooks/bootstrap-argocd.yml")
 
 VERDICTS = ("BootstrapReady", "PlatformReady", "MouseionOnboardingReady")
 BOOTSTRAP_GATES = (
@@ -149,6 +151,8 @@ GATEWAY_ROUTE_EXPECTED_STATUS = 404
 GATEWAY_ROUTE_ADVERTISED = f"{GATEWAY_ADDRESS}/32"
 GATEWAY_ROUTE_DEVICE_PREFIX = "gateway-route-"
 GATEWAY_CONDITIONS = ("Accepted", "Programmed")
+# The only condition types a report may name; any other is backend text.
+GATEWAY_LISTENER_CONDITIONS = ("Accepted", "Conflicted", "Programmed", "ResolvedRefs")
 GATEWAY_LISTENER_NAME = "https"
 GATEWAY_LISTENER_PORT = 443
 GATEWAY_LISTENER_PROTOCOL = "HTTPS"
@@ -157,19 +161,41 @@ ARGOCD_HTTPS_PORT = 443
 ARGOCD_SETTINGS_PATH = "/api/v1/settings"
 ARGOCD_APPLICATIONS_PATH = "/api/v1/applications"
 # The first call `argocd login --sso --grpc-web` makes. It needs no sign-in and
-# only reads. It is one of only three kinds of HTTPS request the probe can send.
+# only reads, and is the only HTTPS request but GET that the probe can send.
 ARGOCD_GRPC_WEB_PATH = "/cluster.SettingsService/Get"
 GRPC_WEB_CONTENT_TYPE = "application/grpc-web+proto"
 GRPC_WEB_EMPTY_MESSAGE = bytes(5)
 GRPC_WEB_HEADER_LENGTH = 5
 GRPC_WEB_TRAILER_FLAG = 0x80
-ARGOCD_SESSION_PATH = "/api/v1/session"
 ARGOCD_INITIAL_ADMIN_PATH = (
     "/api/v1/namespaces/argocd/secrets/argocd-initial-admin-secret"
 )
 # How old the root Application's last reconciliation may be for the repository
 # connection to count as live.
 ROOT_RECONCILE_MAXIMUM_AGE = timedelta(minutes=15)
+# How far ahead of the control machine's clock the cluster's may run.
+CLOCK_SKEW = timedelta(minutes=2)
+# Argo CD v3.6.7's error conditions. Every other condition it sets ends in
+# "Warning".
+ARGOCD_ERROR_CONDITIONS = (
+    "ComparisonError",
+    "DeletionError",
+    "InvalidSpecError",
+    "SyncError",
+    "UnknownError",
+)
+# gRPC's status codes, by number.
+GRPC_STATUS_NAMES = dict(
+    enumerate(
+        "OK CANCELLED UNKNOWN INVALID_ARGUMENT DEADLINE_EXCEEDED NOT_FOUND "
+        "ALREADY_EXISTS PERMISSION_DENIED RESOURCE_EXHAUSTED FAILED_PRECONDITION "
+        "ABORTED OUT_OF_RANGE UNIMPLEMENTED INTERNAL UNAVAILABLE DATA_LOSS "
+        "UNAUTHENTICATED".split()
+    )
+)
+GITHUB_INSTALLATION_URL = "https://api.github.com/app/installations/"
+# Exactly what the GitHub App that reads repositories may do.
+GITHUB_APP_PERMISSIONS = {"contents": "read", "metadata": "read"}
 PLATFORM_PIN_APPLICATIONS = (
     ("cert-manager", "cert-manager", "cert-manager chart"),
     ("external-secrets", "external-secrets", "External Secrets chart"),
@@ -203,7 +229,11 @@ SMOKE_INTERNET_HOST = "1.1.1.1"
 SMOKE_INTERNET_PORT = 443
 SMOKE_HTTPS_PORT = 443
 SUBJECT_ACCESS_REVIEW_PATH = "/apis/authorization.k8s.io/v1/subjectaccessreviews"
+ROLE_BINDINGS_PATH = "/apis/rbac.authorization.k8s.io/v1/rolebindings"
+CLUSTER_ROLE_BINDINGS_PATH = "/apis/rbac.authorization.k8s.io/v1/clusterrolebindings"
 READONLY_USER = "alexandria-readonly"
+# The one ClusterRoleBinding that may name the user, in alexandria-platform.
+READONLY_BINDING = "alexandria-readonly"
 # What the API server gives a user who signs in with a client certificate.
 READONLY_GROUPS = ("system:authenticated",)
 # Every (API group, resource) the alexandria-readonly ClusterRole may read. The
@@ -290,59 +320,100 @@ READONLY_LOG_PODS_PATH = (
     "/api/v1/namespaces/kube-system/pods?labelSelector=k8s-app%3Dkube-dns"
 )
 # Refusal probes name an object that does not exist, or are server-side dry
-# runs, so nothing changes and no Secret is read even if one is allowed. Only
-# HTTP 403 counts as refused. As (action, method, path, body).
-_ABSENT = "alexandria-readiness-absent"
+# runs, so nothing changes and no Secret is read even if one is allowed. The
+# name gets a new random suffix on every run, so nothing can have taken it.
+ABSENT_PREFIX = "alexandria-readiness-absent-"
+ABSENT_NAME = re.compile(ABSENT_PREFIX + r"[0-9a-f]{12}")
 _DEFAULT_PATH = "/api/v1/namespaces/default"
-_ABSENT_POD_PATH = f"{_DEFAULT_PATH}/pods/{_ABSENT}"
-READONLY_REFUSAL_PROBES: tuple[
-    tuple[str, str, str, dict[str, Any] | None], ...
-] = (
-    ("get a Secret", "GET", f"{_DEFAULT_PATH}/secrets/{_ABSENT}", None),
-    (
-        "create a ConfigMap",
-        "POST",
-        f"{_DEFAULT_PATH}/configmaps?dryRun=All",
-        {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": _ABSENT}},
-    ),
-    (
-        "delete a ConfigMap",
-        "DELETE",
-        f"{_DEFAULT_PATH}/configmaps/{_ABSENT}?dryRun=All",
-        None,
-    ),
-    ("exec", "POST", f"{_ABSENT_POD_PATH}/exec?command=true&stdout=true", None),
-    ("attach", "POST", f"{_ABSENT_POD_PATH}/attach?stdout=true", None),
-    ("port-forward", "POST", f"{_ABSENT_POD_PATH}/portforward", None),
-    ("Node proxy", "GET", f"/api/v1/nodes/{_ABSENT}/proxy/healthz", None),
-    (
-        "create a ServiceAccount token",
-        "POST",
-        f"{_DEFAULT_PATH}/serviceaccounts/{_ABSENT}/token?dryRun=All",
-        {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": {}},
-    ),
-    (
-        "list ClusterRoles",
-        "GET",
-        "/apis/rbac.authorization.k8s.io/v1/clusterroles?limit=1",
-        None,
-    ),
-    (
-        "list CertificateSigningRequests",
-        "GET",
-        "/apis/certificates.k8s.io/v1/certificatesigningrequests?limit=1",
-        None,
-    ),
-)
-# The only requests other than GET that the Kubernetes adapter will send.
-ALLOWED_NON_GET = frozenset(
-    {("POST", SUBJECT_ACCESS_REVIEW_PATH)}
-    | {
-        (method, path)
-        for _, method, path, _ in READONLY_REFUSAL_PROBES
-        if method != "GET"
-    }
-)
+# Subresources that open a connection into the cluster.
+_CONNECT_SUBRESOURCES = frozenset({"attach", "exec", "portforward", "proxy"})
+
+
+def new_absent_name() -> str:
+    return ABSENT_PREFIX + secrets.token_hex(6)
+
+
+def readonly_refusal_probes(
+    absent: str,
+) -> tuple[tuple[str, str, str, dict[str, Any] | None], ...]:
+    """The requests the read-only credential must be refused.
+
+    As (action, method, path, body). Only HTTP 403 counts as refused.
+    """
+    pod = f"{_DEFAULT_PATH}/pods/{absent}"
+    return (
+        ("get a Secret", "GET", f"{_DEFAULT_PATH}/secrets/{absent}", None),
+        (
+            "create a ConfigMap",
+            "POST",
+            f"{_DEFAULT_PATH}/configmaps?dryRun=All",
+            {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": absent}},
+        ),
+        (
+            "delete a ConfigMap",
+            "DELETE",
+            f"{_DEFAULT_PATH}/configmaps/{absent}?dryRun=All",
+            None,
+        ),
+        ("exec", "POST", f"{pod}/exec?command=true&stdout=true", None),
+        ("attach", "POST", f"{pod}/attach?stdout=true", None),
+        ("port-forward", "POST", f"{pod}/portforward", None),
+        ("Node proxy", "GET", f"/api/v1/nodes/{absent}/proxy/healthz", None),
+        (
+            "create a ServiceAccount token",
+            "POST",
+            f"{_DEFAULT_PATH}/serviceaccounts/{absent}/token?dryRun=All",
+            {
+                "apiVersion": "authentication.k8s.io/v1",
+                "kind": "TokenRequest",
+                "spec": {},
+            },
+        ),
+        (
+            "list ClusterRoles",
+            "GET",
+            "/apis/rbac.authorization.k8s.io/v1/clusterroles?limit=1",
+            None,
+        ),
+        (
+            "list CertificateSigningRequests",
+            "GET",
+            "/apis/certificates.k8s.io/v1/certificatesigningrequests?limit=1",
+            None,
+        ),
+    )
+
+
+def _is_access_review(body: Any) -> bool:
+    return (
+        isinstance(body, dict)
+        and set(body) == {"apiVersion", "kind", "spec"}
+        and body["apiVersion"] == "authorization.k8s.io/v1"
+        and body["kind"] == "SubjectAccessReview"
+        and isinstance(body["spec"], dict)
+        and set(body["spec"]) == {"user", "groups", "resourceAttributes"}
+    )
+
+
+def check_kubernetes_request(
+    method: str, path: str, body: dict[str, Any] | None
+) -> None:
+    """Refuse everything but a read, an access review and the refusal probes."""
+    if method == "GET" and body is None:
+        segments = path.partition("?")[0].split("/")
+        if not _CONNECT_SUBRESOURCES.intersection(segments):
+            return
+    if method == "POST" and path == SUBJECT_ACCESS_REVIEW_PATH and _is_access_review(body):
+        return
+    # A refusal probe must match exactly: method, path, query and body.
+    absent = ABSENT_NAME.search(f"{path} {json.dumps(body)}")
+    if absent is not None and (method, path, body) in [
+        probe[1:] for probe in readonly_refusal_probes(absent.group())
+    ]:
+        return
+    raise ValueError(f"readiness never sends {method} {path} with this body")
+
+
 DNS_RECORD_TYPES = {"A": 1, "AAAA": 28}
 DNS_TYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 16: "TXT", 28: "AAAA"}
 DNS_RCODE_NAMES = {
@@ -415,7 +486,7 @@ class Response:
 
 
 class KubernetesCluster:
-    """Kubernetes adapter that cannot mutate: GET and ALLOWED_NON_GET only."""
+    """Kubernetes adapter that cannot mutate: see check_kubernetes_request."""
 
     def __init__(self, kubeconfig: str | None = None, context: str | None = None):
         try:
@@ -481,8 +552,7 @@ class KubernetesCluster:
     ) -> Response:
         from kubernetes.client.exceptions import ApiException
 
-        if method != "GET" and (method, path) not in ALLOWED_NON_GET:
-            raise ValueError(f"readiness never sends {method} {path}")
+        check_kubernetes_request(method, path, body)
         try:
             answer = self._api.call_api(
                 path,
@@ -538,7 +608,9 @@ class RecordedCluster:
         requests = self._answers.get("requests")
         if not isinstance(requests, dict):
             raise ClusterUnreachable("recorded answers must contain a requests object")
-        entry = requests.get(f"{method} {path}")
+        # A recording holds no run's random suffix.
+        recorded = ABSENT_NAME.sub(ABSENT_PREFIX.rstrip("-"), path)
+        entry = requests.get(f"{method} {recorded}")
         if not isinstance(entry, dict):
             raise ClusterUnreachable(
                 f"recorded answers have no answer for {method} {path}"
@@ -700,16 +772,109 @@ class RecordedTailnetClient:
         return devices
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    """urllib would send the Authorization header on to the new address."""
+
+    def redirect_request(self, *args: Any, **kwargs: Any) -> None:
+        return None
+
+
+class GitHubAppClient:
+    """Read one GitHub App installation as the App. GET only."""
+
+    def __init__(self, opener: Callable[..., Any] | None = None, timeout: int = 30):
+        self._opener = opener
+        self._timeout = timeout
+
+    def installation(self, installation_id: str, token: str) -> tuple[int, Any]:
+        """Return the status and, for 200, the answer. Errors quote neither."""
+        if not re.fullmatch(r"[0-9]+", installation_id):
+            raise ClusterUnreachable("declared installation ID is not a number")
+        request = urllib.request.Request(
+            GITHUB_INSTALLATION_URL + installation_id,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "alexandria-verify-platform",
+            },
+            method="GET",
+        )
+        opener = self._opener or urllib.request.build_opener(_NoRedirect()).open
+        try:
+            with opener(request, timeout=self._timeout) as response:
+                status = getattr(response, "status", 200)
+                raw = response.read()
+        except urllib.error.HTTPError as error:
+            return error.code, None
+        except Exception as error:
+            # Without the cause, which could quote the request.
+            raise ClusterUnreachable(
+                f"GitHub API request failed: {type(error).__name__}"
+            ) from None
+        if status != 200:
+            return status, None
+        try:
+            return status, json.loads(raw)
+        except ValueError:
+            raise ClusterUnreachable("GitHub API returned invalid JSON") from None
+
+
+class RecordedGitHubAppClient:
+    """Replays a recorded GitHub installation answer without network access."""
+
+    def __init__(self, answers: Any):
+        self._answers = answers
+
+    def installation(self, installation_id: str, token: str) -> tuple[int, Any]:
+        del installation_id, token
+        section = (
+            self._answers.get("github") if isinstance(self._answers, dict) else None
+        )
+        if not isinstance(section, dict) or "error" in section:
+            raise ClusterUnreachable("recorded GitHub API request failed")
+        return section["status"], section.get("body")
+
+
+def github_app_token(app_id: str, private_key: str, now: datetime) -> str | None:
+    """Sign a short-lived App JWT in memory, or None for an unusable key."""
+    try:
+        from cryptography.hazmat.primitives import hashes, serialization
+        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+    except ImportError as error:
+        raise ClusterUnreachable("cryptography Python package is unavailable") from error
+
+    def encode(value: bytes) -> str:
+        return base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+
+    try:
+        key = serialization.load_pem_private_key(
+            private_key.encode("utf-8"), password=None
+        )
+    except Exception:
+        return None
+    if not isinstance(key, rsa.RSAPrivateKey):
+        return None
+    issued = int(now.timestamp())
+    signed = ".".join(
+        encode(json.dumps(part, separators=(",", ":")).encode("ascii"))
+        for part in (
+            {"alg": "RS256", "typ": "JWT"},
+            # Backdated for clock drift; GitHub allows 10 minutes at most.
+            {"iat": issued - 60, "exp": issued + 300, "iss": app_id},
+        )
+    )
+    signature = key.sign(signed.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
+    return f"{signed}.{encode(signature)}"
+
+
 class TlsCertificateError(Exception):
     """The HTTPS server presented a certificate that failed verification."""
 
 
 class HttpProbeClient:
-    """HTTP/TLS probe: HTTPS GETs, two named POSTs, and a TCP connect test.
+    """HTTP/TLS probe: HTTPS GETs, one named POST, and TLS and TCP connect tests.
 
-    The POSTs are the read-only gRPC-web settings call of `argocd-sso` and the
-    Argo CD administrator login with a random wrong password of
-    `argocd-local-access`, which proves that the login is refused.
+    The POST is the read-only gRPC-web settings call of `argocd-sso`.
     """
 
     def __init__(self, timeout: float = 10.0):
@@ -734,20 +899,27 @@ class HttpProbeClient:
             "body": body,
         }
 
-    def https_admin_login(
+    def negotiated_alpn(
         self, address: str, port: int, hostname: str
-    ) -> dict[str, Any]:
-        """Try to log in as admin with a random wrong password, expecting 401."""
-        body = json.dumps(
-            {"username": "admin", "password": secrets.token_urlsafe(32)}
-        ).encode("ascii")
-        status, _, response = self._exchange(
-            address, port, hostname, "POST", ARGOCD_SESSION_PATH, body
-        )
-        return {
-            "status": status,
-            "body": response.decode("utf-8", errors="replace"),
-        }
+    ) -> str | None:
+        """Return the protocol the server picks by ALPN. No request is sent."""
+        context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.set_alpn_protocols(["h2", "http/1.1"])
+        try:
+            with socket.create_connection(
+                (address, port), timeout=self._timeout
+            ) as raw:
+                with context.wrap_socket(raw, server_hostname=hostname) as tls:
+                    return tls.selected_alpn_protocol()
+        except ssl.SSLCertVerificationError as error:
+            raise TlsCertificateError(
+                f"certificate verification failed for {hostname}"
+            ) from error
+        except OSError as error:
+            raise ClusterUnreachable(
+                f"HTTPS connection to {hostname} via {address}:{port} failed: {type(error).__name__}"
+            ) from error
 
     def _exchange(
         self,
@@ -768,27 +940,6 @@ class HttpProbeClient:
             payload = GRPC_WEB_EMPTY_MESSAGE
             extra_headers = (
                 f"Content-Type: {GRPC_WEB_CONTENT_TYPE}\r\n"
-                f"Content-Length: {len(payload)}\r\n"
-            )
-        elif (method, path) == ("POST", ARGOCD_SESSION_PATH):
-            try:
-                login = json.loads(body)
-            except (TypeError, ValueError) as error:
-                raise ValueError(
-                    f"readiness never sends {method} {path} without a refused admin login"
-                ) from error
-            if (
-                not isinstance(login, dict)
-                or login.get("username") != "admin"
-                or not isinstance(login.get("password"), str)
-                or not login["password"]
-            ):
-                raise ValueError(
-                    f"readiness never sends {method} {path} without a refused admin login"
-                )
-            payload = body
-            extra_headers = (
-                "Content-Type: application/json\r\n"
                 f"Content-Length: {len(payload)}\r\n"
             )
         else:
@@ -961,17 +1112,14 @@ class RecordedHttpProbeClient:
             "body": body,
         }
 
-    def https_admin_login(
+    def negotiated_alpn(
         self, address: str, port: int, hostname: str
-    ) -> dict[str, Any]:
-        del address
-        entry = self._https_entry(
-            f"POST https://{hostname}:{port}{ARGOCD_SESSION_PATH}"
-        )
-        body = entry.get("body", "")
-        if not isinstance(body, str):
-            raise ClusterUnreachable("recorded HTTPS body is malformed")
-        return {"status": entry["status"], "body": body}
+    ) -> str | None:
+        del address, port, hostname
+        section = self._section()
+        if "alpn" not in section:
+            raise ClusterUnreachable("recorded HTTP answers have no alpn")
+        return section["alpn"]
 
     def _https_entry(self, key: str) -> dict[str, Any]:
         section = self._section()
@@ -1668,6 +1816,7 @@ class Evaluation:
         split_dns_client: Any = None,
         route_probe: Any = None,
         readonly_kubeconfig: Path | None = None,
+        github_client: Any = None,
     ):
         self.cluster = cluster
         self.readonly_kubeconfig = Path(
@@ -1683,6 +1832,7 @@ class Evaluation:
         self._http_probe = http_probe
         self._split_dns_client = split_dns_client
         self._route_probe = route_probe
+        self._github_client = github_client
 
     def now(self) -> datetime:
         current = self._now if self._now is not None else datetime.now(timezone.utc)
@@ -1762,12 +1912,19 @@ class Evaluation:
             self._http_probe = HttpProbeClient()
         return self._http_probe.argocd_settings_grpc_web(address, port, hostname)
 
-    def https_admin_login(
+    def negotiated_alpn(
         self, address: str, port: int, hostname: str
-    ) -> dict[str, Any]:
+    ) -> str | None:
         if self._http_probe is None:
             self._http_probe = HttpProbeClient()
-        return self._http_probe.https_admin_login(address, port, hostname)
+        return self._http_probe.negotiated_alpn(address, port, hostname)
+
+    def github_installation(
+        self, installation_id: str, token: str
+    ) -> tuple[int, Any]:
+        if self._github_client is None:
+            self._github_client = GitHubAppClient()
+        return self._github_client.installation(installation_id, token)
 
     def tcp_connect(self, address: str, port: int) -> bool:
         if self._http_probe is None:
@@ -2526,14 +2683,50 @@ def gate_repository_scope(context: Evaluation) -> tuple[bool, str]:
             False,
             "repository Secret GitHub App installation ID does not match the declared installation ID",
         )
+    credential_problem = _github_app_problem(
+        context,
+        expected_app_id,
+        expected_installation_id,
+        _decode_secret_field(data, "githubAppPrivateKey") or "",
+    )
+    if credential_problem is not None:
+        return False, credential_problem
     connection_problem = _root_connection_problem(context)
     if connection_problem is not None:
         return False, connection_problem
     return (
         True,
         "one repository Secret with only the declared GitHub App keys and IDs; "
-        "the root Application reconciled recently from it without errors",
+        "GitHub accepts its key for the installation, limited to selected "
+        "repositories with read access to contents and metadata; the root "
+        "Application reconciled recently without errors",
     )
+
+
+def _github_app_problem(
+    context: Evaluation, app_id: str, installation_id: str, private_key: str
+) -> str | None:
+    """Why GitHub does not confirm the credential. Nothing it says is quoted."""
+    token = github_app_token(app_id, private_key, context.now())
+    if token is None:
+        return "repository Secret private key is not a usable RSA key"
+    status, installation = context.github_installation(installation_id, token)
+    if status in (401, 403, 404):
+        return f"GitHub refused the App credential with HTTP {status}"
+    if status != 200 or not isinstance(installation, dict):
+        raise ClusterUnreachable(f"GitHub API gave no installation (HTTP {status})")
+    problems: list[str] = []
+    if str(installation.get("app_id")) != app_id:
+        problems.append("belongs to another App")
+    if "suspended_at" not in installation or installation["suspended_at"] is not None:
+        problems.append("is suspended")
+    if installation.get("repository_selection") != "selected":
+        problems.append("is not limited to selected repositories")
+    if installation.get("permissions") != GITHUB_APP_PERMISSIONS:
+        problems.append("does not have exactly contents:read and metadata:read")
+    if problems:
+        return "GitHub App installation " + _summarize(problems)
+    return None
 
 
 def _root_connection_problem(context: Evaluation) -> str | None:
@@ -2552,11 +2745,13 @@ def _root_connection_problem(context: Evaluation) -> str | None:
     ):
         raise ClusterUnreachable("malformed root Application conditions")
     # Argo CD names every condition that is not an error "...Warning", so an
-    # unknown type counts as an error.
+    # unknown type counts as an error. Its name is backend text: never report it.
     errors = sorted(
-        str(condition.get("type"))
-        for condition in conditions
-        if not str(condition.get("type")).endswith("Warning")
+        {
+            kind if kind in ARGOCD_ERROR_CONDITIONS else "an unknown condition"
+            for kind in (str(condition.get("type")) for condition in conditions)
+            if not kind.endswith("Warning")
+        }
     )
     if errors:
         return "root Application reports " + _summarize(errors)
@@ -2567,6 +2762,8 @@ def _root_connection_problem(context: Evaluation) -> str | None:
     reconciled = _parse_rfc3339(status.get("reconciledAt"))
     if reconciled is None:
         return "root Application has no reconciliation time"
+    if reconciled - context.now() > CLOCK_SKEW:
+        return "root Application was reconciled in the future"
     if context.now() - reconciled > ROOT_RECONCILE_MAXIMUM_AGE:
         minutes = int(ROOT_RECONCILE_MAXIMUM_AGE.total_seconds() // 60)
         return f"root Application was not reconciled in the last {minutes} minutes"
@@ -3746,8 +3943,13 @@ def gate_gateway(context: Evaluation) -> tuple[bool, str]:
                     if condition_type == "ResolvedRefs":
                         continue
                     if condition.get("observedGeneration") != generation:
+                        named = (
+                            condition_type
+                            if condition_type in GATEWAY_LISTENER_CONDITIONS
+                            else "an unknown"
+                        )
                         problems.append(
-                            f"{listener_label} {condition_type} condition "
+                            f"{listener_label} {named} condition "
                             "observedGeneration is stale (does not match "
                             "current generation)"
                         )
@@ -4234,16 +4436,56 @@ def gate_readonly_role(context: Evaluation) -> tuple[bool, str]:
         problems.append("excluded actions allowed: " + _summarize(wrongly_allowed))
     if wrongly_refused:
         problems.append("read actions refused: " + _summarize(wrongly_refused))
+    problems.extend(_readonly_binding_problems(context))
     if problems:
         return False, f"user {READONLY_USER}: " + "; ".join(problems)
     return (
         True,
         f"user {READONLY_USER} is allowed all {len(READONLY_ALLOWED)} read actions "
-        f"and refused all {len(READONLY_REFUSED)} excluded actions",
+        f"and refused all {len(READONLY_REFUSED)} excluded actions; only "
+        f"ClusterRoleBinding {READONLY_BINDING} names it, and no RoleBinding names "
+        "every user",
     )
 
 
-def _grpc_web_problem(answer: dict[str, Any]) -> str | None:
+def _readonly_binding_problems(context: Evaluation) -> list[str]:
+    """Rights the access reviews cannot see: a grant in one namespace or name."""
+    named: list[str] = []
+    everyone: list[str] = []
+    for path, kind in (
+        (ROLE_BINDINGS_PATH, "RoleBinding"),
+        (CLUSTER_ROLE_BINDINGS_PATH, "ClusterRoleBinding"),
+    ):
+        for binding in _list_items(context, path, f"{kind}s"):
+            subjects = binding.get("subjects") or []
+            if not isinstance(subjects, list) or not all(
+                isinstance(subject, dict) for subject in subjects
+            ):
+                raise ClusterUnreachable(f"malformed {kind} subjects")
+            label = f"{kind} {_name(binding)}"
+            if kind == "RoleBinding":
+                label = f"{kind} {_namespace(binding)}/{_name(binding)}"
+            if any(
+                subject.get("kind") == "User" and subject.get("name") == READONLY_USER
+                for subject in subjects
+            ) and label != f"ClusterRoleBinding {READONLY_BINDING}":
+                named.append(label)
+            if kind == "RoleBinding" and any(
+                subject.get("kind") == "Group"
+                and subject.get("name")
+                in ("system:authenticated", "system:unauthenticated")
+                for subject in subjects
+            ):
+                everyone.append(label)
+    problems: list[str] = []
+    if named:
+        problems.append("also named by " + _summarize(sorted(named)))
+    if everyone:
+        problems.append("every user is named by " + _summarize(sorted(everyone)))
+    return problems
+
+
+def _grpc_web_problem(answer: dict[str, Any], url: str) -> str | None:
     """Return why an answer is not a successful gRPC-web call, or None."""
     call = f"gRPC-web {ARGOCD_GRPC_WEB_PATH}"
     if answer["status"] != 200:
@@ -4251,7 +4493,7 @@ def _grpc_web_problem(answer: dict[str, Any]) -> str | None:
     if not answer["content_type"].lower().startswith("application/grpc-web"):
         return f"{call} did not return a gRPC-web answer"
     body: bytes = answer["body"]
-    has_message = False
+    message = b""
     grpc_status: str | None = None
     while body:
         length = int.from_bytes(body[1:GRPC_WEB_HEADER_LENGTH], "big")
@@ -4265,110 +4507,222 @@ def _grpc_web_problem(answer: dict[str, Any]) -> str | None:
                 if name.strip().lower() == "grpc-status":
                     grpc_status = value.strip()
         elif frame:
-            has_message = True
+            message = frame
         body = body[end:]
     if grpc_status != "0":
-        return f"{call} ended with gRPC status {grpc_status or 'missing'}, expected 0"
-    if not has_message:
-        return f"{call} returned no settings"
+        name = "missing"
+        if grpc_status is not None:
+            number = int(grpc_status) if grpc_status in map(str, GRPC_STATUS_NAMES) else None
+            name = GRPC_STATUS_NAMES.get(number, "unknown")
+        return f"{call} ended with gRPC status {name}, expected OK"
+    if _protobuf_string(message, 1) != url:
+        return f"{call} did not return settings with the URL {url}"
     return None
 
 
-def gate_argocd_sso(context: Evaluation) -> tuple[bool, str]:
-    addresses, problem = _resolver_addresses(context, ARGOCD_HOST)
-    if addresses is None:
-        return False, str(problem)
-    if addresses != {GATEWAY_ADDRESS}:
-        return False, (
-            f"system resolver {ARGOCD_HOST} A did not return exactly {GATEWAY_ADDRESS}"
+def _protobuf_string(message: bytes, number: int) -> str | None:
+    """Return one string field of a protobuf message, or None."""
+    position = 0
+
+    def varint() -> int:
+        nonlocal position
+        value = shift = 0
+        while True:
+            byte = message[position]
+            position += 1
+            value |= (byte & 0x7F) << shift
+            shift += 7
+            if not byte & 0x80:
+                return value
+
+    try:
+        while position < len(message):
+            tag = varint()
+            field, wire_type = tag >> 3, tag & 7
+            if wire_type == 0:
+                varint()
+                continue
+            if wire_type == 2:
+                length = varint()
+            elif wire_type in (1, 5):
+                length = 8 if wire_type == 1 else 4
+            else:
+                return None
+            if position + length > len(message):
+                return None
+            if field == number and wire_type == 2:
+                return message[position : position + length].decode("utf-8")
+            position += length
+    except (IndexError, UnicodeDecodeError):
+        pass
+    return None
+
+
+def _declared_argocd(context: Evaluation) -> dict[str, Any]:
+    """The argocd-cm and argocd-rbac-cm settings the bootstrap play declares."""
+    try:
+        play = yaml.safe_load(
+            (context.root / ARGOCD_PLAYBOOK_RELATIVE).read_text(encoding="utf-8")
+        )[0]
+        configs = play["vars"]["argocd_values"]["configs"]
+
+        def render(value: str) -> str:
+            return re.sub(
+                r"\{\{ *(\w+) *\}\}",
+                lambda match: str(context.variables()[match[1]]),
+                value,
+            )
+
+        return {
+            "url": configs["cm"]["url"],
+            "dex": yaml.safe_load(configs["cm"]["dex.config"]),
+            "rbac": {key: render(value) for key, value in configs["rbac"].items()},
+        }
+    except (OSError, yaml.YAMLError, AttributeError, KeyError, IndexError, TypeError) as error:
+        raise ClusterUnreachable(
+            f"cannot read the declared Argo CD settings: {type(error).__name__}"
+        ) from error
+
+
+def _dex_session_limits(document: Any) -> tuple[Any, Any]:
+    """What bounds a GitHub session: Dex's expiry and each connector's grants."""
+    if not isinstance(document, dict):
+        return None, None
+    connectors = document.get("connectors")
+    if not isinstance(connectors, list):
+        connectors = []
+    return document.get("expiry"), [
+        connector.get("grantTypes") if isinstance(connector, dict) else None
+        for connector in connectors
+    ]
+
+
+def _argocd_configuration_problems(
+    context: Evaluation, declared: dict[str, Any]
+) -> list[str]:
+    base = "/api/v1/namespaces/argocd/configmaps"
+    data: dict[str, dict[str, Any]] = {}
+    for name in ("argocd-rbac-cm", "argocd-cm"):
+        configmap = _get_json(context, f"{base}/{name}", f"configmap/{name}")
+        entries = None if configmap is None else configmap.get("data") or {}
+        if entries is None:
+            return [f"configmap/{name} is missing"]
+        if not isinstance(entries, dict):
+            raise ClusterUnreachable(f"malformed configmap/{name} data")
+        data[name] = entries
+    problems: list[str] = []
+    # Argo CD also reads every policy.<name>.csv key.
+    policy = {
+        key: value
+        for key, value in data["argocd-rbac-cm"].items()
+        if key == "scopes"
+        or (key.startswith("policy.") and key != "policy.matchMode")
+    }
+    if policy != declared["rbac"]:
+        problems.append(
+            "argocd-rbac-cm does not hold exactly the declared policy, default role "
+            "and scopes"
         )
     try:
+        dex = yaml.safe_load(str(data["argocd-cm"].get("dex.config", "")))
+    except yaml.YAMLError:
+        dex = None
+    if _dex_session_limits(dex) != _dex_session_limits(declared["dex"]):
+        problems.append("argocd-cm does not hold the declared Dex expiry and grant types")
+    return problems
+
+
+@contextlib.contextmanager
+def _verified_argocd_certificate() -> Iterator[None]:
+    try:
+        yield
+    except TlsCertificateError as error:
+        raise GateFailed(
+            f"HTTPS {ARGOCD_HOST} certificate verification failed: {error}"
+        ) from error
+
+
+def _probe_argocd_address(
+    context: Evaluation,
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Ask the Argo CD address for its public settings and anonymously for more.
+
+    Returns the settings, when it answered them, and what was wrong.
+    """
+    addresses, problem = _resolver_addresses(context, ARGOCD_HOST)
+    if addresses is None:
+        raise GateFailed(str(problem))
+    if addresses != {GATEWAY_ADDRESS}:
+        raise GateFailed(
+            f"system resolver {ARGOCD_HOST} A did not return exactly {GATEWAY_ADDRESS}"
+        )
+    with _verified_argocd_certificate():
         settings = context.https_get(
             GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST, ARGOCD_SETTINGS_PATH
         )
         applications = context.https_get(
             GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST, ARGOCD_APPLICATIONS_PATH
         )
-        grpc_web = context.argocd_settings_grpc_web(
-            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST
-        )
-    except TlsCertificateError as error:
-        return False, f"HTTPS {ARGOCD_HOST} certificate verification failed: {error}"
     problems: list[str] = []
+    document = None
     if settings.get("status") != 200:
         problems.append(
             f"{ARGOCD_SETTINGS_PATH} returned HTTP {settings.get('status')}, expected 200"
         )
     else:
-        try:
+        with contextlib.suppress(json.JSONDecodeError):
             document = json.loads(settings.get("body", ""))
-        except json.JSONDecodeError:
+        if not isinstance(document, dict):
             document = None
-        dex = document.get("dexConfig") if isinstance(document, dict) else None
+            problems.append(f"{ARGOCD_SETTINGS_PATH} did not return the public settings")
+    if applications.get("status") != 401:
+        problems.append(
+            f"anonymous {ARGOCD_APPLICATIONS_PATH} returned HTTP "
+            f"{applications.get('status')}, expected 401"
+        )
+    return document, problems
+
+
+def gate_argocd_sso(context: Evaluation) -> tuple[bool, str]:
+    declared = _declared_argocd(context)
+    document, problems = _probe_argocd_address(context)
+    with _verified_argocd_certificate():
+        grpc_web = context.argocd_settings_grpc_web(
+            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST
+        )
+        alpn = context.negotiated_alpn(
+            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST
+        )
+    if document is not None:
+        dex = document.get("dexConfig")
         connectors = dex.get("connectors") if isinstance(dex, dict) else None
         if not isinstance(connectors, list) or not any(
             isinstance(connector, dict) and connector.get("type") == "github"
             for connector in connectors
         ):
             problems.append("Argo CD reports no Dex GitHub connector")
-    if applications.get("status") != 401:
-        problems.append(
-            f"unauthenticated {ARGOCD_APPLICATIONS_PATH} returned HTTP "
-            f"{applications.get('status')}, expected 401"
-        )
-    grpc_web_problem = _grpc_web_problem(grpc_web)
+    grpc_web_problem = _grpc_web_problem(grpc_web, declared["url"])
     if grpc_web_problem is not None:
         problems.append(grpc_web_problem)
+    if alpn != "h2":
+        problems.append("the Gateway did not negotiate HTTP/2 by ALPN")
+    problems.extend(_argocd_configuration_problems(context, declared))
     if problems:
         return False, "; ".join(problems)
     return (
         True,
-        f"HTTPS {ARGOCD_HOST} with a verified certificate serves Argo CD with the "
-        "Dex GitHub connector, answers the CLI's gRPC-web call and refuses an "
-        "unauthenticated API call with 401",
+        f"HTTPS {ARGOCD_HOST} with a verified certificate negotiates HTTP/2, serves "
+        "Argo CD with the Dex GitHub connector, answers the CLI's gRPC-web call and "
+        "refuses an anonymous API call with 401; the live policy and Dex session "
+        "limits are as declared",
     )
 
 
 def gate_argocd_local_access(context: Evaluation) -> tuple[bool, str]:
-    addresses, problem = _resolver_addresses(context, ARGOCD_HOST)
-    if addresses is None:
-        return False, str(problem)
-    if addresses != {GATEWAY_ADDRESS}:
-        return False, (
-            f"system resolver {ARGOCD_HOST} A did not return exactly {GATEWAY_ADDRESS}"
-        )
-    try:
-        login = context.https_admin_login(
-            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST
-        )
-        settings = context.https_get(
-            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST, ARGOCD_SETTINGS_PATH
-        )
-        applications = context.https_get(
-            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST, ARGOCD_APPLICATIONS_PATH
-        )
-    except TlsCertificateError as error:
-        return False, f"HTTPS {ARGOCD_HOST} certificate verification failed: {error}"
-    problems: list[str] = []
-    if login.get("status") != 401:
-        problems.append(
-            f"login as admin returned HTTP {login.get('status')}, expected 401"
-        )
-    if applications.get("status") != 401:
-        problems.append(
-            f"anonymous {ARGOCD_APPLICATIONS_PATH} returned HTTP "
-            f"{applications.get('status')}, expected 401"
-        )
-    document = None
-    if settings.get("status") == 200:
-        try:
-            document = json.loads(settings.get("body", ""))
-        except json.JSONDecodeError:
-            pass
-    if not isinstance(document, dict):
-        problems.append(f"{ARGOCD_SETTINGS_PATH} did not return the public settings")
-    else:
-        # Argo CD v3.6.7 omits a false boolean from this answer.
+    document, problems = _probe_argocd_address(context)
+    if document is not None:
+        # Argo CD v3.6.7 omits a false boolean from this answer, and computes
+        # userLoginsDisabled from its live accounts.
         if document.get("userLoginsDisabled") is not True:
             problems.append("a local account can sign in")
         if document.get("execEnabled", False) is not False:
@@ -4378,9 +4732,9 @@ def gate_argocd_local_access(context: Evaluation) -> tuple[bool, str]:
         return False, "; ".join(problems)
     return (
         True,
-        "admin login and anonymous API request refused; web terminal and local "
-        "logins off; no local account, password hash, initial password Secret or "
-        "project role",
+        "anonymous API request refused; web terminal and local logins off; no local "
+        "account, administrator password or token, initial password Secret, project "
+        "role or project token",
     )
 
 
@@ -4404,20 +4758,28 @@ def _local_account_problems(context: Evaluation) -> list[str]:
             problems.append(f"{what} has " + _summarize(accounts))
         if "admin.password" in data or "admin.passwordMtime" in data:
             problems.append(f"{what} holds administrator password data")
+        if "admin.tokens" in data:
+            problems.append(f"{what} holds administrator tokens")
     initial = _get_json(context, ARGOCD_INITIAL_ADMIN_PATH, "initial password Secret")
     if initial is not None:
         problems.append("secret/argocd-initial-admin-secret exists")
+    projects = _list_items(
+        context,
+        "/apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects",
+        "AppProjects",
+    )
     with_roles = sorted(
-        _name(project)
-        for project in _list_items(
-            context,
-            "/apis/argoproj.io/v1alpha1/namespaces/argocd/appprojects",
-            "AppProjects",
-        )
-        if _spec(project).get("roles")
+        _name(project) for project in projects if _spec(project).get("roles")
     )
     if with_roles:
         problems.append("AppProject roles defined by " + _summarize(with_roles))
+    with_tokens = sorted(
+        _name(project)
+        for project in projects
+        if _status(project).get("jwtTokensByRole")
+    )
+    if with_tokens:
+        problems.append("AppProject tokens recorded by " + _summarize(with_tokens))
     return problems
 
 
@@ -4431,7 +4793,15 @@ def gate_readonly_credential(context: Evaluation) -> tuple[bool, str]:
             f"{READONLY_ISSUE_SCRIPT}"
         )
     problems: list[str] = []
-    listing = context.probe("GET", READONLY_LOG_PODS_PATH)
+    def allowed_read(path: str) -> Response:
+        response = context.probe("GET", path)
+        if response.status == 401 or response.status >= 500:
+            raise ClusterUnreachable(
+                f"read-only request returned HTTP {response.status}"
+            )
+        return response
+
+    listing = allowed_read(READONLY_LOG_PODS_PATH)
     if listing.status != 200:
         problems.append(f"listing Pods returned HTTP {listing.status}")
     else:
@@ -4446,20 +4816,22 @@ def gate_readonly_credential(context: Evaluation) -> tuple[bool, str]:
         if not running:
             problems.append("no running coredns Pod to read a log from")
         else:
-            log = context.probe(
-                "GET",
-                f"/api/v1/namespaces/kube-system/pods/{running[0]}/log?tailLines=1",
+            log = allowed_read(
+                f"/api/v1/namespaces/kube-system/pods/{running[0]}/log?tailLines=1"
             )
             if log.status != 200:
                 problems.append(f"reading a Pod log returned HTTP {log.status}")
-    for action, method, path, body in READONLY_REFUSAL_PROBES:
+    probes = readonly_refusal_probes(new_absent_name())
+    for action, method, path, body in probes:
         status = context.probe(method, path, body).status
+        if status == 401 or status >= 500:
+            raise ClusterUnreachable(f"{action} probe returned HTTP {status}")
         if status != 403:
             problems.append(f"{action} not refused (HTTP {status})")
     if problems:
         return False, _summarize(problems)
     return True, (
-        f"listed Pods and read a log; all {len(READONLY_REFUSAL_PROBES)} forbidden "
+        f"listed Pods and read a log; all {len(probes)} forbidden "
         f"requests refused; certificate expires {expires}"
     )
 
@@ -4802,6 +5174,7 @@ def run(
     split_dns_client: Any = None,
     route_probe: Any = None,
     readonly_kubeconfig: Path | None = None,
+    github_client: Any = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     repository_root = Path(root) if root is not None else ROOT
@@ -4835,6 +5208,12 @@ def run(
     except ValueError as error:
         print(f"ERROR: {error}", file=sys.stderr)
         return 2
+
+    # An empty value would fall back to the admin file and its current context.
+    for flag, value in (("--kubeconfig", args.kubeconfig), ("--context", args.context)):
+        if value is not None and not value.strip():
+            print(f"ERROR: {flag} must not be empty", file=sys.stderr)
+            return 2
 
     if (args.verdict is None) == (not args.gates):
         print(
@@ -4924,6 +5303,7 @@ def run(
             split_dns_client=split_dns_client,
             route_probe=route_probe,
             readonly_kubeconfig=readonly_kubeconfig,
+            github_client=github_client,
         )
         try:
             if credential == "explicit":

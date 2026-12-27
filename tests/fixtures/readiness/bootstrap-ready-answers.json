@@ -401,5 +401,17 @@
         ]
       }
     }
+  },
+  "probe": {
+    "github": {
+      "status": 200,
+      "body": {
+        "id": 197377577,
+        "app_id": 6392746,
+        "suspended_at": null,
+        "repository_selection": "selected",
+        "permissions": {"contents": "read", "metadata": "read"}
+      }
+    }
   }
 }
