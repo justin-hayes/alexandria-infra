@@ -383,6 +383,12 @@ class PlatformRunbookTests(unittest.TestCase):
             flattened,
         )
 
+    def test_talos_trial_requires_helm_3(self) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        self.assertIn("`helm` 3.x", talos)
+        self.assertNotIn("3.x or 4.x", talos)
+        self.assertIn("helm list --all", talos)
+
     def test_talos_trial_generates_secrets_into_a_fresh_directory(self) -> None:
         talos = self.runbook_texts["talos-trial.md"]
         self.assertIn('TALOS_SECRETS_DIR="$(mktemp -d ', talos)
