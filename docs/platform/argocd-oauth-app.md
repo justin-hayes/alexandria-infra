@@ -17,6 +17,8 @@ Creating the App does not turn sign-in on. That is justin-hayes/alexandria-platf
 | Expire user access tokens | On |
 | Operator's numeric GitHub user ID | `1644362` |
 
+The GitHub account must have a verified primary email address. Dex refuses the sign-in without one, even though Argo CD's permissions do not use the address.
+
 The user ID is plain configuration, not a secret. Argo CD's permissions match on it, never on the login name, because a login can be changed and then taken by someone else. Check it with:
 
 ```bash
@@ -63,6 +65,30 @@ bws_as platform secret list -o json |
 
 - `404`: GitHub accepted the client ID and secret, and did not find the made-up token. This is the expected result.
 - `401`: the client ID or the secret is wrong, or was pasted with a space or line break at the end. Fix the Bitwarden values before continuing.
+
+## Sign in from the command line
+
+The `argocd` CLI uses the same address and the same GitHub sign-in as the browser (`ACCESS-01`). On Linux, first accept the tailnet route to the Gateway once, otherwise the address does not answer:
+
+```bash
+tailscale set --accept-routes
+```
+
+Then sign in. The command opens the browser and receives the answer on `localhost:8085`, so run it on the machine that has the browser:
+
+```bash
+argocd login argocd.apps.justinhayes.me --sso --grpc-web
+argocd account can-i sync applications '*/*'
+```
+
+The second command must answer `yes`. Keep the pattern `*/*`: Argo CD names an application `<project>/<name>`, so it answers `no` to a plain `*` even for an administrator.
+
+If the first command fails, run `python3 scripts/verify_platform.py --gate cilium-healthy --gate argocd-sso`:
+
+- `server is not configured with TLS`: the Gateway does not negotiate HTTP/2. Cilium's value `gatewayAPI.enableAlpn` must be true.
+- `failed with status code 404`: the Gateway translates gRPC-web to gRPC, which `argocd-server` refuses over HTTP/1.1. The `CiliumGatewayClassConfig` `kube-system/alexandria-gateway` must set `httpOptions.grpcWebTranslation.enabled` to false.
+
+Both settings are in `ansible/playbooks/bootstrap-network.yml`. Do not work around them with `--plaintext`, `--insecure` or `--skip-test-tls`.
 
 ## Rotate every 180 days
 

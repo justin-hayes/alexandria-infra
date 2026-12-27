@@ -156,6 +156,13 @@ ARGOCD_HOST = "argocd.apps.justinhayes.me"
 ARGOCD_HTTPS_PORT = 443
 ARGOCD_SETTINGS_PATH = "/api/v1/settings"
 ARGOCD_APPLICATIONS_PATH = "/api/v1/applications"
+# The first call `argocd login --sso --grpc-web` makes. It needs no sign-in and
+# only reads. It is the only request besides GET that the HTTPS probe can send.
+ARGOCD_GRPC_WEB_PATH = "/cluster.SettingsService/Get"
+GRPC_WEB_CONTENT_TYPE = "application/grpc-web+proto"
+GRPC_WEB_EMPTY_MESSAGE = bytes(5)
+GRPC_WEB_HEADER_LENGTH = 5
+GRPC_WEB_TRAILER_FLAG = 0x80
 PLATFORM_PIN_APPLICATIONS = (
     ("cert-manager", "cert-manager", "cert-manager chart"),
     ("external-secrets", "external-secrets", "External Secrets chart"),
@@ -692,7 +699,7 @@ class TlsCertificateError(Exception):
 
 
 class HttpProbeClient:
-    """Read-only HTTP/TLS probe: one HTTPS GET and one TCP connect test."""
+    """Read-only HTTP/TLS probe: HTTPS GETs, one gRPC-web read, a TCP connect test."""
 
     def __init__(self, timeout: float = 10.0):
         self._timeout = timeout
@@ -700,6 +707,35 @@ class HttpProbeClient:
     def https_get(
         self, address: str, port: int, hostname: str, path: str = "/"
     ) -> dict[str, Any]:
+        status, _, body = self._exchange(address, port, hostname, "GET", path)
+        return {"status": status, "body": body.decode("utf-8", errors="replace")}
+
+    def argocd_settings_grpc_web(
+        self, address: str, port: int, hostname: str
+    ) -> dict[str, Any]:
+        """Call Argo CD's public settings method the way its CLI does."""
+        status, headers, body = self._exchange(
+            address, port, hostname, "POST", ARGOCD_GRPC_WEB_PATH
+        )
+        return {
+            "status": status,
+            "content_type": headers.get(b"content-type", b"").decode("latin-1"),
+            "body": body,
+        }
+
+    def _exchange(
+        self, address: str, port: int, hostname: str, method: str, path: str
+    ) -> tuple[int, dict[bytes, bytes], bytes]:
+        if method == "GET":
+            extra_headers, payload = "", b""
+        elif (method, path) == ("POST", ARGOCD_GRPC_WEB_PATH):
+            payload = GRPC_WEB_EMPTY_MESSAGE
+            extra_headers = (
+                f"Content-Type: {GRPC_WEB_CONTENT_TYPE}\r\n"
+                f"Content-Length: {len(payload)}\r\n"
+            )
+        else:
+            raise ValueError(f"readiness never sends {method} {path}")
         context = ssl.create_default_context()
         context.minimum_version = ssl.TLSVersion.TLSv1_2
         try:
@@ -723,15 +759,16 @@ class HttpProbeClient:
                     ) from error
                 with tls:
                     request = (
-                        f"GET {path} HTTP/1.1\r\n"
+                        f"{method} {path} HTTP/1.1\r\n"
                         f"Host: {hostname}\r\n"
                         "User-Agent: alexandria-verify-platform\r\n"
                         "Accept: */*\r\n"
+                        f"{extra_headers}"
                         "Connection: close\r\n"
                         "\r\n"
                     )
                     try:
-                        tls.sendall(request.encode("ascii"))
+                        tls.sendall(request.encode("ascii") + payload)
                         response = bytearray()
                         while len(response) < 1048576:
                             chunk = tls.recv(65536)
@@ -798,10 +835,7 @@ class HttpProbeClient:
                     f"HTTPS response from {hostname} via {address}:{port} had a malformed Content-Length"
                 ) from error
             body_bytes = body_bytes[:length]
-        return {
-            "status": int(parts[1]),
-            "body": body_bytes.decode("utf-8", errors="replace"),
-        }
+        return int(parts[1]), headers, body_bytes
 
     def tcp_connect(self, address: str, port: int) -> bool:
         try:
@@ -847,10 +881,33 @@ class RecordedHttpProbeClient:
         self, address: str, port: int, hostname: str, path: str = "/"
     ) -> dict[str, Any]:
         del address
+        entry = self._https_entry(f"https://{hostname}:{port}{path}")
+        body = entry.get("body", "")
+        if not isinstance(body, str):
+            raise ClusterUnreachable("recorded HTTPS body is malformed")
+        return {"status": entry["status"], "body": body}
+
+    def argocd_settings_grpc_web(
+        self, address: str, port: int, hostname: str
+    ) -> dict[str, Any]:
+        del address
+        entry = self._https_entry(
+            f"POST https://{hostname}:{port}{ARGOCD_GRPC_WEB_PATH}"
+        )
+        try:
+            body = base64.b64decode(entry.get("body_base64", ""), validate=True)
+        except (TypeError, ValueError) as error:
+            raise ClusterUnreachable("recorded HTTPS body is malformed") from error
+        return {
+            "status": entry["status"],
+            "content_type": str(entry.get("content_type", "")),
+            "body": body,
+        }
+
+    def _https_entry(self, key: str) -> dict[str, Any]:
         section = self._section()
         requests = section.get("https_requests")
         entry: Any = None
-        key = f"https://{hostname}:{port}{path}"
         if requests is not None:
             if not isinstance(requests, dict):
                 raise ClusterUnreachable(
@@ -878,10 +935,7 @@ class RecordedHttpProbeClient:
         status = entry.get("status")
         if not isinstance(status, int) or isinstance(status, bool):
             raise ClusterUnreachable("recorded HTTPS status is malformed")
-        body = entry.get("body", "")
-        if not isinstance(body, str):
-            raise ClusterUnreachable("recorded HTTPS body is malformed")
-        return {"status": status, "body": body}
+        return entry
 
     def tcp_connect(self, address: str, port: int) -> bool:
         del address, port
@@ -1635,6 +1689,13 @@ class Evaluation:
             self._http_probe = HttpProbeClient()
         return self._http_probe.https_get(address, port, hostname, path)
 
+    def argocd_settings_grpc_web(
+        self, address: str, port: int, hostname: str
+    ) -> dict[str, Any]:
+        if self._http_probe is None:
+            self._http_probe = HttpProbeClient()
+        return self._http_probe.argocd_settings_grpc_web(address, port, hostname)
+
     def tcp_connect(self, address: str, port: int) -> bool:
         if self._http_probe is None:
             self._http_probe = HttpProbeClient()
@@ -2019,6 +2080,8 @@ def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
         "ipam": "cluster-pool",
         "enable-l7-proxy": "true",
         "bpf-lb-sock-hostns-only": "true",
+        "enable-gateway-api-alpn": "true",
+        "enable-gateway-api-app-protocol": "true",
     }
     if configmap is None:
         problems.append("configmap/kube-system/cilium-config missing")
@@ -2033,7 +2096,7 @@ def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
             problems.append("cilium-config differs for " + _summarize(mismatched))
     if problems:
         return False, "; ".join(problems)
-    return True, "Cilium, Envoy, operator and Hubble Relay ready; datapath settings match; 3 Nodes covered"
+    return True, "Cilium, Envoy, operator and Hubble Relay ready; datapath and Gateway settings match; 3 Nodes covered"
 
 
 def gate_kube_proxy_replaced(context: Evaluation) -> tuple[bool, str]:
@@ -4146,6 +4209,37 @@ def gate_readonly_role(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def _grpc_web_problem(answer: dict[str, Any]) -> str | None:
+    """Return why an answer is not a successful gRPC-web call, or None."""
+    call = f"gRPC-web {ARGOCD_GRPC_WEB_PATH}"
+    if answer["status"] != 200:
+        return f"{call} returned HTTP {answer['status']}, expected 200"
+    if not answer["content_type"].lower().startswith("application/grpc-web"):
+        return f"{call} did not return a gRPC-web answer"
+    body: bytes = answer["body"]
+    has_message = False
+    grpc_status: str | None = None
+    while body:
+        length = int.from_bytes(body[1:GRPC_WEB_HEADER_LENGTH], "big")
+        end = GRPC_WEB_HEADER_LENGTH + length
+        if len(body) < end:
+            return f"{call} returned a truncated answer"
+        frame = body[GRPC_WEB_HEADER_LENGTH:end]
+        if body[0] & GRPC_WEB_TRAILER_FLAG:
+            for line in frame.decode("latin-1").splitlines():
+                name, _, value = line.partition(":")
+                if name.strip().lower() == "grpc-status":
+                    grpc_status = value.strip()
+        elif frame:
+            has_message = True
+        body = body[end:]
+    if grpc_status != "0":
+        return f"{call} ended with gRPC status {grpc_status or 'missing'}, expected 0"
+    if not has_message:
+        return f"{call} returned no settings"
+    return None
+
+
 def gate_argocd_sso(context: Evaluation) -> tuple[bool, str]:
     addresses, problem = _resolver_addresses(context, ARGOCD_HOST)
     if addresses is None:
@@ -4160,6 +4254,9 @@ def gate_argocd_sso(context: Evaluation) -> tuple[bool, str]:
         )
         applications = context.https_get(
             GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST, ARGOCD_APPLICATIONS_PATH
+        )
+        grpc_web = context.argocd_settings_grpc_web(
+            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST
         )
     except TlsCertificateError as error:
         return False, f"HTTPS {ARGOCD_HOST} certificate verification failed: {error}"
@@ -4185,12 +4282,16 @@ def gate_argocd_sso(context: Evaluation) -> tuple[bool, str]:
             f"unauthenticated {ARGOCD_APPLICATIONS_PATH} returned HTTP "
             f"{applications.get('status')}, expected 401"
         )
+    grpc_web_problem = _grpc_web_problem(grpc_web)
+    if grpc_web_problem is not None:
+        problems.append(grpc_web_problem)
     if problems:
         return False, "; ".join(problems)
     return (
         True,
         f"HTTPS {ARGOCD_HOST} with a verified certificate serves Argo CD with the "
-        "Dex GitHub connector and refuses an unauthenticated API call with 401",
+        "Dex GitHub connector, answers the CLI's gRPC-web call and refuses an "
+        "unauthenticated API call with 401",
     )
 
 
