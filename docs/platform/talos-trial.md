@@ -201,15 +201,19 @@ runtime values, passphrases, or generated machine configuration.
 
 ### 3. Create the VMs and review the plan
 
-From the trial OpenTofu root, initialize and create a saved plan. The plan must
-list only `module.talos_vm["trial01"]`, `module.talos_vm["trial02"]`, and
-`proxmox_download_file.talos_image`:
+From the trial OpenTofu root, initialize and create a saved plan. The non-no-op
+`resource_changes` addresses in practice are
+`proxmox_download_file.talos_image`,
+`module.talos_vm["trial01"].proxmox_virtual_environment_vm.vm`, and
+`module.talos_vm["trial02"].proxmox_virtual_environment_vm.vm`; stop on any
+other address.
 
 ```bash
 cd /home/justin/Code/alexandria-infra/tofu/trial
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
+export TF_VAR_proxmox_endpoint=https://pve:8006/
 tofu init
 tofu plan -out=trial-plan
 tofu show -json trial-plan | jq -r '
@@ -219,7 +223,7 @@ tofu show -json trial-plan | jq -r '
 ```
 
 Review the plan before applying it. Stop without applying if any non-no-op
-address is not one of those three resources. Only after that review, apply the
+address is not one of those three addresses. Only after that review, apply the
 saved plan and return to the repository root:
 
 ```bash
@@ -227,6 +231,7 @@ cd /home/justin/Code/alexandria-infra/tofu/trial
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
+export TF_VAR_proxmox_endpoint=https://pve:8006/
 tofu apply trial-plan
 rm -f trial-plan
 cd /home/justin/Code/alexandria-infra
@@ -314,6 +319,7 @@ cd /home/justin/Code/alexandria-infra/tofu/trial
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
+export TF_VAR_proxmox_endpoint=https://pve:8006/
 tofu apply -var='started=false'
 cd /home/justin/Code/alexandria-infra
 ```
@@ -326,6 +332,7 @@ cd /home/justin/Code/alexandria-infra/tofu/trial
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
+export TF_VAR_proxmox_endpoint=https://pve:8006/
 tofu apply -var='started=true'
 cd /home/justin/Code/alexandria-infra
 ```
@@ -350,6 +357,7 @@ cd /home/justin/Code/alexandria-infra/tofu/trial
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
+export TF_VAR_proxmox_endpoint=https://pve:8006/
 tofu destroy
 cd /home/justin/Code/alexandria-infra
 ```
@@ -415,6 +423,7 @@ cd /home/justin/Code/alexandria-infra/tofu/trial
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
+export TF_VAR_proxmox_endpoint=https://pve:8006/
 tofu destroy
 cd /home/justin/Code/alexandria-infra
 rm -f tofu/trial/terraform.tfstate tofu/trial/terraform.tfstate.backup

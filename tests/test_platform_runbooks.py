@@ -356,6 +356,33 @@ class PlatformRunbookTests(unittest.TestCase):
         ):
             self.assertIn(expected, talos)
 
+    def test_talos_trial_exports_tofu_endpoint_and_checks_allowed_plan_addresses(
+        self,
+    ) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        blocks = re.findall(r"```bash\n(.*?)```", talos, re.DOTALL)
+        tofu_blocks = [
+            block
+            for block in blocks
+            if re.search(r"^\s*tofu\s", block, re.MULTILINE)
+        ]
+        self.assertTrue(tofu_blocks, "no tofu command blocks found")
+        for block in tofu_blocks:
+            self.assertIn(
+                "export TF_VAR_proxmox_endpoint=https://pve:8006/",
+                block,
+                "every tofu command block must export TF_VAR_proxmox_endpoint",
+            )
+        flattened = re.sub(r"\s+", " ", talos)
+        self.assertIn(
+            "The non-no-op `resource_changes` addresses in practice are "
+            "`proxmox_download_file.talos_image`, "
+            '`module.talos_vm["trial01"].proxmox_virtual_environment_vm.vm`, and '
+            '`module.talos_vm["trial02"].proxmox_virtual_environment_vm.vm`; '
+            "stop on any other address.",
+            flattened,
+        )
+
     def test_talos_trial_generates_secrets_into_a_fresh_directory(self) -> None:
         talos = self.runbook_texts["talos-trial.md"]
         self.assertIn('TALOS_SECRETS_DIR="$(mktemp -d ', talos)
