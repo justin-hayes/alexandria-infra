@@ -96,8 +96,8 @@ repository root before the next verification command.
 
    ```bash
    cd /home/justin/Code/alexandria-infra
-   python3 scripts/verify_platform.py --gate repository-scope --context k3s-ansible
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+   python3 scripts/verify_platform.py --gate repository-scope
+   python3 scripts/verify_platform.py --verdict BootstrapReady
    ```
 
    Follow the installation-token checks in
@@ -201,7 +201,7 @@ repository root before the next verification command.
    ```bash
    cd /home/justin/Code/alexandria-infra
    python3 scripts/validate_repository.py all
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+   python3 scripts/verify_platform.py --verdict BootstrapReady
    ```
 
 ## Expected results

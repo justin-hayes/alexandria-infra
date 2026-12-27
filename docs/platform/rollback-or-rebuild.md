@@ -46,7 +46,9 @@ Run everything from the trusted control machine.
 
 ## Commands
 
-Record the start time and read the hard gates:
+Record the start time and read the hard gates. These commands name the admin
+context so that they also work on a rebuilt cluster where the
+[read-only credential](readonly-credential.md) has not been issued yet:
 
 ```bash
 date -u +%FT%TZ

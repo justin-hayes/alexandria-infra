@@ -73,9 +73,23 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
         "smoke-denials",
         "readonly-role",
         "argocd-sso",
+        "readonly-credential",
     ),
     "MouseionOnboardingReady": (),
 }
+# With no --kubeconfig or --context, these gates use the admin context because
+# the alexandria-readonly credential cannot make their requests. Every other
+# gate uses the read-only credential.
+ADMIN_GATES = frozenset(
+    {
+        "repository-scope",
+        "ownership-disjoint",
+        "tailscale-operator",
+        "gateway-route",
+        "readonly-role",
+    }
+)
+ADMIN_KUBECONFIG = "~/.kube/config"
 EXPECTED_REPOSITORY_URL = "https://github.com/justin-hayes/alexandria-platform.git"
 GITHUB_ISSUE_URL = re.compile(
     r"^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+$"
@@ -254,6 +268,67 @@ READONLY_REFUSED = (
         for verb in ("get", "create")
     )
 )
+READONLY_KUBECONFIG = "~/.kube/alexandria-readonly.config"
+READONLY_CONTEXT = "alexandria-readonly"
+READONLY_ISSUE_SCRIPT = "scripts/issue-readonly-credential.sh"
+READONLY_MINIMUM_REMAINING = timedelta(days=7)
+READONLY_LOG_PODS_PATH = (
+    "/api/v1/namespaces/kube-system/pods?labelSelector=k8s-app%3Dkube-dns"
+)
+# Refusal probes name an object that does not exist, or are server-side dry
+# runs, so nothing changes and no Secret is read even if one is allowed. Only
+# HTTP 403 counts as refused. As (action, method, path, body).
+_ABSENT = "alexandria-readiness-absent"
+_DEFAULT_PATH = "/api/v1/namespaces/default"
+_ABSENT_POD_PATH = f"{_DEFAULT_PATH}/pods/{_ABSENT}"
+READONLY_REFUSAL_PROBES: tuple[
+    tuple[str, str, str, dict[str, Any] | None], ...
+] = (
+    ("get a Secret", "GET", f"{_DEFAULT_PATH}/secrets/{_ABSENT}", None),
+    (
+        "create a ConfigMap",
+        "POST",
+        f"{_DEFAULT_PATH}/configmaps?dryRun=All",
+        {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": _ABSENT}},
+    ),
+    (
+        "delete a ConfigMap",
+        "DELETE",
+        f"{_DEFAULT_PATH}/configmaps/{_ABSENT}?dryRun=All",
+        None,
+    ),
+    ("exec", "POST", f"{_ABSENT_POD_PATH}/exec?command=true&stdout=true", None),
+    ("attach", "POST", f"{_ABSENT_POD_PATH}/attach?stdout=true", None),
+    ("port-forward", "POST", f"{_ABSENT_POD_PATH}/portforward", None),
+    ("Node proxy", "GET", f"/api/v1/nodes/{_ABSENT}/proxy/healthz", None),
+    (
+        "create a ServiceAccount token",
+        "POST",
+        f"{_DEFAULT_PATH}/serviceaccounts/{_ABSENT}/token?dryRun=All",
+        {"apiVersion": "authentication.k8s.io/v1", "kind": "TokenRequest", "spec": {}},
+    ),
+    (
+        "list ClusterRoles",
+        "GET",
+        "/apis/rbac.authorization.k8s.io/v1/clusterroles?limit=1",
+        None,
+    ),
+    (
+        "list CertificateSigningRequests",
+        "GET",
+        "/apis/certificates.k8s.io/v1/certificatesigningrequests?limit=1",
+        None,
+    ),
+)
+# The only requests other than GET that the Kubernetes adapter will send.
+ALLOWED_NON_GET = frozenset(
+    {("POST", SUBJECT_ACCESS_REVIEW_PATH)}
+    | {
+        (method, path)
+        for _, method, path, _ in READONLY_REFUSAL_PROBES
+        if method != "GET"
+    }
+)
 DNS_RECORD_TYPES = {"A": 1, "AAAA": 28}
 DNS_TYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 16: "TXT", 28: "AAAA"}
 DNS_RCODE_NAMES = {
@@ -326,7 +401,7 @@ class Response:
 
 
 class KubernetesCluster:
-    """Kubernetes adapter that cannot mutate: GET and SubjectAccessReview only."""
+    """Kubernetes adapter that cannot mutate: GET and ALLOWED_NON_GET only."""
 
     def __init__(self, kubeconfig: str | None = None, context: str | None = None):
         try:
@@ -335,18 +410,33 @@ class KubernetesCluster:
             raise ClusterUnreachable(
                 f"kubernetes Python package is unavailable: {error}"
             ) from error
+        configuration = client.Configuration()
         try:
             config.load_kube_config(
-                config_file=kubeconfig or "~/.kube/config", context=context
+                config_file=kubeconfig or ADMIN_KUBECONFIG,
+                context=context,
+                client_configuration=configuration,
             )
         except Exception as error:
             raise ClusterUnreachable(
                 f"cannot load kubeconfig context: {type(error).__name__}"
             ) from error
-        self._api = client.ApiClient()
+        self._api = client.ApiClient(configuration)
 
     def get(self, path: str, headers: dict[str, str] | None = None) -> Response:
         return self._send("GET", path, headers or {})
+
+    def probe(
+        self, method: str, path: str, body: dict[str, Any] | None = None
+    ) -> Response:
+        """Return whatever status the API server answers, including a refusal."""
+        return self._send(
+            method,
+            path,
+            {"Accept": "application/json, */*", "Content-Type": "application/json"},
+            body,
+            any_status=True,
+        )
 
     def access_review(
         self, user: str, groups: tuple[str, ...], attributes: dict[str, str]
@@ -373,10 +463,11 @@ class KubernetesCluster:
         path: str,
         headers: dict[str, str],
         body: dict[str, Any] | None = None,
+        any_status: bool = False,
     ) -> Response:
         from kubernetes.client.exceptions import ApiException
 
-        if method != "GET" and (method, path) != ("POST", SUBJECT_ACCESS_REVIEW_PATH):
+        if method != "GET" and (method, path) not in ALLOWED_NON_GET:
             raise ValueError(f"readiness never sends {method} {path}")
         try:
             answer = self._api.call_api(
@@ -390,6 +481,8 @@ class KubernetesCluster:
                 _request_timeout=30,
             )
         except ApiException as error:
+            if any_status and error.status:
+                return Response(error.status, {})
             if error.status == 404:
                 return Response(404, {})
             if error.status in (401, 403):
@@ -416,6 +509,15 @@ class RecordedCluster:
 
     def get(self, path: str, headers: dict[str, str] | None = None) -> Response:
         del headers
+        return self._recorded("GET", path)
+
+    def probe(
+        self, method: str, path: str, body: dict[str, Any] | None = None
+    ) -> Response:
+        del body
+        return self._recorded(method, path)
+
+    def _recorded(self, method: str, path: str) -> Response:
         if not isinstance(self._answers, dict):
             raise ClusterUnreachable("recorded answers must be a JSON object")
         if self._answers.get("unreachable") is True:
@@ -423,12 +525,16 @@ class RecordedCluster:
         requests = self._answers.get("requests")
         if not isinstance(requests, dict):
             raise ClusterUnreachable("recorded answers must contain a requests object")
-        entry = requests.get(f"GET {path}")
+        entry = requests.get(f"{method} {path}")
         if not isinstance(entry, dict):
-            raise ClusterUnreachable(f"recorded answers have no answer for GET {path}")
+            raise ClusterUnreachable(
+                f"recorded answers have no answer for {method} {path}"
+            )
         status = entry.get("status")
         if not isinstance(status, int) or "body" not in entry:
-            raise ClusterUnreachable(f"recorded answer for GET {path} is malformed")
+            raise ClusterUnreachable(
+                f"recorded answer for {method} {path} is malformed"
+            )
         return Response(status, entry["body"])
 
     def access_review(
@@ -1438,8 +1544,12 @@ class Evaluation:
         http_probe: Any = None,
         split_dns_client: Any = None,
         route_probe: Any = None,
+        readonly_kubeconfig: Path | None = None,
     ):
         self.cluster = cluster
+        self.readonly_kubeconfig = Path(
+            readonly_kubeconfig or READONLY_KUBECONFIG
+        ).expanduser()
         self.root = Path(root)
         self._cache: dict[Any, Response] = {}
         self._vars: dict[str, Any] | None = None
@@ -1469,6 +1579,11 @@ class Evaluation:
         self, user: str, groups: tuple[str, ...], attributes: dict[str, str]
     ) -> Response:
         return self.cluster.access_review(user, groups, attributes)
+
+    def probe(
+        self, method: str, path: str, body: dict[str, Any] | None = None
+    ) -> Response:
+        return self.cluster.probe(method, path, body)
 
     def variables(self) -> dict[str, Any]:
         if self._vars is None:
@@ -1524,6 +1639,38 @@ class Evaluation:
         if self._http_probe is None:
             self._http_probe = HttpProbeClient()
         return self._http_probe.tcp_connect(address, port)
+
+
+def readonly_certificate_expiry(path: Path) -> datetime:
+    """Read notAfter from the client certificate in the read-only kubeconfig."""
+    try:
+        document = yaml.safe_load(path.read_text(encoding="utf-8"))
+        contexts = {item["name"]: item["context"] for item in document["contexts"]}
+        users = {item["name"]: item["user"] for item in document["users"]}
+        user = users[contexts[READONLY_CONTEXT]["user"]]
+        certificate = base64.b64decode(user["client-certificate-data"], validate=True)
+        result = subprocess.run(
+            ["openssl", "x509", "-noout", "-enddate"],
+            input=certificate,
+            capture_output=True,
+            check=True,
+            timeout=30,
+        )
+        not_after = result.stdout.decode("ascii").strip().removeprefix("notAfter=")
+        seconds = ssl.cert_time_to_seconds(not_after)
+    except FileNotFoundError as error:
+        missing = "openssl" if error.filename == "openssl" else str(path)
+        raise ClusterUnreachable(
+            f"read-only credential: {missing} not found; "
+            f"issue it with {READONLY_ISSUE_SCRIPT}"
+        ) from error
+    except Exception as error:
+        # The exception type only: the file holds a private key.
+        raise ClusterUnreachable(
+            f"read-only credential {path} is unreadable ({type(error).__name__}); "
+            f"issue it again with {READONLY_ISSUE_SCRIPT}"
+        ) from error
+    return datetime.fromtimestamp(seconds, timezone.utc)
 
 
 def sanitize_text(text: str) -> str:
@@ -4047,6 +4194,49 @@ def gate_argocd_sso(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def gate_readonly_credential(context: Evaluation) -> tuple[bool, str]:
+    expiry = readonly_certificate_expiry(context.readonly_kubeconfig)
+    expires = expiry.isoformat(timespec="seconds").replace("+00:00", "Z")
+    if expiry - context.now() < READONLY_MINIMUM_REMAINING:
+        return False, (
+            f"read-only certificate expires {expires}, fewer than "
+            f"{READONLY_MINIMUM_REMAINING.days} days from now; renew it with "
+            f"{READONLY_ISSUE_SCRIPT}"
+        )
+    problems: list[str] = []
+    listing = context.probe("GET", READONLY_LOG_PODS_PATH)
+    if listing.status != 200:
+        problems.append(f"listing Pods returned HTTP {listing.status}")
+    else:
+        items = listing.body.get("items") if isinstance(listing.body, dict) else None
+        if not isinstance(items, list):
+            raise ClusterUnreachable("malformed Pods list")
+        running = sorted(
+            _name(pod)
+            for pod in items
+            if isinstance(pod, dict) and _status(pod).get("phase") == "Running"
+        )
+        if not running:
+            problems.append("no running coredns Pod to read a log from")
+        else:
+            log = context.probe(
+                "GET",
+                f"/api/v1/namespaces/kube-system/pods/{running[0]}/log?tailLines=1",
+            )
+            if log.status != 200:
+                problems.append(f"reading a Pod log returned HTTP {log.status}")
+    for action, method, path, body in READONLY_REFUSAL_PROBES:
+        status = context.probe(method, path, body).status
+        if status != 403:
+            problems.append(f"{action} not refused (HTTP {status})")
+    if problems:
+        return False, _summarize(problems)
+    return True, (
+        f"listed Pods and read a log; all {len(READONLY_REFUSAL_PROBES)} forbidden "
+        f"requests refused; certificate expires {expires}"
+    )
+
+
 EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "api-reachable": gate_api_reachable,
     "nodes-ready": gate_nodes_ready,
@@ -4074,6 +4264,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "smoke-denials": gate_smoke_denials,
     "readonly-role": gate_readonly_role,
     "argocd-sso": gate_argocd_sso,
+    "readonly-credential": gate_readonly_credential,
 }
 
 
@@ -4382,6 +4573,7 @@ def run(
     http_probe: Any = None,
     split_dns_client: Any = None,
     route_probe: Any = None,
+    readonly_kubeconfig: Path | None = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     repository_root = Path(root) if root is not None else ROOT
@@ -4396,9 +4588,20 @@ def run(
     parser.add_argument("--report", type=Path, metavar="DIRECTORY")
     parser.add_argument(
         "--kubeconfig",
-        help="kubeconfig path (default: the operator's current admin context)",
+        help=(
+            f"kubeconfig path (default: {READONLY_KUBECONFIG}, and "
+            f"{ADMIN_KUBECONFIG} for the gates that need the admin context); "
+            "readonly-credential always uses the read-only file"
+        ),
     )
-    parser.add_argument("--context", help="kubeconfig context (default: current context)")
+    parser.add_argument(
+        "--context",
+        help=(
+            "kubeconfig context for every gate except readonly-credential "
+            f"(default: {READONLY_CONTEXT}, and kube_context from group_vars for "
+            "the gates that need the admin context)"
+        ),
+    )
     try:
         args = parser.parse_args(arguments)
     except ValueError as error:
@@ -4446,61 +4649,117 @@ def run(
         timestamp = timestamp.replace(tzinfo=timezone.utc)
     timestamp = timestamp.astimezone(timezone.utc)
 
-    results: list[GateResult] = []
-    evaluation: Evaluation | None = None
-    if requested_gates:
-        cluster_error: str | None = None
-        if cluster is None:
-            try:
-                cluster = KubernetesCluster(
+    # An explicit --kubeconfig or --context applies to every gate but
+    # readonly-credential. Without one there is no fallback to the admin file.
+    explicit = args.kubeconfig is not None or args.context is not None
+    readonly_file = Path(readonly_kubeconfig or READONLY_KUBECONFIG).expanduser()
+    if cluster is None and not explicit:
+        try:
+            problem = (
+                f"read-only credential {readonly_file} has expired; "
+                f"renew it with {READONLY_ISSUE_SCRIPT}"
+                if readonly_certificate_expiry(readonly_file) <= timestamp
+                else None
+            )
+        except ClusterUnreachable as error:
+            problem = str(error)
+        if problem is not None:
+            print(f"ERROR: {problem}", file=sys.stderr)
+            return 2
+
+    def credential_for(gate: str) -> str:
+        if cluster is not None:
+            return "injected"
+        if gate == "readonly-credential":
+            return "readonly"
+        if explicit:
+            return "explicit"
+        return "admin" if gate in ADMIN_GATES else "readonly"
+
+    # One Evaluation per credential, so that no answer cached for one
+    # credential is ever handed to a gate that uses another.
+    evaluations: dict[str, Evaluation] = {}
+    load_errors: dict[str, str] = {}
+    marks: dict[str, str] = {}
+
+    def evaluation_for(credential: str) -> Evaluation | None:
+        if credential in evaluations or credential in load_errors:
+            return evaluations.get(credential)
+        candidate = Evaluation(
+            cluster,
+            repository_root,
+            now=timestamp,
+            tailnet_client=tailnet_client,
+            dns_client=dns_client,
+            resolver_client=resolver_client,
+            http_probe=http_probe,
+            split_dns_client=split_dns_client,
+            route_probe=route_probe,
+            readonly_kubeconfig=readonly_kubeconfig,
+        )
+        try:
+            if credential == "explicit":
+                candidate.cluster = KubernetesCluster(
                     kubeconfig=args.kubeconfig, context=args.context
                 )
-            except ClusterUnreachable as error:
-                cluster_error = str(error)
-        if cluster_error is not None:
-            for gate in requested_gates:
-                results.append(
-                    GateResult(gate, "ERROR", sanitize_detail(cluster_error))
+            elif credential == "readonly":
+                # Names the issuing script when the file is missing or broken.
+                readonly_certificate_expiry(readonly_file)
+                candidate.cluster = KubernetesCluster(
+                    kubeconfig=str(readonly_file), context=READONLY_CONTEXT
                 )
-        else:
-            evaluation = Evaluation(
-                cluster,
-                repository_root,
-                now=timestamp,
-                tailnet_client=tailnet_client,
-                dns_client=dns_client,
-                resolver_client=resolver_client,
-                http_probe=http_probe,
-                split_dns_client=split_dns_client,
-                route_probe=route_probe,
+            elif credential == "admin":
+                admin_context = candidate.variables().get("kube_context")
+                if not isinstance(admin_context, str) or not admin_context:
+                    raise ClusterUnreachable("kube_context is missing from vars.yml")
+                marks[credential] = f"[admin context {admin_context}] "
+                candidate.cluster = KubernetesCluster(
+                    kubeconfig=ADMIN_KUBECONFIG, context=admin_context
+                )
+        except ClusterUnreachable as error:
+            load_errors[credential] = str(error)
+            return None
+        evaluations[credential] = candidate
+        return candidate
+
+    results: list[GateResult] = []
+    for gate in requested_gates:
+        credential = credential_for(gate)
+        evaluation = evaluation_for(credential)
+        mark = marks.get(credential, "")
+        if evaluation is None:
+            results.append(
+                GateResult(
+                    gate, "ERROR", mark + sanitize_detail(load_errors[credential])
+                )
             )
-            for gate in requested_gates:
-                try:
-                    passed, detail = EVALUATORS[gate](evaluation)
-                except ClusterUnreachable as error:
-                    results.append(
-                        GateResult(gate, "ERROR", sanitize_detail(str(error)))
+            continue
+        try:
+            passed, detail = EVALUATORS[gate](evaluation)
+        except ClusterUnreachable as error:
+            results.append(
+                GateResult(gate, "ERROR", mark + sanitize_detail(str(error)))
+            )
+            continue
+        except GateFailed as error:
+            passed, detail = False, str(error)
+        detail = mark + sanitize_detail(detail)
+        ticket = _ticket_for_gate(allowlist_document, gate, args.verdict)
+        if passed:
+            if ticket is not None:
+                results.append(
+                    GateResult(
+                        gate,
+                        "FAIL",
+                        f"passing gate is still allowlisted; {detail}",
+                        ticket,
+                        True,
                     )
-                    continue
-                except GateFailed as error:
-                    passed, detail = False, str(error)
-                detail = sanitize_detail(detail)
-                ticket = _ticket_for_gate(allowlist_document, gate, args.verdict)
-                if passed:
-                    if ticket is not None:
-                        results.append(
-                            GateResult(
-                                gate,
-                                "FAIL",
-                                f"passing gate is still allowlisted; {detail}",
-                                ticket,
-                                True,
-                            )
-                        )
-                    else:
-                        results.append(GateResult(gate, "PASS", detail, None))
-                else:
-                    results.append(GateResult(gate, "FAIL", detail, ticket))
+                )
+            else:
+                results.append(GateResult(gate, "PASS", detail, None))
+        else:
+            results.append(GateResult(gate, "FAIL", detail, ticket))
 
     has_error = any(result.result == "ERROR" for result in results)
     failures = [result for result in results if result.result == "FAIL"]
@@ -4547,6 +4806,14 @@ def run(
     if args.report is not None:
         duration_seconds = time.monotonic() - started
         label = args.verdict or "gates"
+        evaluation = next(
+            (
+                evaluations[credential]
+                for credential in ("injected", "explicit", "readonly", "admin")
+                if credential in evaluations
+            ),
+            None,
+        )
         platform_revision = (
             _observed_platform_revision(evaluation)
             if evaluation is not None

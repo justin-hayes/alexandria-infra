@@ -164,7 +164,10 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    before Argo CD advances the root to the complete catalog, because the ESO
    stores and canaries that must become Healthy depend on them.
 
-7. From the repository root, run the credential-free and end-to-end gates:
+7. From the repository root, run the credential-free and end-to-end gates. The
+   rebuilt cluster has no
+   [read-only credential](readonly-credential.md) yet, so name the admin context
+   until step 8 has issued it:
 
    ```bash
    python3 scripts/validate_repository.py all
@@ -174,7 +177,15 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    kubectl --context k3s-ansible -n argocd get applications
    ```
 
-8. Continue on the same clean checkout to `PlatformReady`. Wait for the root
+8. After the handoff, issue the read-only credential. It replaces the file left
+   from the old cluster, and the readiness command uses it from here on without
+   `--context`:
+
+   ```bash
+   scripts/issue-readonly-credential.sh
+   ```
+
+9. Continue on the same clean checkout to `PlatformReady`. Wait for the root
    Application and its reconciled platform Applications to be Synced and
    Healthy at the complete catalog, then verify the rebuilt private DNS
    Service address and the external git-ignored inputs. The private DNS Service
@@ -202,8 +213,8 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    `tailscale_dns_split_nameservers.apps`:
 
    ```bash
-   python3 scripts/verify_platform.py --gate split-dns --context k3s-ansible
-   python3 scripts/verify_platform.py --verdict PlatformReady --context k3s-ansible --report docs/evidence/platform/
+   python3 scripts/verify_platform.py --gate split-dns
+   python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/
    ```
 
    If split DNS is already applied for the rebuilt Service address, verify the
@@ -214,8 +225,8 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    [docs/platform/private-dns-split.md](private-dns-split.md). Never edit split
    DNS directly in the Tailscale admin console.
 
-9. If rebuild diagnosis changed the Ansible Vault or OpenTofu state as an
-   accepted change, or step 8 changed git-ignored `tofu/external/terraform.tfvars`,
+10. If rebuild diagnosis changed the Ansible Vault or OpenTofu state as an
+   accepted change, or step 9 changed git-ignored `tofu/external/terraform.tfvars`,
    create and verify a new bundle from the same checkout used for this rebuild
    (the canonical trusted checkout below; substitute its path with the checkout
    root if you used another clean checkout) as in
@@ -254,9 +265,9 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   `platform-dns/private-dns` Service has one IPv4 address matching git-ignored
   `private_dns_address` in `tofu/external/terraform.tfvars`, and `tailnet_hosts`
   matches current tailnet devices. Split DNS maps `apps.justinhayes.me` to that
-  address and `verify_platform.py --gate split-dns --context k3s-ansible` exits
+  address and `verify_platform.py --gate split-dns` exits
   0.
-- `verify_platform.py --verdict PlatformReady --context k3s-ansible --report
+- `verify_platform.py --verdict PlatformReady --report
   docs/evidence/platform/` exits 0 with `PlatformReady: granted`; all
   PlatformReady gates pass and the report is written under
   `docs/evidence/platform/`.

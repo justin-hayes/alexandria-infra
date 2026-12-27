@@ -158,7 +158,7 @@ only and are never interpreted as tailnet user identity (`NET-08`).
      -sS -o /dev/null -w '%{http_code}\n' https://x.apps.justinhayes.me/
    curl --resolve x.apps.justinhayes.me:80:192.168.0.240 \
      -sS -o /dev/null http://x.apps.justinhayes.me/
-   python3 scripts/verify_platform.py --gate gateway-route --context k3s-ansible
+   python3 scripts/verify_platform.py --gate gateway-route
    ```
 
    The HTTPS request has no `-k`; it must verify the public wildcard
@@ -188,12 +188,12 @@ only and are never interpreted as tailnet user identity (`NET-08`).
    fi
    kubectl --context k3s-ansible -n tailscale get pods \
      -l tailscale.com/parent-resource=gateway-route
-   python3 scripts/verify_platform.py --gate gateway-route --context k3s-ansible
+   python3 scripts/verify_platform.py --gate gateway-route
    kubectl --context k3s-ansible -n tailscale scale statefulset gateway-route --replicas=2
    kubectl --context k3s-ansible -n tailscale wait \
      --for=condition=Ready pod \
      -l tailscale.com/parent-resource=gateway-route --timeout=300s
-   python3 scripts/verify_platform.py --gate gateway-route --context k3s-ansible
+   python3 scripts/verify_platform.py --gate gateway-route
    ```
 
    Then, for each Connector Pod, delete it and run the gate while that Pod is
@@ -210,11 +210,11 @@ only and are never interpreted as tailnet user identity (`NET-08`).
        echo "STOP: replacement for $pod exists before the gate; repeat this iteration"
        exit 1
      fi
-     python3 scripts/verify_platform.py --gate gateway-route --context k3s-ansible
+     python3 scripts/verify_platform.py --gate gateway-route
      kubectl --context k3s-ansible -n tailscale wait \
        --for=condition=Ready pod \
        -l tailscale.com/parent-resource=gateway-route --timeout=300s
-     python3 scripts/verify_platform.py --gate gateway-route --context k3s-ansible
+     python3 scripts/verify_platform.py --gate gateway-route
    done
    ```
 

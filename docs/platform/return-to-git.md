@@ -55,6 +55,10 @@ Run everything from the trusted control machine.
 
 ## Commands
 
+The readiness command is given `--context k3s-ansible` here, so that recovery
+does not depend on the [read-only credential](readonly-credential.md) having
+been issued or being unexpired.
+
 1. Read the current state and compare it with the declared source:
 
    ```bash

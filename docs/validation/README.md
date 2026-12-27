@@ -190,10 +190,21 @@ not used.
 
 `scripts/verify_platform.py` holds the readiness gates for the platform
 verdicts (`docs/adr/0008-cilium-gateway-and-readiness-command.md` §4). It runs
-on the trusted control machine against the operator's current admin kubeconfig
-context (`~/.kube/config` by default, or `--kubeconfig`/`--context`). It reads
-the cluster with `GET` requests and `SubjectAccessReview` creations (which
-store nothing), queries the Tailscale API for the tailnet
+on the trusted control machine with the
+[read-only credential](../platform/readonly-credential.md)
+(`~/.kube/alexandria-readonly.config`). The gates `repository-scope`,
+`ownership-disjoint`, `tailscale-operator`, `gateway-route` and `readonly-role`
+need more, so they use the admin context named by `kube_context` in
+`group_vars` from `~/.kube/config`, and mark their output
+`[admin context <name>]`. With `--kubeconfig` or `--context`, every gate uses
+that instead, except `readonly-credential`, which always uses the read-only
+file. With neither flag, a missing or expired read-only file exits `2` and names
+`scripts/issue-readonly-credential.sh`; the command never falls back to the
+admin file.
+
+The command reads the cluster with `GET` requests and `SubjectAccessReview`
+creations (which store nothing) and sends the refusal probes of
+`readonly-credential`. It also queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
 `tailscale/operator-oauth` Secret, sends read-only UDP and TCP DNS queries
 with recursion desired (`RD=1`) to the private DNS Tailscale Service address
@@ -221,8 +232,8 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, `readonly-role`,
-and `argocd-sso`. All thirteen are implemented: `certificates-internal`
-passes when the
+`argocd-sso`, and `readonly-credential`. All fourteen are implemented:
+`certificates-internal` passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
 `Ready`; `store-platform` passes when the
@@ -319,6 +330,13 @@ and sends two HTTPS GETs with certificate verification and no credential:
 `/api/v1/settings` must answer 200 and report a Dex connector of type `github`,
 and `/api/v1/applications` must be refused with 401. It reads nothing through
 the Kubernetes API.
+`readonly-credential` uses the read-only file for real requests, and passes when
+its certificate has at least 7 days left, listing Pods and reading a Pod log
+work, and these are refused with HTTP 403: reading a Secret, creating or
+deleting a ConfigMap, exec, attach, port-forward, Node proxy, creating a
+ServiceAccount token, and listing ClusterRoles or certificate requests. The
+requests that would change something are server-side dry runs or name an object
+that does not exist, so nothing changes whatever the answer.
 `PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
 gates yet, so it stays withheld.
 
