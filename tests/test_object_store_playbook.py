@@ -72,7 +72,8 @@ CHECK_SUCCESS_FILE = "/var/lib/alexandria/object-store-check-success"
 # runs on 2026-12-26 with one test at a time. Running four at a time makes each
 # test slower, but only their relative length matters.
 TEST_SECONDS = {
-    "ObjectStorePlaybookTests.test_expiry_rule_follows_configuration": 320,
+    "ObjectStorePlaybookTests.test_expiry_rule_follows_changes_and_removal": 185,
+    "ObjectStorePlaybookTests.test_expiry_rule_is_added_and_a_hand_set_rule_removed": 185,
     "ObjectStorePlaybookTests.test_key_rotation": 160,
     "ObjectStorePlaybookTests.test_retired_keys_cannot_remove_active_or_service_keys": 160,
     "ObjectStorePlaybookTests.test_app_keys_reach_only_their_own_bucket": 159,
@@ -3882,7 +3883,7 @@ print(json.dumps({"frozen": True, "backup": backup_result, "check_rc": check_rc,
                 self.assertNotIn("existing block device", output, label)
         self.assertEqual(harness.remaining_resources(), [])
 
-    def test_expiry_rule_follows_configuration(self) -> None:
+    def test_expiry_rule_is_added_and_a_hand_set_rule_removed(self) -> None:
         harness = self._harness()
         with harness:
             server = harness.start_server()
@@ -3973,6 +3974,42 @@ print(json.dumps({"frozen": True, "backup": backup_result, "check_rc": check_rc,
 
             repeated = self._run_object_store(harness, server, configured_vars)
             self._assert_zero_changes(repeated, server, context="expiry second run")
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_expiry_rule_follows_changes_and_removal(self) -> None:
+        harness = self._harness()
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            client = self._start_s3_client(harness)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
+
+            plain_vars = self._object_store_vars(
+                harness, disk.device, apps=[self._mouseion_app(harness)]
+            )
+            configured_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                apps=[self._mouseion_app(harness, expire_after_days=30)],
+            )
+            first = self._run_object_store(harness, server, configured_vars)
+            self._assert_server_ok(first, server, context="expiry set on first run")
+            self._wait_for_garage(harness, server)
+            self._wait_for_nginx(harness, server)
+            management_id, management_secret = self._management_key_credentials(
+                harness, server
+            )
+            rules = self._lifecycle_rules(
+                harness,
+                client,
+                management_id,
+                management_secret,
+                bucket=MOUSEION_BUCKET,
+            )
+            self.assertEqual(len(rules), 1, rules)
+            self.assertEqual(rules[0].get("Expiration", {}).get("Days"), 30)
 
             changed_vars = self._object_store_vars(
                 harness,
