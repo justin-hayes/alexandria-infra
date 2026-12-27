@@ -227,11 +227,21 @@ expects 2 Nodes, Cilium `kubernetes` IPAM, uses
 `~/.config/alexandria/talos-trial/kubeconfig` and context `admin@talos-trial`
 unless `--kubeconfig` or `--context` overrides them, and reports the Talos
 `1.15.0` and Kubernetes `1.36.8` pins instead of K3s. `--cluster trial` accepts
-only `api-reachable`, `nodes-ready`, `gateway-crds`, `coredns-healthy`,
-`cilium-healthy`, `kube-proxy-replaced`, `hubble-relay`,
-`legacy-datapath-absent`, and `cross-node-connectivity`; any `--verdict` or any
-other gate exits `2` naming the reason, and trial gate selections do not consult
-`docs/validation/readiness-allowlist.json`.
+the nine gates `api-reachable`, `nodes-ready`, `gateway-crds`,
+`coredns-healthy`, `cilium-healthy`, `kube-proxy-replaced`, `hubble-relay`,
+`legacy-datapath-absent`, and `cross-node-connectivity`, plus the trial-only
+`node-firewall`; any `--verdict` or any other gate exits `2` naming the reason,
+and trial gate selections do not consult
+`docs/validation/readiness-allowlist.json`. The `node-firewall` gate joins no
+verdict and is accepted only for `--cluster trial`: it opens TCP connections
+from the trusted control machine with a three-second timeout and sends no
+bytes, requiring `192.168.0.17` to answer `6443` and `50000` and
+`192.168.0.18` to answer `50000`, while neither Node may answer `2379`, `4240`,
+`10250`, or `50001` (and `192.168.0.18` must not answer `6443`). Refused and
+timed-out connections both count as no answer; a Node that answers none of its
+required ports is an evaluation error naming the Node, and otherwise every
+answering forbidden port or silent required port is a failure naming each wrong
+Node and port. UDP `8472` is not probed.
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
