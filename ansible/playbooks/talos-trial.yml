@@ -122,6 +122,8 @@
     - name: Read the trial etcd members
       ansible.builtin.command:
         argv:
+          - timeout
+          - "15"
           - talosctl
           - --talosconfig
           - "{{ talosconfig_path }}"
