@@ -17,7 +17,7 @@ print, log, or commit an API access token or the client secret.
   this root also reads the token policies in
   [docs/platform/desec-token.md](desec-token.md).
 - Write access to the `alexandria-platform` project in the Bitwarden web vault.
-- `tofu` 1.12.6, `curl`, and `jq`.
+- `tofu` 1.13.13, `curl`, and `jq`.
 - The recovery share and the bundle passphrase, as in
   [docs/platform/recovery-bundle.md](recovery-bundle.md).
 - A session on the trusted control machine that does not use Tailscale, such as

@@ -27,7 +27,7 @@ commit an API access token, state contents, or tfvars contents.
   [docs/platform/desec-token.md](desec-token.md), and
   [Authoritative inputs](#authoritative-inputs). This file is git-ignored and
   kept in the recovery bundle; never commit it.
-- `tofu` 1.12.6, `kubectl`, `curl`, `jq`, and `dig` or `getent`.
+- `tofu` 1.13.13, `kubectl`, `curl`, `jq`, and `dig` or `getent`.
 - The live `platform-dns/private-dns` Service from the private DNS ticket
   (`alexandria-platform#4`) with a single IPv4 Tailscale Service address. Its
   non-secret configured address is `private_dns_address` in git-ignored
