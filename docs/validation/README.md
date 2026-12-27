@@ -440,10 +440,7 @@ StorageClass is marked as the default by either
 `storageclass.kubernetes.io/is-default-class: "true"` or
 `storageclass.beta.kubernetes.io/is-default-class: "true"`, named `local-path`,
 with provisioner `rancher.io/local-path`; other non-default StorageClasses are
-allowed. An authorization or server error is an evaluation error. `metrics` is
-allowlisted in `docs/validation/readiness-allowlist.json` until
-[justin-hayes/alexandria-infra#260](https://github.com/justin-hayes/alexandria-infra/issues/260)
-completes the Metrics Server move.
+allowed. An authorization or server error is an evaluation error.
 In `BootstrapReady`, `repository-scope` passes when `argocd` holds exactly one
 repository Secret with only the declared GitHub App fields and no credential
 template; GitHub confirms the credential; and the root Application proves the
