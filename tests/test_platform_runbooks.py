@@ -26,6 +26,7 @@ REQUIRED_RUNBOOKS = (
     "tailnet-policy.md",
     "private-dns-split.md",
     "tailnet-routing.md",
+    "readonly-credential.md",
 )
 EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md", "argocd-oauth-app.md")
 REQUIRED_SECTIONS = (
@@ -97,6 +98,7 @@ RUNBOOK_REQUIREMENTS = {
         "NET-08",
         "LIFE-11",
     ),
+    "readonly-credential.md": ("ACCESS-07", "ACCESS-08", "LIFE-11"),
 }
 EXPECTED_REFERENCES = {
     "scripts/recovery_bundle.py",
@@ -511,14 +513,93 @@ class PlatformRunbookTests(unittest.TestCase):
             "verify_platform.py --verdict BootstrapReady --context k3s-ansible",
             break_glass,
         )
-        self.assertIn("argocd-initial-admin-secret", break_glass)
-        self.assertIn("#197", break_glass)
-        self.assertIn("Never delete `argocd-initial-admin-secret`", break_glass)
-        self.assertNotRegex(
-            break_glass,
-            re.compile(r"delete\s+secret\s+argocd-initial-admin-secret", re.IGNORECASE),
-        )
         self.assertIn("temporary local login", break_glass)
+
+    def test_break_glass_runbook_turns_the_administrator_on_and_off(self) -> None:
+        break_glass = self.runbook_texts["break-glass-argocd-port-forward.md"]
+        read = break_glass.index("### Read Argo CD's state with kubectl")
+        on = break_glass.index("-e '{\"argocd_break_glass_admin\": true}'")
+        off = break_glass.index("### Turn the administrator off")
+        drill = break_glass.index("### Drill with the Gateway route removed")
+        self.assertLess(read, on)
+        self.assertLess(on, off)
+        self.assertIn(
+            "ansible-playbook -i inventory.yml --ask-vault-pass "
+            "playbooks/bootstrap-argocd.yml\n",
+            break_glass[off:drill],
+        )
+        self.assertIn("--gate argocd-local-access", break_glass[off:drill])
+        for expected in (
+            "argocd.argoproj.io/skip-reconcile=true",
+            "delete httproute argocd-server",
+            "argocd.argoproj.io/skip-reconcile-",
+        ):
+            self.assertIn(expected, break_glass[drill:])
+        self.assertIn("when GitHub is down", break_glass)
+
+    def test_break_glass_login_keeps_the_port_forward_alive(self) -> None:
+        break_glass = self.runbook_texts["break-glass-argocd-port-forward.md"]
+        self.assertIn(
+            "argocd login 127.0.0.1:8080 --plaintext --skip-test-tls --username admin\n",
+            break_glass,
+        )
+        self.assertIn("argocd logout", break_glass)
+
+    def test_break_glass_offline_shutdown_turns_off_before_clearing(self) -> None:
+        break_glass = self.runbook_texts["break-glass-argocd-port-forward.md"]
+        offline = break_glass[
+            break_glass.index("### Turn the administrator off without the playbook") :
+            break_glass.index("### Drill with the Gateway route removed")
+        ]
+        disable = offline.index('{"data":{"admin.enabled":"false"}}')
+        delete = offline.index("delete secret argocd-initial-admin-secret")
+        clear = offline.index(
+            '{"data":{"admin.password":null,"admin.passwordMtime":null,'
+            '"admin.tokens":null}}'
+        )
+        self.assertLess(disable, delete)
+        self.assertLess(delete, clear)
+        self.assertNotIn("patch configmap argocd-cm", break_glass.replace(offline, ""))
+
+    def test_readonly_revocation_deletes_first_and_restores_by_sync(self) -> None:
+        readonly = self.runbook_texts["readonly-credential.md"]
+        self.assertLess(
+            readonly.index("delete clusterrolebinding alexandria-readonly"),
+            readonly.index("argocd.argoproj.io/skip-reconcile=true"),
+        )
+        for expected in (
+            "chmod 700 ~/.kube",
+            "get rolebindings,clusterrolebindings --all-namespaces",
+            '-p \'{"operation":{"sync":{}}}\'',
+        ):
+            self.assertIn(expected, readonly)
+        self.assertNotIn("2>/dev/null", readonly)
+
+    def test_rebuild_runbook_proves_github_sign_in(self) -> None:
+        rebuild = self.runbook_texts["rebuild-from-empty-nodes.md"]
+        proof = rebuild[rebuild.index("Before relying on GitHub sign-in") :]
+        for expected in (
+            "argocd-oauth-app.md#sign-in-from-the-command-line",
+            "rbac can 1644362 sync applications",
+            "rbac can 1 get applications",
+        ):
+            self.assertIn(expected, proof)
+
+    def test_readiness_prerequisites_are_named(self) -> None:
+        command = re.compile(
+            r"verify_platform\.py +--(?:gate|verdict) (?:(?!--context)[^\n`])*[\n`]"
+        )
+        for name, text in self.document_texts.items():
+            joined = text.replace("\\\n", " ")
+            if name != "readonly-credential.md" and command.search(joined):
+                self.assertIn("readonly-credential.md", text, name)
+            if re.search(r"--gate repository-scope|--verdict BootstrapReady", joined):
+                self.assertIn("api.github.com", text, name)
+
+    def test_no_runbook_keeps_the_initial_administrator_secret(self) -> None:
+        for name, text in self.runbook_texts.items():
+            self.assertNotIn("Never delete `argocd-initial-admin-secret`", text, name)
+            self.assertNotIn("until #197", text, name)
 
     def test_rotate_runbook_names_both_credential_procedures(self) -> None:
         rotate = self.runbook_texts["rotate-bootstrap-credentials.md"]
@@ -540,7 +621,8 @@ class PlatformRunbookTests(unittest.TestCase):
             "PlatformReady",
             "private_dns_address",
             "tailnet_hosts",
-            "PlatformReady --context k3s-ansible --report",
+            "scripts/issue-readonly-credential.sh",
+            "PlatformReady --report",
             "scripts/verify_platform.py --gate split-dns",
             "docs/platform/private-dns-split.md",
             "bootstrap-credentials.yml",

@@ -228,7 +228,9 @@
           "tunnel-protocol": "vxlan",
           "ipam": "kubernetes",
           "enable-l7-proxy": "true",
-          "bpf-lb-sock-hostns-only": "true"
+          "bpf-lb-sock-hostns-only": "true",
+          "enable-gateway-api-alpn": "true",
+          "enable-gateway-api-app-protocol": "true"
         }
       }
     },

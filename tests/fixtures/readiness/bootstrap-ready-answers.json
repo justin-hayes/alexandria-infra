@@ -78,7 +78,9 @@
           "tunnel-protocol": "vxlan",
           "ipam": "cluster-pool",
           "enable-l7-proxy": "true",
-          "bpf-lb-sock-hostns-only": "true"
+          "bpf-lb-sock-hostns-only": "true",
+          "enable-gateway-api-alpn": "true",
+          "enable-gateway-api-app-protocol": "true"
         }
       }
     },
@@ -214,6 +216,19 @@
       "status": 200,
       "body": {"metadata": {"name": "argocd-rbac-cm", "namespace": "argocd"}}
     },
+    "GET /api/v1/namespaces/argocd": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+          "name": "argocd",
+          "labels": {
+            "alexandria.io/gateway-access": "true"
+          }
+        }
+      }
+    },
     "GET /api/v1/namespaces/external-secrets": {
       "status": 200,
       "body": {"metadata": {"name": "external-secrets"}}
@@ -280,26 +295,6 @@
       "body": {
         "metadata": {"name": "argocd-server", "namespace": "argocd"},
         "spec": {"type": "ClusterIP"}
-      }
-    },
-    "GET /api/v1/namespaces/argocd/secrets/argocd-secret": {
-      "status": 200,
-      "body": {
-        "metadata": {"name": "argocd-secret", "namespace": "argocd"},
-        "data": {
-          "server.secretkey": "dGVzdC1zZW50aW5lbC1hcmdvY2Qtc2lnbmluZy1zZWNyZXQ="
-        }
-      }
-    },
-    "GET /api/v1/namespaces/argocd/services/argocd-server:http/proxy/api/v1/repositories?forceRefresh=true": {
-      "status": 200,
-      "body": {
-        "items": [
-          {
-            "repo": "https://github.com/justin-hayes/alexandria-platform.git",
-            "connectionState": {"status": "Successful"}
-          }
-        ]
       }
     },
     "GET /apis/argoproj.io/v1alpha1/applications": {
@@ -376,6 +371,7 @@
           }
         },
         "status": {
+          "reconciledAt": "2026-12-25T12:00:00Z",
           "sync": {
             "status": "Synced",
             "revision": "93ea104cd3d0822211ce684bd0d913f62076842b",
@@ -403,6 +399,18 @@
           {"metadata": {"name": "platform", "namespace": "argocd"}},
           {"metadata": {"name": "mouseion", "namespace": "argocd"}}
         ]
+      }
+    }
+  },
+  "probe": {
+    "github": {
+      "status": 200,
+      "body": {
+        "id": 197377577,
+        "app_id": 6392746,
+        "suspended_at": null,
+        "repository_selection": "selected",
+        "permissions": {"contents": "read", "metadata": "read"}
       }
     }
   }
