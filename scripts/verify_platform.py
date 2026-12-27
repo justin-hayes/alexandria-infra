@@ -71,6 +71,7 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
         "split-dns",
         "smoke-path",
         "smoke-denials",
+        "readonly-role",
     ),
     "MouseionOnboardingReady": (),
 }
@@ -168,6 +169,84 @@ SMOKE_BACK_UNDECLARED_PORT = 8081
 SMOKE_INTERNET_HOST = "1.1.1.1"
 SMOKE_INTERNET_PORT = 443
 SMOKE_HTTPS_PORT = 443
+SUBJECT_ACCESS_REVIEW_PATH = "/apis/authorization.k8s.io/v1/subjectaccessreviews"
+READONLY_USER = "alexandria-readonly"
+# What the API server gives a user who signs in with a client certificate.
+READONLY_GROUPS = ("system:authenticated",)
+# Every (API group, resource) the alexandria-readonly ClusterRole may read.
+READONLY_RESOURCES = tuple(
+    (group, resource)
+    for group, resources in (
+        (
+            "",
+            "configmaps endpoints events limitranges namespaces nodes pods "
+            "resourcequotas serviceaccounts services",
+        ),
+        ("apps", "daemonsets deployments replicasets statefulsets"),
+        ("batch", "jobs"),
+        ("discovery.k8s.io", "endpointslices"),
+        ("events.k8s.io", "events"),
+        ("apiextensions.k8s.io", "customresourcedefinitions"),
+        ("apiregistration.k8s.io", "apiservices"),
+        (
+            "admissionregistration.k8s.io",
+            "mutatingwebhookconfigurations validatingwebhookconfigurations",
+        ),
+        ("networking.k8s.io", "networkpolicies"),
+        ("argoproj.io", "applications appprojects"),
+        ("cert-manager.io", "certificates issuers"),
+        ("acme.cert-manager.io", "challenges orders"),
+        ("external-secrets.io", "clustersecretstores externalsecrets"),
+        ("gateway.networking.k8s.io", "gatewayclasses gateways httproutes"),
+        (
+            "cilium.io",
+            "ciliumendpoints ciliumidentities ciliumnetworkpolicies ciliumnodes",
+        ),
+        ("tailscale.com", "connectors proxyclasses proxygroups"),
+    )
+    for resource in resources.split()
+)
+READ_VERBS = ("get", "list", "watch")
+WRITE_VERBS = ("create", "update", "patch", "delete", "deletecollection")
+# Access reviews as (verb, API group, resource, subresource).
+READONLY_ALLOWED = tuple(
+    (verb, group, resource, "")
+    for group, resource in READONLY_RESOURCES
+    for verb in READ_VERBS
+) + (("get", "", "pods", "log"),)
+READONLY_REFUSED = (
+    tuple(
+        (verb, group, resource, "")
+        for group, resource in READONLY_RESOURCES
+        for verb in WRITE_VERBS
+    )
+    + tuple(
+        (verb, group, resource, "")
+        for group, resource in (
+            ("", "secrets"),
+            ("rbac.authorization.k8s.io", "clusterrolebindings"),
+            ("rbac.authorization.k8s.io", "clusterroles"),
+            ("rbac.authorization.k8s.io", "rolebindings"),
+            ("rbac.authorization.k8s.io", "roles"),
+            ("certificates.k8s.io", "certificatesigningrequests"),
+            ("cert-manager.io", "certificaterequests"),
+        )
+        for verb in READ_VERBS + WRITE_VERBS
+    )
+    + tuple(
+        (verb, "", resource, subresource)
+        for resource, subresource in (
+            ("serviceaccounts", "token"),
+            ("pods", "exec"),
+            ("pods", "attach"),
+            ("pods", "portforward"),
+            ("pods", "proxy"),
+            ("services", "proxy"),
+            ("nodes", "proxy"),
+        )
+        for verb in ("get", "create")
+    )
+)
 DNS_RECORD_TYPES = {"A": 1, "AAAA": 28}
 DNS_TYPE_NAMES = {1: "A", 2: "NS", 5: "CNAME", 6: "SOA", 12: "PTR", 16: "TXT", 28: "AAAA"}
 DNS_RCODE_NAMES = {
@@ -240,7 +319,7 @@ class Response:
 
 
 class KubernetesCluster:
-    """Read-only Kubernetes adapter: GET requests only, never mutates."""
+    """Kubernetes adapter that cannot mutate: GET and SubjectAccessReview only."""
 
     def __init__(self, kubeconfig: str | None = None, context: str | None = None):
         try:
@@ -260,14 +339,45 @@ class KubernetesCluster:
         self._api = client.ApiClient()
 
     def get(self, path: str, headers: dict[str, str] | None = None) -> Response:
+        return self._send("GET", path, headers or {})
+
+    def access_review(
+        self, user: str, groups: tuple[str, ...], attributes: dict[str, str]
+    ) -> Response:
+        """Ask the API server whether a user may act; it stores nothing."""
+        return self._send(
+            "POST",
+            SUBJECT_ACCESS_REVIEW_PATH,
+            {"Accept": "application/json", "Content-Type": "application/json"},
+            {
+                "apiVersion": "authorization.k8s.io/v1",
+                "kind": "SubjectAccessReview",
+                "spec": {
+                    "user": user,
+                    "groups": list(groups),
+                    "resourceAttributes": attributes,
+                },
+            },
+        )
+
+    def _send(
+        self,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        body: dict[str, Any] | None = None,
+    ) -> Response:
         from kubernetes.client.exceptions import ApiException
 
+        if method != "GET" and (method, path) != ("POST", SUBJECT_ACCESS_REVIEW_PATH):
+            raise ValueError(f"readiness never sends {method} {path}")
         try:
-            body = self._api.call_api(
+            answer = self._api.call_api(
                 path,
-                "GET",
+                method,
                 auth_settings=["BearerToken"],
-                header_params=headers or {},
+                header_params=headers,
+                body=body,
                 response_type="object",
                 _return_http_data_only=True,
                 _request_timeout=30,
@@ -288,7 +398,7 @@ class KubernetesCluster:
             raise ClusterUnreachable(
                 f"Kubernetes API request failed: {type(error).__name__}"
             ) from error
-        return Response(200, body)
+        return Response(200, answer)
 
 
 class RecordedCluster:
@@ -313,6 +423,26 @@ class RecordedCluster:
         if not isinstance(status, int) or "body" not in entry:
             raise ClusterUnreachable(f"recorded answer for GET {path} is malformed")
         return Response(status, entry["body"])
+
+    def access_review(
+        self, user: str, groups: tuple[str, ...], attributes: dict[str, str]
+    ) -> Response:
+        answers = self._answers if isinstance(self._answers, dict) else {}
+        reviews = answers.get("access_reviews")
+        if (
+            not isinstance(reviews, dict)
+            or reviews.get("user") != user
+            or reviews.get("groups") != list(groups)
+            or not isinstance(reviews.get("allowed"), list)
+        ):
+            raise ClusterUnreachable(f"recorded answers have no access reviews for {user}")
+        action = _access_action(
+            attributes["verb"],
+            attributes["group"],
+            attributes["resource"],
+            attributes.get("subresource", ""),
+        )
+        return Response(200, {"status": {"allowed": action in reviews["allowed"]}})
 
 
 class TailnetClient:
@@ -1328,6 +1458,11 @@ class Evaluation:
             self._cache[cache_key] = self.cluster.get(path, headers)
         return self._cache[cache_key]
 
+    def access_review(
+        self, user: str, groups: tuple[str, ...], attributes: dict[str, str]
+    ) -> Response:
+        return self.cluster.access_review(user, groups, attributes)
+
     def variables(self) -> dict[str, Any]:
         if self._vars is None:
             path = self.root / VARS_RELATIVE
@@ -1464,6 +1599,27 @@ def _spec(obj: dict[str, Any]) -> dict[str, Any]:
 def _status(obj: dict[str, Any]) -> dict[str, Any]:
     status = obj.get("status")
     return status if isinstance(status, dict) else {}
+
+
+def _access_action(verb: str, group: str, resource: str, subresource: str) -> str:
+    action = f"{verb} {group}/{resource}"
+    return f"{action}/{subresource}" if subresource else action
+
+
+def _may(
+    context: Evaluation, verb: str, group: str, resource: str, subresource: str
+) -> bool:
+    attributes = {"verb": verb, "group": group, "resource": resource}
+    if subresource:
+        attributes["subresource"] = subresource
+    response = context.access_review(READONLY_USER, READONLY_GROUPS, attributes)
+    status = response.body.get("status") if isinstance(response.body, dict) else None
+    allowed = status.get("allowed") if isinstance(status, dict) else None
+    if response.status != 200 or not isinstance(allowed, bool):
+        raise ClusterUnreachable(
+            f"SubjectAccessReview returned no decision (HTTP {response.status})"
+        )
+    return allowed
 
 
 def _get_json(
@@ -3811,6 +3967,31 @@ def gate_smoke_denials(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def gate_readonly_role(context: Evaluation) -> tuple[bool, str]:
+    wrongly_refused = [
+        _access_action(*action)
+        for action in READONLY_ALLOWED
+        if not _may(context, *action)
+    ]
+    wrongly_allowed = [
+        _access_action(*action)
+        for action in READONLY_REFUSED
+        if _may(context, *action)
+    ]
+    problems: list[str] = []
+    if wrongly_allowed:
+        problems.append("excluded actions allowed: " + _summarize(wrongly_allowed))
+    if wrongly_refused:
+        problems.append("read actions refused: " + _summarize(wrongly_refused))
+    if problems:
+        return False, f"user {READONLY_USER}: " + "; ".join(problems)
+    return (
+        True,
+        f"user {READONLY_USER} is allowed all {len(READONLY_ALLOWED)} read actions "
+        f"and refused all {len(READONLY_REFUSED)} excluded actions",
+    )
+
+
 EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "api-reachable": gate_api_reachable,
     "nodes-ready": gate_nodes_ready,
@@ -3836,6 +4017,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "split-dns": gate_split_dns,
     "smoke-path": gate_smoke_path,
     "smoke-denials": gate_smoke_denials,
+    "readonly-role": gate_readonly_role,
 }
 
 

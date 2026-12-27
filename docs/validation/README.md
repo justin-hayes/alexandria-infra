@@ -192,7 +192,8 @@ not used.
 verdicts (`docs/adr/0008-cilium-gateway-and-readiness-command.md` §4). It runs
 on the trusted control machine against the operator's current admin kubeconfig
 context (`~/.kube/config` by default, or `--kubeconfig`/`--context`). It reads
-the cluster with `GET` requests, queries the Tailscale API for the tailnet
+the cluster with `GET` requests and `SubjectAccessReview` creations (which
+store nothing), queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
 `tailscale/operator-oauth` Secret, sends read-only UDP and TCP DNS queries
 with recursion desired (`RD=1`) to the private DNS Tailscale Service address
@@ -219,8 +220,8 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 `repository-scope`, `root-handoff`, and `ownership-disjoint`. `PlatformReady`
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
-`gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. All eleven are
-implemented: `certificates-internal`
+`gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, and
+`readonly-role`. All twelve are implemented: `certificates-internal`
 passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
@@ -307,6 +308,13 @@ status from the route is a failure, not a denial. It also requires port 80 on
 `192.168.0.240` not to accept connections (refused, timed-out,
 host-unreachable, or network-unreachable connection attempts pass; an
 established connection fails).
+`readonly-role` sends `SubjectAccessReview` requests with the admin context for
+user `alexandria-readonly` with group `system:authenticated`, and passes when
+every read the platform's read-only `ClusterRole` grants (get, list and watch on
+the named resources, and get on Pod logs) is allowed and every excluded action
+is refused: changes to those resources, Secrets, ServiceAccount tokens, RBAC,
+certificate requests, exec, attach, port-forward, and the Pod, Service and Node
+proxies.
 `PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
 gates yet, so it stays withheld.
 
