@@ -22,8 +22,9 @@ LOG_ROOT = ROOT / ".validation-logs"
 WORK_ROOT = Path("/var/tmp")
 SHARD_COUNT = 4
 # Tests at a time in each object-store shard. CI runs 4, but gives every shard its
-# own machine; here all eight shards share one.
-OBJECT_STORE_JOBS = 2
+# own machine. Here all eight shards share one, and each server container uses about
+# 10 of the 128 inotify instances that Linux allows root by default.
+OBJECT_STORE_JOBS = 1
 
 
 @dataclass(frozen=True)

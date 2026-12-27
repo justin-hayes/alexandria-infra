@@ -117,8 +117,11 @@ python3 scripts/run_validation.py
 ```
 
 Each shard runs in its own process with its own `TMPDIR` work directory. The
-object-store shards run two tests at a time here, because all eight shards share
-one machine. Each shard writes a verbose log with test durations under
+object-store shards run one test at a time here, because all eight shards share
+one machine. Every server container uses about 10 inotify instances, and Linux
+allows root 128 by default (`fs.inotify.max_user_instances`) across all
+containers. Beyond that, services in new containers fail to start with `Too many
+open files`. Each shard writes a verbose log with test durations under
 `.validation-logs/<UTC timestamp>/`, named after the shard (for example
 `database-1-of-4.log` and `object-store-1-of-4.log`). Work directories live on
 disk under `/var/tmp/alexandria-validation-<UTC timestamp>/`, not in `/tmp`,

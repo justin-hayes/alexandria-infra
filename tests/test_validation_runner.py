@@ -147,7 +147,7 @@ class ValidationRunnerTests(unittest.TestCase):
                     "scripts/run_parallel_tests.py",
                     "test_object_store_playbook",
                     "--jobs",
-                    "2",
+                    "1",
                 ),
             )
 
