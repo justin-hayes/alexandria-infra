@@ -21,6 +21,9 @@ LOG_ROOT = ROOT / ".validation-logs"
 # issue-postgresql-certificate.sh refuses to write the tests' keys.
 WORK_ROOT = Path("/var/tmp")
 SHARD_COUNT = 4
+# Tests at a time in each object-store shard. CI runs 4, but gives every shard its
+# own machine; here all eight shards share one.
+OBJECT_STORE_JOBS = 2
 
 
 @dataclass(frozen=True)
@@ -52,10 +55,18 @@ class _ShardState:
 def default_shards() -> list[Shard]:
     """Return the four database and four object-store shard commands."""
     python = sys.executable
+    database = (
+        *(python, "-m", "unittest", "discover", "-s", "tests"),
+        *("-p", "test_database_playbook.py", "-v", "--durations", "0"),
+    )
+    object_store = (
+        *(python, "scripts/run_parallel_tests.py", "test_object_store_playbook"),
+        *("--jobs", str(OBJECT_STORE_JOBS)),
+    )
     shards: list[Shard] = []
-    for suite, variable, pattern in (
-        ("database", "DATABASE_TEST_SHARD", "test_database_playbook.py"),
-        ("object-store", "OBJECT_STORE_TEST_SHARD", "test_object_store_playbook.py"),
+    for suite, variable, command in (
+        ("database", "DATABASE_TEST_SHARD", database),
+        ("object-store", "OBJECT_STORE_TEST_SHARD", object_store),
     ):
         for index in range(1, SHARD_COUNT + 1):
             selector = f"{index}/{SHARD_COUNT}"
@@ -63,19 +74,7 @@ def default_shards() -> list[Shard]:
                 Shard(
                     name=f"{suite}-{index}-of-{SHARD_COUNT}",
                     env={variable: selector},
-                    command=(
-                        python,
-                        "-m",
-                        "unittest",
-                        "discover",
-                        "-s",
-                        "tests",
-                        "-p",
-                        pattern,
-                        "-v",
-                        "--durations",
-                        "0",
-                    ),
+                    command=command,
                 )
             )
     return shards

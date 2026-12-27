@@ -141,12 +141,15 @@ class ValidationRunnerTests(unittest.TestCase):
             self.assertIn("--durations", shard.command)
             self.assertIn("0", shard.command)
         for shard in object_store.values():
-            self.assertIn("test_object_store_playbook.py", shard.command)
-            self.assertIn("unittest", shard.command)
-            self.assertIn("discover", shard.command)
-            self.assertIn("-v", shard.command)
-            self.assertIn("--durations", shard.command)
-            self.assertIn("0", shard.command)
+            self.assertEqual(
+                shard.command[1:],
+                (
+                    "scripts/run_parallel_tests.py",
+                    "test_object_store_playbook",
+                    "--jobs",
+                    "2",
+                ),
+            )
 
     def test_default_log_dir_does_not_reuse_an_existing_directory(self) -> None:
         timestamp = datetime(2026, 12, 24, 20, 0, 0, tzinfo=timezone.utc)
