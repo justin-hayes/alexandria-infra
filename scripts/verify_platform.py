@@ -4238,9 +4238,18 @@ def run(
     parser.add_argument("--report", type=Path, metavar="DIRECTORY")
     parser.add_argument(
         "--kubeconfig",
-        help="kubeconfig path (default: the operator's current admin context)",
+        help=(
+            "kubeconfig path (default: the operator's current admin context, "
+            "or the trial kubeconfig for --cluster trial)"
+        ),
     )
-    parser.add_argument("--context", help="kubeconfig context (default: current context)")
+    parser.add_argument(
+        "--context",
+        help=(
+            "kubeconfig context (default: current context, or "
+            "admin@talos-trial for --cluster trial)"
+        ),
+    )
     try:
         args = parser.parse_args(arguments)
     except ValueError as error:
