@@ -445,6 +445,81 @@ class StandaloneVMBaselineTests(_DockerCommandTestCase):
             )
         self.assertEqual(harness.remaining_resources(), [])
 
+    def test_node_firewall_replaces_the_rules_open_to_every_address(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            node = harness.start_server()
+            for port in ("6443", "10250", "5001"):
+                harness.exec_detached(
+                    node, ["python3", "-m", "http.server", port, "--bind", "0.0.0.0"]
+                )
+                harness.wait_for_local_port(node, int(port))
+            client = harness.start_client("client", address=harness.client_address)
+            peer = harness.start_client("peer")
+
+            def run():
+                return harness.run_playbook(
+                    "ansible/playbooks/site.yml",
+                    groups={"k3s_cluster": [node, peer]},
+                    limit=node,
+                    extra_env={"ANSIBLE_RUN_TAGS": "node-firewall"},
+                )
+
+            fresh = run()
+            self.assertEqual(fresh.returncode, 0, fresh.diagnostics())
+
+            # The rules that k3s-ansible's prereq role adds when manage_firewall is on.
+            for rule in (
+                "6443/tcp",
+                "5001/tcp",
+                "8472/udp",
+                "10250/tcp",
+                "51820/udp",
+                "51821/udp",
+            ):
+                harness.exec_in(node, ["ufw", "allow", rule])
+            for source in ("10.42.0.0/16", "10.43.0.0/16"):
+                harness.exec_in(node, ["ufw", "allow", "from", source])
+            harness.exec_in(node, ["ufw", "allow", "22/tcp"])
+            self.assertTrue(
+                harness.tcp_connect(client, harness.server_address, 10250),
+                "the wide rule must admit the client before it is removed",
+            )
+
+            refused = run()
+            self.assertNotEqual(
+                refused.returncode, 0, "an unknown open rule must stop the run"
+            )
+            self.assertIn("Open to every address: 22/tcp", refused.diagnostics())
+            harness.exec_in(node, ["ufw", "delete", "allow", "22/tcp"])
+
+            second = run()
+            self.assertEqual(second.returncode, 0, second.diagnostics())
+            self.assertEqual(second.changed, 0, second.diagnostics())
+
+            for source, port, admitted in (
+                (client, 22, True),
+                (client, 6443, True),
+                (client, 10250, False),
+                (client, 5001, False),
+                (peer, 6443, True),
+                (peer, 10250, True),
+                (peer, 5001, False),
+            ):
+                with self.subTest(source=source, port=port):
+                    self.assertEqual(
+                        harness.tcp_connect(source, harness.server_address, port),
+                        admitted,
+                    )
+            status = harness.exec_in(node, ["ufw", "status"]).stdout
+            vxlan = [line.split() for line in status.splitlines() if "8472" in line]
+            peer_address = harness._container_addresses[peer]
+            self.assertEqual(
+                sorted(line[-1] for line in vxlan),
+                sorted([harness.server_address, peer_address]),
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
     def test_loop_disk_is_50_gib_exactly_inside_the_container(self) -> None:
         harness = DockerHarness(image=self.image.name)
         with harness:

@@ -55,6 +55,7 @@
   hosts: k3s_cluster
   become: true
   gather_facts: true
+  tags: [node-firewall]
 
   tasks:
     - name: Install the Node firewall
@@ -76,6 +77,19 @@
         port: "22"
         proto: tcp
 
+    - name: Allow the Kubernetes API from the LAN
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ lan_cidr }}"
+        port: "6443"
+        proto: tcp
+
+    # Pods reach the API, the kubelet and Hubble on a Node with their own address.
+    - name: Allow Pods to reach Node services
+      community.general.ufw:
+        rule: allow
+        from_ip: "{{ pod_cidr }}"
+
     - name: Allow K3s and Cilium traffic only from Nodes
       community.general.ufw:
         rule: allow
@@ -86,6 +100,30 @@
       loop_control:
         label: "{{ item.0 }} -> {{ item.1.proto }}/{{ item.1.port }}"
 
+    # k3s-ansible opened these to every address before manage_firewall was off.
+    # The rules above come first, so no needed traffic is refused in between.
+    - name: Remove the wide rules that k3s-ansible added
+      community.general.ufw:
+        rule: allow
+        port: "{{ item.port }}"
+        proto: "{{ item.proto }}"
+        delete: true
+      loop:
+        - { port: "6443", proto: tcp }
+        - { port: "5001", proto: tcp }
+        - { port: "8472", proto: udp }
+        - { port: "10250", proto: tcp }
+        - { port: "51820", proto: udp }
+        - { port: "51821", proto: udp }
+      loop_control:
+        label: "{{ item.proto }}/{{ item.port }}"
+
+    - name: Remove the Service range rule that k3s-ansible added
+      community.general.ufw:
+        rule: allow
+        from_ip: 10.43.0.0/16
+        delete: true
+
     - name: Allow Node egress
       community.general.ufw:
         direction: outgoing
@@ -94,6 +132,22 @@
     - name: Enable the Node firewall
       community.general.ufw:
         state: enabled
+
+    - name: Read the active Node firewall rules
+      ansible.builtin.command: ufw status
+      register: node_firewall_status
+      changed_when: false
+
+    - name: Confirm no Node port is open to every address
+      ansible.builtin.assert:
+        that:
+          - "'Status: active' in node_firewall_status.stdout"
+          - node_firewall_open_rules | length == 0
+        fail_msg: "Open to every address: {{ node_firewall_open_rules | join('; ') }}"
+      vars:
+        node_firewall_open_rules: >-
+          {{ node_firewall_status.stdout_lines
+             | select('search', '\sALLOW( IN)?\s+Anywhere') | list }}
 
 - name: Deploy k3s cluster
   hosts: k3s_cluster
