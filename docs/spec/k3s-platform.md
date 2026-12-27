@@ -443,8 +443,9 @@ live in [`docs/garage/`](../garage/README.md).
 - **READY-02:** `PlatformReady` requires every gate that the readiness command
   holds for it to pass (ADR 0008 §4). Those gates cover healthy Bitwarden stores
   and canaries; only the Gateway `/32` advertised; healthy private DNS, split DNS,
-  Connector, and ProxyGroup; and an Accepted, Programmed, ResolvedRefs Gateway
-  holding only `192.168.0.240`.
+  Connector, and ProxyGroup; an available metrics API returning CPU and memory
+  for every Node; and an Accepted, Programmed, ResolvedRefs Gateway holding only
+  `192.168.0.240`.
 - **READY-03:** `platform-smoke` proves authorized tailnet DNS, public TLS,
   Gateway routing, cross-Node service, and default-deny policy. Negative checks
   prove recursion, TCP 80, non-tailnet access, unauthorized tailnet access,

@@ -250,8 +250,8 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, `readonly-role`,
-`argocd-sso`, `argocd-local-access`, and `readonly-credential`. All fifteen are
-implemented:
+`argocd-sso`, `argocd-local-access`, `readonly-credential`, and `metrics`. All
+sixteen are implemented:
 `certificates-internal` passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
@@ -381,6 +381,16 @@ requests that would change something are server-side dry runs or name an object
 that does not exist, with a new random suffix on every run, so nothing changes
 whatever the answer. A 401 or server error on one of them is an evaluation
 error.
+`metrics` reads the `v1beta1.metrics.k8s.io` APIService, the Node list, and the
+Node metrics API with the read-only credential, and passes when the APIService
+reports `Available` `True` and points to Service `metrics-server` in namespace
+`metrics-server`, and the Node metrics API returns non-empty CPU and memory
+figures for every Node the Kubernetes API lists; it fails without asking the
+metrics API when the APIService is missing, not available, or points to another
+Service. It is allowlisted in
+`docs/validation/readiness-allowlist.json` until
+[justin-hayes/alexandria-infra#255](https://github.com/justin-hayes/alexandria-infra/issues/255)
+moves Metrics Server out of `kube-system`.
 In `BootstrapReady`, `repository-scope` passes when `argocd` holds exactly one
 repository Secret with only the declared GitHub App fields and no credential
 template; GitHub confirms the credential; and the root Application proves the
@@ -393,8 +403,10 @@ installation must belong to the declared App, not be suspended, cover selected
 repositories only, and permit exactly `contents:read` and `metadata:read`. HTTP
 401, 403 or 404 fails the gate; a network or server error is an evaluation
 error.
-`PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
-gates yet, so it stays withheld.
+`PlatformReady` allowlists `metrics` until
+[justin-hayes/alexandria-infra#255](https://github.com/justin-hayes/alexandria-infra/issues/255)
+moves Metrics Server out of `kube-system`; `MouseionOnboardingReady` has no gates
+yet, so it stays withheld.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a

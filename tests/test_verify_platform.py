@@ -76,6 +76,11 @@ TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 READONLY_ROLE_FIXTURE = FIXTURE_DIR / "readonly-role-answers.json"
 READONLY_CREDENTIAL_FIXTURE = FIXTURE_DIR / "readonly-credential-answers.json"
+METRICS_FIXTURE = FIXTURE_DIR / "metrics-answers.json"
+METRICS_APISERVICE_PATH = (
+    "GET /apis/apiregistration.k8s.io/v1/apiservices/v1beta1.metrics.k8s.io"
+)
+METRICS_NODES_PATH = "GET /apis/metrics.k8s.io/v1beta1/nodes"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -1154,6 +1159,104 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertEqual(code, 2)
         self.assertIn("ERROR certificates-internal", output)
+
+    def test_metrics_passes(self) -> None:
+        code, output, _ = self.run_command(
+            ["--gate", "metrics"], answers=load_json(METRICS_FIXTURE)
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS metrics", output)
+
+    def test_metrics_fails_when_apiservice_missing(self) -> None:
+        answers = load_json(METRICS_FIXTURE)
+        answers["requests"][METRICS_APISERVICE_PATH] = {"status": 404, "body": {}}
+        answers["requests"].pop(METRICS_NODES_PATH)
+        answers["requests"].pop("GET /api/v1/nodes")
+        code, output, _ = self.run_command(["--gate", "metrics"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL metrics", output)
+        self.assertIn("APIService v1beta1.metrics.k8s.io not found", output)
+
+    def test_metrics_fails_when_apiservice_not_available(self) -> None:
+        answers = load_json(METRICS_FIXTURE)
+        apiservice = answers["requests"][METRICS_APISERVICE_PATH]["body"]
+        apiservice["status"]["conditions"][0]["status"] = "False"
+        answers["requests"].pop(METRICS_NODES_PATH)
+        answers["requests"].pop("GET /api/v1/nodes")
+        code, output, _ = self.run_command(["--gate", "metrics"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL metrics", output)
+        self.assertIn("APIService v1beta1.metrics.k8s.io is not Available", output)
+
+    def test_metrics_fails_when_apiservice_points_to_another_service(self) -> None:
+        answers = load_json(METRICS_FIXTURE)
+        apiservice = answers["requests"][METRICS_APISERVICE_PATH]["body"]
+        apiservice["spec"]["service"]["namespace"] = "kube-system"
+        answers["requests"].pop(METRICS_NODES_PATH)
+        answers["requests"].pop("GET /api/v1/nodes")
+        code, output, _ = self.run_command(["--gate", "metrics"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL metrics", output)
+        self.assertIn("service/kube-system/metrics-server", output)
+
+    def test_metrics_fails_when_a_node_has_no_figures(self) -> None:
+        for scenario, node in (
+            ("cpu-missing", "node01"),
+            ("memory-empty", "node02"),
+            ("metrics-item-missing", "node03"),
+        ):
+            with self.subTest(scenario=scenario):
+                answers = load_json(METRICS_FIXTURE)
+                items = answers["requests"][METRICS_NODES_PATH]["body"]["items"]
+                if scenario == "cpu-missing":
+                    items[0]["usage"].pop("cpu")
+                elif scenario == "memory-empty":
+                    items[1]["usage"]["memory"] = ""
+                else:
+                    items.pop(2)
+                code, output, _ = self.run_command(
+                    ["--gate", "metrics"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL metrics", output)
+                self.assertIn(node, output)
+
+    def test_metrics_fails_when_lists_are_missing_or_empty(self) -> None:
+        cases = (
+            ("GET /api/v1/nodes", 404, "Nodes not found"),
+            (METRICS_NODES_PATH, 404, "Node metrics not found"),
+        )
+        for path, status, expected in cases:
+            with self.subTest(path=path):
+                answers = load_json(METRICS_FIXTURE)
+                answers["requests"][path] = {"status": status, "body": {}}
+                code, output, _ = self.run_command(
+                    ["--gate", "metrics"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL metrics", output)
+                self.assertIn(expected, output)
+        answers = load_json(METRICS_FIXTURE)
+        answers["requests"]["GET /api/v1/nodes"]["body"]["items"] = []
+        code, output, _ = self.run_command(["--gate", "metrics"], answers=answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL metrics", output)
+        self.assertIn("no Nodes listed", output)
+
+    def test_metrics_api_refusal_exits_two(self) -> None:
+        for path, status in (
+            (METRICS_APISERVICE_PATH, 403),
+            (METRICS_NODES_PATH, 403),
+            (METRICS_NODES_PATH, 500),
+        ):
+            with self.subTest(path=path, status=status):
+                answers = load_json(METRICS_FIXTURE)
+                answers["requests"][path] = {"status": status, "body": {}}
+                code, output, _ = self.run_command(
+                    ["--gate", "metrics"], answers=answers
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR metrics", output)
 
     def test_store_platform_passes(self) -> None:
         now = datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc)
@@ -3469,12 +3572,18 @@ class VerifyPlatformTests(unittest.TestCase):
                 "argocd-sso",
                 "argocd-local-access",
                 "readonly-credential",
+                "metrics",
             ),
         )
         allowlist = load_json(ALLOWLIST)
-        self.assertEqual(allowlist["PlatformReady"], {})
-        self.assertEqual(allowlist["BootstrapReady"], {})
         self.assertEqual(self.verify.validate_allowlist(allowlist), [])
+        self.assertEqual(allowlist["BootstrapReady"], {})
+        self.assertEqual(
+            allowlist["PlatformReady"],
+            {
+                "metrics": "https://github.com/justin-hayes/alexandria-infra/issues/255",
+            },
+        )
 
         answers = load_json(CERTIFICATES_FIXTURE)
         for fixture in (
@@ -3492,6 +3601,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ARGOCD_SSO_FIXTURE,
             ARGOCD_LOCAL_ACCESS_FIXTURE,
             READONLY_CREDENTIAL_FIXTURE,
+            METRICS_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
@@ -3503,7 +3613,7 @@ class VerifyPlatformTests(unittest.TestCase):
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
-            allowlist=allowlist,
+            allowlist={"BootstrapReady": {}, "PlatformReady": {}},
             root=self.repository_root_with_split_dns_tfvars("verdict-pass"),
             now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
         )
@@ -3520,7 +3630,7 @@ class VerifyPlatformTests(unittest.TestCase):
         code, output, _ = self.run_command(
             ["--verdict", "PlatformReady"],
             answers=answers,
-            allowlist=load_json(ALLOWLIST),
+            allowlist={"BootstrapReady": {}, "PlatformReady": {}},
             root=self.repository_root_with_split_dns_tfvars("withheld"),
             now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
         )
@@ -3573,6 +3683,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ARGOCD_SSO_FIXTURE,
             ARGOCD_LOCAL_ACCESS_FIXTURE,
             READONLY_CREDENTIAL_FIXTURE,
+            METRICS_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
