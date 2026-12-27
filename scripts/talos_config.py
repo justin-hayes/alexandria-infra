@@ -265,7 +265,9 @@ def generate(output: Path) -> None:
 
     _prepare_output(resolved)
 
-    workspace = Path(tempfile.mkdtemp(prefix="alexandria-talos-config-"))
+    workspace = Path(
+        tempfile.mkdtemp(prefix="alexandria-talos-config-", dir=resolved.parent)
+    )
     try:
         os.chmod(workspace, 0o700)
         secret_path = _write_secrets(workspace, secret_data)

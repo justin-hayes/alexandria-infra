@@ -57,13 +57,14 @@ configuration, `talosconfig`, or kubeconfig.
 
 - [docs/adr/0010-move-nodes-to-talos.md](../adr/0010-move-nodes-to-talos.md) §3,
   §5, and §7; [docs/adr/0008-cilium-gateway-and-readiness-command.md](../adr/0008-cilium-gateway-and-readiness-command.md)
-  §4; and the platform specification `LIFE-04`, `LIFE-07`, `LIFE-08`, `LIFE-11`,
-  `READY-01`, and `WORKLOAD-07` in
+  §4; and the platform specification `LIFE-04`, `LIFE-05`, `LIFE-07`, `LIFE-08`,
+  `LIFE-11`, `READY-01`, and `WORKLOAD-07` in
   [docs/spec/k3s-platform.md](../spec/k3s-platform.md).
 - Committed trial code at the checkout's merged revision:
   - `tofu/trial/main.tf`, `tofu/trial/variables.tf`, and
-    `tofu/trial/versions.tofu`: the trial root and its own state. The VM module
-    `tofu/modules/talos-vm` is reused for the switch.
+    `tofu/trial/versions.tofu`: the historical trial root and its own state.
+    #251 removed `tofu/trial` from the repository after the 2026-12-27 trial.
+    The VM module `tofu/modules/talos-vm` is reused for the switch.
   - `ansible/playbooks/talos-trial.yml`: generates the machine configuration
     with `scripts/talos_config.py`, applies it, bootstraps etcd once, fetches the
     trial kubeconfig, and imports `ansible/playbooks/bootstrap-network.yml` with
@@ -184,6 +185,12 @@ rm -rf "$TALOS_SECRETS_DIR"
 unset TALOS_SECRETS_FILE TALOS_SECRETS_DIR
 ```
 
+This trial ran on 2026-12-27. #251 removed `tofu/trial` from the repository
+after the trial; steps 3, 6, 7's destroy block, and 8 below are retained as
+historical 2026-12-27 trial commands. The module, playbooks, patches, readiness
+option, and this runbook remain for the switch. Never recreate `tofu/trial` or
+run an OpenTofu command in the live root to follow them.
+
 Keep `ansible/group_vars/all/vault.yml` mode `0600` and git-ignored; never commit
 or log it. Because the Vault changed, create and verify a new recovery bundle
 (`LIFE-08`) from the canonical trusted checkout. Confirm the Synology mount and
@@ -203,7 +210,12 @@ runtime values, passphrases, or generated machine configuration.
 
 ### 3. Create the VMs and review the plan
 
-From the trial OpenTofu root, initialize and create a saved plan. The non-no-op
+Historical 2026-12-27 trial commands. #251 removed `tofu/trial` from the
+repository after the trial. Every OpenTofu block below guards the trial root and
+uses `set -euo pipefail`, so it stops before any OpenTofu command if the root is
+absent and never falls back to the live root.
+
+From the historical trial OpenTofu root, initialize and create a saved plan. The non-no-op
 `resource_changes` addresses in practice are
 `proxmox_download_file.talos_image`,
 `module.talos_vm["trial01"].proxmox_virtual_environment_vm.vm`, and
@@ -211,7 +223,8 @@ From the trial OpenTofu root, initialize and create a saved plan. The non-no-op
 other address.
 
 ```bash
-cd /home/justin/Code/alexandria-infra/tofu/trial
+set -euo pipefail
+test -d /home/justin/Code/alexandria-infra/tofu/trial && cd /home/justin/Code/alexandria-infra/tofu/trial || { echo "tofu/trial is absent; #251 removed it" >&2; exit 1; }
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
@@ -229,7 +242,8 @@ address is not one of those three addresses. Only after that review, apply the
 saved plan and return to the repository root:
 
 ```bash
-cd /home/justin/Code/alexandria-infra/tofu/trial
+set -euo pipefail
+test -d /home/justin/Code/alexandria-infra/tofu/trial && cd /home/justin/Code/alexandria-infra/tofu/trial || { echo "tofu/trial is absent; #251 removed it" >&2; exit 1; }
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
@@ -313,11 +327,16 @@ address and port. `db01` is contacted only for these firewall probes.
 
 ### 6. Stop and start the VMs
 
+Historical 2026-12-27 trial commands. #251 removed `tofu/trial`; each block
+guards the removed trial root before OpenTofu and exits if it is absent, so it
+never runs in the live root.
+
 Stop the trial VMs when not in use so they use memory only while working on
 them:
 
 ```bash
-cd /home/justin/Code/alexandria-infra/tofu/trial
+set -euo pipefail
+test -d /home/justin/Code/alexandria-infra/tofu/trial && cd /home/justin/Code/alexandria-infra/tofu/trial || { echo "tofu/trial is absent; #251 removed it" >&2; exit 1; }
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
@@ -330,7 +349,8 @@ Before every start, repeat the memory check in step 1. Only after it passes,
 start the VMs again:
 
 ```bash
-cd /home/justin/Code/alexandria-infra/tofu/trial
+set -euo pipefail
+test -d /home/justin/Code/alexandria-infra/tofu/trial && cd /home/justin/Code/alexandria-infra/tofu/trial || { echo "tofu/trial is absent; #251 removed it" >&2; exit 1; }
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
@@ -345,17 +365,20 @@ from step 4.
 
 ### 7. Rebuild from a clean clone with a restored bundle
 
-This is the rebuild for #250. First keep a protected copy of the original
-kubeconfig and `talosconfig` outside Git so the rebuilt cluster can be checked
-against them; keep this copy under the trial configuration directory so removal
-deletes it with the directory. Then destroy both trial VMs with OpenTofu from
-the existing trial root and state:
+This is the rebuild for #250. Historical 2026-12-27 trial commands: #251 removed
+`tofu/trial`, so the destroy block below guards the trial root and exits if it
+is absent, and never runs in the live root. First keep a protected copy of the
+original kubeconfig and `talosconfig` outside Git so the rebuilt cluster can be
+checked against them; keep this copy under the trial configuration directory so
+removal deletes it with the directory. Then destroy both trial VMs with OpenTofu
+from the existing historical trial root and state:
 
 ```bash
+set -euo pipefail
 install -d -m 0700 ~/.config/alexandria/talos-trial/original
 install -m 0600 ~/.config/alexandria/talos-trial/kubeconfig ~/.config/alexandria/talos-trial/original/kubeconfig
 install -m 0600 ~/.config/alexandria/talos-trial/talosconfig ~/.config/alexandria/talos-trial/original/talosconfig
-cd /home/justin/Code/alexandria-infra/tofu/trial
+test -d /home/justin/Code/alexandria-infra/tofu/trial && cd /home/justin/Code/alexandria-infra/tofu/trial || { echo "tofu/trial is absent; #251 removed it" >&2; exit 1; }
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
@@ -417,11 +440,16 @@ talosctl --talosconfig ~/.config/alexandria/talos-trial/original/talosconfig --n
 
 ### 8. Removal for #251
 
-Remove what only the trial needed. Destroy both VMs and the downloaded image
-with OpenTofu from the trial root, then delete the trial's state:
+Historical 2026-12-27 trial removal commands. #251 removed `tofu/trial` from the
+repository and its workflow step; the removal steps below are the record of that
+completed trial teardown and must not be run in the live root. Remove what only
+the trial needed. The block guards the trial root and uses `set -euo pipefail`,
+so `tofu destroy` runs only inside the trial root and the state files are
+deleted only after it exits 0:
 
 ```bash
-cd /home/justin/Code/alexandria-infra/tofu/trial
+set -euo pipefail
+test -d /home/justin/Code/alexandria-infra/tofu/trial && cd /home/justin/Code/alexandria-infra/tofu/trial || { echo "tofu/trial is absent; #251 removed it" >&2; exit 1; }
 export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
@@ -431,9 +459,9 @@ cd /home/justin/Code/alexandria-infra
 rm -f tofu/trial/terraform.tfstate tofu/trial/terraform.tfstate.backup
 ```
 
-In a pull request, delete `tofu/trial` and its workflow step from
+The historical #251 pull request deleted `tofu/trial` and its workflow step from
 `.github/workflows/validate.yml` (and its validation references in
-`docs/validation/README.md`), wait for the checks and merge. Keep
+`docs/validation/README.md`), waited for the checks, and merged. Keep
 `tofu/modules/talos-vm`, `ansible/files/talos/`, the trial playbooks,
 `scripts/talos_config.py`, the readiness option, and this runbook for the
 switch.
@@ -470,20 +498,20 @@ python3 scripts/validate_repository.py all
 python3 scripts/verify_platform.py --verdict PlatformReady --context k3s-ansible
 ```
 
-If the trial stopped early, do this removal without waiting for #250 once the
-report has been written and reviewed.
+If a condition had failed, the same removal would have applied once the report
+was written and reviewed, and #63 would go ahead on k3s as written.
 
 ### 9. When a condition fails
 
-If any condition in ADR 0010 §3 fails, record in the report which condition
-failed and why, write and review the report under `docs/evidence/platform/`,
-then perform the removal in step 8 and leave #63 to go ahead on k3s as written.
-Do not fix anything by hand on a Node: correct code by pull request and run
-again. If a condition fails twice for the same reason, comment on issue #249
-saying why, close #250 as not planned, merge the dated report saying which
-condition failed and why, and run the removal without waiting for #250. Trying
-again needs a new decision. If the memory check fails at any start, stop: the
-trial does not start and #63 goes ahead on k3s.
+If any condition in ADR 0010 §3 fails, stop. Record in the report which
+condition failed and why, write and review the report under
+`docs/evidence/platform/`, then perform the removal in step 8 and leave #63 to
+go ahead on k3s as written. Do not fix anything by hand on a Node. The `LIFE-05`
+limit applies to any diagnosis or corrective attempt: one source-level
+corrective attempt or 60 minutes of diagnosis, whichever comes first. A failed
+condition ends the trial; trying again, including a source-level corrective
+attempt, requires a new decision. If the memory check fails at any start, stop:
+the trial does not start and #63 goes ahead on k3s.
 
 ## Expected results
 
@@ -544,8 +572,11 @@ trial does not start and #63 goes ahead on k3s.
   the bundle.
 - Any playbook failure, a second `talos-trial.yml` run that changes Talos or
   bootstraps again, a storage checksum mismatch, a missing cleanup, any failing
-  trial gate, or a failing live `PlatformReady` check stops. Correct code by a
-  pull request and rerun; never fix a Node by hand.
+  trial gate, or a failing live `PlatformReady` check stops. Never fix a Node by
+  hand. If a condition fails, follow step 9: write and review the report,
+  perform removal, and leave #63 on k3s as written; any retry needs a new
+  decision and is bounded by the `LIFE-05` limit of one source-level corrective
+  attempt or 60 minutes of diagnosis, whichever comes first.
 - Any `db01` probe that answers `6443` or `50000` stops: condition 4 fails.
 - Never request `--verdict` for `--cluster trial`; never pass `k3s-ansible` to
   a trial command; never contact the live Nodes from the trial; never merge the
@@ -554,19 +585,21 @@ trial does not start and #63 goes ahead on k3s.
   configuration, `talosconfig`, or a kubeconfig, and never pass a passphrase on
   a command line or in an environment variable. Never leave the plain secrets
   file behind.
-- If a condition fails twice for the same reason, do not continue the trial
-  until a new decision; write and review the report, run removal, and leave #63
-  on k3s.
+- If a condition fails, do not continue the trial or start another attempt
+  without a new decision; write and review the report, run removal, and leave
+  #63 on k3s as written.
 
 ## Rollback or rebuild
 
-- If a playbook or a trial gate fails, correct the committed code by pull
-  request, merge the correction, and rerun from the failing step. Do not patch a
-  Node by hand.
+- If a playbook or a trial gate fails, stop and never patch a Node by hand. If
+  an ADR 0010 §3 condition fails, follow step 9: write and review the report,
+  run the removal in step 8, and leave #63 on k3s as written. Any retry needs a
+  new decision and stays within the `LIFE-05` limit of one source-level
+  corrective attempt or 60 minutes of diagnosis, whichever comes first.
 - If the trial VMs need to be recreated from empty, follow step 7 for the
   rebuild from a clean clone with the restored recovery bundle; use it again for
-  #250. If a condition fails, write and review the report first, then run the
-  removal in step 8 and leave #63 on k3s.
+  #250. If a condition fails, follow step 9: write and review the report and
+  perform the removal in step 8, then leave #63 on k3s as written.
 - If bundle `verify` or `restore` fails, keep the newest good bundle and follow
   [docs/platform/recovery-bundle.md](recovery-bundle.md). Never destroy a bundle
   during recovery.
@@ -608,6 +641,7 @@ data. Say trusted control machine, not a private control-machine name.
 - Memory check results before each start: `<thresholds and result>`
 - Recovery bundle used for rebuild: `<bundle path and verify result>`
 - Removal: `<UTC date, Proxmox VM absence result, address silence result, Vault removal, new bundle verify result>`
+- Limitations: `<any deviation or live-verification limitation to record>`
 
 **Conditions (ADR 0010 §3)**
 

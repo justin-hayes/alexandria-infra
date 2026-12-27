@@ -56,6 +56,7 @@ RUNBOOK_REQUIREMENTS = {
     ),
     "talos-trial.md": (
         "LIFE-04",
+        "LIFE-05",
         "LIFE-07",
         "LIFE-08",
         "LIFE-11",
@@ -384,6 +385,118 @@ class PlatformRunbookTests(unittest.TestCase):
             "stop on any other address.",
             flattened,
         )
+
+    def test_talos_trial_runbook_guards_removed_trial_root_and_historical_removal(
+        self,
+    ) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        flat = re.sub(r"\s+", " ", talos)
+        self.assertIn("#251 removed `tofu/trial`", flat)
+        self.assertGreaterEqual(
+            flat.lower().count("historical 2026-12-27 trial"),
+            4,
+            "steps 3, 6, 7 destroy, and 8 must be marked as historical 2026-12-27 trial commands",
+        )
+        blocks = re.findall(r"```bash\n(.*?)```", talos, re.DOTALL)
+        tofu_blocks = [
+            block
+            for block in blocks
+            if re.search(r"^\s*tofu\s", block, re.MULTILINE)
+        ]
+        self.assertTrue(tofu_blocks, "no tofu command blocks found")
+        guard = (
+            "test -d /home/justin/Code/alexandria-infra/tofu/trial && "
+            "cd /home/justin/Code/alexandria-infra/tofu/trial || "
+            '{ echo "tofu/trial is absent; #251 removed it" >&2; exit 1; }'
+        )
+        for block in tofu_blocks:
+            self.assertIn("set -euo pipefail", block)
+            self.assertIn(guard, block)
+            guard_at = block.index(guard)
+            first_tofu = re.search(r"^\s*tofu\s", block, re.MULTILINE).start()
+            self.assertLess(guard_at, first_tofu)
+            self.assertEqual(
+                block.count("cd /home/justin/Code/alexandria-infra/tofu/trial"),
+                1,
+            )
+        state_blocks = [
+            block
+            for block in tofu_blocks
+            if "rm -f tofu/trial/terraform.tfstate" in block
+        ]
+        self.assertEqual(len(state_blocks), 1)
+        state_block = state_blocks[0]
+        self.assertIn("set -euo pipefail", state_block)
+        self.assertLess(
+            state_block.index("tofu destroy"),
+            state_block.index("rm -f tofu/trial/terraform.tfstate"),
+        )
+
+    def test_talos_trial_runbook_states_life_05_and_new_decision_after_failure(
+        self,
+    ) -> None:
+        talos = self.runbook_texts["talos-trial.md"]
+        flat = re.sub(r"\s+", " ", talos)
+        self.assertIn("`LIFE-05`", talos)
+        self.assertIn(
+            "one source-level corrective attempt or 60 minutes of diagnosis, "
+            "whichever comes first",
+            flat,
+        )
+        self.assertIn(
+            "If any condition in ADR 0010 §3 fails, stop. Record in the report "
+            "which condition failed and why, write and review the report under "
+            "`docs/evidence/platform/`, then perform the removal in step 8 and "
+            "leave #63 to go ahead on k3s as written.",
+            flat,
+        )
+        self.assertIn(
+            "A failed condition ends the trial; trying again, including a "
+            "source-level corrective attempt, requires a new decision.",
+            flat,
+        )
+        self.assertNotIn("correct code by pull request and run again", flat)
+        self.assertNotIn("Correct code by a pull request and rerun", flat)
+        self.assertNotIn("correct the committed code by pull request", flat)
+
+    def test_talos_trial_evidence_records_limitations_removal_and_sanitized_details(
+        self,
+    ) -> None:
+        report = (
+            ROOT / "docs/evidence/platform/2026-12-27-talos-trial.md"
+        ).read_text(encoding="utf-8")
+        gates = (
+            ROOT / "docs/evidence/platform/20261227T164654Z-gates.md"
+        ).read_text(encoding="utf-8")
+        flat = re.sub(r"\s+", " ", report)
+        for expected in (
+            "Live trial proof was at `b59520234887b89d91dd4d2060b52499c475316c`",
+            "merging main (`c506dc2`)",
+            "`cilium-healthy` gate also require the Gateway ALPN/appProtocol Cilium settings added by #187",
+            "covered by unit tests and fixtures only and was not exercised live",
+            "All five conditions PASS for the historical trial revision",
+            "no trial rerun was performed",
+            "earlier #249 recreates lacked separately recorded pre-start memory checks",
+            "#250 rebuild memory check passed",
+            "Proxmox per-VM NIC firewall was added to `tofu/modules/talos-vm`",
+            "Proxmox datacenter firewall must be enabled as a host prerequisite",
+            "covered by module tests but was not live-verified",
+            "Removal: completed 2026-12-27 under #251",
+            "Proxmox lists no `trial01` or `trial02` VM and no nocloud image",
+            "`vault_talos_trial_secrets` was removed from Ansible Vault",
+            "`~/.config/alexandria/talos-trial/` including the original copy is gone",
+            "new recovery bundle was created and verified (`10 files`; restores without `vault_talos_trial_secrets`)",
+            "older bundles were retained per #251",
+        ):
+            self.assertIn(expected, flat)
+        self.assertNotIn("Removal: pending", report)
+        for text in (report, gates):
+            self.assertNotIn("192.168.0.189", text)
+            self.assertNotIn("/srv/alexandria-recovery", text)
+            self.assertNotIn("answers required", text)
+            self.assertNotIn("forbidden ports 10250", text)
+            self.assertIn("node-firewall", text)
+        self.assertNotIn("Component pin Argo CD", gates)
 
     def test_talos_trial_requires_helm_3(self) -> None:
         talos = self.runbook_texts["talos-trial.md"]

@@ -115,10 +115,13 @@ class TalosConfigTests(unittest.TestCase):
         *,
         secrets: str | None = None,
         path_prefix: Path | None = None,
+        env_overrides: dict[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         if path_prefix is not None:
             env["PATH"] = f"{path_prefix}{os.pathsep}{env.get('PATH', '')}"
+        if env_overrides is not None:
+            env.update(env_overrides)
         return subprocess.run(
             [sys.executable, str(SCRIPT), "--output", str(output)],
             cwd=ROOT,
@@ -297,6 +300,48 @@ class TalosConfigTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("inside the repository", result.stderr)
         self.assertFalse((ROOT / "tests" / "talos-config-output-should-not-exist").exists())
+
+    def test_temporary_workspace_ignores_tmpdir_inside_repository(self) -> None:
+        def repository_paths() -> set[Path]:
+            paths: set[Path] = set()
+            for current, directories, files in os.walk(ROOT):
+                directories[:] = [name for name in directories if name != ".git"]
+                current_path = Path(current)
+                for name in (*directories, *files):
+                    paths.add((current_path / name).relative_to(ROOT))
+            return paths
+
+        output = self.work / "talos-config"
+        before = repository_paths()
+        result = self.run_script(
+            output,
+            env_overrides={
+                "TMPDIR": str(ROOT),
+                "TMP": str(ROOT),
+                "TEMP": str(ROOT),
+            },
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            repository_paths(),
+            before,
+            "generated or scratch files were created inside the repository",
+        )
+        self.assertEqual(
+            sorted(path.name for path in output.iterdir()),
+            ["talosconfig", "trial01.yaml", "trial02.yaml"],
+        )
+        for name in ("trial01.yaml", "trial02.yaml"):
+            validation = subprocess.run(
+                [self.talosctl, "validate", "-m", "cloud", "-c", str(output / name)],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=120,
+            )
+            self.assertEqual(
+                validation.returncode, 0, validation.stdout + validation.stderr
+            )
 
     def test_wrong_talosctl_version_is_refused(self) -> None:
         stub_dir = self.work / "bin"

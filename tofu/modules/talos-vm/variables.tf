@@ -47,3 +47,8 @@ variable "started" {
   type        = bool
   default     = true
 }
+
+variable "firewall_allowed_sources" {
+  description = "Source CIDRs allowed to reach the VM through the Proxmox per-VM firewall; all other ingress is dropped. The switch passes the Nodes and the trusted control machine. Requires the Proxmox datacenter firewall to be enabled separately; this module does not change datacenter-wide firewall settings."
+  type        = list(string)
+}

@@ -78,6 +78,20 @@
           trial_checks_enabled cannot be used with the live kube_context
           k3s-ansible.
 
+    - name: Require the fixed trial bootstrap inputs
+      ansible.builtin.assert:
+        that:
+          - kube_context == 'admin@talos-trial'
+          - expected_nodes == 2
+          - ipam_mode == 'kubernetes'
+          - lb_ipam_pool_start == '192.168.0.248'
+          - lb_ipam_pool_stop == '192.168.0.248'
+        fail_msg: >-
+          trial_checks_enabled requires the fixed trial inputs:
+          kube_context admin@talos-trial, expected_nodes 2, ipam_mode
+          kubernetes, and the 192.168.0.248-192.168.0.248 LB-IPAM pool.
+      when: trial_checks_enabled | bool
+
     - name: Require the trusted control-machine tools
       ansible.builtin.command: "{{ item.command }}"
       loop:
@@ -88,6 +102,34 @@
       changed_when: false
       environment:
         KUBECONFIG: "{{ kubeconfig_path }}"
+
+    - name: Read the kubeconfig server for the target context
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --kubeconfig
+          - "{{ kubeconfig_path }}"
+          - config
+          - view
+          - --minify
+          - --context
+          - "{{ kube_context }}"
+          - -o
+          - "jsonpath={.clusters[0].cluster.server}"
+      register: kubeconfig_cluster_server
+      changed_when: false
+      failed_when: false
+
+    - name: Confirm the kubeconfig targets the declared API endpoint
+      ansible.builtin.assert:
+        that:
+          - kubeconfig_cluster_server.rc == 0
+          - >-
+            (kubeconfig_cluster_server.stdout | trim) ==
+            'https://' ~ kube_api_endpoint ~ ':6443'
+        fail_msg: >-
+          The kubeconfig for context {{ kube_context }} must target
+          https://{{ kube_api_endpoint }}:6443 before any cluster change.
 
     - name: Wait for the K3s API server
       ansible.builtin.command:
@@ -825,6 +867,31 @@
               - trial_policy_initial.stdout | trim == 'trial-server'
             fail_msg: The trial server did not answer before the denial policy.
 
+        - name: Probe the trial server from the second client before applying the denial policy
+          ansible.builtin.command:
+            cmd: >-
+              kubectl --context {{ kube_context }} -n talos-trial-checks exec
+              trial-client-b -- curl -fsS --max-time 10
+              http://trial-server.talos-trial-checks.svc.cluster.local:8080/hostname
+          register: trial_policy_initial_other
+          until: >-
+            trial_policy_initial_other.rc == 0 and
+            trial_policy_initial_other.stdout | trim == 'trial-server'
+          retries: 12
+          delay: 5
+          changed_when: false
+          environment:
+            KUBECONFIG: "{{ kubeconfig_path }}"
+
+        - name: Confirm the second trial client is answered before denial
+          ansible.builtin.assert:
+            that:
+              - trial_policy_initial_other.rc == 0
+              - trial_policy_initial_other.stdout | trim == 'trial-server'
+            fail_msg: >-
+              The trial server did not answer the second client before the
+              denial policy.
+
         - name: Apply a default-deny ingress CiliumNetworkPolicy to the trial server
           kubernetes.core.k8s:
             kubeconfig: "{{ kubeconfig_path }}"
@@ -847,11 +914,15 @@
           ansible.builtin.command:
             cmd: >-
               kubectl --context {{ kube_context }} -n talos-trial-checks exec
-              trial-client-a -- curl -fsS --max-time 10
-              http://trial-server.talos-trial-checks.svc.cluster.local:8080/hostname
+              trial-client-a -- sh -c 'curl -fsS --max-time 10
+              http://trial-server.talos-trial-checks.svc.cluster.local:8080/hostname;
+              rc=$?; echo "curl_exit=$rc"; exit $rc'
           register: trial_policy_denied
           failed_when: false
-          until: trial_policy_denied.rc != 0
+          until: >-
+            trial_policy_denied.rc != 0 and
+            (trial_policy_denied.stdout | default('') | trim) in
+            ['curl_exit=7', 'curl_exit=28']
           retries: 12
           delay: 5
           changed_when: false
@@ -862,7 +933,12 @@
           ansible.builtin.assert:
             that:
               - trial_policy_denied.rc != 0
-            fail_msg: The default-deny policy did not refuse the first trial client.
+              - >-
+                (trial_policy_denied.stdout | default('') | trim) in
+                ['curl_exit=7', 'curl_exit=28']
+            fail_msg: >-
+              The default-deny policy did not actually refuse the first trial
+              client connection.
 
         - name: Allow only the first trial client with a CiliumNetworkPolicy
           kubernetes.core.k8s:
@@ -911,11 +987,15 @@
           ansible.builtin.command:
             cmd: >-
               kubectl --context {{ kube_context }} -n talos-trial-checks exec
-              trial-client-b -- curl -fsS --max-time 10
-              http://trial-server.talos-trial-checks.svc.cluster.local:8080/hostname
+              trial-client-b -- sh -c 'curl -fsS --max-time 10
+              http://trial-server.talos-trial-checks.svc.cluster.local:8080/hostname;
+              rc=$?; echo "curl_exit=$rc"; exit $rc'
           register: trial_policy_other_denied
           failed_when: false
-          until: trial_policy_other_denied.rc != 0
+          until: >-
+            trial_policy_other_denied.rc != 0 and
+            (trial_policy_other_denied.stdout | default('') | trim) in
+            ['curl_exit=7', 'curl_exit=28']
           retries: 12
           delay: 5
           changed_when: false
@@ -926,7 +1006,12 @@
           ansible.builtin.assert:
             that:
               - trial_policy_other_denied.rc != 0
-            fail_msg: The allow policy admitted the second trial client.
+              - >-
+                (trial_policy_other_denied.stdout | default('') | trim) in
+                ['curl_exit=7', 'curl_exit=28']
+            fail_msg: >-
+              The allow policy did not actually refuse the second trial client
+              connection.
 
         - name: Create the temporary shared Gateway in platform-gateway
           kubernetes.core.k8s:

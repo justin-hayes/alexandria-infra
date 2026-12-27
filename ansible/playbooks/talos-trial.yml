@@ -14,6 +14,8 @@
     talos_maintenance_apply_delay: 5
     talos_bootstrap_retries: 60
     talos_bootstrap_delay: 5
+    talos_etcd_members_retries: 60
+    talos_etcd_members_delay: 5
     talos_trial_nodes:
       - name: trial01
         address: 192.168.0.17
@@ -23,6 +25,30 @@
         config: "{{ talos_config_dir }}/trial02.yaml"
 
   pre_tasks:
+    - name: Require the fixed trial isolation parameters
+      ansible.builtin.assert:
+        that:
+          - >-
+            talos_config_dir ==
+            lookup('env', 'HOME') ~ '/.config/alexandria/talos-trial'
+          - kubeconfig_path == talos_config_dir ~ '/kubeconfig'
+          - talosconfig_path == talos_config_dir ~ '/talosconfig'
+          - kube_context == 'admin@talos-trial'
+          - kube_api_endpoint == '192.168.0.17'
+          - talos_control_plane_address == '192.168.0.17'
+          - talos_trial_nodes | length == 2
+          - talos_trial_nodes[0].name == 'trial01'
+          - talos_trial_nodes[0].address == '192.168.0.17'
+          - talos_trial_nodes[0].config == talos_config_dir ~ '/trial01.yaml'
+          - talos_trial_nodes[1].name == 'trial02'
+          - talos_trial_nodes[1].address == '192.168.0.18'
+          - talos_trial_nodes[1].config == talos_config_dir ~ '/trial02.yaml'
+        fail_msg: >-
+          Refusing to run the Talos trial with overridden isolation
+          parameters; talos_config_dir, kubeconfig_path, talosconfig_path,
+          kube_context, kube_api_endpoint, talos_control_plane_address and
+          talos_trial_nodes must stay on the fixed trial values.
+
     - name: Initialize missing Talos trial secret variable facts
       ansible.builtin.set_fact:
         missing_talos_trial_secret_vars: []
@@ -132,8 +158,10 @@
           - etcd
           - members
       register: talos_etcd_members
+      until: talos_etcd_members.rc == 0
+      retries: "{{ talos_etcd_members_retries }}"
+      delay: "{{ talos_etcd_members_delay }}"
       changed_when: false
-      failed_when: false
 
     - name: Bootstrap etcd on the trial control plane once
       ansible.builtin.command:
@@ -148,23 +176,83 @@
       until: talos_bootstrap.rc == 0
       retries: "{{ talos_bootstrap_retries }}"
       delay: "{{ talos_bootstrap_delay }}"
-      when: talos_control_plane_address not in talos_etcd_members.stdout
+      when:
+        - talos_etcd_members.rc == 0
+        - talos_control_plane_address not in talos_etcd_members.stdout
 
-    - name: Fetch the trial kubeconfig without merging it into the default kubeconfig
-      ansible.builtin.command:
-        argv:
-          - talosctl
-          - --talosconfig
-          - "{{ talosconfig_path }}"
-          - --nodes
-          - "{{ talos_control_plane_address }}"
-          - kubeconfig
-          - "{{ kubeconfig_path }}"
-          - --merge=false
-          - --force
-          - --force-context-name
-          - "{{ kube_context }}"
-      no_log: true
+    - name: Fetch the trial kubeconfig into a temporary file and install it only when changed
+      block:
+        - name: Create a temporary trial kubeconfig file
+          ansible.builtin.tempfile:
+            state: file
+            suffix: .kubeconfig
+          register: talos_kubeconfig_temp
+
+        - name: Restrict the temporary trial kubeconfig permissions
+          ansible.builtin.file:
+            path: "{{ talos_kubeconfig_temp.path }}"
+            state: file
+            mode: "0600"
+
+        - name: Fetch the trial kubeconfig without merging it into the default kubeconfig
+          ansible.builtin.command:
+            argv:
+              - talosctl
+              - --talosconfig
+              - "{{ talosconfig_path }}"
+              - --nodes
+              - "{{ talos_control_plane_address }}"
+              - kubeconfig
+              - "{{ talos_kubeconfig_temp.path }}"
+              - --merge=false
+              - --force
+              - --force-context-name
+              - "{{ kube_context }}"
+          no_log: true
+
+        - name: Keep the fetched temporary trial kubeconfig private
+          ansible.builtin.file:
+            path: "{{ talos_kubeconfig_temp.path }}"
+            state: file
+            mode: "0600"
+
+        - name: Read the existing trial kubeconfig metadata
+          ansible.builtin.stat:
+            path: "{{ kubeconfig_path }}"
+          register: talos_kubeconfig_existing
+
+        - name: Read the fetched trial kubeconfig
+          ansible.builtin.slurp:
+            src: "{{ talos_kubeconfig_temp.path }}"
+          register: talos_kubeconfig_fetched
+          no_log: true
+
+        - name: Read the existing trial kubeconfig
+          ansible.builtin.slurp:
+            src: "{{ kubeconfig_path }}"
+          register: talos_kubeconfig_current
+          no_log: true
+          when: talos_kubeconfig_existing.stat.exists
+
+        - name: Install the fetched trial kubeconfig only when it changed
+          ansible.builtin.copy:
+            src: "{{ talos_kubeconfig_temp.path }}"
+            dest: "{{ kubeconfig_path }}"
+            remote_src: true
+            mode: "0600"
+          no_log: true
+          when: >-
+            not talos_kubeconfig_existing.stat.exists or
+            talos_kubeconfig_fetched.content !=
+            (talos_kubeconfig_current.content | default(''))
+      always:
+        - name: Remove the temporary trial kubeconfig file
+          ansible.builtin.file:
+            path: "{{ talos_kubeconfig_temp.path }}"
+            state: absent
+          when: >-
+            talos_kubeconfig_temp is defined and
+            talos_kubeconfig_temp.path is defined
 
     - name: Restrict the trial kubeconfig permissions
       ansible.builtin.file:

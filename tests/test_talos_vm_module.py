@@ -9,6 +9,7 @@ ROOT = Path(__file__).parents[1]
 MODULE = ROOT / "tofu/modules/talos-vm"
 MODULE_MAIN = MODULE / "main.tf"
 MODULE_VARIABLES = MODULE / "variables.tf"
+MODULE_VERSIONS = MODULE / "versions.tf"
 
 
 def read(path: Path) -> str:
@@ -52,6 +53,7 @@ class TalosVmModuleTests(unittest.TestCase):
     def setUp(self) -> None:
         self.module_main = without_comments(read(MODULE_MAIN))
         self.module_variables = without_comments(read(MODULE_VARIABLES))
+        self.module_versions = without_comments(read(MODULE_VERSIONS))
 
     def vm_resource(self) -> str:
         return block(
@@ -103,6 +105,7 @@ class TalosVmModuleTests(unittest.TestCase):
         network = block(vm, "network_device")
         self.assertEqual(attribute(network, "bridge"), '"vmbr0"')
         self.assertEqual(attribute(network, "model"), '"virtio"')
+        self.assertEqual(attribute(network, "firewall"), "true")
 
         serial = block(vm, "serial_device")
         self.assertEqual(attribute(serial, "device"), '"socket"')
@@ -127,6 +130,62 @@ class TalosVmModuleTests(unittest.TestCase):
             self.assertNotIn("ssh", file_text.lower())
         self.assertNotIn("user_data", self.module_main)
 
+    def test_provider_is_pinned(self) -> None:
+        providers = block(self.module_versions, "required_providers")
+        match = re.search(
+            r"\bproxmox\s*=\s*\{(.*?)\}", providers, re.DOTALL
+        )
+        self.assertIsNotNone(match, "missing proxmox provider block")
+        assert match is not None
+        proxmox = match.group(1)
+        self.assertEqual(attribute(proxmox, "source"), '"bpg/proxmox"')
+        self.assertEqual(attribute(proxmox, "version"), '"= 0.112.0"')
+
+    def test_vm_firewall_options_reference_vm_and_deny_other_ingress(
+        self,
+    ) -> None:
+        options = block(
+            self.module_main,
+            'resource "proxmox_virtual_environment_firewall_options" "vm"',
+        )
+        self.assertEqual(
+            attribute(options, "node_name"),
+            "proxmox_virtual_environment_vm.vm.node_name",
+        )
+        self.assertEqual(
+            attribute(options, "vm_id"),
+            "proxmox_virtual_environment_vm.vm.vm_id",
+        )
+        self.assertEqual(attribute(options, "enabled"), "true")
+        self.assertEqual(attribute(options, "input_policy"), '"DROP"')
+        self.assertEqual(attribute(options, "output_policy"), '"ACCEPT"')
+
+    def test_vm_firewall_rules_allow_only_configured_sources(self) -> None:
+        rules = block(
+            self.module_main,
+            'resource "proxmox_virtual_environment_firewall_rules" '
+            '"allowed_sources"',
+        )
+        self.assertEqual(
+            attribute(rules, "node_name"),
+            "proxmox_virtual_environment_vm.vm.node_name",
+        )
+        self.assertEqual(
+            attribute(rules, "vm_id"),
+            "proxmox_virtual_environment_vm.vm.vm_id",
+        )
+        dynamic = block(rules, 'dynamic "rule"')
+        self.assertEqual(
+            attribute(dynamic, "for_each"), "var.firewall_allowed_sources"
+        )
+        content = block(dynamic, "content")
+        self.assertEqual(attribute(content, "type"), '"in"')
+        self.assertEqual(attribute(content, "action"), '"ACCEPT"')
+        self.assertEqual(attribute(content, "source"), "rule.value")
+        self.assertEqual(attribute(content, "iface"), '"net0"')
+        self.assertNotIn("0.0.0.0/0", self.module_main)
+        self.assertNotIn("::/0", self.module_main)
+
     def test_started_defaults_true_and_module_inputs_exist(self) -> None:
         started = block(self.module_variables, 'variable "started"')
         self.assertEqual(attribute(started, "type"), "bool")
@@ -142,8 +201,14 @@ class TalosVmModuleTests(unittest.TestCase):
             "disk_size",
             "image",
             "started",
+            "firewall_allowed_sources",
         ):
             self.assertIn(f'variable "{name}"', self.module_variables)
+        sources = block(
+            self.module_variables, 'variable "firewall_allowed_sources"'
+        )
+        self.assertEqual(attribute(sources, "type"), "list(string)")
+        self.assertNotIn("default =", sources)
 
 
 if __name__ == "__main__":

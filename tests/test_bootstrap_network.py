@@ -707,6 +707,112 @@ class BootstrapNetworkTests(unittest.TestCase):
             )
         )
 
+    def test_kubeconfig_server_matches_declared_api_endpoint_before_mutations(
+        self,
+    ) -> None:
+        play = load_playbook()
+        read_task = task_by_name(
+            play, "Read the kubeconfig server for the target context"
+        )
+        live = play_variables(play, load_variables())
+        argv = render(read_task["ansible.builtin.command"]["argv"], live)
+        self.assertEqual(argv[0], "kubectl")
+        self.assertIn("--kubeconfig", argv)
+        self.assertIn(live["kubeconfig_path"], argv)
+        self.assertEqual(argv[argv.index("config") : argv.index("view")], ["config"])
+        self.assertIn("view", argv)
+        self.assertIn("--minify", argv)
+        self.assertIn("--context", argv)
+        self.assertIn(live["kube_context"], argv)
+        self.assertIn("jsonpath={.clusters[0].cluster.server}", argv)
+        self.assertNotIn("--raw", argv)
+
+        confirm = task_by_name(
+            play, "Confirm the kubeconfig targets the declared API endpoint"
+        )
+        self.assertTrue(
+            assertion_passes(
+                confirm,
+                **live,
+                kubeconfig_cluster_server={
+                    "rc": 0,
+                    "stdout": "https://192.168.0.10:6443\n",
+                },
+            )
+        )
+        self.assertFalse(
+            assertion_passes(
+                confirm,
+                **live,
+                kubeconfig_cluster_server={
+                    "rc": 0,
+                    "stdout": "https://192.168.0.17:6443\n",
+                },
+            )
+        )
+        self.assertFalse(
+            assertion_passes(
+                confirm,
+                **live,
+                kubeconfig_cluster_server={"rc": 1, "stdout": ""},
+            )
+        )
+
+        trial = play_variables(play, load_variables(), TRIAL_INPUTS)
+        self.assertTrue(
+            assertion_passes(
+                confirm,
+                **trial,
+                kubeconfig_cluster_server={
+                    "rc": 0,
+                    "stdout": "https://192.168.0.17:6443\n",
+                },
+            )
+        )
+        self.assertFalse(
+            assertion_passes(
+                confirm,
+                **trial,
+                kubeconfig_cluster_server={
+                    "rc": 0,
+                    "stdout": "https://192.168.0.10:6443\n",
+                },
+            )
+        )
+
+        task_names = [task.get("name") for task in play.get("tasks", [])]
+        for mutation_name in (
+            "Download the selected standard Gateway API CRDs",
+            "Apply the selected standard Gateway API CRDs",
+            "Register the Cilium Helm repository",
+            "Install the pinned Cilium and Hubble release",
+            "Restrict the LB-IPAM pool to the generated shared Gateway service",
+        ):
+            self.assertLess(
+                task_names.index(
+                    "Confirm the kubeconfig targets the declared API endpoint"
+                ),
+                task_names.index(mutation_name),
+            )
+
+    def test_trial_bootstrap_inputs_are_fixed(self) -> None:
+        play = load_playbook()
+        task = task_by_name(play, "Require the fixed trial bootstrap inputs")
+        self.assertIn("trial_checks_enabled", str(task.get("when", "")))
+        variables = play_variables(play, load_variables(), TRIAL_INPUTS)
+        self.assertTrue(assertion_passes(task, **variables))
+        for key, value in (
+            ("kube_context", "k3s-ansible"),
+            ("expected_nodes", 3),
+            ("ipam_mode", "cluster-pool"),
+            ("lb_ipam_pool_start", "192.168.0.240"),
+            ("lb_ipam_pool_stop", "192.168.0.247"),
+        ):
+            with self.subTest(key=key):
+                self.assertFalse(
+                    assertion_passes(task, **{**variables, key: value})
+                )
+
     def test_trial_denied_traffic_sequence_has_refused_cases(self) -> None:
         play = load_playbook()
         block = block_by_name(play, TRIAL_CHECKS_BLOCK)
@@ -736,11 +842,63 @@ class BootstrapNetworkTests(unittest.TestCase):
         self.assertFalse(
             assertion_passes(initial, trial_policy_initial={"rc": 1, "stdout": ""})
         )
+        initial_other = task_by_name(
+            play, "Confirm the second trial client is answered before denial"
+        )
+        self.assertTrue(
+            assertion_passes(
+                initial_other,
+                trial_policy_initial_other={"rc": 0, "stdout": "trial-server\n"},
+            )
+        )
+        self.assertFalse(
+            assertion_passes(
+                initial_other,
+                trial_policy_initial_other={"rc": 1, "stdout": ""},
+            )
+        )
+        block_names = [
+            task.get("name")
+            for task in block.get("block") or []
+            if task.get("name")
+        ]
+        default_deny_index = block_names.index(
+            "Apply a default-deny ingress CiliumNetworkPolicy to the trial server"
+        )
+        for baseline_name in (
+            "Confirm the trial server answers before denial",
+            "Confirm the second trial client is answered before denial",
+        ):
+            self.assertLess(block_names.index(baseline_name), default_deny_index)
+
         denied = task_by_name(
             play, "Confirm the default-deny policy refuses the first trial client"
         )
-        self.assertTrue(assertion_passes(denied, trial_policy_denied={"rc": 1}))
-        self.assertFalse(assertion_passes(denied, trial_policy_denied={"rc": 0}))
+        self.assertTrue(
+            assertion_passes(
+                denied,
+                trial_policy_denied={"rc": 7, "stdout": "curl_exit=7\n"},
+            )
+        )
+        self.assertTrue(
+            assertion_passes(
+                denied,
+                trial_policy_denied={"rc": 28, "stdout": "curl_exit=28\n"},
+            )
+        )
+        for refused in (
+            {"rc": 0, "stdout": "trial-server\n"},
+            {"rc": 1},
+            {"rc": 1, "stdout": ""},
+            {"rc": 1, "stdout": "", "stderr": "Error from server: pod not found"},
+            {"rc": 6, "stdout": "curl_exit=6\n"},
+            {"rc": 22, "stdout": "curl_exit=22\n"},
+            {"rc": 7, "stdout": "trial-server\ncurl_exit=7\n"},
+        ):
+            with self.subTest(denied=refused):
+                self.assertFalse(
+                    assertion_passes(denied, trial_policy_denied=refused)
+                )
         allowed = task_by_name(
             play, "Confirm the allow policy admits the first trial client"
         )
@@ -758,14 +916,28 @@ class BootstrapNetworkTests(unittest.TestCase):
         )
         self.assertTrue(
             assertion_passes(
-                other_denied, trial_policy_other_denied={"rc": 1}
+                other_denied,
+                trial_policy_other_denied={"rc": 7, "stdout": "curl_exit=7\n"},
             )
         )
-        self.assertFalse(
+        self.assertTrue(
             assertion_passes(
-                other_denied, trial_policy_other_denied={"rc": 0}
+                other_denied,
+                trial_policy_other_denied={"rc": 28, "stdout": "curl_exit=28\n"},
             )
         )
+        for refused in (
+            {"rc": 0, "stdout": "trial-server\n"},
+            {"rc": 1},
+            {"rc": 1, "stdout": "", "stderr": "Error from server: pod not found"},
+            {"rc": 6, "stdout": "curl_exit=6\n"},
+            {"rc": 22, "stdout": "curl_exit=22\n"},
+            {"rc": 7, "stdout": "trial-server\ncurl_exit=7\n"},
+        ):
+            with self.subTest(other_denied=refused):
+                self.assertFalse(
+                    assertion_passes(other_denied, trial_policy_other_denied=refused)
+                )
 
     def test_trial_route_uses_shared_gateway_and_refuses_unknown_host(self) -> None:
         play = load_playbook()

@@ -35,6 +35,46 @@
           Refusing to run trial storage checks with context
           {{ kube_context }}; only admin@talos-trial is allowed.
 
+    - name: Refuse any trial storage kubeconfig other than the fixed trial path
+      ansible.builtin.assert:
+        that:
+          - >-
+            kubeconfig_path ==
+            lookup('env', 'HOME') ~ '/.config/alexandria/talos-trial/kubeconfig'
+        fail_msg: >-
+          Refusing to run trial storage checks with kubeconfig_path
+          {{ kubeconfig_path }}; only
+          {{ lookup('env', 'HOME') }}/.config/alexandria/talos-trial/kubeconfig
+          is allowed.
+
+    - name: Read the trial storage kubeconfig server for the fixed context
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --kubeconfig
+          - "{{ kubeconfig_path }}"
+          - config
+          - view
+          - --minify
+          - --context
+          - "{{ kube_context }}"
+          - -o
+          - "jsonpath={.clusters[0].cluster.server}"
+      register: trial_storage_kubeconfig_server
+      changed_when: false
+      failed_when: false
+
+    - name: Require the trial storage kubeconfig server to be the control plane
+      ansible.builtin.assert:
+        that:
+          - trial_storage_kubeconfig_server.rc == 0
+          - >-
+            (trial_storage_kubeconfig_server.stdout | trim) ==
+            'https://192.168.0.17:6443'
+        fail_msg: >-
+          Refusing to run trial storage checks: the kubeconfig for context
+          {{ kube_context }} does not target https://192.168.0.17:6443.
+
     - name: Require a full 40-character lowercase platform commit SHA
       ansible.builtin.assert:
         that:
@@ -212,40 +252,57 @@
                     persistentVolumeClaim:
                       claimName: local-path-5gi
 
-        - name: Read the bound trial storage claims
+        - name: Read the first bound trial storage claim
           kubernetes.core.k8s_info:
             kubeconfig: "{{ kubeconfig_path }}"
             context: "{{ kube_context }}"
             api_version: v1
             kind: PersistentVolumeClaim
             namespace: "{{ storage_namespace }}"
-          register: trial_storage_claims
+            name: "{{ storage_claims[0].name }}"
+          register: trial_storage_claim_first
           until: >-
-            trial_storage_claims.resources | length == 2 and
-            (trial_storage_claims.resources
-             | selectattr('status.phase', 'defined')
-             | selectattr('status.phase', 'equalto', 'Bound')
-             | list | length) == 2 and
-            (trial_storage_claims.resources
-             | selectattr('spec.volumeName', 'defined')
-             | map(attribute='spec.volumeName')
-             | select | list | length) == 2
+            trial_storage_claim_first.resources | length == 1 and
+            (trial_storage_claim_first.resources[0].status.phase | default('')) == 'Bound' and
+            ((trial_storage_claim_first.resources[0].spec.volumeName | default('')) | length) > 0
           retries: 60
           delay: 5
 
-        - name: Record the bound trial storage volume names
+        - name: Record the first bound trial storage volume name
           ansible.builtin.set_fact:
             storage_volume_names: >-
-              {{ trial_storage_claims.resources
-                 | selectattr('status.phase', 'defined')
-                 | selectattr('status.phase', 'equalto', 'Bound')
-                 | map(attribute='spec.volumeName')
-                 | select | list }}
+              {{ ((storage_volume_names + [trial_storage_claim_first.resources[0].spec.volumeName]) | unique) | list }}
+
+        - name: Read the second bound trial storage claim
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ kubeconfig_path }}"
+            context: "{{ kube_context }}"
+            api_version: v1
+            kind: PersistentVolumeClaim
+            namespace: "{{ storage_namespace }}"
+            name: "{{ storage_claims[1].name }}"
+          register: trial_storage_claim_second
+          until: >-
+            trial_storage_claim_second.resources | length == 1 and
+            (trial_storage_claim_second.resources[0].status.phase | default('')) == 'Bound' and
+            ((trial_storage_claim_second.resources[0].spec.volumeName | default('')) | length) > 0
+          retries: 60
+          delay: 5
+
+        - name: Record the second bound trial storage volume name
+          ansible.builtin.set_fact:
+            storage_volume_names: >-
+              {{ ((storage_volume_names + [trial_storage_claim_second.resources[0].spec.volumeName]) | unique) | list }}
 
         - name: Confirm both trial storage claims are bound
           ansible.builtin.assert:
             that:
-              - trial_storage_claims.resources | length == 2
+              - trial_storage_claim_first.resources | length == 1
+              - trial_storage_claim_second.resources | length == 1
+              - >-
+                (trial_storage_claim_first.resources[0].status.phase | default('')) == 'Bound'
+              - >-
+                (trial_storage_claim_second.resources[0].status.phase | default('')) == 'Bound'
               - storage_volume_names | length == 2
               - storage_volume_names | unique | length == 2
             fail_msg: Both trial storage claims must be Bound with distinct volumes.
@@ -411,44 +468,48 @@
               before {{ storage_checksums_before }}, after {{ storage_checksums_after }}.
 
       always:
-        - name: Remove the temporary trial storage namespace
-          kubernetes.core.k8s:
-            kubeconfig: "{{ kubeconfig_path }}"
-            context: "{{ kube_context }}"
-            state: absent
-            api_version: v1
-            kind: Namespace
-            name: "{{ storage_namespace }}"
+        - name: Clean up trial storage and always remove the temporary platform checkout
+          block:
+            - name: Remove the trial storage namespace and verify recorded volumes
+              block:
+                - name: Remove the temporary trial storage namespace
+                  kubernetes.core.k8s:
+                    kubeconfig: "{{ kubeconfig_path }}"
+                    context: "{{ kube_context }}"
+                    state: absent
+                    api_version: v1
+                    kind: Namespace
+                    name: "{{ storage_namespace }}"
+              always:
+                - name: Wait for both recorded trial storage PersistentVolumes to be gone
+                  kubernetes.core.k8s_info:
+                    kubeconfig: "{{ kubeconfig_path }}"
+                    context: "{{ kube_context }}"
+                    api_version: v1
+                    kind: PersistentVolume
+                  register: remaining_trial_storage_volumes
+                  until: >-
+                    remaining_trial_storage_volumes.resources
+                    | map(attribute='metadata.name')
+                    | intersect(storage_volume_names) | length == 0
+                  retries: 60
+                  delay: 5
 
-        - name: Wait for both recorded trial storage PersistentVolumes to be gone
-          kubernetes.core.k8s_info:
-            kubeconfig: "{{ kubeconfig_path }}"
-            context: "{{ kube_context }}"
-            api_version: v1
-            kind: PersistentVolume
-          register: remaining_trial_storage_volumes
-          until: >-
-            remaining_trial_storage_volumes.resources
-            | map(attribute='metadata.name')
-            | intersect(storage_volume_names) | length == 0
-          retries: 60
-          delay: 5
-
-        - name: Confirm both recorded trial storage PersistentVolumes are gone
-          ansible.builtin.assert:
-            that:
-              - >-
-                (remaining_trial_storage_volumes.resources | default([])
-                 | map(attribute='metadata.name') | list)
-                | intersect(storage_volume_names) | length == 0
-            fail_msg: >-
-              The temporary trial storage PersistentVolumes were not removed:
-              {{ storage_volume_names | intersect(
-                   remaining_trial_storage_volumes.resources | default([])
-                   | map(attribute='metadata.name') | list) }}
-
-        - name: Remove the temporary platform checkout
-          ansible.builtin.file:
-            path: "{{ storage_temp_dir.path }}"
-            state: absent
-          when: storage_temp_dir is defined and storage_temp_dir.path is defined
+                - name: Confirm both recorded trial storage PersistentVolumes are gone
+                  ansible.builtin.assert:
+                    that:
+                      - >-
+                        (remaining_trial_storage_volumes.resources | default([])
+                         | map(attribute='metadata.name') | list)
+                        | intersect(storage_volume_names) | length == 0
+                    fail_msg: >-
+                      The temporary trial storage PersistentVolumes were not removed:
+                      {{ storage_volume_names | intersect(
+                           remaining_trial_storage_volumes.resources | default([])
+                           | map(attribute='metadata.name') | list) }}
+          always:
+            - name: Remove the temporary platform checkout
+              ansible.builtin.file:
+                path: "{{ storage_temp_dir.path }}"
+                state: absent
+              when: storage_temp_dir is defined and storage_temp_dir.path is defined
