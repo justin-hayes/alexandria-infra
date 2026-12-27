@@ -2467,10 +2467,12 @@ def _root_connection_problem(context: Evaluation) -> str | None:
         isinstance(condition, dict) for condition in conditions
     ):
         raise ClusterUnreachable("malformed root Application conditions")
+    # Argo CD names every condition that is not an error "...Warning", so an
+    # unknown type counts as an error.
     errors = sorted(
         str(condition.get("type"))
         for condition in conditions
-        if str(condition.get("type")).endswith("Error")
+        if not str(condition.get("type")).endswith("Warning")
     )
     if errors:
         return "root Application reports " + _summarize(errors)
@@ -4278,8 +4280,8 @@ def _local_account_problems(context: Evaluation) -> list[str]:
         accounts = sorted(key for key in data if key.startswith("accounts."))
         if accounts:
             problems.append(f"{what} has " + _summarize(accounts))
-        if "admin.password" in data:
-            problems.append(f"{what} holds an administrator password hash")
+        if "admin.password" in data or "admin.passwordMtime" in data:
+            problems.append(f"{what} holds administrator password data")
     initial = _get_json(context, ARGOCD_INITIAL_ADMIN_PATH, "initial password Secret")
     if initial is not None:
         problems.append("secret/argocd-initial-admin-secret exists")

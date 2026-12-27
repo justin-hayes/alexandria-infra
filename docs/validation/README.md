@@ -338,7 +338,7 @@ must be refused with 401; an anonymous `/api/v1/applications`, which must be
 refused with 401; and `/api/v1/settings`, which must report
 `userLoginsDisabled` true and no `execEnabled` (Argo CD leaves out a false
 value). In the cluster it requires no `accounts.` key in `argocd-cm` or
-`argocd-secret`, no administrator password hash, no
+`argocd-secret`, no administrator password hash or time, no
 `argocd-initial-admin-secret`, and no AppProject role, which could issue
 automation tokens. It fails while the break-glass administrator is on.
 `readonly-credential` uses the read-only file for real requests, and passes when
@@ -351,7 +351,7 @@ that does not exist, so nothing changes whatever the answer.
 In `BootstrapReady`, `repository-scope` passes when `argocd` holds exactly one
 repository Secret with only the declared GitHub App fields and no credential
 template, and the root Application proves the connection: reconciled in the
-last 15 minutes, synchronized to a commit revision, with no error condition.
+last 15 minutes, synchronized to a commit revision, with no condition other than a warning.
 `PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
 gates yet, so it stays withheld.
 

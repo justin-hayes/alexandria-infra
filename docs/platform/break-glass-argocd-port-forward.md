@@ -76,8 +76,9 @@ having been issued or being unexpired.
    cd ..
    ```
 
-   Argo CD restarts its server and generates a new initial password. The gate
-   `argocd-local-access` fails until step 7.
+   Argo CD restarts its server and generates a new initial password. If an
+   earlier run left the administrator on, its password stays and step 5 reads
+   the same one. The gate `argocd-local-access` fails until step 7.
 
 3. In its own terminal, start the port-forward and leave it in the foreground:
 

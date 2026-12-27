@@ -535,6 +535,10 @@ class VerifyPlatformTests(unittest.TestCase):
                 ),
                 "reports InvalidSpecError",
             ),
+            (
+                lambda status: status.update(conditions=[{"type": "Unheard"}]),
+                "reports Unheard",
+            ),
         )
         for mutate, expected in cases:
             with self.subTest(expected=expected):
@@ -2245,7 +2249,11 @@ class VerifyPlatformTests(unittest.TestCase):
             ),
             (
                 data(ARGOCD_SECRET_PATH, "admin.password"),
-                "holds an administrator password hash",
+                "holds administrator password data",
+            ),
+            (
+                data(ARGOCD_SECRET_PATH, "admin.passwordMtime"),
+                "holds administrator password data",
             ),
             (
                 lambda answers: answers["requests"][ARGOCD_INITIAL_SECRET_PATH].update(
