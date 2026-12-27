@@ -72,7 +72,7 @@ class ParallelTestRunnerTests(unittest.TestCase):
     def test_longest_tests_start_first_and_jobs_is_a_limit(self) -> None:
         result = self._run(
             """
-            TEST_SECONDS = {"Cases.test_a": 1, "Cases.test_b": 9}
+            TEST_SECONDS = {"Cases.test_a": 1, "test_b": 9}
             DEFAULT_TEST_SECONDS = 5
             class Cases(unittest.TestCase):
                 def test_a(self): note("start a"); time.sleep(0.1); note("end a")

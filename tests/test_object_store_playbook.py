@@ -22,6 +22,7 @@ from docker_harness import (  # noqa: E402
     OBJECT_STORE_GARAGE_SHA256,
     OBJECT_STORE_GARAGE_VERSION,
     OBJECT_STORE_PACKAGES,
+    SUBNET_POOL,
     DockerHarness,
     HttpStub,
     PlaybookResult,
@@ -204,7 +205,11 @@ ufw show added | grep -Fqx "$current_rule"
 
 def _prepare_baseline(harness: DockerHarness, server: str) -> str:
     """Run the Standalone VM baseline once into a reusable class fixture image."""
-    result = harness.run_playbook("ansible/playbooks/site.yml", limit=server)
+    # Allow SSH from every harness network, because each test gets its own. Tests that
+    # call _run_baseline then narrow the rule to their network.
+    result = harness.run_playbook(
+        "ansible/playbooks/site.yml", limit=server, extra_vars={"lan_cidr": SUBNET_POOL}
+    )
     if (
         result.returncode != 0
         or result.failed != 0
@@ -224,7 +229,7 @@ def _prepare_baseline(harness: DockerHarness, server: str) -> str:
         ],
         timeout=600,
     )
-    return harness.lan_cidr
+    return SUBNET_POOL
 
 
 class _ObjectStorePlaybookTestSupport(PlaybookTestSupport):
