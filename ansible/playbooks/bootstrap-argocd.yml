@@ -48,13 +48,51 @@
             end
             return hs
           application.resourceTrackingMethod: annotation
+          url: "https://argocd.apps.justinhayes.me"
+          users.session.duration: 8h
+          # Argo CD reads both values from the Secret argocd-dex-github, which the
+          # Desired-state repository creates. Until then they stay unresolved.
+          dex.config: |
+            connectors:
+              - type: github
+                id: github
+                name: GitHub
+                config:
+                  clientID: $argocd-dex-github:clientID
+                  clientSecret: $argocd-dex-github:clientSecret
         params:
           server.insecure: "true"
+        rbac:
+          policy.csv: "g, {{ argocd_operator_github_user_id }}, role:admin"
+          policy.default: role:none
+          scopes: "[federated_claims.user_id]"
       server:
         ingress:
           enabled: false
         service:
           type: ClusterIP
+      # The chart's NetworkPolicy admits everything to argocd-server, so deny Pods
+      # of every namespace and everything outside the cluster. The Gateway keeps
+      # its access, because Cilium gives its traffic the "ingress" identity.
+      extraObjects:
+        - apiVersion: cilium.io/v2
+          kind: CiliumNetworkPolicy
+          metadata:
+            name: argocd-server-deny
+            namespace: "{{ argocd_namespace }}"
+          spec:
+            endpointSelector:
+              matchLabels:
+                app.kubernetes.io/instance: argocd
+                app.kubernetes.io/name: argocd-server
+            ingressDeny:
+              # An empty selector would mean only this namespace.
+              - fromEndpoints:
+                  - matchExpressions:
+                      - key: k8s:io.kubernetes.pod.namespace
+                        operator: Exists
+              - fromEntities:
+                  - world
 
   pre_tasks:
     - name: Initialize missing Argo CD repository variable facts
@@ -113,6 +151,21 @@
         values: "{{ argocd_values }}"
         kubeconfig: "{{ kubeconfig_path }}"
         context: "{{ kube_context }}"
+
+    # The Gateway admits routes only from labelled namespaces. Label it before
+    # waiting on the complete catalog, which holds Argo CD's own route.
+    - name: Give the Argo CD namespace access to the Gateway
+      kubernetes.core.k8s:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: "{{ argocd_namespace }}"
+            labels:
+              alexandria.io/gateway-access: "true"
 
     - name: Read the live Argo CD configuration ConfigMaps
       kubernetes.core.k8s_info:
@@ -395,6 +448,9 @@
           - argocd_configmaps.results[0].resources[0].data['resource.customizations.health.argoproj.io_Application.lua'] is not defined
           - argocd_configmaps.results[0].resources[0].data['application.resourceTrackingMethod'] == 'annotation'
           - argocd_configmaps.results[0].resources[0].data['admin.enabled'] == 'true'
+          - argocd_configmaps.results[0].resources[0].data['url'] == 'https://argocd.apps.justinhayes.me'
+          - argocd_configmaps.results[0].resources[0].data['users.session.duration'] == '8h'
+          - argocd_configmaps.results[0].resources[0].data['dex.config'] == argocd_values.configs.cm['dex.config']
           - argocd_configmaps.results[0].resources[0].data == argocd_declared_configmap_data['argocd-cm']
           - argocd_configmaps.results[1].resources | length == 1
           - argocd_configmaps.results[1].resources[0].data is mapping
@@ -403,12 +459,31 @@
           - argocd_configmaps.results[1].resources[0].data == argocd_declared_configmap_data['argocd-cmd-params-cm']
           - argocd_configmaps.results[2].resources | length == 1
           - argocd_configmaps.results[2].resources[0].data is mapping
-          - argocd_configmaps.results[2].resources[0].data['policy.csv'] == ''
-          - argocd_configmaps.results[2].resources[0].data['policy.default'] == ''
+          - >-
+            argocd_configmaps.results[2].resources[0].data['policy.csv'] ==
+            'g, ' ~ argocd_operator_github_user_id ~ ', role:admin'
+          - argocd_configmaps.results[2].resources[0].data['policy.default'] == 'role:none'
           - argocd_configmaps.results[2].resources[0].data['policy.matchMode'] == 'glob'
-          - argocd_configmaps.results[2].resources[0].data['scopes'] == '[groups]'
+          - argocd_configmaps.results[2].resources[0].data['scopes'] == '[federated_claims.user_id]'
           - argocd_configmaps.results[2].resources[0].data == argocd_declared_configmap_data['argocd-rbac-cm']
         fail_msg: Argo CD is running with configuration different from the declared pins.
+
+    - name: Read the Argo CD server network restriction
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: cilium.io/v2
+        kind: CiliumNetworkPolicy
+        namespace: "{{ argocd_namespace }}"
+        name: argocd-server-deny
+      register: argocd_server_restriction
+
+    - name: Confirm only the Gateway and the Nodes can reach the Argo CD server
+      ansible.builtin.assert:
+        that:
+          - argocd_server_restriction.resources | length == 1
+          - argocd_server_restriction.resources[0].spec == argocd_values.extraObjects[0].spec
+        fail_msg: The Argo CD server is missing the declared network restriction.
 
     - name: Read the Argo CD server Service
       kubernetes.core.k8s_info:

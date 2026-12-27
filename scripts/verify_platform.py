@@ -71,6 +71,7 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
         "split-dns",
         "smoke-path",
         "smoke-denials",
+        "argocd-sso",
     ),
     "MouseionOnboardingReady": (),
 }
@@ -136,6 +137,10 @@ GATEWAY_CONDITIONS = ("Accepted", "Programmed")
 GATEWAY_LISTENER_NAME = "https"
 GATEWAY_LISTENER_PORT = 443
 GATEWAY_LISTENER_PROTOCOL = "HTTPS"
+ARGOCD_HOST = "argocd.apps.justinhayes.me"
+ARGOCD_HTTPS_PORT = 443
+ARGOCD_SETTINGS_PATH = "/api/v1/settings"
+ARGOCD_APPLICATIONS_PATH = "/api/v1/applications"
 PLATFORM_PIN_APPLICATIONS = (
     ("cert-manager", "cert-manager", "cert-manager chart"),
     ("external-secrets", "external-secrets", "External Secrets chart"),
@@ -3811,6 +3816,60 @@ def gate_smoke_denials(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+def gate_argocd_sso(context: Evaluation) -> tuple[bool, str]:
+    addresses, problem = _resolver_addresses(context, ARGOCD_HOST)
+    if addresses is None:
+        return False, str(problem)
+    if addresses != {GATEWAY_ADDRESS}:
+        return False, (
+            f"system resolver {ARGOCD_HOST} A did not return exactly {GATEWAY_ADDRESS}"
+        )
+    try:
+        settings = context.https_get(
+            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST, ARGOCD_SETTINGS_PATH
+        )
+        applications = context.https_get(
+            GATEWAY_ADDRESS, ARGOCD_HTTPS_PORT, ARGOCD_HOST, ARGOCD_APPLICATIONS_PATH
+        )
+    except TlsCertificateError as error:
+        return False, f"HTTPS {ARGOCD_HOST} certificate verification failed: {error}"
+    problems: list[str] = []
+    if settings.get("status") != 200:
+        problems.append(
+            f"{ARGOCD_SETTINGS_PATH} returned HTTP {settings.get('status')}, expected 200"
+        )
+    else:
+        try:
+            document = json.loads(settings.get("body", ""))
+        except json.JSONDecodeError as error:
+            raise ClusterUnreachable(
+                f"{ARGOCD_SETTINGS_PATH} returned invalid JSON"
+            ) from error
+        if not isinstance(document, dict):
+            raise ClusterUnreachable(
+                f"{ARGOCD_SETTINGS_PATH} did not return a JSON object"
+            )
+        dex = document.get("dexConfig")
+        connectors = dex.get("connectors") if isinstance(dex, dict) else None
+        if not isinstance(connectors, list) or not any(
+            isinstance(connector, dict) and connector.get("type") == "github"
+            for connector in connectors
+        ):
+            problems.append("Argo CD reports no Dex GitHub connector")
+    if applications.get("status") != 401:
+        problems.append(
+            f"unauthenticated {ARGOCD_APPLICATIONS_PATH} returned HTTP "
+            f"{applications.get('status')}, expected 401"
+        )
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"HTTPS {ARGOCD_HOST} with a verified certificate serves Argo CD with the "
+        "Dex GitHub connector and refuses an unauthenticated API call with 401",
+    )
+
+
 EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "api-reachable": gate_api_reachable,
     "nodes-ready": gate_nodes_ready,
@@ -3836,6 +3895,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "split-dns": gate_split_dns,
     "smoke-path": gate_smoke_path,
     "smoke-denials": gate_smoke_denials,
+    "argocd-sso": gate_argocd_sso,
 }
 
 

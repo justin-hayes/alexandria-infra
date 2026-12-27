@@ -14,6 +14,7 @@
       "v1/ConfigMap/argocd/argocd-cm",
       "v1/ConfigMap/argocd/argocd-cmd-params-cm",
       "v1/ConfigMap/argocd/argocd-rbac-cm",
+      "v1/Namespace//argocd",
       "v1/Namespace//external-secrets",
       "v1/Secret/external-secrets/bitwarden-platform-token",
       "v1/Secret/external-secrets/bitwarden-mouseion-token",

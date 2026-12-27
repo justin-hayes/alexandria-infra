@@ -219,8 +219,8 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 `repository-scope`, `root-handoff`, and `ownership-disjoint`. `PlatformReady`
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
-`gateway-route`, `split-dns`, `smoke-path`, and `smoke-denials`. All eleven are
-implemented: `certificates-internal`
+`gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, and `argocd-sso`.
+All twelve are implemented: `certificates-internal`
 passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
@@ -307,6 +307,11 @@ status from the route is a failure, not a denial. It also requires port 80 on
 `192.168.0.240` not to accept connections (refused, timed-out,
 host-unreachable, or network-unreachable connection attempts pass; an
 established connection fails).
+`argocd-sso` resolves `argocd.apps.justinhayes.me` to `192.168.0.240` and
+sends two HTTPS GETs with certificate verification and no credential:
+`/api/v1/settings` must answer 200 and report a Dex connector of type `github`,
+and `/api/v1/applications` must be refused with 401. It reads nothing through
+the Kubernetes API.
 `PlatformReady` has no allowlist entries; `MouseionOnboardingReady` has no
 gates yet, so it stays withheld.
 

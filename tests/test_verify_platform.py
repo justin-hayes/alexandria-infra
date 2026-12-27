@@ -39,6 +39,9 @@ GATEWAY_PATH = "GET /apis/gateway.networking.k8s.io/v1/namespaces/platform-gatew
 GATEWAY_ROUTE_FIXTURE = FIXTURE_DIR / "gateway-route-answers.json"
 SMOKE_PATH_FIXTURE = FIXTURE_DIR / "smoke-path-answers.json"
 SMOKE_DENIALS_FIXTURE = FIXTURE_DIR / "smoke-denials-answers.json"
+ARGOCD_SSO_FIXTURE = FIXTURE_DIR / "argocd-sso-answers.json"
+ARGOCD_SETTINGS_KEY = "https://argocd.apps.justinhayes.me:443/api/v1/settings"
+ARGOCD_APPLICATIONS_KEY = "https://argocd.apps.justinhayes.me:443/api/v1/applications"
 SMOKE_PATH_KEY = (
     "https://smoke.apps.justinhayes.me:443/dial?host=back&port=8080&request=hostname"
 )
@@ -2033,6 +2036,68 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 2, output)
                 self.assertIn("ERROR gateway", output)
 
+    def run_argocd_sso(self, mutate=None):
+        answers = load_json(ARGOCD_SSO_FIXTURE)
+        if mutate is not None:
+            mutate(answers["probe"])
+        return self.run_command(["--gate", "argocd-sso"], answers=answers)
+
+    def test_argocd_sso_passes_without_any_kubernetes_read(self) -> None:
+        code, output, _ = self.run_argocd_sso()
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS argocd-sso", output)
+        self.assertIn("argocd-sso", self.verify.VERDICT_GATES["PlatformReady"])
+
+    def test_argocd_sso_failing_answers(self) -> None:
+        def answer(key: str, **changes):
+            return lambda probe: probe["http"]["https_requests"][key].update(changes)
+
+        cases = (
+            (
+                answer(ARGOCD_APPLICATIONS_KEY, status=200, body='{"items":[]}'),
+                "returned HTTP 200, expected 401",
+            ),
+            (answer(ARGOCD_APPLICATIONS_KEY, status=403), "expected 401"),
+            (answer(ARGOCD_SETTINGS_KEY, status=404), "returned HTTP 404, expected 200"),
+            (answer(ARGOCD_SETTINGS_KEY, body="{}"), "no Dex GitHub connector"),
+            (
+                answer(
+                    ARGOCD_SETTINGS_KEY,
+                    body='{"dexConfig":{"connectors":[{"type":"ldap"}]}}',
+                ),
+                "no Dex GitHub connector",
+            ),
+            (
+                answer(ARGOCD_SETTINGS_KEY, error="certificate"),
+                "certificate verification failed",
+            ),
+            (
+                lambda probe: probe["resolver"]["queries"][
+                    "A argocd.apps.justinhayes.me"
+                ]["answers"][0].update(data="192.168.0.241"),
+                "did not return exactly 192.168.0.240",
+            ),
+        )
+        for mutate, expected in cases:
+            with self.subTest(expected=expected):
+                code, output, _ = self.run_argocd_sso(mutate)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL argocd-sso", output)
+                self.assertIn(expected, output)
+
+    def test_argocd_sso_unanswered_probes_exit_two(self) -> None:
+        cases = (
+            lambda probe: probe["http"].update(error="connection"),
+            lambda probe: probe["resolver"].update(error="timeout"),
+            lambda probe: probe["http"]["https_requests"][ARGOCD_SETTINGS_KEY].update(
+                body="<html>"
+            ),
+        )
+        for mutate in cases:
+            code, output, _ = self.run_argocd_sso(mutate)
+            self.assertEqual(code, 2, output)
+            self.assertIn("ERROR argocd-sso", output)
+
     def test_gateway_route_passes(self) -> None:
         answers = load_json(GATEWAY_ROUTE_FIXTURE)
         report_dir = self.tmp / "gateway-route-report"
@@ -2809,6 +2874,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 "split-dns",
                 "smoke-path",
                 "smoke-denials",
+                "argocd-sso",
             ),
         )
         allowlist = load_json(ALLOWLIST)
@@ -2828,6 +2894,7 @@ class VerifyPlatformTests(unittest.TestCase):
             GATEWAY_ROUTE_FIXTURE,
             SMOKE_PATH_FIXTURE,
             SMOKE_DENIALS_FIXTURE,
+            ARGOCD_SSO_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
@@ -2903,6 +2970,7 @@ class VerifyPlatformTests(unittest.TestCase):
             GATEWAY_ROUTE_FIXTURE,
             SMOKE_PATH_FIXTURE,
             SMOKE_DENIALS_FIXTURE,
+            ARGOCD_SSO_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
