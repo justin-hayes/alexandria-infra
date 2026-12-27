@@ -28,7 +28,7 @@ AGNHOST_IMAGE = (
 TRIAL_INPUTS = {
     "kubeconfig_path": "/test/.config/alexandria/talos-trial/kubeconfig",
     "kube_context": "admin@talos-trial",
-    "kube_api_endpoint": "192.168.0.20",
+    "kube_api_endpoint": "192.168.0.17",
     "expected_nodes": 2,
     "ipam_mode": "kubernetes",
     "lb_ipam_pool_start": "192.168.0.248",
@@ -377,7 +377,7 @@ class BootstrapNetworkTests(unittest.TestCase):
             values["ipam"]["operator"]["clusterPoolIPv4PodCIDRList"],
             ["10.42.0.0/16"],
         )
-        self.assertEqual(values["k8sServiceHost"], "192.168.0.20")
+        self.assertEqual(values["k8sServiceHost"], "192.168.0.17")
         self.assertEqual(
             values["cgroup"],
             {"autoMount": {"enabled": False}, "hostRoot": "/sys/fs/cgroup"},
