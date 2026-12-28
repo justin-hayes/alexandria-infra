@@ -1,6 +1,6 @@
 # The Nodes move to Talos Linux at the planned rebuild
 
-**Status: accepted.**
+**Status: partly superseded by [ADR 0011](0011-talos-node-disks.md) §1.** The Talos Nodes get 64 GiB disks instead of the sizes in §4. The rest of this record stands.
 
 The **Nodes** run k3s on Debian. Ansible configures the operating system over SSH
 and installs k3s with `k3s-ansible`. The choice of k3s was never weighed against
