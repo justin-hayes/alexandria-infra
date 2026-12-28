@@ -70,6 +70,41 @@
         }
       }
     },
+    "GET /apis/external-secrets.io/v1/namespaces/mouseion/externalsecrets/mouseion-llm": {
+      "status": 200,
+      "body": {
+        "apiVersion": "external-secrets.io/v1",
+        "kind": "ExternalSecret",
+        "metadata": {
+          "name": "mouseion-llm",
+          "namespace": "mouseion"
+        },
+        "spec": {
+          "secretStoreRef": {
+            "kind": "ClusterSecretStore",
+            "name": "bitwarden-mouseion"
+          },
+          "data": [
+            {
+              "secretKey": "api-key",
+              "remoteRef": {
+                "key": "mouseion.llm.api-key"
+              }
+            }
+          ]
+        },
+        "status": {
+          "refreshTime": "2026-12-25T12:00:00Z",
+          "conditions": [
+            {
+              "type": "Ready",
+              "status": "True",
+              "reason": "SecretSynced"
+            }
+          ]
+        }
+      }
+    },
     "GET /api/v1/namespaces/mouseion/persistentvolumeclaims/mouseion-stanza": {
       "status": 200,
       "body": {
