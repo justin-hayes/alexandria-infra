@@ -1923,6 +1923,23 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn(f"FAIL tailscale-operator: {expected}\n", output)
 
+    def test_tailscale_operator_duplicates_on_both_platforms(self) -> None:
+        unreadable = self.operator_answers(False, True)
+        unreadable["probe"]["tailnet_devices"]["devices"][-2]["tags"] = "bad"
+        for platform in ("k3s", "talos"):
+            for answers, expected_code, result in (
+                (self.operator_answers(False, True), 0, "PASS"),
+                (self.operator_answers(True, True), 1, "FAIL"),
+                (unreadable, 2, "ERROR"),
+            ):
+                with self.subTest(platform=platform, result=result):
+                    code, output, _ = self.run_command(
+                        ["--platform", platform, "--gate", "tailscale-operator"],
+                        answers=answers,
+                    )
+                    self.assertEqual(code, expected_code, output)
+                    self.assertIn(f"{result} tailscale-operator", output)
+
     def test_tailscale_operator_checks_offline_duplicate(self) -> None:
         for field, value, expected in (
             ("tags", ["tag:other"], "operator device is missing tag:k8s-operator"),
