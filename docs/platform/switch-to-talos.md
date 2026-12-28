@@ -526,8 +526,7 @@ Check the live policy:
 argocd admin settings rbac can 1644362 sync applications '*/*' \
   --namespace argocd --context alexandria-talos
 argocd admin settings rbac can 1 get applications '*/*' \
-  --namespace argocd --context alexandria-talos &&
-  echo "STOP: user ID 1 is allowed"
+  --namespace argocd --context alexandria-talos
 ```
 
 The first answers `Yes`. The second answers `No` and exits 1.
@@ -742,8 +741,7 @@ tailnet policy, or the address differs, put the right values in
 `tofu/external/terraform.tfvars` (the recorded copy holds the old ones) and
 follow
 [Rebuilt cluster or new private DNS address](private-dns-split.md#rebuilt-cluster-or-new-private-dns-address)
-in a shell of its own (`bash` first, `exit` after), or
-[the tailnet policy](tailnet-policy.md). Then:
+or [the tailnet policy](tailnet-policy.md). Then:
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/

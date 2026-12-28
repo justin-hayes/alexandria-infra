@@ -8,7 +8,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-import time
 import unittest
 from pathlib import Path
 
@@ -58,7 +57,6 @@ RUNBOOK_REQUIREMENTS = {
         "BOOT-08",
         "LIFE-05",
         "LIFE-06",
-        "LIFE-09",
         "LIFE-11",
     ),
     "break-glass-argocd-port-forward.md": ("ACCESS-06", "LIFE-11"),
@@ -108,8 +106,7 @@ EXPECTED_REFERENCES = {
     "scripts/verify_platform.py",
     "scripts/validate_repository.py",
     "scripts/setup-bitwarden-authority.sh",
-    "ansible/playbooks/storage-restart-check.yml",
-    "scripts/talos_config.py",
+    "ansible/playbooks/reset.yml",
     "ansible/playbooks/site.yml",
     "ansible/playbooks/bootstrap-network.yml",
     "ansible/playbooks/bootstrap-argocd.yml",
@@ -177,10 +174,6 @@ def one_block(text: str, marker: str) -> str:
     return found[0]
 
 
-def flat_text(text: str) -> str:
-    return re.sub(r"\s+", " ", text)
-
-
 def node_addresses(module: str) -> set[str]:
     return {
         f'module.{module}["{node}"].proxmox_virtual_environment_vm.vm'
@@ -189,8 +182,7 @@ def node_addresses(module: str) -> set[str]:
 
 
 # A plan file holds the arguments it was planned with, so a test can tell which
-# plan was shown or applied. `show -json` answers with the test's recorded plan,
-# REPLACE_JSON for a plan of a replacement, or STATE_JSON without a plan file.
+# plan was shown or applied. `show -json` answers with the test's recorded plan.
 TOFU_STUB = """#!/usr/bin/env bash
 echo "$*" >> "$STUB_LOG"
 case "$1" in
@@ -201,14 +193,11 @@ case "$1" in
     done ;;
   show)
     [ -z "${FAIL_SHOW:-}" ] || exit 1
-    if [ "$*" = "show -json" ]; then cat "$STATE_JSON"; exit; fi
     plan="${@: -1}"
     [ -f "$plan" ] || exit 1
-    if [ -n "${REPLACE_JSON:-}" ] && grep -q -- -replace= "$plan"; then
-      cat "$REPLACE_JSON"
-    elif [ "$2" = -json ]; then cat "$PLAN_JSON"; else cat "$plan"; fi ;;
+    if [ "$2" = -json ]; then cat "$PLAN_JSON"; else cat "$plan"; fi ;;
   apply)
-    [ -f "$2" ] && [ -z "${FAIL_APPLY:-}" ] || exit 1
+    [ -f "$2" ] || exit 1
     echo "applied: $(cat "$2")" >> "$STUB_LOG" ;;
 esac
 """
@@ -564,11 +553,7 @@ class SwitchStepTests(BlockRunner):
     def test_the_proxmox_token_is_read_hidden_and_never_typed_into_a_command(
         self,
     ) -> None:
-        for name in (
-            "switch-to-talos.md",
-            "update-talos-nodes.md",
-            "rebuild-from-empty-nodes.md",
-        ):
+        for name in ("switch-to-talos.md", "update-talos-nodes.md"):
             text = (DOCS / name).read_text(encoding="utf-8")
             with self.subTest(name):
                 block = one_block(text, "PROXMOX_VE_API_TOKEN")
@@ -585,32 +570,32 @@ class SwitchStepTests(BlockRunner):
                     self.assertNotIn("PROXMOX_VE_API_TOKEN=", command)
 
 
-def encrypt_vault(home: Path, vault: Path, content: str, passphrase: str) -> None:
-    """Encrypt a throwaway Vault. The passphrase and the content reach
-    ansible-vault through pipes, so neither is ever stored in clear text."""
-    reader, writer = os.pipe()
-    try:
-        with os.fdopen(writer, "w", encoding="utf-8") as pipe:
-            pipe.write(passphrase)
-        subprocess.run(
-            [
-                "ansible-vault",
-                "encrypt",
-                "--vault-password-file",
-                f"/dev/fd/{reader}",
-                "--output",
-                vault,
-                "-",
-            ],
-            env={**os.environ, "HOME": str(home)},
-            input=content,
-            pass_fds=(reader,),
-            check=True,
-            capture_output=True,
-            text=True,
-        )
-    finally:
-        os.close(reader)
+class NodeRebuildPlanTests(BlockRunner):
+    def test_the_plan_stays_in_owner_only_scratch_and_is_never_stale(self) -> None:
+        text = (DOCS / "update-talos-nodes.md").read_text(encoding="utf-8")
+        plan = one_block(text, "tofu plan -replace")
+        apply = one_block(text, "tofu apply")
+        self.stub("ansible-playbook", "#!/usr/bin/env bash\n")
+        (self.repo / "ansible").mkdir()
+        saved = self.home / ".cache/scratch/node-rebuild/node.plan"
+
+        result = self.run_blocks(plan)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("-replace=module.talos_vm", result.stdout)
+        self.assertEqual(saved.parent.stat().st_mode & 0o777, 0o700)
+        self.assertEqual(list((self.repo / "tofu").iterdir()), [])
+
+        self.log.write_text("", encoding="utf-8")
+        result = self.run_blocks(plan, FAIL_PLAN="1")
+        self.assertFalse(saved.exists())
+        self.assertNotIn("show", self.log.read_text(encoding="utf-8"))
+        self.assertNotEqual(self.run_blocks(apply).returncode, 0)
+
+        self.run_blocks(plan)
+        self.log.write_text("", encoding="utf-8")
+        self.assertEqual(self.run_blocks(apply).returncode, 0)
+        self.assertIn(f"apply {saved}", self.log.read_text(encoding="utf-8"))
+        self.assertFalse(saved.exists())
 
 
 class TalosSecretCheckTests(BlockRunner):
@@ -623,14 +608,15 @@ class TalosSecretCheckTests(BlockRunner):
         cls.talosctl = shutil.which("talosctl")
         if cls.talosctl is None or shutil.which("ansible-vault") is None:
             raise AssertionError("talosctl 1.15.0 and ansible-vault must be on PATH")
-        # To standard output, so that no file holds the secrets.
-        cls.secrets = subprocess.run(
-            [cls.talosctl, "gen", "secrets", "-o", "/dev/stdout", "--force"],
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=120,
-        ).stdout
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "secrets.yaml"
+            subprocess.run(
+                [cls.talosctl, "gen", "secrets", "-o", str(path)],
+                check=True,
+                capture_output=True,
+                timeout=120,
+            )
+            cls.secrets = path.read_text(encoding="utf-8")
 
         def leaves(value: object):
             if isinstance(value, dict):
@@ -660,7 +646,31 @@ class TalosSecretCheckTests(BlockRunner):
     ) -> subprocess.CompletedProcess[str]:
         vault = self.repo / "ansible/group_vars/all/vault.yml"
         vault.parent.mkdir(parents=True, exist_ok=True)
-        encrypt_vault(self.home, vault, content, self.PASSPHRASE)
+        # The passphrase and the content reach ansible-vault through pipes, so
+        # neither is ever stored in clear text.
+        reader, writer = os.pipe()
+        try:
+            with os.fdopen(writer, "w", encoding="utf-8") as pipe:
+                pipe.write(self.PASSPHRASE)
+            subprocess.run(
+                [
+                    "ansible-vault",
+                    "encrypt",
+                    "--vault-password-file",
+                    f"/dev/fd/{reader}",
+                    "--output",
+                    vault,
+                    "-",
+                ],
+                env={**os.environ, "HOME": str(self.home)},
+                input=content,
+                pass_fds=(reader,),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        finally:
+            os.close(reader)
         self.assertTrue(
             vault.read_text(encoding="utf-8").startswith("$ANSIBLE_VAULT;")
         )
@@ -859,8 +869,11 @@ class PlatformRunbookTests(unittest.TestCase):
         for expected in (
             "scripts/recovery_bundle.py restore --to",
             "/srv/alexandria-recovery",
-            "playbooks/site.yml --limit localhost",
-            "playbooks/storage-restart-check.yml",
+            "playbooks/reset.yml",
+            "playbooks/site.yml",
+            "--limit k3s_cluster,localhost",
+            "--forks=1",
+            "verify_platform.py --verdict BootstrapReady --context k3s-ansible",
             "BootstrapReady",
         ):
             self.assertIn(expected, rebuild)
@@ -870,12 +883,15 @@ class PlatformRunbookTests(unittest.TestCase):
         self.assertNotIn("with OpenTofu as in `docs/spec/build-spec.md` first", rebuild)
         self.assertLess(
             rebuild.index("scripts/recovery_bundle.py restore --to"),
-            rebuild.index("plan_replacement $NODES"),
+            rebuild.index("tofu plan -out=recovery-node-plan"),
         )
         for expected in (
-            "module.talos_vm[",
+            'module.vm["node01"]',
+            'module.vm["node02"]',
+            'module.vm["node03"]',
             'module.standalone_vm["db01"]',
             'module.standalone_vm["obj01"]',
+            "excludes the Standalone VMs",
         ):
             self.assertIn(expected, rebuild)
 
@@ -945,11 +961,11 @@ class PlatformRunbookTests(unittest.TestCase):
     def test_break_glass_runbook_uses_port_forward_and_removes_local_logins(self) -> None:
         break_glass = self.runbook_texts["break-glass-argocd-port-forward.md"]
         self.assertIn(
-            "kubectl --context alexandria-talos -n argocd port-forward svc/argocd-server 8080:80",
+            "kubectl --context k3s-ansible -n argocd port-forward svc/argocd-server 8080:80",
             break_glass,
         )
         self.assertIn(
-            "verify_platform.py --verdict BootstrapReady --context alexandria-talos",
+            "verify_platform.py --verdict BootstrapReady --context k3s-ansible",
             break_glass,
         )
         self.assertIn("temporary local login", break_glass)
@@ -1168,11 +1184,7 @@ class PlatformRunbookTests(unittest.TestCase):
             )
 
     def test_mouseion_verdict_names_its_temporary_pods(self) -> None:
-        for name in (
-            "switch-to-talos.md",
-            "update-talos-nodes.md",
-            "rebuild-from-empty-nodes.md",
-        ):
+        for name in ("switch-to-talos.md", "update-talos-nodes.md"):
             prerequisites = self.runbook_texts[name].split("## Prerequisites")[1]
             flat = re.sub(r"\s+", " ", prerequisites.split("\n## ")[0])
             for expected in (
@@ -1184,7 +1196,6 @@ class PlatformRunbookTests(unittest.TestCase):
             ):
                 self.assertIn(expected, flat, name)
             self.assertNotIn("gets its gates from", self.runbook_texts[name])
-            self.assertNotIn("until its gates", flat_text(self.runbook_texts[name]))
             self.assertNotIn("no gates are defined", self.runbook_texts[name])
 
     def test_going_back_after_an_update_restores_every_node_before_the_verdict(
@@ -1204,7 +1215,8 @@ class PlatformRunbookTests(unittest.TestCase):
         )
         self.assertIn(
             "If the upgrade path is refused, rebuild with "
-            "[rebuild from empty Nodes](rebuild-from-empty-nodes.md#commands).",
+            "[rebuild from empty Nodes](rebuild-from-empty-nodes.md), "
+            "which #281 turns into the Talos procedure.",
             flat,
         )
 
@@ -1304,942 +1316,6 @@ class SwitchRunbookTests(unittest.TestCase):
             "scripts/issue-readonly-credential.sh",
             "--verdict BootstrapReady",
         )
-
-
-# The rebuild's own blocks that are the switch's: (switch step, text that marks it).
-# The behaviour of the switch's blocks is tested above.
-SHARED_WITH_THE_SWITCH = (
-    ("1", "plan_changes() {"),
-    ("1", "PROXMOX_VE_ENDPOINT"),
-    ("1", "PROXMOX_VE_API_TOKEN"),
-    ("2", "recovery_bundle.py restore"),
-    ("2", "talos_config.py"),
-    ("5", "/dev/tcp/"),
-    ("5", "ansible 192.168.0.15"),
-    ("6", "playbooks/site.yml --limit localhost"),
-    ("7", "wait applications"),
-    ("7", "--gate readonly-credential"),
-    ("7", "tailscale status"),
-    ("7", "rbac can"),
-    ("8", "storage-restart-check.yml"),
-    ("9", "--verdict MouseionOnboardingReady"),
-    ("9", "osImage"),
-    ("9", "plan_changes after"),
-    ("9", "export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery\npython3"),
-)
-
-NODES = ("node01", "node02", "node03")
-FIREWALL_SOURCES = (
-    "192.168.0.10/32",
-    "192.168.0.11/32",
-    "192.168.0.12/32",
-    "192.168.0.100/32",
-    "10.42.0.0/16",
-)
-IMAGE = "proxmox_download_file.talos_image"
-
-
-def talos(node: str, resource: str = "vm.vm") -> str:
-    return f'module.talos_vm["{node}"].proxmox_virtual_environment_{resource}'
-
-
-def replacement(
-    nodes: tuple[str, ...] = NODES,
-    gone: tuple[str, ...] = (),
-    after: dict | None = None,
-) -> list[dict]:
-    """The changes of a plan that replaces these Talos VMs, stopped."""
-    changes = []
-    for node in nodes:
-        actions = ("create",) if node in gone else ("delete", "create")
-        stopped = {"started": False, "on_boot": False, **(after or {})}
-        changes.append(change(talos(node), None, stopped, actions=actions))
-        for resource in ("firewall_options.vm", "firewall_rules.allowed_sources"):
-            changes.append(
-                change(talos(node, resource), {}, {}, actions=("delete", "create"))
-            )
-    return changes
-
-
-class RebuildRunner(BlockRunner):
-    def setUp(self) -> None:
-        super().setUp()
-        self.text = (DOCS / "rebuild-from-empty-nodes.md").read_text(encoding="utf-8")
-        self.commands = self.text.split("## Commands")[1].split("\n## ")[0]
-        self.scratch = self.home / ".cache/scratch/switch-to-talos"
-        self.helpers = (
-            one_block(self.text, "plan_changes() {"),
-            one_block(self.text, "plan_replacement() {"),
-        )
-
-
-class ReplacementPlanTests(RebuildRunner):
-    def setUp(self) -> None:
-        super().setUp()
-        self.stub("python3", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
-        self.nodes = one_block(self.text, "NODES='node01 node02 node03'")
-        self.plan = one_block(self.text, "plan_replacement $NODES")
-        self.apply = one_block(self.text, 'tofu apply "$HOME/.cache/scratch/switch-to-talos/rebuild.plan"')
-        self.saved = self.scratch / "rebuild.plan"
-
-    def review(self, *before: str, **env: str) -> subprocess.CompletedProcess[str]:
-        self.log.write_text("", encoding="utf-8")
-        return self.run_blocks(*self.helpers, self.nodes, *before, self.plan, **env)
-
-    def applied(self, **env: str) -> list[str]:
-        self.log.write_text("", encoding="utf-8")
-        self.run_blocks("cd tofu", self.apply, **env)
-        return self.log.read_text(encoding="utf-8").splitlines()
-
-    def assert_passes(self, result: subprocess.CompletedProcess[str]) -> None:
-        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertNotIn("STOP", result.stdout)
-        self.assertIn("replaces exactly what was asked", result.stdout)
-        self.assertTrue(self.saved.is_file())
-
-    def assert_refused(self, result: subprocess.CompletedProcess[str]) -> None:
-        self.assertNotEqual(result.returncode, 0, result.stdout)
-        self.assertIn("STOP: no replacement to apply", result.stdout)
-        self.assertNotIn("replaces exactly", result.stdout)
-        self.assertFalse(self.saved.exists())
-        self.assertFalse([x for x in self.applied() if x.startswith("applied:")])
-
-    def test_the_right_replacement_passes_and_is_planned_stopped(self) -> None:
-        image = change(IMAGE, None, {}, actions=("create",))
-        untouched = change('module.standalone_vm["db01"].x', {}, {}, actions=("no-op",))
-        for name, changes in (
-            ("all three", replacement()),
-            ("a VM already gone", replacement(gone=("node02",))),
-            ("a new image", [*replacement(), image, untouched]),
-        ):
-            with self.subTest(name):
-                self.set_plan(*changes)
-                result = self.review()
-                self.assert_passes(result)
-                self.assertIn(talos("node01"), result.stdout)
-        [plan] = [
-            x
-            for x in self.log.read_text(encoding="utf-8").splitlines()
-            if x.startswith("plan ")
-        ]
-        self.assertEqual(
-            plan,
-            "plan -var running_nodes=none "
-            + " ".join(f"-replace={talos(node)}" for node in NODES)
-            + f" -out={self.saved}",
-        )
-        self.assertEqual(self.scratch.stat().st_mode & 0o777, 0o700)
-
-    def test_a_wrong_or_incomplete_replacement_is_refused(self) -> None:
-        good = replacement()
-        update = ("update",)
-        for name, changes in (
-            ("one VM is not replaced", replacement(("node01", "node02"))),
-            ("its firewall is not replaced", [c for c in good if c["address"] != talos("node03", "firewall_options.vm")]),
-            ("a VM only updated", [change(talos("node01"), {}, {}), *good[1:]]),
-            ("a VM only deleted", [change(talos("node01"), {}, None, actions=("delete",)), *good[1:]]),
-            ("an extra VM", [*good, change('module.vm["node01"].proxmox_virtual_environment_vm.vm', {}, {"started": True}, actions=update)]),
-            ("db01", [*good, change('module.standalone_vm["db01"].proxmox_virtual_environment_vm.vm', {}, {}, actions=update)]),
-            ("an unexpected firewall resource", [*good, change("proxmox_virtual_environment_cluster_firewall.this", {}, {}, actions=update)]),
-            ("a fourth Node's firewall", [*good, change(talos("node04", "firewall_rules.allowed_sources"), None, {}, actions=("create",))]),
-            ("the image only deleted", [*good, change(IMAGE, {}, None, actions=("delete",))]),
-            ("a VM would start", replacement(after={"started": True})),
-            ("a VM would start at boot", replacement(after={"on_boot": True})),
-            ("no changes", []),
-        ):
-            with self.subTest(name):
-                self.set_plan(*changes)
-                self.assert_refused(self.review())
-
-    def test_an_unreadable_replacement_plan_is_refused(self) -> None:
-        for name, env, answer in (
-            ("tofu plan fails", {"FAIL_PLAN": "1"}, None),
-            ("tofu show fails", {"FAIL_SHOW": "1"}, None),
-            ("tofu show prints nothing", {}, ""),
-            ("tofu show prints no plan", {}, "{}"),
-            ("tofu show prints no JSON", {}, "Error: nope"),
-        ):
-            with self.subTest(name):
-                self.set_plan(*replacement())
-                if answer is not None:
-                    self.plan_json.write_text(answer, encoding="utf-8")
-                self.scratch.mkdir(parents=True, exist_ok=True)
-                self.saved.write_text("old\n", encoding="utf-8")
-                self.assert_refused(self.review(**env))
-
-    def test_one_node_is_replaced_with_the_others_out_of_the_plan(self) -> None:
-        update = (DOCS / "update-talos-nodes.md").read_text(encoding="utf-8")
-        one = one_block(update, "-target=")
-        start = one_block(self.text, "plan_changes talos")
-        self.set_plan(*replacement(("node02",)))
-        result = self.review(one)
-        self.assert_passes(result)
-        [plan] = [
-            x
-            for x in self.log.read_text(encoding="utf-8").splitlines()
-            if x.startswith("plan ")
-        ]
-        self.assertEqual(
-            plan,
-            f"plan -var running_nodes=none -replace={talos('node02')}"
-            f' -target=module.talos_vm["node02"] -out={self.saved}',
-        )
-        self.log.write_text("", encoding="utf-8")
-        self.set_plan()
-        self.assertEqual(self.run_blocks(*self.helpers, one, "cd tofu", start.replace("cd tofu\n", "")).returncode, 0)
-        self.assertIn(
-            f"plan -out={self.scratch}/talos.plan",
-            self.log.read_text(encoding="utf-8").splitlines(),
-        )
-
-        # Without the target, `none` stops the other two: refused.
-        stop = change(talos("node01"), {"started": True}, {"started": False, "on_boot": False})
-        self.set_plan(*replacement(("node02",)), stop)
-        self.assert_refused(self.review(one, "TARGET=()"))
-        self.assertIn("rebuild-from-empty-nodes.md#5-replace-the-three-talos-vms", update)
-        self.assertIn("set `NODES=node02` on the Proxmox host", re.sub(r"\s+", " ", update))
-        self.assertIn("### 5. Replace the three Talos VMs\n", self.text)
-
-    def test_a_bundle_follows_the_apply_also_when_it_fails(self) -> None:
-        for name, env in (("applied", {}), ("failed", {"FAIL_APPLY": "1"})):
-            with self.subTest(name):
-                self.set_plan(*replacement())
-                self.assert_passes(self.review())
-                log = self.applied(**env)
-                self.assertEqual(
-                    [x.split()[1] for x in log if x.startswith("scripts/")],
-                    ["create", "verify"],
-                )
-                self.assertIn(f"create --source-root {self.repo}", "\n".join(log))
-        flat = re.sub(r"\s+", " ", self.commands)
-        self.assertIn("also when the apply failed part way", flat)
-        self.assertIn("restore the newest bundle, never an older one", flat)
-        self.assertLess(
-            self.commands.index('switch-to-talos/rebuild.plan"\ncd ..'),
-            self.commands.index("plan_changes talos"),
-        )
-
-
-class ProxmoxCheckTests(RebuildRunner):
-    """The state comparison and the check of the new VMs, on a fake Proxmox."""
-
-    ADDRESSES = {
-        "node01": "101", "node02": "102", "node03": "103",
-        "talos-node01": "201", "talos-node02": "202", "talos-node03": "203",
-        "db01": "150",
-    }
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.pve = self.home / "pve"
-        self.pve.mkdir()
-        self.stub(
-            "qm",
-            "#!/usr/bin/env bash\n"
-            f'cd "{self.pve}"\n'
-            'case "$1" in list) cat list ;; *) cat "$1_$2" ;; esac\n',
-        )
-        self.stub(
-            "pvesh",
-            "#!/usr/bin/env bash\n"
-            f'cd "{self.pve}"\n'
-            'vmid="${2#*/qemu/}"; cat "${2##*/}_${vmid%%/*}"\n',
-        )
-        self.state_json = self.home / "state.json"
-        self.compare = one_block(self.text, "STATE_VMS=")
-        self.listed = one_block(self.text, 'qm list | awk -v state="$STATE_VMS"')
-        self.check = one_block(self.text, "pvesh")
-        self.list_vms(self.ADDRESSES)
-        for name, vmid in self.ADDRESSES.items():
-            self.vm(vmid)
-
-    def list_vms(self, vms: dict[str, str]) -> None:
-        rows = "".join(f"{vmid} {name} stopped 8192 64.00 0\n" for name, vmid in vms.items())
-        (self.pve / "list").write_text("VMID NAME STATUS MEM(MB) BOOTDISK(GB) PID\n" + rows)
-
-    def vm(self, vmid: str, **changed: object) -> None:
-        rules = [
-            {"type": "in", "action": "ACCEPT", "iface": "net0", "source": source, "enable": 1}
-            for source in FIREWALL_SOURCES
-        ]
-        answers = {
-            "status": "status: stopped\n",
-            "config": "name: x\nnet0: virtio=02:00:00:00:00:01,bridge=vmbr0,firewall=1\n",
-            "options": json.dumps({"enable": 1, "policy_in": "DROP"}),
-            "rules": json.dumps(rules),
-            **changed,
-        }
-        for part, answer in answers.items():
-            path = self.pve / f"{part}_{vmid}"
-            if answer is None:
-                path.unlink(missing_ok=True)
-            else:
-                path.write_text(answer if isinstance(answer, str) else json.dumps(answer))
-
-    def state(self, vms: dict[str, str]) -> None:
-        resources = [
-            {"type": "proxmox_virtual_environment_vm", "values": {"vm_id": int(vmid), "name": name}}
-            for name, vmid in vms.items()
-        ]
-        resources.append({"type": "proxmox_download_file", "values": {}})
-        self.state_json.write_text(
-            json.dumps(
-                {
-                    "format_version": "1.0",
-                    "values": {"root_module": {"child_modules": [{"resources": [r]} for r in resources]}},
-                }
-            )
-        )
-
-    def compared(self) -> str:
-        result = self.run_blocks(self.compare, STATE_JSON=str(self.state_json))
-        lines = [x for x in result.stdout.splitlines() if x.startswith("STATE_VMS=")]
-        return result.stdout + self.run_blocks(*lines, self.listed).stdout
-
-    def test_every_node_vm_must_be_in_the_state(self) -> None:
-        nodes = {k: v for k, v in self.ADDRESSES.items() if k != "db01"}
-        self.state(nodes)
-        output = self.compared()
-        self.assertIn("every Node VM is in the state", output)
-        self.assertNotIn("STOP", output)
-        for name, state in (
-            ("an older state knows the old VM", {**nodes, "talos-node02": "902"}),
-            ("a k3s VM is unknown", {k: v for k, v in nodes.items() if k != "node01"}),
-            ("an empty state", {}),
-        ):
-            with self.subTest(name):
-                self.state(state)
-                output = self.compared()
-                self.assertIn("STOP: not in the state: VM ", output)
-                self.assertNotIn("every Node VM", output)
-        self.state(nodes)
-        for name, state in (("no answer", ""), ("not a state", "{}")):
-            with self.subTest(name):
-                self.state_json.write_text(state)
-                output = self.compared()
-                self.assertIn("STOP: the state cannot be read", output)
-                self.assertNotIn("every Node VM", output)
-        with self.subTest("qm list fails"):
-            self.state(nodes)
-            (self.pve / "list").unlink()
-            output = self.compared()
-            self.assertIn("STOP: qm list shows no VM", output)
-            self.assertNotIn("every Node VM", output)
-
-    def test_new_vms_are_stopped_and_firewalled_before_they_start(self) -> None:
-        result = self.run_blocks(self.check)
-        self.assertEqual(
-            result.stdout,
-            "".join(f"talos-{node}: stopped and firewalled\n" for node in NODES),
-            result.stderr,
-        )
-        sources = re.search(
-            r"talos_firewall_sources = \[(.*?)\]",
-            (ROOT / "tofu/main.tf").read_text(encoding="utf-8"),
-            re.DOTALL,
-        ).group(1)
-        self.assertEqual(set(re.findall(r'"([^"]+)"', sources)), set(FIREWALL_SOURCES))
-        good = json.loads((self.pve / "rules_202").read_text())
-        for name, changed in (
-            ("running", {"status": "status: running\n"}),
-            ("no firewall on net0", {"config": "net0: virtio=02:00:00:00:00:01,bridge=vmbr0\n"}),
-            ("firewall=0", {"config": "net0: virtio,bridge=vmbr0,firewall=0\n"}),
-            ("firewall disabled", {"options": {"policy_in": "DROP"}}),
-            ("input accepted", {"options": {"enable": 1, "policy_in": "ACCEPT"}}),
-            ("no rules", {"rules": []}),
-            ("a source is missing", {"rules": good[1:]}),
-            ("a sixth source", {"rules": [*good, {**good[0], "source": "0.0.0.0/0"}]}),
-            ("a rule is off", {"rules": [{**good[0], "enable": 0}, *good[1:]]}),
-            ("pvesh fails", {"options": None}),
-        ):
-            with self.subTest(name):
-                self.vm("202", **changed)
-                output = self.run_blocks(self.check).stdout
-                self.assertIn("STOP: talos-node02: ", output)
-                self.assertNotIn("talos-node02: stopped and", output)
-                self.vm("202")
-        with self.subTest("the VM is missing"):
-            self.list_vms({k: v for k, v in self.ADDRESSES.items() if k != "talos-node02"})
-            self.assertIn("STOP: talos-node02: ", self.run_blocks(self.check).stdout)
-        with self.subTest("one Node, the others running"):
-            self.list_vms(self.ADDRESSES)
-            self.vm("201", status="status: running\n")
-            self.assertEqual(
-                self.run_blocks(self.check, NODES="node02").stdout,
-                "talos-node02: stopped and firewalled\n",
-            )
-
-
-class SplitDnsFromARunbookTests(BlockRunner):
-    """The section that the switch, going back and the rebuild link to."""
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.split = (DOCS / "private-dns-split.md").read_text(encoding="utf-8")
-        section = self.split.split("### Rebuilt cluster or new private DNS address")[1]
-        self.section = section.split("\n## ")[0]
-        step1 = one_block(self.split, "read -rsp")
-        # Each prompt reads the next line, as it reads what the operator types.
-        self.step1 = re.sub(r"(?m)^( *read -rsp .*)$", r"\1\nthrowaway", step1)
-        self.step2 = one_block(self.split, "service-before.json")
-        self.stub("curl", "#!/usr/bin/env bash\ncat >/dev/null; echo '{}'\n")
-        self.stub(
-            "kubectl",
-            "#!/usr/bin/env bash\n"
-            """echo '{"status":{"loadBalancer":{"ingress":[{"ip":"100.64.0.207"}]}}}'\n""",
-        )
-        self.stub(
-            "argocd",
-            "#!/usr/bin/env bash\n"
-            'if [ "$5" = 1 ]; then echo "${ANSWER:-No}"; [ "${ANSWER:-No}" = Yes ]; else echo Yes; fi\n',
-        )
-        tfvars = self.repo / "tofu/external/terraform.tfvars"
-        tfvars.parent.mkdir()
-        tfvars.write_text('private_dns_address = "100.64.0.207"\n')
-
-    def test_the_section_works_in_the_current_checkout_and_leaves_the_shell(self) -> None:
-        self.assertNotIn("\ncd ", "\n" + self.step1.replace("   ", ""))
-        enter = one_block(self.section, "bash")
-        self.assertEqual(enter.strip(), "bash")
-        flat = re.sub(r"\s+", " ", self.section)
-        for expected in ("run step 1, then step 2", "`exit` back to your runbook"):
-            self.assertIn(expected, flat)
-        for name in ("switch-to-talos.md", "rebuild-from-empty-nodes.md"):
-            runbook = (DOCS / name).read_text(encoding="utf-8")
-            self.assertIn(
-                "private-dns-split.md#rebuilt-cluster-or-new-private-dns-address",
-                runbook,
-                name,
-            )
-            rbac = one_block(runbook, "rbac can")
-            with self.subTest(name):
-                # Pasted into one terminal: the section, then the sign-in proof.
-                pasted = "\n".join(
-                    (enter, self.step1, self.step2, 'echo "in $-"', "exit", rbac, 'echo "alive $-"')
-                )
-                result = self.run_blocks("bash --norc -s", stdin=pasted)
-                output = result.stdout.splitlines()
-                self.assertIn("Live and configured private_dns_address match", output, result.stderr)
-                [inside] = [x for x in output if x.startswith("in ")]
-                [after] = [x for x in output if x.startswith("alive ")]
-                self.assertIn("e", inside)
-                self.assertNotIn("e", after.split()[1])
-                self.assertEqual(output[-3:-1], ["Yes", "No"])
-
-                # Even a shell with `set -e` survives the expected denial.
-                result = self.run_blocks("set -euo pipefail", rbac, "echo alive")
-                self.assertIn("No\nalive\n", result.stdout)
-                allowed = self.run_blocks(rbac, ANSWER="Yes").stdout
-                self.assertIn("STOP: user ID 1 is allowed", allowed)
-
-    def test_a_mismatch_stops_only_the_shell_of_the_section(self) -> None:
-        (self.repo / "tofu/external/terraform.tfvars").write_text(
-            'private_dns_address = "100.64.0.1"\n'
-        )
-        pasted = "\n".join(("bash", self.step1, self.step2, 'echo "alive $?"'))
-        result = self.run_blocks("bash --norc -s", stdin=pasted)
-        self.assertIn("STOP: live private DNS Service address", result.stderr)
-        self.assertRegex(result.stdout, r"(?m)^alive ")
-
-
-class TalosRebuildTests(RebuildRunner):
-    def test_the_rebuild_replaces_the_talos_vms_and_follows_the_switch(self) -> None:
-        parts = (
-            "get pv,pvc -A",
-            "recovery_bundle.py restore --to",
-            "scripts/talos_config.py",
-            "STATE_VMS=",
-            "plan_replacement $NODES",
-            '--source-root "$(pwd)"',
-            "pvesh",
-            "plan_changes talos",
-            "ansible 192.168.0.15 -i inventory.yml",
-            "playbooks/site.yml --limit localhost",
-            "scripts/issue-readonly-credential.sh",
-            "playbooks/storage-restart-check.yml",
-            "--verdict BootstrapReady --report",
-            "--verdict PlatformReady --report",
-            "--verdict MouseionOnboardingReady --report",
-            "plan_changes after",
-            "recovery_bundle.py create --source-root /home",
-        )
-        positions = [self.commands.index(part) for part in parts]
-        self.assertEqual(positions, sorted(positions), parts)
-        for gone in ("reset.yml", "k3s_cluster", "Template"):
-            self.assertNotIn(gone, self.text)
-        flat = re.sub(r"\s+", " ", self.text)
-        self.assertIn(
-            "Stop if a claim holds data that cannot be downloaded again", flat
-        )
-        self.assertIn("pinned Talos image", flat)
-
-    def test_the_shared_blocks_are_the_switch_runbooks(self) -> None:
-        switch = (DOCS / "switch-to-talos.md").read_text(encoding="utf-8")
-        steps = {
-            part.split(".", 1)[0]: part
-            for part in switch.split("## Rollback or rebuild")[0].split("\n### ")[1:]
-        }
-        for step, marker in SHARED_WITH_THE_SWITCH:
-            with self.subTest(marker):
-                self.assertEqual(
-                    one_block(self.text, marker), one_block(steps[step], marker)
-                )
-
-    def test_a_probe_that_answers_stops_the_talos_vms(self) -> None:
-        probe = self.commands.split("ansible 192.168.0.15")[-1].split("\n### ")[0]
-        flat = re.sub(r"\s+", " ", probe)
-        self.assertIn("If one answers, stop", flat)
-        self.assertIn("Never configure a Node that the LAN can reach", flat)
-        self.scratch.mkdir(parents=True, mode=0o700)
-        result = self.run_blocks(
-            one_block(self.text, "plan_changes() {"),
-            one_block(probe, "running_nodes=none"),
-            one_block(probe, "none.plan\""),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn(
-            f"applied: plan -var running_nodes=none -out={self.scratch}/none.plan",
-            self.log.read_text(encoding="utf-8"),
-        )
-
-    def test_every_block_of_a_rebuild_runs_in_order(self) -> None:
-        record = '#!/usr/bin/env bash\necho "{name} $* in ${{PWD##*/}}" >> "$STUB_LOG"\n'
-        for name in ("findmnt", "git", "ansible", "ansible-playbook", "tailscale",
-                     "talosctl", "timeout"):
-            self.stub(name, record.format(name=name))
-        self.stub("ansible-vault", record.format(name="ansible-vault"))
-        self.stub(
-            "argocd",
-            record.format(name="argocd") + 'case "$*" in *"can 1 "*) exit 1 ;; esac\n',
-        )
-        self.stub(
-            "kubectl",
-            record.format(name="kubectl")
-            + 'case "$*" in *osImage*) for n in 1 2 3; do'
-            ' echo "node0$n Talos (v1.2.3) v4.5.6"; done ;; esac\n',
-        )
-        self.stub(
-            "python3",
-            record.format(name="python3")
-            + f'if [ "$1" = - ]; then exec {sys.executable} "$@"; fi\n'
-            'if [ "$1" = -c ]; then cat; fi\n'
-            'if [ "$2" = restore ]; then\n'
-            '  mkdir -p "$4/ansible/group_vars/all" "$4/tofu/external"\n'
-            '  touch "$4/ansible/group_vars/all/"{vault,bitwarden-vault}.yml\n'
-            '  echo private_dns_address > "$4/tofu/external/terraform.tfvars"\n'
-            "fi\n",
-        )
-        (self.repo / "scripts").mkdir()
-        issue = self.repo / "scripts/issue-readonly-credential.sh"
-        issue.write_text(record.format(name="issue-readonly"), encoding="utf-8")
-        issue.chmod(0o755)
-        (self.repo / "ansible/group_vars/all").mkdir(parents=True)
-        (self.repo / "ansible/group_vars/all/vars.yml").write_text(
-            "talos_version: 1.2.3\nkubernetes_version: 4.5.6\n"
-        )
-        vms = "".join(f"20{n} talos-node0{n} stopped 8192 64.00 0\n" for n in (1, 2, 3))
-        self.stub(
-            "qm",
-            "#!/usr/bin/env bash\n"
-            'case "$1" in\n'
-            f"  list) printf '%s' 'VMID NAME STATUS\n{vms}' ;;\n"
-            "  status) echo 'status: stopped' ;;\n"
-            "  config) echo 'net0: virtio,bridge=vmbr0,firewall=1' ;;\n"
-            "esac\n",
-        )
-        rules = json.dumps(
-            [
-                {"type": "in", "action": "ACCEPT", "iface": "net0", "source": source, "enable": 1}
-                for source in FIREWALL_SOURCES
-            ]
-        )
-        self.stub(
-            "pvesh",
-            "#!/usr/bin/env bash\n"
-            'case "$2" in\n'
-            """  */options) echo '{"enable":1,"policy_in":"DROP"}' ;;\n"""
-            f"  */rules) echo '{rules}' ;;\n"
-            "esac\n",
-        )
-        replace = self.repo.parent / "replace.json"
-        replace.write_text(
-            json.dumps({"format_version": "1.2", "resource_changes": replacement()})
-        )
-        state = self.repo.parent / "state.json"
-        state.write_text('{"format_version": "1.0"}')
-        # The last two blocks of the probe step run only when a probe answers.
-        probe = self.commands.split("ansible 192.168.0.15")[-1].split("\n### ")[0]
-        failure = bash_blocks(probe)
-        blocks = [b for b in bash_blocks(self.commands) if b not in failure]
-        result = self.run_blocks(
-            *blocks,
-            'echo "ended in ${PWD##*/}"',
-            stdin="throwaway\n",
-            REPLACE_JSON=str(replace),
-            STATE_JSON=str(state),
-            STATE_VMS=" ".join(f"20{n}:talos-node0{n}" for n in (1, 2, 3)),
-        )
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertNotIn("STOP ", result.stdout)
-        self.assertNotIn("STOP:", result.stdout)
-        self.assertEqual(result.stderr.count("No such file"), 0, result.stderr)
-        self.assertIn("Talos secrets: valid", result.stdout)
-        self.assertIn("ended in repo", result.stdout)
-        log = self.log.read_text(encoding="utf-8")
-        for expected in (
-            "ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml"
-            " --limit localhost in ansible",
-            "python3 scripts/recovery_bundle.py create --source-root",
-            "issue-readonly  in repo",
-        ):
-            self.assertIn(expected, log)
-        self.assertIn("applied: plan -var running_nodes=none -replace=", log)
-        self.assertIn("replaces exactly what was asked", result.stdout)
-        self.assertEqual(result.stdout.count(": stopped and firewalled"), 3)
-        self.assertEqual(list((self.repo / "tofu").glob("*.plan")), [])
-        self.assertEqual(list(self.home.glob(".cache/scratch/alexandria-restore.*")), [])
-
-
-class TalosEverydayRunbookTests(BlockRunner):
-    def read(self, name: str) -> str:
-        return (DOCS / name).read_text(encoding="utf-8")
-
-    def test_the_site_playbook_stays_off_every_machine_but_this_one(self) -> None:
-        self.stub(
-            "ansible-playbook",
-            '#!/usr/bin/env bash\necho "$* in ${PWD##*/}" >> "$STUB_LOG"\n',
-        )
-        (self.repo / "ansible").mkdir()
-        for name in ("rollback-or-rebuild.md", "return-to-git.md"):
-            with self.subTest(name):
-                text = self.read(name)
-                self.log.write_text("", encoding="utf-8")
-                result = self.run_blocks(one_block(text, "playbooks/site.yml"))
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertEqual(
-                    self.log.read_text(encoding="utf-8"),
-                    "-i inventory.yml --ask-vault-pass playbooks/site.yml"
-                    " --limit localhost in ansible\n",
-                )
-                self.assertIn(
-                    "Never run", text.split("## Hard stops")[1].split("\n## ")[0]
-                )
-        rollback = self.read("rollback-or-rebuild.md")
-        outside = re.sub(
-            r"### Give local storage back to k3s.*?## Expected results",
-            "",
-            rollback,
-            flags=re.DOTALL,
-        )
-        self.assertNotIn("k3s", outside)
-        self.assertNotIn("reset.yml", rollback)
-
-    def test_the_k3s_sections_stay_apart_from_going_back(self) -> None:
-        rollback = self.read("rollback-or-rebuild.md")
-        self.stub("python3", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
-        for heading in ("local storage", "Metrics Server"):
-            with self.subTest(heading):
-                section = rollback.split(f"### Give {heading} back to k3s")[1]
-                section = re.split(r"\n##+ ", section)[0]
-                top = re.sub(r"\s+", " ", section.split("\n1. ")[0])
-                for expected in (
-                    "#255",
-                    "not part of going back from Talos",
-                    "(switch-to-talos.md#going-back)",
-                    "`cluster_platform` is `k3s`",
-                ):
-                    self.assertIn(expected, top)
-                self.assertNotIn("alexandria-talos", section)
-                self.log.write_text("", encoding="utf-8")
-                self.run_blocks(one_block(section, "verify_platform.py"))
-                self.assertEqual(
-                    self.log.read_text(encoding="utf-8").splitlines(),
-                    [
-                        "scripts/validate_repository.py all",
-                        "scripts/verify_platform.py --verdict BootstrapReady"
-                        " --context k3s-ansible --report docs/evidence/platform/",
-                    ],
-                )
-        self.assertLess(
-            rollback.index("### Check the result"),
-            rollback.index("### Give local storage back to k3s"),
-        )
-
-    def test_a_rebuild_does_not_end_an_old_read_only_credential(self) -> None:
-        flat = re.sub(r"\s+", " ", self.read("readonly-credential.md"))
-        self.assertNotIn("A rebuilt cluster has a new CA", flat)
-        self.assertIn("same `vault_talos_secrets` keeps the CA", flat)
-
-    def test_break_glass_links_the_admin_entry_renewal(self) -> None:
-        text = self.read("break-glass-argocd-port-forward.md")
-        self.assertIn(
-            "(update-talos-nodes.md#once-a-year)",
-            text.split("## Prerequisites")[1].split("\n## ")[0],
-        )
-        self.assertIn("\n### Once a year\n", self.read("update-talos-nodes.md"))
-
-    def test_the_readme_claims_no_verdict_that_talos_has_not_earned(self) -> None:
-        flat = re.sub(r"\s+", " ", (ROOT / "README.md").read_text(encoding="utf-8"))
-        self.assertNotIn("Argo CD, proven at `BootstrapReady`", flat)
-        self.assertIn("on Talos it is not proven until", flat)
-
-    def test_a_node_is_inspected_with_talosctl(self) -> None:
-        self.stub("talosctl", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
-        block = one_block(self.read("rollback-or-rebuild.md"), "dmesg")
-        result = self.run_blocks(block)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        prefix = f"--talosconfig {self.home}/.config/alexandria/talos/talosconfig --nodes "
-        self.assertEqual(
-            self.log.read_text(encoding="utf-8").splitlines(),
-            [
-                prefix + "192.168.0.10 health",
-                prefix + "192.168.0.11 services",
-                prefix + "192.168.0.11 logs kubelet --tail 100",
-                prefix + "192.168.0.11 dmesg",
-            ],
-        )
-
-    def test_talosconfig_is_a_break_glass_credential(self) -> None:
-        text = self.read("break-glass-argocd-port-forward.md")
-        prerequisites = re.sub(
-            r"\s+", " ", text.split("## Prerequisites")[1].split("\n## ")[0]
-        )
-        for expected in (
-            "`talosconfig`",
-            "break-glass credential",
-            "`~/.config/alexandria/talos/talosconfig`",
-        ):
-            self.assertIn(expected, prerequisites)
-        flat = re.sub(r"\s+", " ", text)
-        self.assertIn("`vault_talos_secrets`", flat)
-        self.assertIn("An existing file for the same cluster is kept", flat)
-        self.assertIn("scripts/talos_config.py", one_block(text, "talos_config.py"))
-
-    def test_replacing_the_talos_secrets_means_rebuilding(self) -> None:
-        for name in ("rotate-bootstrap-credentials.md", "recovery-bundle.md"):
-            with self.subTest(name):
-                flat = re.sub(r"\s+", " ", self.read(name))
-                self.assertIn("`vault_talos_secrets`", flat)
-                self.assertIn("Replacing it means rebuilding the cluster", flat)
-
-    def test_the_build_spec_points_to_the_rebuild_runbook(self) -> None:
-        text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
-        self.assertIn("(../platform/rebuild-from-empty-nodes.md)", text)
-        for gone in (
-            "playbooks/reset.yml",
-            "playbooks/site.yml",
-            "v1.36.8+k3s1",
-            "tofu destroy",
-        ):
-            self.assertNotIn(gone, text)
-
-    def test_the_build_spec_creates_vms_only_on_an_empty_host(self) -> None:
-        text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
-        for link in ("switch-to-talos.md", "rebuild-from-empty-nodes.md"):
-            self.assertIn(f"(../platform/{link})", text)
-        self.assertLess(text.index("qm list"), text.index("tofu apply"))
-        check = one_block(text, "qm list")
-        header = "VMID NAME STATUS\\n"
-        for name, listed, stops in (
-            ("empty host", "", False),
-            ("only others", header + "200 db01 running\\n", False),
-            ("k3s Node", header + "101 node01 stopped\\n", True),
-            ("Talos Node", header + "203 talos-node03 running\\n", True),
-        ):
-            with self.subTest(name):
-                self.stub("qm", f"#!/usr/bin/env bash\nprintf '{listed}'\n")
-                result = self.run_blocks(check)
-                self.assertEqual("STOP" in result.stdout, stops, result.stderr)
-                self.assertEqual("no Node VM exists" in result.stdout, not stops)
-        self.stub("qm", "#!/usr/bin/env bash\nexit 1\n")
-        result = self.run_blocks(check)
-        self.assertIn("STOP", result.stdout)
-        self.assertNotIn("no Node VM exists", result.stdout)
-
-        self.run_blocks(one_block(text, "tofu apply"), stdin="throwaway-token\n")
-        self.assertEqual(
-            self.log.read_text(encoding="utf-8").splitlines(),
-            ["init", "apply -var running_nodes=none"],
-        )
-
-    def test_a_lost_host_keeps_the_new_state_and_joins_the_rebuild(self) -> None:
-        text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
-        rebuild = self.read("rebuild-from-empty-nodes.md")
-        order = ("qm list", "recovery_bundle.py restore", "tofu apply",
-                 "recovery_bundle.py create")
-        positions = [text.index(part) for part in order]
-        self.assertEqual(positions, sorted(positions), order)
-        flat = flat_text(text)
-        self.assertIn("lists the lost host's VMs", flat)
-        self.assertIn("from step 1, in the same checkout, and skip step 3", flat)
-        step = flat_text(rebuild.split("\n### 3.")[1].split("\n### ")[0])
-        self.assertIn("After a lost host", step)
-        self.assertIn("skip this step", step)
-
-    def test_the_build_spec_names_the_pinned_tools(self) -> None:
-        text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
-        versions = (ROOT / "tofu/versions.tofu").read_text(encoding="utf-8")
-        [tofu] = re.findall(r'required_version = "([^"]+)"', versions)
-        self.assertIn(f"OpenTofu {tofu}", text)
-        workflow = (ROOT / ".github/workflows/validate.yml").read_text(encoding="utf-8")
-        for package in ("kubernetes", "ansible-core", "netaddr"):
-            [pin] = set(re.findall(rf"{package}==[0-9.]+", workflow))
-            self.assertIn(pin, text)
-        self.assertNotIn("terraform (", text)
-
-
-class LostHostTests(BlockRunner):
-    """The build spec's blocks with the real recovery bundle and a throwaway
-    state: only Proxmox and OpenTofu are stubbed."""
-
-    EXTERNAL_TFVARS = (
-        'desec_token_id = "throwaway"\n'
-        'tailnet_operator_login = "operator@example.com"\n'
-        'tailnet_hosts = {\n  dev01 = "100.64.0.10"\n}\n'
-        "tailnet_shared_access = []\n"
-        'private_dns_address = "100.64.0.20"\n'
-    )
-
-    def setUp(self) -> None:
-        super().setUp()
-        self.text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
-        self.share = self.repo.parent / "share"
-        self.share.mkdir()
-        # A clean checkout: tracked files only.
-        for name in ("scripts", "docs"):
-            (self.repo / name).symlink_to(ROOT / name)
-        self.stub(
-            "python3",
-            f'#!/usr/bin/env bash\nexec {sys.executable} "$@"'
-            " --passphrase-fd 3 3<<<throwaway\n",
-        )
-        self.stub(
-            "tofu",
-            "#!/usr/bin/env bash\n"
-            'echo "$* in ${PWD##*/}" >> "$STUB_LOG"\n'
-            'if [ "$1" = apply ]; then\n'
-            "  echo new-host > terraform.tfstate\n"
-            '  [ -z "${FAIL_APPLY:-}" ]\n'
-            "fi\n",
-        )
-        old = self.repo.parent / "old"
-        self.files = {
-            "ansible/group_vars/all/vault.yml": "vault\n",
-            "ansible/group_vars/all/bitwarden-vault.yml": "bitwarden\n",
-            "tofu/terraform.tfvars": 'node = "throwaway"\n',
-            "tofu/terraform.tfstate": "lost-host\n",
-            "tofu/terraform.tfstate.backup": "lost-host-backup\n",
-            "tofu/external/terraform.tfstate": "external\n",
-            "tofu/external/terraform.tfvars": self.EXTERNAL_TFVARS,
-        }
-        for relative, content in self.files.items():
-            path = old / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(content, encoding="utf-8")
-        (old / "docs").symlink_to(ROOT / "docs")
-        self.bundle("create", "--source-root", str(old))
-
-    def bundle(self, *arguments: str) -> None:
-        subprocess.run(
-            [sys.executable, str(ROOT / "scripts/recovery_bundle.py"), *arguments,
-             "--passphrase-fd", "0"],
-            input="throwaway\n",
-            env={**os.environ, "RECOVERY_BUNDLE_DIR": str(self.share)},
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=300,
-        )
-
-    def block(self, marker: str) -> str:
-        return one_block(self.text, marker).replace(
-            "/srv/alexandria-recovery", str(self.share)
-        )
-
-    def newest(self) -> dict[str, str]:
-        target = Path(tempfile.mkdtemp(dir=self.repo.parent))
-        self.bundle("restore", "--to", str(target))
-        return {
-            name: (target / name).read_text(encoding="utf-8")
-            for name in self.files
-            if (target / name).exists()
-        }
-
-    def test_the_bundle_made_after_the_apply_holds_only_the_new_state(self) -> None:
-        for name, env in (("applied", {}), ("applied in part", {"FAIL_APPLY": "1"})):
-            with self.subTest(name):
-                shutil.rmtree(self.repo / "tofu", ignore_errors=True)
-                shutil.rmtree(self.repo / "ansible", ignore_errors=True)
-                (self.repo / "tofu").mkdir()
-                old = set(self.share.iterdir())
-                result = self.run_blocks(
-                    self.block("recovery_bundle.py restore"),
-                    'echo "STATE: $(ls tofu/*.tfstate* 2>/dev/null)"',
-                    self.block("tofu apply"),
-                    self.block("recovery_bundle.py create"),
-                    stdin="throwaway-token\n",
-                    # Bundle names have one-second resolution.
-                    **env,
-                )
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("STATE: \n", result.stdout)
-                self.assertEqual(
-                    list(self.home.glob(".cache/scratch/alexandria-restore.*")), []
-                )
-                self.assertTrue(set(self.share.iterdir()) >= old)
-                expected = dict(self.files, **{"tofu/terraform.tfstate": "new-host\n"})
-                del expected["tofu/terraform.tfstate.backup"]
-                self.assertEqual(self.newest(), expected)
-                time.sleep(1)
-
-
-class TalosconfigAgainTests(BlockRunner):
-    """The real ansible-vault and talosctl, with throwaway secrets and Vault."""
-
-    PASSPHRASE = TalosSecretCheckTests.PASSPHRASE
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        TalosSecretCheckTests.setUpClass()
-        cls.secrets = TalosSecretCheckTests.secrets
-        cls.values = TalosSecretCheckTests.values
-
-    def setUp(self) -> None:
-        super().setUp()
-        text = (DOCS / "break-glass-argocd-port-forward.md").read_text(
-            encoding="utf-8"
-        )
-        self.block = one_block(text, "talos_config.py")
-        (self.repo / "scripts").symlink_to(ROOT / "scripts")
-        self.vault = self.repo / "ansible/group_vars/all/vault.yml"
-        self.vault.parent.mkdir(parents=True)
-        self.talosconfig = self.home / ".config/alexandria/talos/talosconfig"
-
-    def make(self, content: str) -> str:
-        encrypt_vault(self.home, self.vault, content, self.PASSPHRASE)
-        result = self.run_blocks(self.block, stdin=f"{self.PASSPHRASE}\n")
-        output = result.stdout + result.stderr
-        for value in self.values:
-            self.assertFalse(value in output, "a secret was printed")
-        return output
-
-    def test_a_deleted_talosconfig_is_made_again_and_an_existing_one_is_kept(
-        self,
-    ) -> None:
-        content = yaml.safe_dump({"vault_talos_secrets": self.secrets})
-        self.assertNotIn("STOP", self.make(content))
-        self.assertEqual(self.talosconfig.stat().st_mode & 0o777, 0o600)
-        self.assertEqual(self.talosconfig.parent.stat().st_mode & 0o777, 0o700)
-        first = self.talosconfig.read_bytes()
-        self.assertNotIn("STOP", self.make(content))
-        self.assertEqual(self.talosconfig.read_bytes(), first)
-        self.talosconfig.unlink()
-        self.assertNotIn("STOP", self.make(content))
-        self.assertTrue(self.talosconfig.is_file())
-
-    def test_a_vault_without_the_secrets_makes_no_talosconfig(self) -> None:
-        self.assertIn("STOP: talosconfig was not made", self.make("other: value\n"))
-        self.assertFalse(self.talosconfig.exists())
 
 
 if __name__ == "__main__":

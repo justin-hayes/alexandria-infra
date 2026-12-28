@@ -18,16 +18,16 @@ variables {
   ssh_public_key   = "ssh-ed25519 test-only"
 }
 
-run "talos_is_the_default" {
+run "k3s_is_the_default" {
   command = plan
 
   assert {
-    condition     = alltrue([for vm in module.vm : !vm.planned.started && !vm.planned.on_boot])
-    error_message = "The k3s VMs must be stopped and not started on boot."
+    condition     = alltrue([for vm in module.vm : vm.planned.started && vm.planned.on_boot])
+    error_message = "The k3s VMs must run and start on boot."
   }
   assert {
-    condition     = length(module.talos_vm) == 3 && alltrue([for vm in module.talos_vm : vm.planned.started && vm.planned.on_boot])
-    error_message = "The Talos VMs must be declared, running and started on boot."
+    condition     = length(module.talos_vm) == 3 && alltrue([for vm in module.talos_vm : !vm.planned.started && !vm.planned.on_boot])
+    error_message = "The Talos VMs must be declared, stopped and not started on boot."
   }
   assert {
     condition = { for k, vm in module.vm : k => [vm.planned.name, vm.planned.clone_vm_id, vm.planned.disks] } == {
@@ -90,20 +90,20 @@ run "none_runs_neither_set" {
   }
 }
 
-run "k3s_runs_only_the_k3s_vms" {
+run "talos_runs_only_the_talos_vms" {
   command = plan
 
   variables {
-    running_nodes = "k3s"
+    running_nodes = "talos"
   }
 
   assert {
-    condition     = alltrue([for vm in module.vm : vm.planned.started && vm.planned.on_boot])
-    error_message = "The k3s VMs must run and start on boot."
+    condition     = alltrue([for vm in module.talos_vm : vm.planned.started && vm.planned.on_boot])
+    error_message = "The Talos VMs must run and start on boot."
   }
   assert {
-    condition     = alltrue([for vm in module.talos_vm : !vm.planned.started && !vm.planned.on_boot])
-    error_message = "The Talos VMs must be stopped and not started on boot."
+    condition     = alltrue([for vm in module.vm : !vm.planned.started && !vm.planned.on_boot])
+    error_message = "The k3s VMs must be stopped and not started on boot."
   }
   assert {
     condition = { for k, vm in module.vm : k => [vm.planned.name, vm.planned.clone_vm_id, vm.planned.disks] } == {

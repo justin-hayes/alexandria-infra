@@ -18,7 +18,7 @@ Run everything from the trusted control machine.
 - The canonical trusted checkout `/home/justin/Code/alexandria-infra` with its
   git-ignored Ansible Vault and OpenTofu files present when a Bootstrap change
   will be applied.
-- The admin kubeconfig at `~/.kube/config` with context `alexandria-talos`, plus
+- The admin kubeconfig at `~/.kube/config` with context `k3s-ansible`, plus
   `kubectl`, `python3`, and `ansible-playbook` with the pinned collections. The
   [read-only credential](readonly-credential.md) is not needed, because every
   readiness command here names the admin context.
@@ -60,17 +60,17 @@ Run everything from the trusted control machine.
 
 ## Commands
 
-The readiness command is given `--context alexandria-talos` here, so that recovery
+The readiness command is given `--context k3s-ansible` here, so that recovery
 does not depend on the [read-only credential](readonly-credential.md) having
 been issued or being unexpired.
 
 1. Read the current state and compare it with the declared source:
 
    ```bash
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos
-   kubectl --context alexandria-talos -n argocd get applications -o wide
-   kubectl --context alexandria-talos -n argocd get appprojects
-   kubectl --context alexandria-talos -n argocd get application root \
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+   kubectl --context k3s-ansible -n argocd get applications -o wide
+   kubectl --context k3s-ansible -n argocd get appprojects
+   kubectl --context k3s-ansible -n argocd get application root \
      -o jsonpath='{.spec.source.repoURL}{"\n"}{.spec.source.targetRevision}{"\n"}{.spec.source.path}{"\n"}{.status.sync.status}{"/"}{.status.health.status}{"\n"}'
    ```
 
@@ -92,7 +92,7 @@ been issued or being unexpired.
      ```bash
      cd ansible
      ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml \
-       --limit localhost
+       --limit k3s_cluster,localhost --forks=1
      cd ..
      ```
 
@@ -113,9 +113,9 @@ been issued or being unexpired.
 3. Confirm Git access and the handoff are healthy:
 
    ```bash
-   python3 scripts/verify_platform.py --gate repository-scope --context alexandria-talos
-   python3 scripts/verify_platform.py --gate root-handoff --context alexandria-talos
-   kubectl --context alexandria-talos -n argocd get applications -o wide
+   python3 scripts/verify_platform.py --gate repository-scope --context k3s-ansible
+   python3 scripts/verify_platform.py --gate root-handoff --context k3s-ansible
+   kubectl --context k3s-ansible -n argocd get applications -o wide
    ```
 
    `root` must be the only Application in project `default`, Synced and
@@ -130,7 +130,7 @@ been issued or being unexpired.
    ```bash
    ps -C kubectl -o pid=,args= | grep -F 'port-forward svc/argocd-server' \
      || echo 'no port-forward process'
-   python3 scripts/verify_platform.py --gate argocd-local-access --context alexandria-talos
+   python3 scripts/verify_platform.py --gate argocd-local-access --context k3s-ansible
    ```
 
    No port-forward process may remain. `argocd-local-access` passes only when
@@ -141,8 +141,8 @@ been issued or being unexpired.
 
    ```bash
    python3 scripts/validate_repository.py all
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos \
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible \
      --report docs/evidence/platform/
    git status --short
    ```
@@ -192,7 +192,7 @@ been issued or being unexpired.
 - Never leave a live-only change, a temporary local login or the built-in
   administrator in place, and never record an admin password, token, private
   key, or Secret data.
-- Never run `playbooks/site.yml` without `--limit localhost`; do not
+- Never run `playbooks/site.yml` without `--limit k3s_cluster,localhost`; do not
   touch the Standalone VMs `db01` or `obj01`.
 - Never commit Vault files, OpenTofu state, private keys, or tokens; keep the
   trusted files in the canonical git-ignored locations.

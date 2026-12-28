@@ -67,13 +67,7 @@ file from both `tofu/` and `tofu/external/`, the generated
 `recovery/non-secret-inputs.json`, and `manifest.sha256` with the SHA-256
 checksum of every other archived file. It never contains `.terraform/`
 directories or their contents, `*.example` files, Bitwarden runtime values,
-certificates, application data, or any key listed above.
-
-One of the Ansible Vault files holds `vault_talos_secrets`, the Talos secrets of
-the cluster. Replacing it means rebuilding the cluster with
-[rebuild from empty Nodes](rebuild-from-empty-nodes.md), after a new bundle.
-
-Because this repository
+certificates, application data, or any key listed above. Because this repository
 uses both OpenTofu roots, `create` and `verify` require at least one `*.tfstate`
 file in `tofu/` and at least one in `tofu/external/`, and require a valid
 `tofu/external/terraform.tfvars` with all five required inputs above. Error

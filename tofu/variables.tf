@@ -62,7 +62,7 @@ variable "dns_servers" {
 variable "running_nodes" {
   description = "Which set of Node VMs runs: k3s, none or talos. A set that is not selected is stopped and does not start when the host boots."
   type        = string
-  default     = "talos"
+  default     = "k3s"
 
   validation {
     condition     = contains(["k3s", "none", "talos"], var.running_nodes)

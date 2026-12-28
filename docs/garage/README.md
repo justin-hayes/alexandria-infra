@@ -13,7 +13,7 @@ store on dev01 was then removed
 
 The decisions are in [ADR 0007](../adr/0007-garage-on-obj01.md). These
 procedures will satisfy `OBJ-01` through `OBJ-12` of the
-[platform specification](../spec/k3s-platform.md).
+[k3s platform specification](../spec/k3s-platform.md).
 
 ## Contents
 
@@ -33,7 +33,7 @@ objective is verified restoration within eight hours and no more than 15
 minutes of lost files (`OBJ-02`).
 
 Mouseion on dev01 is the first app: one `mouseion` bucket limited to 15 GiB,
-with no expiry rule and the default backup retention. The Nodes are not
+with no expiry rule and the default backup retention. The k3s Nodes are not
 admitted clients yet.
 
 ## Ownership

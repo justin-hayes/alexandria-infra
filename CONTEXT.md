@@ -1,22 +1,22 @@
 # Alexandria Infra
 
-Infrastructure-as-code definitions for the homelab: a Proxmox server and a Synology NAS. This repo defines how VMs are created and how a Kubernetes cluster on Talos Linux is bootstrapped on them.
+Infrastructure-as-code definitions for the homelab: a Proxmox server and a Synology NAS. This repo defines how VMs are created and how a k3s cluster is bootstrapped on them.
 
 ## Language
 
 **Node**:
-A VM that runs Talos Linux and belongs to the Kubernetes cluster. All nodes share one configuration (4 cores / 8 GiB RAM / 64 GiB disk) and a static IP from the cluster range (`192.168.0.10`–`.12`).
+A VM that belongs to the k3s cluster. All nodes share one configuration (4 cores / 8 GB RAM / 32 GB disk) and a static IP from the cluster range (`192.168.0.10`–`.12`).
 _Avoid_: machine, host
 
 **Master**:
-The Node running the Kubernetes control plane (single control plane, etcd). One per cluster. The Master may also run workloads; **Worker** refers specifically to Nodes without the control plane.
+The node running the k3s server (single control plane, embedded SQLite). One per cluster. The Master may also run workloads; **Worker** refers specifically to Nodes running the k3s agent.
 _Avoid_: control plane (reserve for the concept), server
 
 **Worker**:
-A Node that runs no control plane. Two per cluster.
+A node running the k3s agent. Two per cluster.
 
 **Standalone VM**:
-A VM managed independently from the Kubernetes cluster. Standalone VMs are cloned from the Template and configured over SSH, and do not join the cluster. Not a Node.
+A VM managed independently from the k3s cluster. Standalone VMs use the same Template but do not join the k3s inventory or cluster. Not a Node.
 _Examples_: `db01`, `obj01`
 _Avoid_: node, host, server
 
@@ -37,7 +37,7 @@ One app's bucket on the **Object store VM**, reachable only with that app's key.
 _Avoid_: tenant bucket, S3 bucket, bucket store
 
 **Template**:
-The default Proxmox VM template (`debian-13-cloud`, VMID 9000) used for the Standalone VMs. Cloud-init wired, Debian 13 (trixie). Nodes are not cloned from it: they start from the Talos image.
+The default Proxmox VM template (`debian-13-cloud`, VMID 9000) used for VMs in this repo. Cloud-init wired, Debian 13 (trixie).
 _Avoid_: base image, golden image
 
 **Cloud-init**:

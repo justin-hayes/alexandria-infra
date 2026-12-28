@@ -7,7 +7,7 @@ restore and a one-app recovery passed the same day
 
 The decisions are in [ADR 0004](../adr/0004-shared-postgresql-on-db01.md). These
 procedures satisfy `DATA-01` through `DATA-12` and `READY-06` of the
-[platform specification](../spec/k3s-platform.md).
+[k3s platform specification](../spec/k3s-platform.md).
 
 ## Contents
 

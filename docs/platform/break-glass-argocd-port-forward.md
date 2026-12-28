@@ -23,16 +23,9 @@ this repository on `main`.
 
 ## Prerequisites
 
-- The admin kubeconfig at `~/.kube/config` with context `alexandria-talos` (the
+- The admin kubeconfig at `~/.kube/config` with context `k3s-ansible` (the
   Ansible-held admin kubeconfig remains break-glass authority, `ACCESS-08`).
-  Never share or copy it into the repository or evidence. Its certificate lasts a
-  year; to renew the entry, or to make it again, follow
-  [once a year](update-talos-nodes.md#once-a-year).
-- `talosconfig`, the other break-glass credential: it controls the Nodes
-  themselves through the Talos API, which has no SSH beside it. The site
-  playbook keeps it at `~/.config/alexandria/talos/talosconfig`, mode `0600`.
-  Never share or copy it either. If it is gone,
-  [make it again](#make-talosconfig-again).
+  Never share or copy it into the repository or evidence.
 - `kubectl` and `curl`. For the second path also `helm`, `ansible-playbook`, the
   Ansible Vault passphrase, a web browser or the `argocd` CLI, and a free port
   `8080` on the control machine.
@@ -50,7 +43,7 @@ this repository on `main`.
 
 ## Authoritative inputs
 
-- Context `alexandria-talos`, namespace `argocd`, and Service `argocd-server` port
+- Context `k3s-ansible`, namespace `argocd`, and Service `argocd-server` port
   80 as pinned in `ansible/group_vars/all/vars.yml` and installed by
   `ansible/playbooks/bootstrap-argocd.yml` (Ansible owns Argo CD configuration,
   ADR 0008 §3).
@@ -61,7 +54,7 @@ this repository on `main`.
 
 ## Commands
 
-The `BootstrapReady` check is given `--context alexandria-talos` here, so that
+The `BootstrapReady` check is given `--context k3s-ansible` here, so that
 recovery does not depend on the [read-only credential](readonly-credential.md)
 having been issued or being unexpired.
 
@@ -70,12 +63,12 @@ having been issued or being unexpired.
 1. Read the Applications, projects, Pods and controller logs:
 
    ```bash
-   kubectl --context alexandria-talos -n argocd get applications -o wide
-   kubectl --context alexandria-talos -n argocd describe application root
-   kubectl --context alexandria-talos -n argocd get appprojects
-   kubectl --context alexandria-talos -n argocd get pods
-   kubectl --context alexandria-talos -n argocd logs deployment/argocd-server --tail=100
-   kubectl --context alexandria-talos -n argocd logs statefulset/argocd-application-controller --tail=100
+   kubectl --context k3s-ansible -n argocd get applications -o wide
+   kubectl --context k3s-ansible -n argocd describe application root
+   kubectl --context k3s-ansible -n argocd get appprojects
+   kubectl --context k3s-ansible -n argocd get pods
+   kubectl --context k3s-ansible -n argocd logs deployment/argocd-server --tail=100
+   kubectl --context k3s-ansible -n argocd logs statefulset/argocd-application-controller --tail=100
    ```
 
    If this answers the question, stop here.
@@ -99,7 +92,7 @@ having been issued or being unexpired.
 3. In its own terminal, start the port-forward and leave it in the foreground:
 
    ```bash
-   kubectl --context alexandria-talos -n argocd port-forward svc/argocd-server 8080:80
+   kubectl --context k3s-ansible -n argocd port-forward svc/argocd-server 8080:80
    ```
 
    Expected output includes `Forwarding from 127.0.0.1:8080 -> 8080` and the
@@ -120,7 +113,7 @@ having been issued or being unexpired.
    browser at `http://127.0.0.1:8080/`, or with the CLI, which prompts for it:
 
    ```bash
-   kubectl --context alexandria-talos -n argocd get secret argocd-initial-admin-secret \
+   kubectl --context k3s-ansible -n argocd get secret argocd-initial-admin-secret \
      -o go-template='{{.data.password | base64decode}}{{"\n"}}'
    argocd login 127.0.0.1:8080 --plaintext --skip-test-tls --username admin
    ```
@@ -163,10 +156,10 @@ having been issued or being unexpired.
 8. Confirm that nothing is left. These commands print key names only:
 
    ```bash
-   kubectl --context alexandria-talos -n argocd get secret argocd-initial-admin-secret
-   kubectl --context alexandria-talos -n argocd get secret argocd-secret \
+   kubectl --context k3s-ansible -n argocd get secret argocd-initial-admin-secret
+   kubectl --context k3s-ansible -n argocd get secret argocd-secret \
      -o go-template='{{range $key, $value := .data}}{{$key}}{{"\n"}}{{end}}'
-   kubectl --context alexandria-talos -n argocd get configmap argocd-cm \
+   kubectl --context k3s-ansible -n argocd get configmap argocd-cm \
      -o go-template='{{range $key, $value := .data}}{{$key}}{{"\n"}}{{end}}'
    ```
 
@@ -178,8 +171,8 @@ having been issued or being unexpired.
    the Gateway and split DNS to be working again:
 
    ```bash
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos
-   python3 scripts/verify_platform.py --gate argocd-local-access --context alexandria-talos
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+   python3 scripts/verify_platform.py --gate argocd-local-access --context k3s-ansible
    ```
 
 ### Turn the administrator off without the playbook
@@ -190,11 +183,11 @@ and its sessions at once, without a restart, and a restart no longer generates a
 password. Then remove what is left:
 
 ```bash
-kubectl --context alexandria-talos -n argocd patch configmap argocd-cm --type=merge \
+kubectl --context k3s-ansible -n argocd patch configmap argocd-cm --type=merge \
   -p '{"data":{"admin.enabled":"false"}}'
-kubectl --context alexandria-talos -n argocd delete secret argocd-initial-admin-secret \
+kubectl --context k3s-ansible -n argocd delete secret argocd-initial-admin-secret \
   --ignore-not-found
-kubectl --context alexandria-talos -n argocd patch secret argocd-secret --type=merge \
+kubectl --context k3s-ansible -n argocd patch secret argocd-secret --type=merge \
   -p '{"data":{"admin.password":null,"admin.passwordMtime":null,"admin.tokens":null}}'
 ```
 
@@ -207,9 +200,9 @@ To prove this runbook, remove Argo CD's route first. Stop Argo CD restoring it,
 then delete it (`skip-reconcile` is an alpha feature of Argo CD 3.6):
 
 ```bash
-kubectl --context alexandria-talos -n argocd annotate application access \
+kubectl --context k3s-ansible -n argocd annotate application access \
   argocd.argoproj.io/skip-reconcile=true
-kubectl --context alexandria-talos -n argocd delete httproute argocd-server
+kubectl --context k3s-ansible -n argocd delete httproute argocd-server
 curl -sS -o /dev/null -w '%{http_code}\n' https://argocd.apps.justinhayes.me/
 ```
 
@@ -217,38 +210,15 @@ The last command reports `404`. Perform steps 1 to 8, then let Argo CD restore
 the route, and run step 9:
 
 ```bash
-kubectl --context alexandria-talos -n argocd annotate application access \
+kubectl --context k3s-ansible -n argocd annotate application access \
   argocd.argoproj.io/skip-reconcile-
-kubectl --context alexandria-talos -n argocd annotate application access \
+kubectl --context k3s-ansible -n argocd annotate application access \
   argocd.argoproj.io/refresh=normal --overwrite
-kubectl --context alexandria-talos -n argocd wait httproute/argocd-server \
+kubectl --context k3s-ansible -n argocd wait httproute/argocd-server \
   --for=create --timeout=5m
-kubectl --context alexandria-talos -n argocd wait httproute/argocd-server \
+kubectl --context k3s-ansible -n argocd wait httproute/argocd-server \
   --for=jsonpath='{.status.parents[0].conditions[?(@.type=="Accepted")].status}'=True \
   --timeout=5m
-```
-
-### Make talosconfig again
-
-`talosconfig` is generated from `vault_talos_secrets` in Ansible Vault, so it
-can be made again without the cluster. This needs `talosctl` at the
-`talos_version` in `ansible/group_vars/all/vars.yml`. An existing file for the
-same cluster is kept, so delete a damaged or expired one first. The command also
-writes the machine configuration of each Node beside it; both hold secrets. It
-asks for the Vault passphrase and prints no secret:
-
-```bash
-(
-  umask 077
-  set -o pipefail
-  ansible-vault view --ask-vault-pass ansible/group_vars/all/vault.yml |
-    python3 -c 'import sys, yaml
-try:
-    sys.stdout.write(yaml.safe_load(sys.stdin)["vault_talos_secrets"])
-except Exception:
-    sys.exit("vault_talos_secrets is missing or unreadable")' |
-    python3 scripts/talos_config.py --output "$HOME/.config/alexandria/talos"
-) || echo "STOP: talosconfig was not made"
 ```
 
 ## Expected results
@@ -263,7 +233,7 @@ except Exception:
 - Afterwards `argocd-initial-admin-secret` is absent, no password hash,
   administrator token, local account, temporary local login or port-forward
   remains, and the password was never saved or recorded.
-- `verify_platform.py --verdict BootstrapReady --context alexandria-talos` exits 0
+- `verify_platform.py --verdict BootstrapReady --context k3s-ansible` exits 0
   with `BootstrapReady: granted`, and `--gate argocd-local-access` passes.
 
 ## Hard stops
@@ -314,10 +284,10 @@ except Exception:
 ## Retained evidence
 
 Record under `docs/evidence/platform/` the UTC date and time, kubectl context
-`alexandria-talos`, which path was used, both playbook results when the
+`k3s-ansible`, which path was used, both playbook results when the
 administrator was turned on, the port-forward command and its termination, the
 HTTP status, `<title>Argo CD</title>` match and `/api/version` result, that
 `argocd-initial-admin-secret` and any temporary local login are gone, and the
-results of `verify_platform.py --verdict BootstrapReady --context alexandria-talos`
+results of `verify_platform.py --verdict BootstrapReady --context k3s-ansible`
 and `--gate argocd-local-access`. Never record the password, any token or
-session, kubeconfig or `talosconfig` contents, or raw Secret data.
+session, kubeconfig contents, or raw Secret data.

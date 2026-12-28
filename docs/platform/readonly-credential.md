@@ -9,7 +9,7 @@ read a Secret, change anything, or open a shell.
 
 - A trusted control machine with this repository, `kubectl`, `openssl`, and the
   Python packages the readiness command needs.
-- The admin kubeconfig at `~/.kube/config` with context `alexandria-talos`, to issue,
+- The admin kubeconfig at `~/.kube/config` with context `k3s-ansible`, to issue,
   renew, revoke and restore. Daily reading does not need it.
 - The `alexandria-readonly` ClusterRole and ClusterRoleBinding, reconciled by
   the `readonly-access` Application from `alexandria-platform`.
@@ -57,7 +57,7 @@ revoke or restore this credential, to read before it has been issued on a new
 cluster, and for [break-glass access](break-glass-argocd-port-forward.md) or an
 emergency change. The readiness command picks the admin context by itself for
 the gates that read Secrets or need other admin rights, and marks their output
-`[admin context alexandria-talos]`. Passing `--context alexandria-talos` runs every gate
+`[admin context k3s-ansible]`. Passing `--context k3s-ansible` runs every gate
 except `readonly-credential` as the administrator. Git remains the normal way to
 change the cluster.
 
@@ -65,7 +65,7 @@ change the cluster.
 the one binding, which ends access at once:
 
 ```bash
-kubectl --context alexandria-talos delete clusterrolebinding alexandria-readonly
+kubectl --context k3s-ansible delete clusterrolebinding alexandria-readonly
 ```
 
 Argo CD does not restore it by itself: the `readonly-access` Application does not
@@ -77,7 +77,7 @@ the commits. So next do one of these:
 - Pause the Application (`skip-reconcile` is an alpha feature of Argo CD 3.6):
 
   ```bash
-  kubectl --context alexandria-talos -n argocd annotate application readonly-access \
+  kubectl --context k3s-ansible -n argocd annotate application readonly-access \
     argocd.argoproj.io/skip-reconcile=true
   ```
 
@@ -89,12 +89,12 @@ Then prove that the credential can read nothing:
 
 ```bash
 python3 scripts/verify_platform.py --gate readonly-credential
-for resource in $(kubectl --context alexandria-talos api-resources --verbs=list -o name); do
+for resource in $(kubectl --context k3s-ansible api-resources --verbs=list -o name); do
   answer=$(kubectl --kubeconfig ~/.kube/alexandria-readonly.config \
     auth can-i list "$resource" --all-namespaces)
   [ "$answer" = no ] || printf '%s %s\n' "$resource" "${answer:-no answer}"
 done
-kubectl --context alexandria-talos get rolebindings,clusterrolebindings --all-namespaces \
+kubectl --context k3s-ansible get rolebindings,clusterrolebindings --all-namespaces \
   -o custom-columns='KIND:.kind,NAMESPACE:.metadata.namespace,NAME:.metadata.name,SUBJECTS:.subjects[*].name' |
   grep -E '^KIND|alexandria-readonly'
 ```
@@ -121,11 +121,11 @@ reviewed pull request. If the Application was paused, remove the annotation. The
 ask for a sync, which needs no Argo CD sign-in, and wait for the binding:
 
 ```bash
-kubectl --context alexandria-talos -n argocd annotate application readonly-access \
+kubectl --context k3s-ansible -n argocd annotate application readonly-access \
   argocd.argoproj.io/skip-reconcile-
-kubectl --context alexandria-talos -n argocd patch application readonly-access \
+kubectl --context k3s-ansible -n argocd patch application readonly-access \
   --type=merge -p '{"operation":{"sync":{}}}'
-kubectl --context alexandria-talos wait --for=create \
+kubectl --context k3s-ansible wait --for=create \
   clusterrolebinding/alexandria-readonly --timeout=5m
 python3 scripts/verify_platform.py --gate readonly-credential
 ```
@@ -157,13 +157,9 @@ python3 scripts/verify_platform.py --gate readonly-credential
 - If issuing fails, the earlier credential file is left unchanged and works until
   it expires. Correct the reported cause and run the script again; each run uses
   a new request name.
-- A rebuild with the same `vault_talos_secrets` keeps the CA, so a credential
-  that has not expired works again once Argo CD has restored its binding, and so
-  does a lost copy: keep the binding removed in Git, not only paused, until that
-  copy has expired. With new secrets the old file no longer works. In both cases
-  pass `--context alexandria-talos` to the readiness command until the credential
-  has been issued again, as in
-  [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
+- A rebuilt cluster has a new CA, so the old file no longer works. Pass
+  `--context k3s-ansible` to the readiness command until the credential has been
+  issued again, as in [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
 - With no `--context` or `--kubeconfig`, a missing or expired file makes the
   readiness command exit 2 and name the script. It never switches to the admin
   file.
