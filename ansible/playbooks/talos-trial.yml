@@ -295,4 +295,3 @@
             - SETUID
     cilium_test_namespace_labels:
       pod-security.kubernetes.io/enforce: privileged
-    trial_checks_enabled: true
