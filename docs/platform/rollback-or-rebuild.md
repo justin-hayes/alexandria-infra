@@ -99,6 +99,11 @@ Choose the action from these observations:
 | A forbidden legacy datapath resource (Traefik, ServiceLB, Flannel, or kube-proxy) is present, the datapath or datastore state is ambiguous, ownership overlaps, or the prior declaration cannot reproduce its previous verdict | Rebuild from empty Nodes; do not repair the live datapath in place (`BOOT-07`, `LIFE-06`, ADR 0008 §1). |
 | Git, DNS, or sign-in is unavailable and access to Argo CD is needed to diagnose or make an emergency change | Use [break-glass access](break-glass-argocd-port-forward.md) (`ACCESS-06`), then return to Git. |
 
+For the Mouseion move from Compose to the cluster and its
+[way back](move-mouseion.md#way-back), follow
+[Move Mouseion](move-mouseion.md). That is separate from going back from Talos
+in [Going back](switch-to-talos.md#going-back).
+
 Roll back a Reconciled platform change in `alexandria-platform` by opening a
 pull request against `main` that reverts the offending commit, running the
 platform repository's own credential-free `python3 scripts/validate_repository.py all`,
