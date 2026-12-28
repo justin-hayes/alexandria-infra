@@ -268,7 +268,8 @@ pin. `talos` expects Cilium `kubernetes` IPAM and reports the Talos and
 Kubernetes pins (`talos_version` and `kubernetes_version`) instead of K3s.
 
 The `node-firewall` gate joins no verdict yet and runs only when requested by
-name, on either platform. It opens TCP connections from the trusted control
+name, on either platform. Its table still holds the addresses of the two Nodes
+used to prove Talos, so it does not yet describe either platform. It opens TCP connections from the trusted control
 machine with a three-second timeout and sends no bytes, requiring
 `192.168.0.17` to answer `6443` and `50000` and `192.168.0.18` to answer
 `50000`, while neither may answer `2379`, `4240`, `10250`, or `50001` (and
@@ -472,7 +473,7 @@ duration, source revisions, component pins, each gate, and the final verdicts.
 Source revisions include the Infra commit and the reconciled
 `alexandria-platform` revision observed from the root Application when
 available; otherwise the report says it was not observed. Component pins
-include the substrate versions read from the repository plus literal platform
+include the substrate versions read from the repository plus platform
 pins observed read-only from Argo CD Applications (cert-manager, External
 Secrets, cert-manager-desec-webhook, and Tailscale Operator chart
 targetRevisions) and Deployments (CoreDNS and agnhost image digests); any pin

@@ -4239,7 +4239,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(loaded, [("~/.kube/config", "alexandria-talos")], output)
         self.assertIn("[admin context alexandria-talos] ", output)
 
-    def test_missing_or_unknown_platform_stops_the_admin_gates(self) -> None:
+    def test_missing_platform_or_admin_context_is_an_evaluation_error(self) -> None:
         contexts = {
             "kube_context_k3s": "k3s-ansible",
             "kube_context_talos": "alexandria-talos",
@@ -5755,9 +5755,14 @@ class VerifyPlatformTests(unittest.TestCase):
     ) -> None:
         for platform in ("k3s", "talos"):
             for gate in (
+                "api-reachable",
                 "nodes-ready",
+                "gateway-crds",
+                "coredns-healthy",
                 "cilium-healthy",
+                "kube-proxy-replaced",
                 "hubble-relay",
+                "legacy-datapath-absent",
                 "cross-node-connectivity",
             ):
                 with self.subTest(platform=platform, gate=gate):
