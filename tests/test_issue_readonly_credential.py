@@ -276,6 +276,41 @@ class IssueReadonlyCredentialTests(unittest.TestCase):
                 self.assertEqual(self.calls(), [])
                 self.assertFalse(self.out.exists())
 
+    def test_accepts_only_a_whole_value_of_k3s_or_talos(self) -> None:
+        script = self.script_beside()
+        variables = script.parents[1] / "ansible/group_vars/all/vars.yml"
+        contexts = (
+            "kube_context_k3s: k3s-ansible\n"
+            "kube_context_talos: alexandria-talos\n"
+        )
+        for lines in (
+            "cluster_platform: talos other\n",
+            "cluster_platform: k3s,talos\n",
+            "cluster_platform: talos#comment\n",
+            'cluster_platform: "talos" other\n',
+            "cluster_platform: \"talos'\n",
+            "cluster_platform: talos\n  other\n",
+            "cluster_platform: k3s\ncluster_platform: talos\n",
+        ):
+            with self.subTest(lines=lines):
+                variables.write_text(lines + contexts, encoding="utf-8")
+                result = self.run_script(script=script)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("must be k3s or talos", result.stderr)
+                self.assertEqual(self.calls(), [])
+                self.assertFalse(self.out.exists())
+        for line in (
+            "cluster_platform: talos  # switched\n",
+            "cluster_platform: 'talos' # switched\n",
+        ):
+            with self.subTest(line=line):
+                variables.write_text(line + contexts, encoding="utf-8")
+                result = self.run_script(script=script)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(
+                    self.calls()[-1][2:4], ["--context", "alexandria-talos"]
+                )
+
     def test_rejects_a_certificate_that_does_not_last_30_days(self) -> None:
         for days, message in (
             ("7", "less than 29 days"),

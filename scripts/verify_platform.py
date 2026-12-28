@@ -1986,9 +1986,8 @@ class Evaluation:
 
     def variables(self) -> dict[str, Any]:
         if self._vars is None:
-            path = self.root / VARS_RELATIVE
             try:
-                document = yaml.safe_load(path.read_text(encoding="utf-8"))
+                document = _read_vars(self.root)
             except (OSError, yaml.YAMLError) as error:
                 raise ClusterUnreachable(
                     f"cannot read pin variables: {type(error).__name__}"
@@ -4684,7 +4683,8 @@ def gate_node_firewall(context: Evaluation) -> tuple[bool, str]:
             )
             for port in (*required, *forbidden)
         }
-        if not any(answers[port] for port in required):
+        # An open forbidden port is a failure even on an otherwise silent Node.
+        if not any(answers.values()):
             unanswered_nodes.append(address)
             continue
         parts: list[str] = []
@@ -4705,11 +4705,14 @@ def gate_node_firewall(context: Evaluation) -> tuple[bool, str]:
         if parts:
             problems.append(f"{address}: " + "; ".join(parts))
     if unanswered_nodes:
-        raise ClusterUnreachable(
+        unanswered = (
             "no required port answered on Node(s) "
             + ", ".join(unanswered_nodes)
             + "; Node may be off"
         )
+        if not problems:
+            raise ClusterUnreachable(unanswered)
+        problems.append(unanswered)
     if problems:
         return False, "; ".join(problems)
     summary = "; ".join(
@@ -5316,10 +5319,14 @@ def _observed_platform_revision(context: Evaluation) -> str | None:
     return revision
 
 
+def _read_vars(root: Path) -> Any:
+    return yaml.safe_load((root / VARS_RELATIVE).read_text(encoding="utf-8"))
+
+
 def _committed_platform(root: Path) -> str:
     """The platform that vars.yml names as current."""
     try:
-        variables = yaml.safe_load((root / VARS_RELATIVE).read_text(encoding="utf-8"))
+        variables = _read_vars(root)
     except (OSError, yaml.YAMLError) as error:
         raise ClusterUnreachable(
             f"cannot read cluster_platform: {type(error).__name__}"
@@ -5338,7 +5345,7 @@ def _component_pins(root: Path, platform: str) -> dict[str, str]:
     expectations = PLATFORM_EXPECTATIONS[platform]
     pins: dict[str, str] = {}
     try:
-        variables = yaml.safe_load((root / VARS_RELATIVE).read_text(encoding="utf-8"))
+        variables = _read_vars(root)
     except Exception:
         variables = {}
     try:

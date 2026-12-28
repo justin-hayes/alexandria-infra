@@ -65,6 +65,23 @@ group_variable() {
   printf '%s' "$value"
 }
 
+# cluster_platform, only when its whole value is k3s or talos: Ansible and the
+# readiness command refuse anything else, so reading a part of it is not enough.
+cluster_platform() {
+  local file="$ROOT_DIR/ansible/group_vars/all/vars.yml" lines
+  local value="(k3s|talos|\"k3s\"|\"talos\"|'k3s'|'talos')"
+  local whole="^cluster_platform:[[:space:]]+$value([[:space:]]+#.*)?[[:space:]]*$"
+  # Every such line, with an indented one below it, which YAML would join to it.
+  lines=$(awk '/^cluster_platform:/ { print; key = 1; next }
+    key && /^[[:space:]]+[^[:space:]#]/ { print } { key = 0 }' "$file") \
+    || die "cannot read cluster_platform from group_vars"
+  [[ -n "$lines" ]] || die "cluster_platform is missing from group_vars"
+  [[ "$lines" != *$'\n'* && "$lines" =~ $whole ]] \
+    || die "cluster_platform in group_vars must be k3s or talos, not '${lines#cluster_platform: }'"
+  value=${BASH_REMATCH[1]//[\"\']/}
+  printf '%s' "$value"
+}
+
 main() {
   local out="" admin_kubeconfig="" admin_context=""
   while (( $# )); do
@@ -105,9 +122,7 @@ main() {
   [[ -n "$admin_kubeconfig" ]] || admin_kubeconfig="${HOME:?HOME is not set}/.kube/config"
   if [[ -z "$admin_context" ]]; then
     local platform
-    platform=$(group_variable cluster_platform) || exit 1
-    [[ "$platform" == k3s || "$platform" == talos ]] \
-      || die "cluster_platform in group_vars must be k3s or talos, not '$platform'"
+    platform=$(cluster_platform) || exit 1
     admin_context=$(group_variable "kube_context_$platform") || exit 1
   fi
 

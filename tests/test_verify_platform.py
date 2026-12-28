@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 import base64
 import contextlib
 import copy
@@ -6096,6 +6097,79 @@ class VerifyPlatformTests(unittest.TestCase):
                         "Node may be off",
                         output,
                     )
+
+    def test_node_firewall_open_port_fails_although_no_required_port_answers(
+        self,
+    ) -> None:
+        for platform, table in NODE_FIREWALL_TABLE.items():
+            for address, (required, forbidden) in table.items():
+                with self.subTest(platform=platform, node=address):
+                    answers = node_firewall_answers(platform)
+                    tcp = answers["probe"]["http"]["tcp"]
+                    for port in required:
+                        tcp[f"{address}:{port}"] = {"outcome": "timeout"}
+                    tcp[f"{address}:{forbidden[0]}"] = {"connected": True}
+                    code, output, _ = self.run_node_firewall(platform, answers)
+                    self.assertEqual(code, 1, output)
+                    self.assertIn("FAIL node-firewall", output)
+                    self.assertIn(f"answered forbidden {forbidden[0]}", output)
+
+    def test_node_firewall_open_port_is_not_hidden_by_another_node_off(
+        self,
+    ) -> None:
+        for platform, table in NODE_FIREWALL_TABLE.items():
+            with self.subTest(platform=platform):
+                answers = node_firewall_answers(platform)
+                tcp = answers["probe"]["http"]["tcp"]
+                for port in table["192.168.0.12"][0]:
+                    tcp[f"192.168.0.12:{port}"] = {"outcome": "timeout"}
+                tcp["192.168.0.11:10250"] = {"connected": True}
+                code, output, _ = self.run_node_firewall(platform, answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("192.168.0.11: answered forbidden 10250", output)
+                self.assertIn(
+                    "no required port answered on Node(s) 192.168.0.12", output
+                )
+
+    def test_node_addresses_agree_wherever_they_are_declared(self) -> None:
+        def read(name: str) -> str:
+            return (ROOT / name).read_text(encoding="utf-8")
+
+        def block(text: str, opening: str, closing: str) -> str:
+            start = text.index(opening)
+            return text[start : text.index(closing, start)]
+
+        rules = self.verify.NODE_FIREWALL_RULES
+        variables = yaml.safe_load(read("ansible/group_vars/all/vars.yml"))
+        talos = {node["name"]: node["address"] for node in variables["talos_nodes"]}
+        main = read("tofu/main.tf")
+        entry = r'(node\d+) *= *\{[^}]*?{field} *= *"([0-9.]+)'
+        self.assertEqual(
+            dict(
+                re.findall(
+                    entry.replace("{field}", "address"),
+                    block(main, "talos_nodes = {", "\n  }\n"),
+                )
+            ),
+            talos,
+        )
+        sources = block(main, "talos_firewall_sources = [", "]")
+        for address in talos.values():
+            self.assertIn(f'"{address}/32"', sources)
+        self.assertEqual(sorted(rules["talos"]), sorted(talos.values()))
+
+        k3s = dict(
+            re.findall(
+                entry.replace("{field}", "ipv4"),
+                block(read("tofu/variables.tf"), 'variable "nodes"', "\n}\n"),
+            )
+        )
+        self.assertEqual(sorted(k3s), sorted(talos))
+        children = yaml.safe_load(read("ansible/inventory.yml"))["all"]["children"]
+        groups = children["k3s_cluster"]["children"]
+        hosts = [host for group in groups.values() for host in group["hosts"]]
+        self.assertEqual(sorted(hosts), sorted(k3s.values()))
+        self.assertEqual(sorted(rules["k3s"]), sorted(k3s.values()))
 
     def test_node_firewall_malformed_recorded_answers_exit_two(self) -> None:
         for platform, required in (("k3s", 22), ("talos", 50000)):

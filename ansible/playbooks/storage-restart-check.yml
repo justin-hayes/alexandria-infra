@@ -61,7 +61,7 @@
       changed_when: false
       failed_when: false
 
-    - name: Require the server to be the Talos control plane
+    - name: Require the server to be the Talos Master's API endpoint
       ansible.builtin.assert:
         that:
           - storage_kubeconfig_server.rc == 0
@@ -93,6 +93,46 @@
           The StorageClass local-path is missing or could not be read. Argo CD
           installs it; check that the catalog is synced.
         quiet: true
+
+    # The restart goes to an address and the Pod to a name: both must be one
+    # machine, and only a new boot ID shows that it restarted.
+    - name: Read the Kubernetes Node of the Worker
+      ansible.builtin.command:
+        argv: &storage_node_read
+          - kubectl
+          - --kubeconfig
+          - "{{ admin_kubeconfig }}"
+          - --context
+          - "{{ kube_context }}"
+          - get
+          - node
+          - "{{ storage_worker_name }}"
+          - -o
+          - json
+      register: storage_node
+      changed_when: false
+      failed_when: false
+
+    - name: Require the Worker to hold the address the restart targets
+      ansible.builtin.assert:
+        that:
+          - storage_node.rc == 0
+          - >-
+            storage_worker_address in ((storage_node.stdout | from_json).status.addresses
+            | selectattr('type', 'equalto', 'InternalIP') | map(attribute='address'))
+          - >-
+            ((storage_node.stdout | from_json).status.nodeInfo.bootID
+            | default('') | length) > 0
+        fail_msg: >-
+          Refusing to run the storage restart check: the Kubernetes Node
+          {{ storage_worker_name }} could not be read, reports no boot ID, or does
+          not have InternalIP {{ storage_worker_address }}, which the restart
+          targets, so nothing was created.
+        quiet: true
+
+    - name: Record the Worker boot ID before the restart
+      ansible.builtin.set_fact:
+        storage_boot_id_before: "{{ (storage_node.stdout | from_json).status.nodeInfo.bootID }}"
 
     # Asked before anything is created, so that refusing leaves nothing behind.
     - name: Ask for confirmation before the restart
@@ -327,6 +367,18 @@
               - reboot
               - --wait
           changed_when: true
+
+        - name: Wait for the restarted Worker to report a new boot ID
+          ansible.builtin.command:
+            argv: *storage_node_read
+          register: storage_node_after
+          until: >-
+            storage_node_after.rc == 0 and
+            ((storage_node_after.stdout | from_json).status.nodeInfo.bootID
+            | default('')) not in ['', storage_boot_id_before]
+          retries: 60
+          delay: 5
+          changed_when: false
 
         - name: Wait for the restarted Worker to become Ready
           ansible.builtin.command:
