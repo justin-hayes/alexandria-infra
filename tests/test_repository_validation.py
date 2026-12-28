@@ -17,6 +17,13 @@ VALIDATOR = ROOT / "scripts/validate_repository.py"
 FIXTURES = ROOT / "tests/fixtures/policies"
 MARKDOWN_LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 REFERENCE_DEFINITION = re.compile(r"^\s{0,3}\[([^\]]+)\]:\s*(<[^>]*>|\S+)")
+# Every place that names the Talos version. Renovate updates them together.
+TALOS_VERSION_PLACES = {
+    "ansible/group_vars/all/vars.yml": r"^talos_version: (\d+\.\d+\.\d+)$",
+    "ansible/files/talos/common.yaml": r"nocloud-installer/[0-9a-f]+:v(\d+\.\d+\.\d+)$",
+    "tofu/main.tf": r"factory\.talos\.dev/image/[0-9a-f]+/v(\d+\.\d+\.\d+)/",
+    ".github/workflows/validate.yml": r"talos/releases/download/v(\d+\.\d+\.\d+)/talosctl",
+}
 
 
 def tracked_paths(base: Path = ROOT) -> set[str]:
@@ -88,7 +95,35 @@ def missing_relative_links(text: str, base: Path = ROOT) -> list[str]:
     return missing
 
 
+def talos_versions(texts: dict[str, str]) -> set[str]:
+    versions: set[str] = set()
+    for path, pattern in TALOS_VERSION_PLACES.items():
+        found = re.findall(pattern, texts[path], re.MULTILINE)
+        if len(found) != 1:
+            raise ValueError(f"{path} must name the Talos version exactly once")
+        versions.update(found)
+    return versions
+
+
 class RepositoryValidationTests(unittest.TestCase):
+    def talos_version_texts(self) -> dict[str, str]:
+        return {
+            path: (ROOT / path).read_text(encoding="utf-8")
+            for path in TALOS_VERSION_PLACES
+        }
+
+    def test_every_talos_place_names_one_version(self) -> None:
+        self.assertEqual(len(talos_versions(self.talos_version_texts())), 1)
+
+    def test_changing_any_one_talos_place_is_rejected(self) -> None:
+        texts = self.talos_version_texts()
+        (version,) = talos_versions(texts)
+        for path in TALOS_VERSION_PLACES:
+            with self.subTest(path=path):
+                changed = dict(texts)
+                changed[path] = texts[path].replace(version, "1.15.999")
+                self.assertEqual(talos_versions(changed), {version, "1.15.999"})
+
     def test_readme_relative_links_exist(self) -> None:
         missing = missing_relative_links(README.read_text(encoding="utf-8"))
         self.assertEqual(missing, [])

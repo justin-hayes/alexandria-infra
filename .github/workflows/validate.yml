@@ -53,6 +53,7 @@ jobs:
 
       - name: Install pinned talosctl
         run: |
+          # Renovate cannot update this SHA-256; change it by hand with the version.
           curl -fsSLo "$RUNNER_TEMP/talosctl" https://github.com/siderolabs/talos/releases/download/v1.15.0/talosctl-linux-amd64
           echo "609de34d0484df86edd70c75b6718e5de7260f11ca7b55cd68bc629d8fccd8da  $RUNNER_TEMP/talosctl" | sha256sum -c -
           sudo install -m 0755 "$RUNNER_TEMP/talosctl" /usr/local/bin/talosctl

@@ -11,7 +11,46 @@
   minimumReleaseAge: "3 days",
   dependencyDashboard: { enabled: true },
   vulnerabilityAlerts: { enabled: true },
-  enabledManagers: ["github-actions", "terraform"],
+  enabledManagers: ["github-actions", "terraform", "custom.regex"],
+  // The four Talos places and the Kubernetes pin. A new minor version needs the
+  // trial repeated, so only patch releases are allowed (ADR 0010 section 7).
+  customManagers: [
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^ansible/group_vars/all/vars\\.yml$/"],
+      matchStrings: ["talos_version: (?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      depNameTemplate: "siderolabs/talos",
+      datasourceTemplate: "github-releases",
+    },
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^ansible/files/talos/common\\.yaml$/"],
+      matchStrings: ["nocloud-installer/[0-9a-f]+:v(?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      depNameTemplate: "siderolabs/talos",
+      datasourceTemplate: "github-releases",
+    },
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^tofu/main\\.tf$/"],
+      matchStrings: ["factory\\.talos\\.dev/image/[0-9a-f]+/v(?<currentValue>\\d+\\.\\d+\\.\\d+)/"],
+      depNameTemplate: "siderolabs/talos",
+      datasourceTemplate: "github-releases",
+    },
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^\\.github/workflows/validate\\.yml$/"],
+      matchStrings: ["talos/releases/download/v(?<currentValue>\\d+\\.\\d+\\.\\d+)/talosctl"],
+      depNameTemplate: "siderolabs/talos",
+      datasourceTemplate: "github-releases",
+    },
+    {
+      customType: "regex",
+      managerFilePatterns: ["/^ansible/group_vars/all/vars\\.yml$/"],
+      matchStrings: ["kubernetes_version: (?<currentValue>\\d+\\.\\d+\\.\\d+)"],
+      depNameTemplate: "kubernetes/kubernetes",
+      datasourceTemplate: "github-releases",
+    },
+  ],
   "github-actions": { semanticCommitType: "ci" },
   packageRules: [
     {
@@ -34,6 +73,17 @@
       // required_version is exact, so it must change together with CI's version.
       matchDepNames: ["hashicorp/terraform", "opentofu"],
       groupName: "OpenTofu",
+      extractVersion: "^v(?<version>.+)$",
+    },
+    {
+      matchDepNames: ["siderolabs/talos"],
+      groupName: "Talos",
+      allowedVersions: "<1.16.0",
+      extractVersion: "^v(?<version>.+)$",
+    },
+    {
+      matchDepNames: ["kubernetes/kubernetes"],
+      allowedVersions: "<1.37.0",
       extractVersion: "^v(?<version>.+)$",
     },
   ],
