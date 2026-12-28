@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Generate the Talos trial machine configuration and talosconfig from committed patches."""
+"""Generate the Talos machine configuration and talosconfig from committed patches.
+
+The Node list and the Talos and Kubernetes versions come from
+ansible/group_vars/all/vars.yml.
+"""
 
 from __future__ import annotations
 
@@ -10,31 +14,32 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from dataclasses import dataclass
 from pathlib import Path
+
+import yaml
 
 
 ROOT = Path(__file__).resolve().parents[1]
 PATCH_DIR = ROOT / "ansible" / "files" / "talos"
 COMMON_PATCH = PATCH_DIR / "common.yaml"
 CONTROL_PLANE_PATCH = PATCH_DIR / "controlplane.yaml"
-WORKER_PATCH = PATCH_DIR / "worker.yaml"
+VARS_FILE = ROOT / "ansible" / "group_vars" / "all" / "vars.yml"
 
-TALOSCTL_VERSION = "1.15.0"
-TALOS_VERSION = "v1.15"
-KUBERNETES_VERSION = "1.36.8"
-TALOS_INSTALLER_IMAGE = (
+# The Image Factory schematic; talos_version supplies the tag.
+TALOS_INSTALLER_REPOSITORY = (
     "factory.talos.dev/nocloud-installer/"
-    "376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba:v1.15.0"
+    "376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba"
 )
-CLUSTER_NAME = "talos-trial"
-CLUSTER_ENDPOINT = "https://192.168.0.17:6443"
-TALOS_ENDPOINT = "192.168.0.17"
+CLUSTER_NAME = "alexandria"
 
-OUTPUT_FILES = (
-    ("controlplane.yaml", "trial01.yaml"),
-    ("worker.yaml", "trial02.yaml"),
-    ("talosconfig", "talosconfig"),
-)
+
+@dataclass(frozen=True)
+class Settings:
+    talos_version: str
+    kubernetes_version: str
+    nodes: tuple[tuple[str, str], ...]
+    control_plane_address: str
 
 
 class TalosConfigError(Exception):
@@ -50,6 +55,24 @@ def _resolved_output(output: Path) -> Path:
     return resolved
 
 
+def _load_settings() -> Settings:
+    try:
+        variables = yaml.safe_load(VARS_FILE.read_text(encoding="utf-8"))
+        nodes = variables["talos_nodes"]
+        return Settings(
+            talos_version=str(variables["talos_version"]),
+            kubernetes_version=str(variables["kubernetes_version"]),
+            nodes=tuple((node["name"], node["role"]) for node in nodes),
+            control_plane_address=next(
+                node["address"] for node in nodes if node["role"] == "controlplane"
+            ),
+        )
+    except (OSError, yaml.YAMLError, KeyError, TypeError, StopIteration):
+        raise TalosConfigError(
+            f"could not read the Talos settings from {VARS_FILE.relative_to(ROOT)}"
+        ) from None
+
+
 def _run(command: list[str]) -> subprocess.CompletedProcess[bytes]:
     try:
         return subprocess.run(
@@ -63,7 +86,7 @@ def _run(command: list[str]) -> subprocess.CompletedProcess[bytes]:
         raise TalosConfigError("talosctl was not found on PATH") from None
 
 
-def _check_talosctl(talosctl: str) -> None:
+def _check_talosctl(talosctl: str, required: str) -> None:
     result = _run([talosctl, "version", "--client"])
     if result.returncode != 0:
         raise TalosConfigError("could not determine the talosctl version")
@@ -74,9 +97,9 @@ def _check_talosctl(talosctl: str) -> None:
     tag = match.group(1).decode("ascii", "replace")
     if tag.startswith("v"):
         tag = tag[1:]
-    if tag != TALOSCTL_VERSION:
+    if tag != required:
         raise TalosConfigError(
-            f"talosctl version {tag} is not supported; {TALOSCTL_VERSION} is required"
+            f"talosctl version {tag} is not supported; {required} is required"
         )
 
 
@@ -96,55 +119,85 @@ def _write_secrets(workspace: Path, secret_data: bytes) -> Path:
     return path
 
 
-def _generate(talosctl: str, secret_path: Path, generated_dir: Path) -> None:
-    for patch in (COMMON_PATCH, CONTROL_PLANE_PATCH, WORKER_PATCH):
-        if not patch.is_file():
-            raise TalosConfigError(f"missing Talos patch file: {patch.relative_to(ROOT)}")
-    if TALOS_INSTALLER_IMAGE not in COMMON_PATCH.read_text(encoding="utf-8"):
-        raise TalosConfigError(
-            "the common patch does not use the pinned Talos installer image"
-        )
-    command = [
-        talosctl,
-        "gen",
-        "config",
-        CLUSTER_NAME,
-        CLUSTER_ENDPOINT,
-        "--with-secrets",
-        str(secret_path),
-        "--kubernetes-version",
-        KUBERNETES_VERSION,
-        "--talos-version",
-        TALOS_VERSION,
-        "--config-patch",
-        f"@{COMMON_PATCH}",
-        "--config-patch-control-plane",
-        f"@{CONTROL_PLANE_PATCH}",
-        "--config-patch-worker",
-        f"@{WORKER_PATCH}",
-        "--output",
-        str(generated_dir),
-    ]
+def _talosctl(step: str, command: list[str]) -> None:
     result = _run(command)
     if result.returncode != 0:
         raise TalosConfigError(
-            f"talosctl gen config failed with exit status {result.returncode}"
+            f"talosctl {step} failed with exit status {result.returncode}"
         )
-    endpoint_command = [
-        talosctl,
-        "config",
-        "endpoint",
-        TALOS_ENDPOINT,
-        "--context",
-        CLUSTER_NAME,
-        "--talosconfig",
-        str(generated_dir / "talosconfig"),
-    ]
-    result = _run(endpoint_command)
-    if result.returncode != 0:
+
+
+def _generate(
+    talosctl: str, settings: Settings, secret_path: Path, generated_dir: Path
+) -> None:
+    for patch in (COMMON_PATCH, CONTROL_PLANE_PATCH):
+        if not patch.is_file():
+            raise TalosConfigError(f"missing Talos patch file: {patch.relative_to(ROOT)}")
+    installer = f"{TALOS_INSTALLER_REPOSITORY}:v{settings.talos_version}"
+    if installer not in COMMON_PATCH.read_text(encoding="utf-8"):
         raise TalosConfigError(
-            "talosctl config endpoint failed with exit status "
-            f"{result.returncode}"
+            "the common patch does not use the pinned Talos installer image"
+        )
+    major_minor = ".".join(settings.talos_version.split(".")[:2])
+    _talosctl(
+        "gen config",
+        [
+            talosctl,
+            "gen",
+            "config",
+            CLUSTER_NAME,
+            f"https://{settings.control_plane_address}:6443",
+            "--with-secrets",
+            str(secret_path),
+            "--kubernetes-version",
+            settings.kubernetes_version,
+            "--talos-version",
+            f"v{major_minor}",
+            "--config-patch",
+            f"@{COMMON_PATCH}",
+            "--config-patch-control-plane",
+            f"@{CONTROL_PLANE_PATCH}",
+            "--output",
+            str(generated_dir),
+        ],
+    )
+    _talosctl(
+        "config endpoint",
+        [
+            talosctl,
+            "config",
+            "endpoint",
+            settings.control_plane_address,
+            "--context",
+            CLUSTER_NAME,
+            "--talosconfig",
+            str(generated_dir / "talosconfig"),
+        ],
+    )
+
+
+def _name_nodes(talosctl: str, settings: Settings, generated_dir: Path) -> None:
+    """Write <name>.yaml per Node: its role's configuration plus its hostname."""
+    for name, role in settings.nodes:
+        source = "controlplane" if role == "controlplane" else "worker"
+        hostname_patch = generated_dir / f"{name}.hostname.yaml"
+        hostname_patch.write_text(
+            "apiVersion: v1alpha1\nkind: HostnameConfig\n"
+            f"auto: off\nhostname: {name}\n",
+            encoding="utf-8",
+        )
+        _talosctl(
+            "machineconfig patch",
+            [
+                talosctl,
+                "machineconfig",
+                "patch",
+                str(generated_dir / f"{source}.yaml"),
+                "--patch",
+                f"@{hostname_patch}",
+                "--output",
+                str(generated_dir / f"{name}.yaml"),
+            ],
         )
 
 
@@ -254,10 +307,11 @@ def _cleanup_workspace(workspace: Path, *, strict: bool) -> None:
 
 def generate(output: Path) -> None:
     resolved = _resolved_output(output)
+    settings = _load_settings()
     talosctl = shutil.which("talosctl")
     if talosctl is None:
         raise TalosConfigError("talosctl was not found on PATH")
-    _check_talosctl(talosctl)
+    _check_talosctl(talosctl, settings.talos_version)
 
     secret_data = sys.stdin.buffer.read()
     if not secret_data.strip():
@@ -273,10 +327,12 @@ def generate(output: Path) -> None:
         secret_path = _write_secrets(workspace, secret_data)
         generated_dir = workspace / "generated"
         generated_dir.mkdir(mode=0o700)
-        _generate(talosctl, secret_path, generated_dir)
+        _generate(talosctl, settings, secret_path, generated_dir)
+        _name_nodes(talosctl, settings, generated_dir)
+        output_names = [f"{name}.yaml" for name, _ in settings.nodes]
+        output_names.append("talosconfig")
         contents = {
-            source: (generated_dir / source).read_bytes()
-            for source, _ in OUTPUT_FILES
+            name: (generated_dir / name).read_bytes() for name in output_names
         }
     except BaseException:
         _cleanup_workspace(workspace, strict=False)
@@ -286,20 +342,20 @@ def generate(output: Path) -> None:
     contents["talosconfig"] = _keep_existing_talosconfig(
         resolved, contents["talosconfig"]
     )
-    for source, target_name in OUTPUT_FILES:
-        if _write_file(resolved, target_name, contents[source]):
-            print(f"wrote {resolved / target_name}")
+    for name in output_names:
+        if _write_file(resolved, name, contents[name]):
+            print(f"wrote {resolved / name}")
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Generate the Talos trial machine configuration and talosconfig."
+        description="Generate the Talos machine configuration and talosconfig."
     )
     parser.add_argument(
         "--output",
         required=True,
         type=Path,
-        help="directory to write trial01.yaml, trial02.yaml and talosconfig",
+        help="directory to write one <node>.yaml per Node and talosconfig",
     )
     args = parser.parse_args(argv)
     try:

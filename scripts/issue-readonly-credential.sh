@@ -46,12 +46,40 @@ Running it again renews the credential.
 Defaults:
   --out               ~/.kube/alexandria-readonly.config
   --admin-kubeconfig  ~/.kube/config
-  --admin-context     kube_context from ansible/group_vars/all/vars.yml
+  --admin-context     the kube_context_* that cluster_platform selects in
+                      ansible/group_vars/all/vars.yml
 
 A file inside the repository, a symlink, the admin kubeconfig and any file
 that is not an earlier alexandria-readonly credential are never written. The
 private key is never printed.
 EOF
+}
+
+# The value of one plain top-level variable in group_vars.
+group_variable() {
+  local value
+  value=$(sed -n "s/^$1:[[:space:]]*[\"']\{0,1\}\([^[:space:]#\"']*\).*$/\1/p" \
+    "$ROOT_DIR/ansible/group_vars/all/vars.yml") \
+    || die "cannot read $1 from group_vars"
+  [[ -n "$value" ]] || die "$1 is missing from group_vars"
+  printf '%s' "$value"
+}
+
+# cluster_platform, only when its whole value is k3s or talos: Ansible and the
+# readiness command refuse anything else, so reading a part of it is not enough.
+cluster_platform() {
+  local file="$ROOT_DIR/ansible/group_vars/all/vars.yml" lines
+  local value="(k3s|talos|\"k3s\"|\"talos\"|'k3s'|'talos')"
+  local whole="^cluster_platform:[[:space:]]+$value([[:space:]]+#.*)?[[:space:]]*$"
+  # Every such line, with an indented one below it, which YAML would join to it.
+  lines=$(awk '/^cluster_platform:/ { print; key = 1; next }
+    key && /^[[:space:]]+[^[:space:]#]/ { print } { key = 0 }' "$file") \
+    || die "cannot read cluster_platform from group_vars"
+  [[ -n "$lines" ]] || die "cluster_platform is missing from group_vars"
+  [[ "$lines" != *$'\n'* && "$lines" =~ $whole ]] \
+    || die "cluster_platform in group_vars must be k3s or talos, not '${lines#cluster_platform: }'"
+  value=${BASH_REMATCH[1]//[\"\']/}
+  printf '%s' "$value"
 }
 
 main() {
@@ -93,10 +121,9 @@ main() {
   [[ -n "$out" ]] || out="${HOME:?HOME is not set}/.kube/$IDENTITY.config"
   [[ -n "$admin_kubeconfig" ]] || admin_kubeconfig="${HOME:?HOME is not set}/.kube/config"
   if [[ -z "$admin_context" ]]; then
-    admin_context=$(sed -n 's/^kube_context:[[:space:]]*\([^[:space:]#]*\).*$/\1/p' \
-      "$ROOT_DIR/ansible/group_vars/all/vars.yml") \
-      || die "cannot read kube_context from group_vars"
-    [[ -n "$admin_context" ]] || die "kube_context is missing from group_vars"
+    local platform
+    platform=$(cluster_platform) || exit 1
+    admin_context=$(group_variable "kube_context_$platform") || exit 1
   fi
 
   [[ ! -L "$out" ]] || die "refusing symlink for output file: $out"

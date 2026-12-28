@@ -14,4 +14,4 @@ vault_object_store_healthchecks_url: "replace-with-object-store-healthchecks-pin
 vault_bitwarden_platform_machine_account_token: "replace-with-bitwarden-platform-machine-account-token"
 vault_bitwarden_mouseion_machine_account_token: "replace-with-bitwarden-mouseion-machine-account-token"
 vault_argocd_repository_app_private_key: "replace-with-github-app-private-key"
-vault_talos_trial_secrets: "replace-with-talos-trial-secrets"
+vault_talos_secrets: "replace-with-talos-secrets"

@@ -10,6 +10,7 @@ MODULE = ROOT / "tofu/modules/talos-vm"
 MODULE_MAIN = MODULE / "main.tf"
 MODULE_VARIABLES = MODULE / "variables.tf"
 MODULE_VERSIONS = MODULE / "versions.tf"
+ROOT_MAIN = ROOT / "tofu/main.tf"
 
 
 def read(path: Path) -> str:
@@ -85,6 +86,7 @@ class TalosVmModuleTests(unittest.TestCase):
         self.assertEqual(attribute(vm, "machine"), '"q35"')
         self.assertEqual(attribute(vm, "scsi_hardware"), '"virtio-scsi-pci"')
         self.assertEqual(attribute(vm, "started"), "var.started")
+        self.assertEqual(attribute(vm, "on_boot"), "var.on_boot")
 
         cpu = block(vm, "cpu")
         self.assertEqual(attribute(cpu, "cores"), "var.cores")
@@ -186,10 +188,38 @@ class TalosVmModuleTests(unittest.TestCase):
         self.assertNotIn("0.0.0.0/0", self.module_main)
         self.assertNotIn("::/0", self.module_main)
 
-    def test_started_defaults_true_and_module_inputs_exist(self) -> None:
-        started = block(self.module_variables, 'variable "started"')
-        self.assertEqual(attribute(started, "type"), "bool")
-        self.assertEqual(attribute(started, "default"), "true")
+    def test_root_passes_exactly_five_firewall_sources(self) -> None:
+        root = without_comments(read(ROOT_MAIN))
+        module = block(root, 'module "talos_vm"')
+        self.assertEqual(
+            attribute(module, "firewall_allowed_sources"),
+            "local.talos_firewall_sources",
+        )
+        match = re.search(
+            r"\btalos_firewall_sources\s*=\s*\[(.*?)\]", root, re.DOTALL
+        )
+        self.assertIsNotNone(match, "missing talos_firewall_sources")
+        assert match is not None
+        self.assertEqual(
+            sorted(re.findall(r'"([^"]*)"', match.group(1))),
+            sorted(
+                [
+                    "192.168.0.10/32",
+                    "192.168.0.11/32",
+                    "192.168.0.12/32",
+                    "192.168.0.100/32",
+                    "10.42.0.0/16",
+                ]
+            ),
+        )
+
+    def test_started_and_on_boot_default_true_and_module_inputs_exist(
+        self,
+    ) -> None:
+        for name in ("started", "on_boot"):
+            variable = block(self.module_variables, f'variable "{name}"')
+            self.assertEqual(attribute(variable, "type"), "bool")
+            self.assertEqual(attribute(variable, "default"), "true")
         for name in (
             "proxmox_node",
             "datastore_id",
@@ -201,6 +231,7 @@ class TalosVmModuleTests(unittest.TestCase):
             "disk_size",
             "image",
             "started",
+            "on_boot",
             "firewall_allowed_sources",
         ):
             self.assertIn(f'variable "{name}"', self.module_variables)

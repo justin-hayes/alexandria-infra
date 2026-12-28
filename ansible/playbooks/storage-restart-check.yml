@@ -1,0 +1,502 @@
+---
+# Run it after the Talos switch and after Talos updates. It restarts node02, so
+# whatever runs on that Worker is interrupted. -e confirm_restart=node02 answers
+# the confirmation. Argo CD installs the local-path StorageClass.
+- name: Prove local-path data survives a Node restart
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    admin_kubeconfig: "{{ kubeconfig_path | expanduser }}"
+    talosconfig_path: "{{ lookup('env', 'HOME') }}/.config/alexandria/talos/talosconfig"
+    storage_namespace: storage-restart-check
+    storage_pod_name: storage-restart-check-writer
+    storage_file_mib: 64
+    storage_agnhost_image: registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85
+    storage_worker_name: node02
+    storage_worker_address: >-
+      {{ talos_nodes | selectattr('name', 'equalto', storage_worker_name)
+      | map(attribute='address') | first }}
+    storage_claims:
+      - name: local-path-10gi
+        size: 10Gi
+        mount_path: /data/10gi
+      - name: local-path-5gi
+        size: 5Gi
+        mount_path: /data/5gi
+    storage_volume_names: []
+
+  pre_tasks:
+    - name: Require the Talos platform
+      ansible.builtin.assert:
+        that: cluster_platform | default('') == 'talos'
+        fail_msg: >-
+          This playbook runs only while cluster_platform is talos, not
+          "{{ cluster_platform | default('undefined') }}".
+        quiet: true
+
+    # After going back, k3s answers at the same address.
+    - name: Require the Talos context
+      ansible.builtin.assert:
+        that: kube_context == kube_context_talos
+        fail_msg: >-
+          Refusing to run the storage restart check with context
+          {{ kube_context }}; only {{ kube_context_talos }} is allowed.
+        quiet: true
+
+    - name: Read the server of the Talos context
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --kubeconfig
+          - "{{ admin_kubeconfig }}"
+          - config
+          - view
+          - --minify
+          - --context
+          - "{{ kube_context }}"
+          - -o
+          - "jsonpath={.clusters[0].cluster.server}"
+      register: storage_kubeconfig_server
+      changed_when: false
+      failed_when: false
+
+    - name: Require the server to be the Talos Master's API endpoint
+      ansible.builtin.assert:
+        that:
+          - storage_kubeconfig_server.rc == 0
+          - (storage_kubeconfig_server.stdout | trim) == 'https://192.168.0.10:6443'
+        fail_msg: >-
+          Refusing to run the storage restart check: the kubeconfig for context
+          {{ kube_context }} does not target https://192.168.0.10:6443.
+        quiet: true
+
+    - name: Read the local-path StorageClass
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --kubeconfig
+          - "{{ admin_kubeconfig }}"
+          - --context
+          - "{{ kube_context }}"
+          - get
+          - storageclass
+          - local-path
+      register: storage_class
+      changed_when: false
+      failed_when: false
+
+    - name: Require the local-path StorageClass
+      ansible.builtin.assert:
+        that: storage_class.rc == 0
+        fail_msg: >-
+          The StorageClass local-path is missing or could not be read. Argo CD
+          installs it; check that the catalog is synced.
+        quiet: true
+
+    # The restart goes to an address and the Pod to a name: both must be one
+    # machine, and only a new boot ID shows that it restarted.
+    - name: Read the Kubernetes Node of the Worker
+      ansible.builtin.command:
+        argv: &storage_node_read
+          - kubectl
+          - --kubeconfig
+          - "{{ admin_kubeconfig }}"
+          - --context
+          - "{{ kube_context }}"
+          - get
+          - node
+          - "{{ storage_worker_name }}"
+          - -o
+          - json
+      register: storage_node
+      changed_when: false
+      failed_when: false
+
+    - name: Require the Worker to hold the address the restart targets
+      ansible.builtin.assert:
+        that:
+          - storage_node.rc == 0
+          - >-
+            storage_worker_address in ((storage_node.stdout | from_json).status.addresses
+            | selectattr('type', 'equalto', 'InternalIP') | map(attribute='address'))
+          - >-
+            ((storage_node.stdout | from_json).status.nodeInfo.bootID
+            | default('') | length) > 0
+        fail_msg: >-
+          Refusing to run the storage restart check: the Kubernetes Node
+          {{ storage_worker_name }} could not be read, reports no boot ID, or does
+          not have InternalIP {{ storage_worker_address }}, which the restart
+          targets, so nothing was created.
+        quiet: true
+
+    - name: Record the Worker boot ID before the restart
+      ansible.builtin.set_fact:
+        storage_boot_id_before: "{{ (storage_node.stdout | from_json).status.nodeInfo.bootID }}"
+
+    # Asked before anything is created, so that refusing leaves nothing behind.
+    - name: Ask for confirmation before the restart
+      ansible.builtin.pause:
+        prompt: >-
+          This restarts {{ storage_worker_name }} and interrupts whatever runs on
+          it. Type {{ storage_worker_name }} to continue
+      register: storage_confirmation
+      when: confirm_restart is not defined
+
+    - name: Require confirmation before restarting node02
+      ansible.builtin.assert:
+        that: >-
+          (confirm_restart | default(storage_confirmation.user_input
+          | default(''))) == storage_worker_name
+        fail_msg: >-
+          Not confirmed. Answer {{ storage_worker_name }} at the prompt, or pass
+          -e confirm_restart={{ storage_worker_name }}.
+        quiet: true
+
+  tasks:
+    - name: Write, restart, and verify the stored files
+      block:
+        - name: Create the storage check namespace
+          kubernetes.core.k8s:
+            kubeconfig: "{{ admin_kubeconfig }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: Namespace
+              metadata:
+                name: "{{ storage_namespace }}"
+                labels:
+                  pod-security.kubernetes.io/enforce: restricted
+
+        - name: Create the storage check claims
+          kubernetes.core.k8s:
+            kubeconfig: "{{ admin_kubeconfig }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition:
+              apiVersion: v1
+              kind: PersistentVolumeClaim
+              metadata:
+                name: "{{ item.name }}"
+                namespace: "{{ storage_namespace }}"
+              spec:
+                accessModes:
+                  - ReadWriteOnce
+                storageClassName: local-path
+                resources:
+                  requests:
+                    storage: "{{ item.size }}"
+          loop: "{{ storage_claims }}"
+          loop_control:
+            label: "{{ item.name }}"
+
+        - name: Create the storage check Pod on node02
+          kubernetes.core.k8s:
+            kubeconfig: "{{ admin_kubeconfig }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition: &storage_pod_definition
+              apiVersion: v1
+              kind: Pod
+              metadata:
+                name: "{{ storage_pod_name }}"
+                namespace: "{{ storage_namespace }}"
+                labels:
+                  app: storage-restart-check
+              spec:
+                nodeSelector:
+                  kubernetes.io/hostname: "{{ storage_worker_name }}"
+                containers:
+                  - name: writer
+                    image: "{{ storage_agnhost_image }}"
+                    args:
+                      - pause
+                    volumeMounts:
+                      - name: local-path-10gi
+                        mountPath: /data/10gi
+                      - name: local-path-5gi
+                        mountPath: /data/5gi
+                    securityContext:
+                      runAsNonRoot: true
+                      runAsUser: 65534
+                      runAsGroup: 65534
+                      allowPrivilegeEscalation: false
+                      capabilities:
+                        drop:
+                          - ALL
+                      seccompProfile:
+                        type: RuntimeDefault
+                volumes:
+                  - name: local-path-10gi
+                    persistentVolumeClaim:
+                      claimName: local-path-10gi
+                  - name: local-path-5gi
+                    persistentVolumeClaim:
+                      claimName: local-path-5gi
+
+        - name: Read the first bound storage check claim
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ admin_kubeconfig }}"
+            context: "{{ kube_context }}"
+            api_version: v1
+            kind: PersistentVolumeClaim
+            namespace: "{{ storage_namespace }}"
+            name: "{{ storage_claims[0].name }}"
+          register: storage_claim_first
+          until: >-
+            storage_claim_first.resources | length == 1 and
+            (storage_claim_first.resources[0].status.phase | default('')) == 'Bound' and
+            ((storage_claim_first.resources[0].spec.volumeName | default('')) | length) > 0
+          retries: 60
+          delay: 5
+
+        - name: Record the first bound storage check volume name
+          ansible.builtin.set_fact:
+            storage_volume_names: >-
+              {{ ((storage_volume_names + [storage_claim_first.resources[0].spec.volumeName]) | unique) | list }}
+
+        - name: Read the second bound storage check claim
+          kubernetes.core.k8s_info:
+            kubeconfig: "{{ admin_kubeconfig }}"
+            context: "{{ kube_context }}"
+            api_version: v1
+            kind: PersistentVolumeClaim
+            namespace: "{{ storage_namespace }}"
+            name: "{{ storage_claims[1].name }}"
+          register: storage_claim_second
+          until: >-
+            storage_claim_second.resources | length == 1 and
+            (storage_claim_second.resources[0].status.phase | default('')) == 'Bound' and
+            ((storage_claim_second.resources[0].spec.volumeName | default('')) | length) > 0
+          retries: 60
+          delay: 5
+
+        - name: Record the second bound storage check volume name
+          ansible.builtin.set_fact:
+            storage_volume_names: >-
+              {{ ((storage_volume_names + [storage_claim_second.resources[0].spec.volumeName]) | unique) | list }}
+
+        - name: Confirm both storage check claims are bound
+          ansible.builtin.assert:
+            that:
+              - storage_claim_first.resources | length == 1
+              - storage_claim_second.resources | length == 1
+              - >-
+                (storage_claim_first.resources[0].status.phase | default('')) == 'Bound'
+              - >-
+                (storage_claim_second.resources[0].status.phase | default('')) == 'Bound'
+              - storage_volume_names | length == 2
+              - storage_volume_names | unique | length == 2
+            fail_msg: Both storage check claims must be Bound with distinct volumes.
+
+        - name: Wait for the storage check Pod to become Ready
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig
+              - "{{ admin_kubeconfig }}"
+              - --context
+              - "{{ kube_context }}"
+              - --namespace
+              - "{{ storage_namespace }}"
+              - wait
+              - --for=condition=Ready
+              - "pod/{{ storage_pod_name }}"
+              - --timeout=5m
+          changed_when: false
+
+        - name: Write a 64 MiB random file to each claim and record its SHA-256
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig
+              - "{{ admin_kubeconfig }}"
+              - --context
+              - "{{ kube_context }}"
+              - --namespace
+              - "{{ storage_namespace }}"
+              - exec
+              - "{{ storage_pod_name }}"
+              - --
+              - sh
+              - -c
+              - >-
+                dd if=/dev/urandom of={{ item.mount_path }}/payload.bin
+                bs=1M count={{ storage_file_mib }} 2>/dev/null &&
+                sha256sum {{ item.mount_path }}/payload.bin
+          loop: "{{ storage_claims }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: storage_write_results
+          changed_when: true
+
+        - name: Initialize the recorded pre-restart SHA-256 checksums
+          ansible.builtin.set_fact:
+            storage_checksums_before: {}
+
+        - name: Record the pre-restart SHA-256 checksums
+          ansible.builtin.set_fact:
+            storage_checksums_before: >-
+              {{ storage_checksums_before | combine({
+                   item.item.name: item.stdout.split()[0]
+                 }) }}
+          loop: "{{ storage_write_results.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Remove the storage check Pod before restarting the Worker
+          kubernetes.core.k8s:
+            kubeconfig: "{{ admin_kubeconfig }}"
+            context: "{{ kube_context }}"
+            state: absent
+            api_version: v1
+            kind: Pod
+            namespace: "{{ storage_namespace }}"
+            name: "{{ storage_pod_name }}"
+            wait: true
+
+        - name: Restart the Worker
+          ansible.builtin.command:
+            argv:
+              - talosctl
+              - --talosconfig
+              - "{{ talosconfig_path }}"
+              - --nodes
+              - "{{ storage_worker_address }}"
+              - reboot
+              - --wait
+          changed_when: true
+
+        - name: Wait for the restarted Worker to report a new boot ID
+          ansible.builtin.command:
+            argv: *storage_node_read
+          register: storage_node_after
+          until: >-
+            storage_node_after.rc == 0 and
+            ((storage_node_after.stdout | from_json).status.nodeInfo.bootID
+            | default('')) not in ['', storage_boot_id_before]
+          retries: 60
+          delay: 5
+          changed_when: false
+
+        - name: Wait for the restarted Worker to become Ready
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig
+              - "{{ admin_kubeconfig }}"
+              - --context
+              - "{{ kube_context }}"
+              - wait
+              - --for=condition=Ready
+              - "node/{{ storage_worker_name }}"
+              - --timeout=10m
+          changed_when: false
+
+        - name: Recreate the storage check Pod on node02 after the restart
+          kubernetes.core.k8s:
+            kubeconfig: "{{ admin_kubeconfig }}"
+            context: "{{ kube_context }}"
+            state: present
+            definition: *storage_pod_definition
+
+        - name: Wait for the storage check Pod to become Ready after the restart
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig
+              - "{{ admin_kubeconfig }}"
+              - --context
+              - "{{ kube_context }}"
+              - --namespace
+              - "{{ storage_namespace }}"
+              - wait
+              - --for=condition=Ready
+              - "pod/{{ storage_pod_name }}"
+              - --timeout=10m
+          changed_when: false
+
+        - name: Read the SHA-256 checksums after the Node restart
+          ansible.builtin.command:
+            argv:
+              - kubectl
+              - --kubeconfig
+              - "{{ admin_kubeconfig }}"
+              - --context
+              - "{{ kube_context }}"
+              - --namespace
+              - "{{ storage_namespace }}"
+              - exec
+              - "{{ storage_pod_name }}"
+              - --
+              - sha256sum
+              - "{{ item.mount_path }}/payload.bin"
+          loop: "{{ storage_claims }}"
+          loop_control:
+            label: "{{ item.name }}"
+          register: storage_read_results
+          changed_when: false
+
+        - name: Initialize the recorded post-restart SHA-256 checksums
+          ansible.builtin.set_fact:
+            storage_checksums_after: {}
+
+        - name: Record the post-restart SHA-256 checksums
+          ansible.builtin.set_fact:
+            storage_checksums_after: >-
+              {{ storage_checksums_after | combine({
+                   item.item.name: item.stdout.split()[0]
+                 }) }}
+          loop: "{{ storage_read_results.results }}"
+          loop_control:
+            label: "{{ item.item.name }}"
+
+        - name: Confirm both stored files match their pre-restart SHA-256 checksums
+          ansible.builtin.assert:
+            that:
+              - storage_checksums_before | length == storage_claims | length
+              - storage_checksums_after | length == storage_claims | length
+              - storage_checksums_after == storage_checksums_before
+            fail_msg: >-
+              Stored file checksums changed across the Node restart:
+              before {{ storage_checksums_before }}, after {{ storage_checksums_after }}.
+
+      always:
+        - name: Remove the storage check namespace and verify recorded volumes
+          block:
+            - name: Remove the storage check namespace
+              kubernetes.core.k8s:
+                kubeconfig: "{{ admin_kubeconfig }}"
+                context: "{{ kube_context }}"
+                state: absent
+                api_version: v1
+                kind: Namespace
+                name: "{{ storage_namespace }}"
+          always:
+            - name: Wait for both recorded storage check PersistentVolumes to be gone
+              kubernetes.core.k8s_info:
+                kubeconfig: "{{ admin_kubeconfig }}"
+                context: "{{ kube_context }}"
+                api_version: v1
+                kind: PersistentVolume
+              register: remaining_storage_volumes
+              until: >-
+                remaining_storage_volumes.resources
+                | map(attribute='metadata.name')
+                | intersect(storage_volume_names) | length == 0
+              retries: 60
+              delay: 5
+
+            - name: Confirm both recorded storage check PersistentVolumes are gone
+              ansible.builtin.assert:
+                that:
+                  - >-
+                    (remaining_storage_volumes.resources | default([])
+                     | map(attribute='metadata.name') | list)
+                    | intersect(storage_volume_names) | length == 0
+                fail_msg: >-
+                  The storage check PersistentVolumes were not removed:
+                  {{ storage_volume_names | intersect(
+                       remaining_storage_volumes.resources | default([])
+                       | map(attribute='metadata.name') | list) }}

@@ -1,6 +1,11 @@
 # One host in `server` = single control plane (embedded SQLite).
 # Two hosts in `agent` = the workers.
 all:
+  hosts:
+    # The control machine. It is listed so that `--limit localhost` matches it.
+    localhost:
+      ansible_connection: local
+      ansible_python_interpreter: "{{ ansible_playbook_python }}"
   children:
     standalone:
       children:

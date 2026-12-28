@@ -57,6 +57,7 @@ BOOTSTRAP_GATES = (
     "repository-scope",
     "root-handoff",
     "ownership-disjoint",
+    "node-firewall",
 )
 PLATFORM_GATES = (
     "certificates-internal",
@@ -93,64 +94,57 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
 PREREQUISITE_VERDICTS: dict[str, tuple[str, ...]] = {
     "MouseionOnboardingReady": ("PlatformReady",),
 }
-CLUSTER_LIVE = "live"
-CLUSTER_TRIAL = "trial"
-CLUSTER_NAMES = (CLUSTER_LIVE, CLUSTER_TRIAL)
-TRIAL_GATES = (
-    "api-reachable",
-    "nodes-ready",
-    "gateway-crds",
-    "coredns-healthy",
-    "cilium-healthy",
-    "kube-proxy-replaced",
-    "hubble-relay",
-    "legacy-datapath-absent",
-    "cross-node-connectivity",
+PLATFORM_K3S = "k3s"
+PLATFORM_TALOS = "talos"
+PLATFORM_NAMES = (PLATFORM_K3S, PLATFORM_TALOS)
+_SUBSTRATE_PINS = (
+    ("Cilium", "vars", "cilium_version"),
+    ("Gateway API", "vars", "gateway_api_version"),
+    ("Argo CD chart", "vars", "argocd_chart_version"),
+    ("Argo CD", "vars", "argocd_version"),
 )
-TRIAL_ONLY_GATES = ("node-firewall",)
-TRIAL_ALLOWED_GATES = TRIAL_GATES + TRIAL_ONLY_GATES
-CLUSTER_EXPECTATIONS: dict[str, dict[str, Any]] = {
-    CLUSTER_LIVE: {
+PLATFORM_EXPECTATIONS: dict[str, dict[str, Any]] = {
+    PLATFORM_K3S: {
         "expected_nodes": 3,
         "ipam_mode": "cluster-pool",
-        "kubeconfig": None,
-        "context": None,
-        "allowed_gates": None,
-        "use_allowlist": True,
-        "observe_platform_pins": True,
-        "component_pins": (
-            ("K3s", "inventory", "k3s_version"),
-            ("Cilium", "vars", "cilium_version"),
-            ("Gateway API", "vars", "gateway_api_version"),
-            ("Argo CD chart", "vars", "argocd_chart_version"),
-            ("Argo CD", "vars", "argocd_version"),
-        ),
+        "component_pins": (("K3s", "inventory", "k3s_version"), *_SUBSTRATE_PINS),
     },
-    CLUSTER_TRIAL: {
-        "expected_nodes": 2,
+    PLATFORM_TALOS: {
+        "expected_nodes": 3,
         "ipam_mode": "kubernetes",
-        "kubeconfig": "~/.config/alexandria/talos-trial/kubeconfig",
-        "context": "admin@talos-trial",
-        "allowed_gates": TRIAL_ALLOWED_GATES,
-        "use_allowlist": False,
-        "observe_platform_pins": False,
         "component_pins": (
-            ("Talos", "literal", "1.15.0"),
-            ("Kubernetes", "literal", "1.36.8"),
-            ("Cilium", "vars", "cilium_version"),
-            ("Gateway API", "vars", "gateway_api_version"),
+            ("Talos", "vars", "talos_version"),
+            ("Kubernetes", "vars", "kubernetes_version"),
+            *_SUBSTRATE_PINS,
         ),
     },
 }
 NODE_FIREWALL_PROBE_TIMEOUT = 3.0
-NODE_FIREWALL_RULES: dict[str, dict[str, tuple[int, ...]]] = {
-    "192.168.0.17": {
-        "required": (6443, 50000),
-        "forbidden": (2379, 4240, 10250, 50001),
+_K3S_WORKER_RULES: dict[str, tuple[int, ...]] = {
+    "required": (22,),
+    "forbidden": (2379, 4240, 4244, 5001, 6443, 10250),
+}
+_TALOS_WORKER_RULES: dict[str, tuple[int, ...]] = {
+    "required": (50000,),
+    "forbidden": (2379, 4240, 4244, 6443, 10250, 50001),
+}
+# The TCP ports each Node must and must not answer, by platform and address.
+NODE_FIREWALL_RULES: dict[str, dict[str, dict[str, tuple[int, ...]]]] = {
+    PLATFORM_K3S: {
+        "192.168.0.10": {
+            "required": (22, 6443),
+            "forbidden": (2379, 4240, 4244, 5001, 10250),
+        },
+        "192.168.0.11": _K3S_WORKER_RULES,
+        "192.168.0.12": _K3S_WORKER_RULES,
     },
-    "192.168.0.18": {
-        "required": (50000,),
-        "forbidden": (2379, 4240, 6443, 10250, 50001),
+    PLATFORM_TALOS: {
+        "192.168.0.10": {
+            "required": (6443, 50000),
+            "forbidden": (2379, 4240, 4244, 10250, 50001),
+        },
+        "192.168.0.11": _TALOS_WORKER_RULES,
+        "192.168.0.12": _TALOS_WORKER_RULES,
     },
 }
 # With no --kubeconfig or --context, these gates use the admin context because
@@ -2571,16 +2565,16 @@ class Evaluation:
         http_probe: Any = None,
         split_dns_client: Any = None,
         route_probe: Any = None,
-        cluster_name: str = CLUSTER_LIVE,
+        platform: str = PLATFORM_K3S,
         readonly_kubeconfig: Path | None = None,
         github_client: Any = None,
         release_client: Any = None,
     ):
-        if cluster_name not in CLUSTER_EXPECTATIONS:
-            raise ValueError(f"unknown cluster {cluster_name!r}")
+        if platform not in PLATFORM_EXPECTATIONS:
+            raise ValueError(f"unknown platform {platform!r}")
         self.cluster = cluster
-        self.cluster_name = cluster_name
-        self.expectations = CLUSTER_EXPECTATIONS[cluster_name]
+        self.platform = platform
+        self.expectations = PLATFORM_EXPECTATIONS[platform]
         self.readonly_kubeconfig = Path(
             readonly_kubeconfig or READONLY_KUBECONFIG
         ).expanduser()
@@ -2630,9 +2624,8 @@ class Evaluation:
 
     def variables(self) -> dict[str, Any]:
         if self._vars is None:
-            path = self.root / VARS_RELATIVE
             try:
-                document = yaml.safe_load(path.read_text(encoding="utf-8"))
+                document = _read_vars(self.root)
             except (OSError, yaml.YAMLError) as error:
                 raise ClusterUnreachable(
                     f"cannot read pin variables: {type(error).__name__}"
@@ -2641,6 +2634,14 @@ class Evaluation:
                 raise ClusterUnreachable("ansible/group_vars/all/vars.yml is not a mapping")
             self._vars = document
         return self._vars
+
+    def admin_context(self) -> str:
+        """The admin context of the platform being checked."""
+        name = f"kube_context_{self.platform}"
+        context = self.variables().get(name)
+        if not isinstance(context, str) or not context:
+            raise ClusterUnreachable(f"{name} is missing from vars.yml")
+        return context
 
     def tailnet_devices(
         self, client_id: str, client_secret: str
@@ -5041,9 +5042,23 @@ def _check_tailnet_devices(
             f"tailnet device {TAILSCALE_OPERATOR_DEVICE} missing"
         )
     elif len(operator_devices) > 1:
-        problems.append(
-            f"tailnet has multiple devices named {TAILSCALE_OPERATOR_DEVICE}"
-        )
+        # The stopped cluster's device stays in the tailnet until its VMs are
+        # deleted. Only an explicit false means offline; a missing or malformed
+        # field counts as connected.
+        connected = [
+            device
+            for device in operator_devices
+            if device.get("connectedToControl") is not False
+        ]
+        if not connected:
+            problems.append(
+                f"tailnet has multiple devices named {TAILSCALE_OPERATOR_DEVICE}, "
+                "none of them connected"
+            )
+        elif len(connected) > 1:
+            problems.append(
+                f"tailnet has multiple devices named {TAILSCALE_OPERATOR_DEVICE}"
+            )
     checked_devices: set[int] = set()
     for device in operator_devices:
         checked_devices.add(id(device))
@@ -6252,7 +6267,8 @@ def gate_smoke_denials(context: Evaluation) -> tuple[bool, str]:
 def gate_node_firewall(context: Evaluation) -> tuple[bool, str]:
     unanswered_nodes: list[str] = []
     problems: list[str] = []
-    for address, rules in NODE_FIREWALL_RULES.items():
+    node_rules = NODE_FIREWALL_RULES[context.platform]
+    for address, rules in node_rules.items():
         required = rules["required"]
         forbidden = rules["forbidden"]
         answers = {
@@ -6261,7 +6277,8 @@ def gate_node_firewall(context: Evaluation) -> tuple[bool, str]:
             )
             for port in (*required, *forbidden)
         }
-        if not any(answers[port] for port in required):
+        # An open forbidden port is a failure even on an otherwise silent Node.
+        if not any(answers.values()):
             unanswered_nodes.append(address)
             continue
         parts: list[str] = []
@@ -6282,16 +6299,19 @@ def gate_node_firewall(context: Evaluation) -> tuple[bool, str]:
         if parts:
             problems.append(f"{address}: " + "; ".join(parts))
     if unanswered_nodes:
-        raise ClusterUnreachable(
+        unanswered = (
             "no required port answered on Node(s) "
             + ", ".join(unanswered_nodes)
             + "; Node may be off"
         )
+        if not problems:
+            raise ClusterUnreachable(unanswered)
+        problems.append(unanswered)
     if problems:
         return False, "; ".join(problems)
     summary = "; ".join(
         f"{address} answers required {', '.join(str(p) for p in rules['required'])}"
-        for address, rules in NODE_FIREWALL_RULES.items()
+        for address, rules in node_rules.items()
     )
     return True, summary + "; forbidden ports did not answer"
 
@@ -6897,11 +6917,33 @@ def _observed_platform_revision(context: Evaluation) -> str | None:
     return revision
 
 
-def _component_pins(root: Path, cluster: str = CLUSTER_LIVE) -> dict[str, str]:
-    expectations = CLUSTER_EXPECTATIONS[cluster]
+def _read_vars(root: Path) -> Any:
+    return yaml.safe_load((root / VARS_RELATIVE).read_text(encoding="utf-8"))
+
+
+def _committed_platform(root: Path) -> str:
+    """The platform that vars.yml names as current."""
+    try:
+        variables = _read_vars(root)
+    except (OSError, yaml.YAMLError) as error:
+        raise ClusterUnreachable(
+            f"cannot read cluster_platform: {type(error).__name__}"
+        ) from error
+    platform = (
+        variables.get("cluster_platform") if isinstance(variables, dict) else None
+    )
+    if platform not in PLATFORM_NAMES:
+        raise ClusterUnreachable(
+            f"cluster_platform must be k3s or talos, not {platform!r}"
+        )
+    return platform
+
+
+def _component_pins(root: Path, platform: str) -> dict[str, str]:
+    expectations = PLATFORM_EXPECTATIONS[platform]
     pins: dict[str, str] = {}
     try:
-        variables = yaml.safe_load((root / VARS_RELATIVE).read_text(encoding="utf-8"))
+        variables = _read_vars(root)
     except Exception:
         variables = {}
     try:
@@ -6922,9 +6964,6 @@ def _component_pins(root: Path, cluster: str = CLUSTER_LIVE) -> dict[str, str]:
         "inventory": k3s_vars,
     }
     for label, source, key in expectations["component_pins"]:
-        if source == "literal":
-            pins[label] = key
-            continue
         value = sources[source].get(key)
         pins[label] = str(value) if value is not None else "not declared yet"
     return pins
@@ -7044,7 +7083,7 @@ def build_report(
     verdict_state: str | None,
     platform_revision: str | None = None,
     platform_pins: dict[str, str] | None = None,
-    cluster: str = CLUSTER_LIVE,
+    platform: str = PLATFORM_K3S,
     mouseion_release: str | None = None,
 ) -> str:
     if not isinstance(platform_revision, str) or not PLATFORM_REVISION.fullmatch(
@@ -7062,8 +7101,8 @@ def build_report(
     ]
     if mouseion_release:
         lines.append(f"- Mouseion release probed: {mouseion_release}")
-    pins = _component_pins(root, cluster)
-    for name, _source, _key in CLUSTER_EXPECTATIONS[cluster]["component_pins"]:
+    pins = _component_pins(root, platform)
+    for name, _source, _key in PLATFORM_EXPECTATIONS[platform]["component_pins"]:
         value = sanitize_detail(pins.get(name, "not declared yet"), limit=200)
         lines.append(f"- Component pin {name}: {value}")
     observed_platform_pins = platform_pins or {}
@@ -7121,13 +7160,11 @@ def run(
         if allowlist_path is not None
         else repository_root / ALLOWLIST_RELATIVE
     )
-    trial_expectations = CLUSTER_EXPECTATIONS[CLUSTER_TRIAL]
     parser = _ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--cluster",
-        choices=CLUSTER_NAMES,
-        default=CLUSTER_LIVE,
-        help="cluster to check (default: live)",
+        "--platform",
+        choices=PLATFORM_NAMES,
+        help="platform to check (default: cluster_platform in group_vars)",
     )
     parser.add_argument("--verdict", choices=VERDICTS)
     parser.add_argument("--gate", action="append", dest="gates", metavar="GATE")
@@ -7137,17 +7174,15 @@ def run(
         help=(
             f"kubeconfig path (default: {READONLY_KUBECONFIG}, and "
             f"{ADMIN_KUBECONFIG} for the gates that need the admin context); "
-            "readonly-credential always uses the read-only file. "
-            f"With --cluster trial: {trial_expectations['kubeconfig']}"
+            "readonly-credential always uses the read-only file"
         ),
     )
     parser.add_argument(
         "--context",
         help=(
             "kubeconfig context for every gate except readonly-credential "
-            f"(default: {READONLY_CONTEXT}, and kube_context from group_vars for "
-            "the gates that need the admin context). "
-            f"With --cluster trial: {trial_expectations['context']}"
+            f"(default: {READONLY_CONTEXT}, and for the gates that need the admin "
+            "context, the platform's kube_context_* in group_vars)"
         ),
     )
     try:
@@ -7169,62 +7204,41 @@ def run(
         )
         return 2
 
-    expectations = CLUSTER_EXPECTATIONS[args.cluster]
-    allowed_gates = expectations["allowed_gates"]
-    if args.verdict is not None and allowed_gates is not None:
-        print(
-            f"ERROR: --cluster {args.cluster} does not accept --verdict "
-            f"{args.verdict}: the trial stops before the root Application",
-            file=sys.stderr,
-        )
+    try:
+        platform = args.platform or _committed_platform(repository_root)
+    except ClusterUnreachable as error:
+        print(f"ERROR: {error}", file=sys.stderr)
         return 2
 
     all_known_gates = {
         gate for gates in VERDICT_GATES.values() for gate in gates
-    } | set(TRIAL_ONLY_GATES)
+    }
     requested_gates: list[str] = []
     if args.gates:
         for gate in args.gates:
             if gate not in all_known_gates:
                 print(f"ERROR: unknown gate {gate!r}", file=sys.stderr)
                 return 2
-            if gate in TRIAL_ONLY_GATES and args.cluster != CLUSTER_TRIAL:
-                print(
-                    f"ERROR: gate {gate!r} is accepted only for --cluster "
-                    f"{CLUSTER_TRIAL}",
-                    file=sys.stderr,
-                )
-                return 2
-            if allowed_gates is not None and gate not in allowed_gates:
-                print(
-                    f"ERROR: gate {gate!r} is not accepted for --cluster {args.cluster}: "
-                    f"only {', '.join(allowed_gates)} run against the trial",
-                    file=sys.stderr,
-                )
-                return 2
             if gate not in requested_gates:
                 requested_gates.append(gate)
     else:
         requested_gates = list(VERDICT_GATES[args.verdict])
 
-    if expectations["use_allowlist"]:
-        try:
-            allowlist_document = json.loads(
-                allowlist_file.read_text(encoding="utf-8")
-            )
-        except (OSError, json.JSONDecodeError) as error:
-            print(
-                f"ERROR: cannot read readiness allowlist {allowlist_file}: {error}",
-                file=sys.stderr,
-            )
-            return 2
-        allowlist_errors = validate_allowlist(allowlist_document)
-        if allowlist_errors:
-            for error in allowlist_errors:
-                print(f"ERROR: {error}", file=sys.stderr)
-            return 2
-    else:
-        allowlist_document = {}
+    try:
+        allowlist_document = json.loads(
+            allowlist_file.read_text(encoding="utf-8")
+        )
+    except (OSError, json.JSONDecodeError) as error:
+        print(
+            f"ERROR: cannot read readiness allowlist {allowlist_file}: {error}",
+            file=sys.stderr,
+        )
+        return 2
+    allowlist_errors = validate_allowlist(allowlist_document)
+    if allowlist_errors:
+        for error in allowlist_errors:
+            print(f"ERROR: {error}", file=sys.stderr)
+        return 2
 
     started = time.monotonic()
     timestamp = now if now is not None else datetime.now(timezone.utc)
@@ -7234,11 +7248,9 @@ def run(
 
     # An explicit --kubeconfig or --context applies to every gate but
     # readonly-credential. Without one there is no fallback to the admin file.
-    # The trial has neither credential: it always uses its own kubeconfig.
-    trial = args.cluster == CLUSTER_TRIAL
     explicit = args.kubeconfig is not None or args.context is not None
     readonly_file = Path(readonly_kubeconfig or READONLY_KUBECONFIG).expanduser()
-    if cluster is None and not explicit and not trial:
+    if cluster is None and not explicit:
         try:
             problem = (
                 f"read-only credential {readonly_file} has expired; "
@@ -7255,8 +7267,6 @@ def run(
     def credential_for(gate: str) -> str:
         if cluster is not None:
             return "injected"
-        if trial:
-            return "trial"
         if gate == "readonly-credential":
             return "readonly"
         if explicit:
@@ -7285,25 +7295,12 @@ def run(
             readonly_kubeconfig=readonly_kubeconfig,
             github_client=github_client,
             release_client=release_client,
-            cluster_name=args.cluster,
+            platform=platform,
         )
         try:
             if credential == "explicit":
                 candidate.cluster = KubernetesCluster(
                     kubeconfig=args.kubeconfig, context=args.context
-                )
-            elif credential == "trial":
-                candidate.cluster = KubernetesCluster(
-                    kubeconfig=(
-                        args.kubeconfig
-                        if args.kubeconfig is not None
-                        else expectations["kubeconfig"]
-                    ),
-                    context=(
-                        args.context
-                        if args.context is not None
-                        else expectations["context"]
-                    ),
                 )
             elif credential == "readonly":
                 # Names the issuing script when the file is missing or broken.
@@ -7312,9 +7309,7 @@ def run(
                     kubeconfig=str(readonly_file), context=READONLY_CONTEXT
                 )
             elif credential == "admin":
-                admin_context = candidate.variables().get("kube_context")
-                if not isinstance(admin_context, str) or not admin_context:
-                    raise ClusterUnreachable("kube_context is missing from vars.yml")
+                admin_context = candidate.admin_context()
                 marks[credential] = f"[admin context {admin_context}] "
                 candidate.cluster = KubernetesCluster(
                     kubeconfig=ADMIN_KUBECONFIG, context=admin_context
@@ -7409,24 +7404,20 @@ def run(
     if args.report is not None:
         duration_seconds = time.monotonic() - started
         label = args.verdict or "gates"
-        if expectations["observe_platform_pins"]:
-            evaluation = next(
-                (
-                    evaluations[credential]
-                    for credential in ("injected", "explicit", "readonly", "admin")
-                    if credential in evaluations
-                ),
-                None,
-            )
-            platform_revision = (
-                _observed_platform_revision(evaluation)
-                if evaluation is not None
-                else None
-            )
-            platform_pins = _platform_component_pins(evaluation)
-        else:
-            platform_revision = None
-            platform_pins = None
+        evaluation = next(
+            (
+                evaluations[credential]
+                for credential in ("injected", "explicit", "readonly", "admin")
+                if credential in evaluations
+            ),
+            None,
+        )
+        platform_revision = (
+            _observed_platform_revision(evaluation)
+            if evaluation is not None
+            else None
+        )
+        platform_pins = _platform_component_pins(evaluation)
         report_text = build_report(
             label=label,
             timestamp=timestamp,
@@ -7437,7 +7428,7 @@ def run(
             verdict_state=verdict_state,
             platform_revision=platform_revision,
             platform_pins=platform_pins,
-            cluster=args.cluster,
+            platform=platform,
             mouseion_release=next(
                 (e.mouseion_release for e in evaluations.values() if e.mouseion_release),
                 None,

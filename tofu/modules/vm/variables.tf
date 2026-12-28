@@ -56,3 +56,15 @@ variable "ci_user" {
 variable "ssh_key" {
   type = string
 }
+
+variable "started" {
+  description = "Whether to start the VM"
+  type        = bool
+  default     = true
+}
+
+variable "on_boot" {
+  description = "Whether to start the VM when the Proxmox host boots"
+  type        = bool
+  default     = true
+}

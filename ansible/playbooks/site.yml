@@ -1,6 +1,6 @@
 ---
-# A missing tool or package would otherwise stop the run after k3s has already
-# restarted. The Python that runs this playbook also runs the localhost modules
+# A missing tool or package would otherwise stop the run after the Nodes have
+# already changed. The Python that runs this playbook also runs the localhost modules
 # and the ansible.utils filters, so the packages must be there.
 - name: Check the control machine before a Node changes
   hosts: localhost
@@ -8,6 +8,14 @@
   gather_facts: false
 
   tasks:
+    - name: Require a known platform
+      ansible.builtin.assert:
+        that: cluster_platform | default('') in ['k3s', 'talos']
+        fail_msg: >-
+          cluster_platform must be k3s or talos, not
+          "{{ cluster_platform | default('undefined') }}".
+        quiet: true
+
     - name: Try the required tools and Python packages
       ansible.builtin.command:
         argv: "{{ item.argv }}"
@@ -17,11 +25,17 @@
         # The pinned kubernetes.core does not support Helm 4.
         - need: Helm 3.x
           argv: [helm, version, --short]
-          output: 'v3\.'
+          output: '^v3\.'
         - need: the Python package kubernetes
           argv: ["{{ ansible_playbook_python }}", -c, import kubernetes]
         - need: the Python package netaddr
           argv: ["{{ ansible_playbook_python }}", -c, import netaddr]
+        - need: "talosctl {{ talos_version | default('') }}"
+          platform: talos
+          argv: [talosctl, version, --client]
+          output: '(?m)^\s*Tag:\s*v{{ talos_version | default("") | regex_escape }}\s*$'
+          shows: 'Tag:'
+      when: item.platform | default(cluster_platform) == cluster_platform
       loop_control:
         label: "{{ item.need }}"
       register: control_machine
@@ -33,14 +47,16 @@
       ansible.builtin.assert:
         that:
           - item.rc == 0
-          - item.stdout is match(item.item.output | default(''))
+          - item.stdout is search(item.item.output | default(''))
         fail_msg: >-
+          {% set lines = (item.stdout or item.stderr or item.msg).splitlines() %}
           The control machine needs {{ item.item.need }}. See the prerequisites
           in docs/platform/rebuild-from-empty-nodes.md.
           "{{ item.item.argv | join(' ') }}" gave:
-          {{ (item.stdout or item.stderr or item.msg).splitlines()
-          | last | default('no output') }}
+          {{ (lines | select('search', item.item.shows | default('')) | list
+          or lines) | last | default('no output') }}
         quiet: true
+      when: item is not skipped
       loop: "{{ control_machine.results }}"
       loop_control:
         label: "{{ item.item.need }}"
@@ -97,133 +113,51 @@
         enabled: true
         state: started
 
-- name: Restrict K3s Node ingress to cluster and management traffic
-  hosts: k3s_cluster
-  become: true
-  gather_facts: true
-  tags: [node-firewall]
+# A condition on an import also skips gathering facts, so no Node of the other
+# platform is contacted.
+- name: Configure the k3s Nodes
+  ansible.builtin.import_playbook: k3s.yml
+  when: cluster_platform == 'k3s'
 
-  tasks:
-    - name: Install the Node firewall
-      ansible.builtin.apt:
-        name: ufw
-        state: present
-        update_cache: true
-        cache_valid_time: 3600
+- name: Configure the Talos Nodes
+  ansible.builtin.import_playbook: talos.yml
+  when: cluster_platform == 'talos'
 
-    - name: Deny unsolicited Node ingress
-      community.general.ufw:
-        direction: incoming
-        default: deny
-
-    - name: Allow management SSH from the LAN
-      community.general.ufw:
-        rule: allow
-        from_ip: "{{ lan_cidr }}"
-        port: "22"
-        proto: tcp
-
-    - name: Allow the Kubernetes API from the LAN
-      community.general.ufw:
-        rule: allow
-        from_ip: "{{ lan_cidr }}"
-        port: "6443"
-        proto: tcp
-
-    # Pods reach the API, the kubelet and Hubble on a Node with their own address.
-    - name: Allow Pods to reach Node services
-      community.general.ufw:
-        rule: allow
-        from_ip: "{{ pod_cidr }}"
-
-    - name: Allow K3s and Cilium traffic only from Nodes
-      community.general.ufw:
-        rule: allow
-        from_ip: "{{ hostvars[item.0].ansible_host | default(item.0) }}"
-        port: "{{ item.1.port }}"
-        proto: "{{ item.1.proto }}"
-      loop: "{{ groups['k3s_cluster'] | product(node_ingress_ports) | list }}"
-      loop_control:
-        label: "{{ item.0 }} -> {{ item.1.proto }}/{{ item.1.port }}"
-
-    # k3s-ansible opened these to every address before manage_firewall was off.
-    # The rules above come first, so no needed traffic is refused in between.
-    - name: Remove the wide rules that k3s-ansible added
-      community.general.ufw:
-        rule: allow
-        port: "{{ item.port }}"
-        proto: "{{ item.proto }}"
-        delete: true
-      loop:
-        - { port: "6443", proto: tcp }
-        - { port: "5001", proto: tcp }
-        - { port: "8472", proto: udp }
-        - { port: "10250", proto: tcp }
-        - { port: "51820", proto: udp }
-        - { port: "51821", proto: udp }
-      loop_control:
-        label: "{{ item.proto }}/{{ item.port }}"
-
-    - name: Remove the Service range rule that k3s-ansible added
-      community.general.ufw:
-        rule: allow
-        from_ip: 10.43.0.0/16
-        delete: true
-
-    - name: Allow Node egress
-      community.general.ufw:
-        direction: outgoing
-        default: allow
-
-    - name: Enable the Node firewall
-      community.general.ufw:
-        state: enabled
-
-    - name: Read the active Node firewall rules
-      ansible.builtin.command: ufw status
-      register: node_firewall_status
-      changed_when: false
-
-    - name: Confirm no Node port is open to every address
-      ansible.builtin.assert:
-        that:
-          - "'Status: active' in node_firewall_status.stdout"
-          - node_firewall_open_rules | length == 0
-        fail_msg: "Open to every address: {{ node_firewall_open_rules | join('; ') }}"
-      vars:
-        node_firewall_open_rules: >-
-          {{ node_firewall_status.stdout_lines
-             | select('search', '\sALLOW( IN)?\s+Anywhere') | list }}
-
-- name: Deploy k3s cluster
-  hosts: k3s_cluster
-  become: true
-  gather_facts: true
-
-  pre_tasks:
-    - name: Node prereqs (sysctl forwarding, etc.)
-      ansible.builtin.include_role:
-        name: k3s.orchestration.prereq
-        apply:
-          no_log: true
-
-  tasks:
-    - name: Install k3s server on master
-      ansible.builtin.include_role:
-        name: k3s.orchestration.k3s_server
-        apply:
-          no_log: true
-      when: inventory_hostname in groups['server']
-
-    - name: Install k3s agent on workers
-      ansible.builtin.include_role:
-        name: k3s.orchestration.k3s_agent
-        apply:
-          no_log: true
-      when: inventory_hostname in groups['agent']
-
-- name: Install and verify the Cilium bootstrap datapath
+- name: Install and verify the Cilium bootstrap datapath on k3s
   ansible.builtin.import_playbook: bootstrap-network.yml
+  when: cluster_platform == 'k3s'
+
+- name: Install and verify the Cilium bootstrap datapath on Talos
+  ansible.builtin.import_playbook: bootstrap-network.yml
+  when: cluster_platform == 'talos'
+  vars:
+    expected_nodes: 3
+    ipam_mode: kubernetes
+    extra_cilium_values:
+      cgroup:
+        autoMount:
+          enabled: false
+        hostRoot: /sys/fs/cgroup
+      securityContext:
+        capabilities:
+          cleanCiliumState:
+            - NET_ADMIN
+            - SYS_ADMIN
+            - SYS_RESOURCE
+          ciliumAgent:
+            - CHOWN
+            - KILL
+            - NET_ADMIN
+            - NET_RAW
+            - IPC_LOCK
+            - SYS_ADMIN
+            - SYS_RESOURCE
+            - DAC_OVERRIDE
+            - FOWNER
+            - SETGID
+            - SETUID
+    cilium_test_namespace_labels:
+      pod-security.kubernetes.io/enforce: privileged
 
 # Deliver the pre-ESO Bitwarden token Secrets before Argo CD waits for the
 # complete catalog. ESO stores and canaries in that catalog depend on them, so

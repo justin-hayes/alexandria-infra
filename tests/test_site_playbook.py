@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -8,18 +9,39 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import jinja2
 import yaml
 
 from playbook_test_support import keep_ansible_collections
+from test_talos_playbook import KUBECTL_STUB, TALOSCTL_STUB
 
 
 ROOT = Path(__file__).parents[1]
 SITE = ROOT / "ansible/playbooks/site.yml"
+K3S = ROOT / "ansible/playbooks/k3s.yml"
+PLAYBOOKS = ROOT / "ansible/playbooks"
+VARS = ROOT / "ansible/group_vars/all/vars.yml"
+
+
+def site_imports(platform: str | None = None) -> list[str]:
+    """The playbooks site.yml imports, in order, on one platform or on all."""
+    environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    imports = []
+    for item in yaml.safe_load(SITE.read_text(encoding="utf-8")):
+        name = item.get("ansible.builtin.import_playbook")
+        if name is None:
+            continue
+        if platform and "when" in item:
+            condition = environment.compile_expression(item["when"])
+            if not condition(cluster_platform=platform):
+                continue
+        imports.append(name)
+    return imports
 
 
 def k3s_role_includes() -> dict[str, dict]:
     includes: dict[str, dict] = {}
-    for play in yaml.safe_load(SITE.read_text(encoding="utf-8")) or []:
+    for play in yaml.safe_load(K3S.read_text(encoding="utf-8")) or []:
         if not isinstance(play, dict):
             continue
         for section in ("pre_tasks", "tasks", "post_tasks"):
@@ -38,20 +60,37 @@ def k3s_role_includes() -> dict[str, dict]:
 class SitePlaybookTests(unittest.TestCase):
     """The full site run keeps K3s role secret output out of verbose logs (SECRET-02, SECRET-05)."""
 
-    def test_bootstrap_import_order_is_network_credentials_argocd(self) -> None:
-        imports = [
-            str(item["ansible.builtin.import_playbook"])
-            for item in yaml.safe_load(SITE.read_text(encoding="utf-8"))
-            if isinstance(item, dict) and "ansible.builtin.import_playbook" in item
-        ]
-        self.assertEqual(
-            imports,
-            [
-                "bootstrap-network.yml",
-                "bootstrap-credentials.yml",
-                "bootstrap-argocd.yml",
-            ],
-        )
+    def test_each_platform_imports_its_nodes_then_the_shared_bootstrap(self) -> None:
+        for platform in ("k3s", "talos"):
+            with self.subTest(platform=platform):
+                self.assertEqual(
+                    site_imports(platform),
+                    [
+                        f"{platform}.yml",
+                        "bootstrap-network.yml",
+                        "bootstrap-credentials.yml",
+                        "bootstrap-argocd.yml",
+                    ],
+                )
+
+    def test_talos_path_has_no_play_outside_the_control_machine(self) -> None:
+        for name in site_imports("talos"):
+            text = (PLAYBOOKS / name).read_text(encoding="utf-8")
+            for play in yaml.safe_load(text):
+                self.assertEqual(play["hosts"], "localhost", name)
+            included = re.findall(r"(?:include|import)_tasks:\s*(\S+)", text)
+            for source in (name, *included):
+                for target in re.findall(
+                    r"delegate_to:\s*(.+)",
+                    (PLAYBOOKS / source).read_text(encoding="utf-8"),
+                ):
+                    self.assertEqual(target, "localhost", source)
+
+    def test_k3s_path_never_names_the_talos_api(self) -> None:
+        for name in site_imports("k3s"):
+            text = (PLAYBOOKS / name).read_text(encoding="utf-8")
+            self.assertNotIn("talosctl", text, name)
+            self.assertNotIn("50000", text, name)
 
     def test_credentials_are_delivered_before_root_complete_catalog_wait(self) -> None:
         imports = [
@@ -84,17 +123,17 @@ class SitePlaybookTests(unittest.TestCase):
         self.assertIn("argocd_root_complete_path", argocd_text)
         includes = k3s_role_includes()
         for role in ("prereq", "k3s_server", "k3s_agent"):
-            self.assertIn(role, includes, f"site.yml must include k3s role {role}")
+            self.assertIn(role, includes, f"k3s.yml must include k3s role {role}")
             apply = includes[role].get("apply")
             self.assertIsInstance(
                 apply,
                 dict,
-                f"site.yml must apply no_log to the {role} role",
+                f"k3s.yml must apply no_log to the {role} role",
             )
             self.assertIs(
                 apply.get("no_log"),
                 True,
-                f"site.yml must set apply.no_log true on the {role} role",
+                f"k3s.yml must set apply.no_log true on the {role} role",
             )
 
     def test_k3s_collection_leaves_the_node_firewall_alone(self) -> None:
@@ -143,6 +182,235 @@ class SitePlaybookTests(unittest.TestCase):
         self.assertNotIn("tags", first, "--tags node-firewall must skip the check")
 
 
+def run_playbook(
+    work: Path, arguments: list[str], **extra_environment: str
+) -> subprocess.CompletedProcess[str]:
+    """Run ansible-playbook with `work` as HOME and no configuration of the caller's."""
+    ansible_playbook = shutil.which("ansible-playbook") or str(
+        Path(sys.executable).with_name("ansible-playbook")
+    )
+    environment = os.environ.copy()
+    for name in (
+        "ANSIBLE_VAULT_PASSWORD_FILE",
+        "ANSIBLE_CONFIG",
+        "ANSIBLE_INVENTORY",
+    ):
+        environment.pop(name, None)
+    keep_ansible_collections(environment)
+    environment.update(
+        {
+            "HOME": str(work),
+            "ANSIBLE_NOCOLOR": "1",
+            "ANSIBLE_LOCAL_TEMP": str(work / "ansible-local"),
+            "ANSIBLE_REMOTE_TEMP": str(work / "ansible-remote"),
+            **extra_environment,
+        }
+    )
+    return subprocess.run(
+        [ansible_playbook, *arguments],
+        cwd=work,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+class K3sImportTests(unittest.TestCase):
+    """Run site.yml's import of k3s.yml against a Node that cannot answer."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        # Stands in for ssh: records every attempt to contact the Node and fails.
+        self.contacts = self.work / "contacts"
+        self.ssh = self.work / "ssh"
+        self.ssh.write_text(
+            f"#!/bin/sh\necho \"$@\" >> '{self.contacts}'\nexit 255\n",
+            encoding="utf-8",
+        )
+        self.ssh.chmod(0o755)
+
+    def run_import(self, platform: str) -> subprocess.CompletedProcess[str]:
+        entry = next(
+            item
+            for item in yaml.safe_load(SITE.read_text(encoding="utf-8"))
+            if item.get("ansible.builtin.import_playbook") == K3S.name
+        )
+        playbook = self.work / "import.yml"
+        playbook.write_text(
+            yaml.safe_dump(
+                [{**entry, "ansible.builtin.import_playbook": str(K3S)}]
+            ),
+            encoding="utf-8",
+        )
+        inventory = self.work / "inventory.yml"
+        node = {
+            # A documentation address (RFC 5737), never a real Node.
+            "ansible_host": "192.0.2.1",
+            "ansible_connection": "ssh",
+            "ansible_ssh_executable": str(self.ssh),
+        }
+        children = {
+            "server": {"hosts": {"unanswering": node}},
+            "agent": {"hosts": {}},
+        }
+        inventory.write_text(
+            yaml.safe_dump({"k3s_cluster": {"children": children}}),
+            encoding="utf-8",
+        )
+        return run_playbook(
+            self.work,
+            [
+                "-i",
+                str(inventory),
+                str(playbook),
+                "-e",
+                f"@{VARS}",
+                "-e",
+                f"cluster_platform={platform}",
+            ],
+        )
+
+    def test_talos_never_contacts_a_k3s_node(self) -> None:
+        result = self.run_import("talos")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertRegex(
+            result.stdout,
+            r"unanswering\s+: ok=0\s+changed=0\s+unreachable=0\s+failed=0\s",
+        )
+        self.assertFalse(self.contacts.exists(), output)
+
+    def test_k3s_contacts_the_node(self) -> None:
+        result = self.run_import("k3s")
+        self.assertRegex(result.stdout, r"unanswering\s+: .*unreachable=1\s")
+        self.assertTrue(self.contacts.exists(), result.stdout + result.stderr)
+
+
+class SiteRunTests(unittest.TestCase):
+    """Run site.yml with stubbed tools up to its first download, which fails."""
+
+    FIRST_DOWNLOAD = "Download the selected standard Gateway API CRDs"
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.bin = self.work / "bin"
+        self.bin.mkdir()
+        self.state = self.work / "state"
+        self.state.mkdir()
+        variables = self.work / "group_vars/all"
+        variables.mkdir(parents=True)
+        shutil.copyfile(VARS, variables / "vars.yml")
+        self.contacts = self.work / "contacts"
+        self.write_tool(
+            "ssh", f"#!/bin/sh\necho \"$@\" >> '{self.contacts}'\nexit 255\n"
+        )
+        self.write_tool("helm", "#!/bin/sh\necho 'v3.19.0+g3d8990f'\n")
+        self.write_tool("talosctl", TALOSCTL_STUB)
+        self.write_tool("talos-kubectl", KUBECTL_STUB)
+        self.write_tool(
+            "kubectl",
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            "  'version --client') echo 'Client Version: v1.36.8' ;;\n"
+            "  *'config view'*) echo 'https://192.168.0.10:6443' ;;\n"
+            "  *'get --raw=/readyz') echo ok ;;\n"
+            f"  *) exec '{self.bin}/talos-kubectl' \"$@\" ;;\n"
+            "esac\n",
+        )
+
+    def write_tool(self, name: str, source: str) -> None:
+        tool = self.bin / name
+        tool.write_text(source, encoding="utf-8")
+        tool.chmod(0o755)
+
+    def run_site(
+        self, platform: str, children: dict, *arguments: str
+    ) -> subprocess.CompletedProcess[str]:
+        repository = yaml.safe_load(
+            (ROOT / "ansible/inventory.yml").read_text(encoding="utf-8")
+        )
+        everything = {"hosts": repository["all"]["hosts"], "children": children}
+        inventory = self.work / "inventory.yml"
+        inventory.write_text(yaml.safe_dump({"all": everything}), encoding="utf-8")
+        return run_playbook(
+            self.work,
+            [
+                "-i",
+                str(inventory),
+                str(SITE),
+                *arguments,
+                "-e",
+                f"cluster_platform={platform}",
+                "-e",
+                "vault_talos_secrets=unit-test-talos-value",
+                "-e",
+                f"gateway_api_base_url=file://{self.work}/no-such-directory",
+            ],
+            PATH=f"{self.bin}{os.pathsep}{os.environ['PATH']}",
+            TALOSCTL_STUB_STATE=str(self.state),
+        )
+
+    def unanswering_group(self, address: str) -> dict:
+        # A documentation address (RFC 5737), never a real machine.
+        return {
+            "hosts": {
+                address: {
+                    "ansible_connection": "ssh",
+                    "ansible_ssh_executable": str(self.bin / "ssh"),
+                }
+            }
+        }
+
+    def talosctl_calls(self) -> str:
+        calls = self.state / "calls.jsonl"
+        return calls.read_text(encoding="utf-8") if calls.exists() else ""
+
+    def assert_reached_the_network_playbook(
+        self, result: subprocess.CompletedProcess[str]
+    ) -> None:
+        output = result.stdout + result.stderr
+        self.assertIn(f"TASK [{self.FIRST_DOWNLOAD}]", result.stdout, output)
+        self.assertRegex(result.stdout, r"localhost\s+: .*failed=1\s", output)
+
+    def test_talos_run_opens_no_ssh_connection(self) -> None:
+        nodes = {"k3s_cluster": self.unanswering_group("192.0.2.1")}
+        standalone = {"standalone": self.unanswering_group("192.0.2.2")}
+        for label, children, arguments in (
+            ("Nodes in the inventory", nodes, ()),
+            ("documented command", nodes | standalone, ("--limit", "localhost")),
+        ):
+            with self.subTest(label):
+                result = self.run_site("talos", children, *arguments)
+                self.assert_reached_the_network_playbook(result)
+                self.assertIn('"bootstrap"', self.talosctl_calls())
+                self.assertFalse(self.contacts.exists(), result.stdout)
+
+    def test_repository_inventory_accepts_the_talos_command(self) -> None:
+        # --list-tasks contacts nothing.
+        result = run_playbook(
+            self.work,
+            [
+                "-i",
+                str(ROOT / "ansible/inventory.yml"),
+                str(SITE),
+                "--limit",
+                "localhost",
+                "--list-tasks",
+            ],
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_k3s_run_never_calls_talosctl(self) -> None:
+        result = self.run_site("k3s", {})
+        self.assert_reached_the_network_playbook(result)
+        self.assertEqual(self.talosctl_calls(), "")
+
+
 class ControlMachineCheckTests(unittest.TestCase):
     """Run the first play of site.yml with stub tools, then a stand-in Node play."""
 
@@ -178,7 +446,7 @@ class ControlMachineCheckTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def run_check(self) -> subprocess.CompletedProcess[str]:
+    def run_check(self, *extra_vars: str) -> subprocess.CompletedProcess[str]:
         plays = [
             yaml.safe_load(SITE.read_text(encoding="utf-8"))[0],
             {
@@ -190,38 +458,21 @@ class ControlMachineCheckTests(unittest.TestCase):
         ]
         playbook = self.work / "site.yml"
         playbook.write_text(yaml.safe_dump(plays, sort_keys=False), encoding="utf-8")
-        ansible_playbook = shutil.which("ansible-playbook") or str(
-            Path(sys.executable).with_name("ansible-playbook")
-        )
-        environment = os.environ.copy()
-        for name in (
-            "ANSIBLE_VAULT_PASSWORD_FILE",
-            "ANSIBLE_CONFIG",
-            "ANSIBLE_INVENTORY",
+        arguments = ["-i", "node,", str(playbook)]
+        for assignment in (
+            "talos_version=1.15.0",
+            *(extra_vars or ("cluster_platform=k3s",)),
         ):
-            environment.pop(name, None)
-        keep_ansible_collections(environment)
-        environment.update(
-            {
-                "HOME": str(self.work),
-                "PATH": str(self.bin),
-                "PYTHONPATH": str(self.packages),
-                "ANSIBLE_NOCOLOR": "1",
-                "ANSIBLE_LOCAL_TEMP": str(self.work / "ansible-local"),
-                "ANSIBLE_REMOTE_TEMP": str(self.work / "ansible-remote"),
-            }
-        )
-        return subprocess.run(
-            [ansible_playbook, "-i", "node,", str(playbook)],
-            cwd=self.work,
-            env=environment,
-            capture_output=True,
-            text=True,
-            check=False,
+            arguments += ["-e", assignment]
+        return run_playbook(
+            self.work,
+            arguments,
+            PATH=str(self.bin),
+            PYTHONPATH=str(self.packages),
         )
 
-    def assert_stops(self, *messages: str) -> None:
-        result = self.run_check()
+    def assert_stops(self, *messages: str, extra_vars: tuple[str, ...] = ()) -> None:
+        result = self.run_check(*extra_vars)
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, output)
         for message in messages:
@@ -234,6 +485,50 @@ class ControlMachineCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertIn(self.NODE_REACHED, output)
         self.assertRegex(result.stdout, r"localhost\s+: ok=\d+\s+changed=0\s")
+
+    def test_unknown_platform_stops_the_run_and_names_it(self) -> None:
+        self.assert_stops(
+            'cluster_platform must be k3s or talos, not "k8s"',
+            extra_vars=("cluster_platform=k8s",),
+        )
+
+    def test_undefined_platform_stops_the_run(self) -> None:
+        self.assert_stops(
+            'cluster_platform must be k3s or talos, not "undefined"',
+            extra_vars=("unrelated=1",),
+        )
+
+    def write_talosctl(self, version: str) -> None:
+        self.write_tool("talosctl", f"Client:\\n\\tTag:         {version}\\n\\tSHA: 0")
+
+    def test_talos_passes_with_the_pinned_talosctl(self) -> None:
+        self.write_talosctl("v1.15.0")
+        result = self.run_check("cluster_platform=talos")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn(self.NODE_REACHED, output)
+
+    def test_missing_talosctl_stops_a_talos_run(self) -> None:
+        self.assert_stops(
+            "The control machine needs talosctl 1.15.0",
+            "Error executing command",
+            extra_vars=("cluster_platform=talos",),
+        )
+
+    def test_wrong_talosctl_stops_a_talos_run(self) -> None:
+        for version in ("v1.14.3", "v1.15.01"):
+            with self.subTest(version=version):
+                self.write_talosctl(version)
+                self.assert_stops(
+                    "The control machine needs talosctl 1.15.0",
+                    version,
+                    extra_vars=("cluster_platform=talos",),
+                )
+
+    def test_k3s_does_not_need_talosctl(self) -> None:
+        self.assertFalse((self.bin / "talosctl").exists())
+        result = self.run_check("cluster_platform=k3s")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
     def test_missing_kubectl_stops_the_run(self) -> None:
         (self.bin / "kubectl").unlink()

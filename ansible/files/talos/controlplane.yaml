@@ -1,9 +1,4 @@
 apiVersion: v1alpha1
-kind: HostnameConfig
-auto: off
-hostname: trial01
----
-apiVersion: v1alpha1
 kind: KubeProxyConfig
 enabled: false
 ---
@@ -25,8 +20,9 @@ portSelector:
     - 6443
   protocol: tcp
 ingress:
-  - subnet: 192.168.0.17/32
-  - subnet: 192.168.0.18/32
+  - subnet: 192.168.0.10/32
+  - subnet: 192.168.0.11/32
+  - subnet: 192.168.0.12/32
   - subnet: 10.42.0.0/16
   - subnet: 192.168.0.100/32
 ---
@@ -38,5 +34,6 @@ portSelector:
     - 50001
   protocol: tcp
 ingress:
-  - subnet: 192.168.0.17/32
-  - subnet: 192.168.0.18/32
+  - subnet: 192.168.0.10/32
+  - subnet: 192.168.0.11/32
+  - subnet: 192.168.0.12/32

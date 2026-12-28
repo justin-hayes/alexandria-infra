@@ -213,6 +213,8 @@ class BootstrapCredentialsTests(unittest.TestCase):
         self.assertEqual(
             bootstrap_imports,
             [
+                # One import for each platform.
+                "bootstrap-network.yml",
                 "bootstrap-network.yml",
                 credentials,
                 "bootstrap-argocd.yml",
