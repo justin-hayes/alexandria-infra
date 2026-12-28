@@ -461,15 +461,16 @@ passes only when its tenancy, identity and `admitted` lifecycle labels and its
 `restricted` `v1.36` Pod Security labels are as declared, it has no
 `alexandria.io/gateway-access` label, it holds exactly the declared
 `ResourceQuota` and `LimitRange`, ServiceAccount `mouseion` turns token
-automount off, the `default-deny` `CiliumNetworkPolicy` denies all ingress and
-egress, and no Argo CD Application uses the `mouseion` project. It submits three
+automount off and names no image pull Secret, the `default-deny` `CiliumNetworkPolicy` denies all ingress and
+egress, and no Argo CD Application in any namespace uses the `mouseion` project. It submits three
 Pods as server-side dry runs: a privileged Pod and a container asking for 5 CPUs
 must be refused (HTTP 403 or 422), and a `restricted` Pod that names no resources
-must be admitted with the `LimitRange` defaults applied. `SubjectAccessReview`
+must be admitted with its `securityContext` unchanged and the `LimitRange`
+defaults applied. `SubjectAccessReview`
 requests for the ServiceAccount must refuse every reviewed read and change in
 the namespace and cluster-wide, and no `RoleBinding` or `ClusterRoleBinding` may
-name it or its namespace's ServiceAccount group (nor a `RoleBinding` every
-ServiceAccount).
+name it, its namespace's ServiceAccount group or every ServiceAccount (the
+API server's own `system:service-account-issuer-discovery` binding excepted).
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a

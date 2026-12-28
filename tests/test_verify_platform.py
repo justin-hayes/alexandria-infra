@@ -4420,7 +4420,7 @@ class VerifyPlatformTests(unittest.TestCase):
             "GET /apis/cilium.io/v2/namespaces/mouseion/ciliumnetworkpolicies/"
             "default-deny"
         )
-        applications = "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications"
+        applications = "GET /apis/argoproj.io/v1alpha1/applications"
         bindings = "GET /apis/rbac.authorization.k8s.io/v1/"
         account = {
             "kind": "ServiceAccount",
@@ -4526,6 +4526,39 @@ class VerifyPlatformTests(unittest.TestCase):
                     "automountServiceAccountToken"
                 ),
                 "automount",
+            ),
+            "registry credential": (
+                lambda a: body(a, f"{base}/serviceaccounts/mouseion").update(
+                    imagePullSecrets=[{"name": "registry"}]
+                ),
+                "image pull Secret",
+            ),
+            "pod security context changed": (
+                lambda a: body(a, MOUSEION_DRY_RUN_KEY + "defaults")["spec"].update(
+                    securityContext={}
+                ),
+                "securityContext",
+            ),
+            "container security context changed": (
+                lambda a: body(a, MOUSEION_DRY_RUN_KEY + "defaults")["spec"][
+                    "containers"
+                ][0].pop("securityContext"),
+                "securityContext",
+            ),
+            "every account binding": (
+                bind(
+                    "clusterrolebindings",
+                    {"kind": "Group", "name": "system:serviceaccounts"},
+                ),
+                "ClusterRoleBinding extra",
+            ),
+            "logs allowed": (
+                lambda a: a["access_reviews"]["allowed"].append("get /pods/log"),
+                "get /pods/log in mouseion",
+            ),
+            "cron jobs allowed": (
+                lambda a: a["access_reviews"]["allowed"].append("create batch/cronjobs"),
+                "create batch/cronjobs",
             ),
             "default deny missing": (
                 lambda a: a["requests"].update(

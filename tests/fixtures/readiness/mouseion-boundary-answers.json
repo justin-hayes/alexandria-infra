@@ -115,22 +115,6 @@
         }
       }
     },
-    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications": {
-      "status": 200,
-      "body": {
-        "items": [
-          {
-            "metadata": {
-              "name": "mouseion-boundary",
-              "namespace": "argocd"
-            },
-            "spec": {
-              "project": "platform"
-            }
-          }
-        ]
-      }
-    },
     "GET /apis/rbac.authorization.k8s.io/v1/rolebindings": {
       "status": 200,
       "body": {
@@ -197,10 +181,41 @@
                   "memory": "1Gi",
                   "ephemeral-storage": "2Gi"
                 }
+              },
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
               }
             }
-          ]
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "runAsUser": 65535,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
         }
+      }
+    },
+    "GET /apis/argoproj.io/v1alpha1/applications": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "mouseion-boundary",
+              "namespace": "argocd"
+            },
+            "spec": {
+              "project": "platform"
+            }
+          }
+        ]
       }
     }
   },

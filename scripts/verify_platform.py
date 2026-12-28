@@ -478,7 +478,12 @@ MOUSEION_REFUSED = tuple(
                 ("", "persistentvolumeclaims"),
                 ("", "resourcequotas"),
                 ("", "limitranges"),
+                ("", "events"),
+                ("apps", "daemonsets"),
                 ("apps", "deployments"),
+                ("apps", "replicasets"),
+                ("apps", "statefulsets"),
+                ("batch", "cronjobs"),
                 ("batch", "jobs"),
                 ("rbac.authorization.k8s.io", "roles"),
                 ("rbac.authorization.k8s.io", "rolebindings"),
@@ -502,9 +507,15 @@ MOUSEION_REFUSED = tuple(
     for group, resource in resources
     for verb in ("get", "list", "watch", "create", "update", "patch", "delete")
 ) + tuple(
-    (MOUSEION_NAMESPACE, "create", "", resource, subresource)
-    for resource, subresource in (("pods", "exec"), ("serviceaccounts", "token"))
+    (MOUSEION_NAMESPACE, verb, "", resource, subresource)
+    for verb, resource, subresource in (
+        ("create", "pods", "exec"),
+        ("create", "serviceaccounts", "token"),
+        ("get", "pods", "log"),
+    )
 )
+# The API server's own grant to every ServiceAccount; it covers no resource.
+ISSUER_DISCOVERY_BINDING = "system:service-account-issuer-discovery"
 # Refusal probes name an object that does not exist, or are server-side dry
 # runs, so nothing changes and no Secret is read even if one is allowed. The
 # name gets a new random suffix on every run, so nothing can have taken it.
@@ -3535,6 +3546,8 @@ def _mouseion_object_problems(context: Evaluation) -> list[str]:
         problems.append(f"ServiceAccount {name} not found")
     elif account.get("automountServiceAccountToken") is not False:
         problems.append(f"ServiceAccount {name} does not turn token automount off")
+    if account is not None and account.get("imagePullSecrets"):
+        problems.append(f"ServiceAccount {name} names an image pull Secret")
     policy = _get_json(
         context,
         f"/apis/cilium.io/v2/namespaces/{MOUSEION_NAMESPACE}"
@@ -3571,9 +3584,21 @@ def _mouseion_dry_run_problems(context: Evaluation) -> list[str]:
             problems.append(f"dry run refused a compliant Pod (HTTP {status})")
             continue
         try:
-            resources = response.body["spec"]["containers"][0]["resources"]
-        except (KeyError, IndexError, TypeError):
-            resources = None
+            admitted = response.body["spec"]
+            container = admitted["containers"][0]
+            resources = container.get("resources")
+            security = (
+                admitted.get("securityContext"),
+                container.get("securityContext"),
+            )
+        except (KeyError, IndexError, TypeError, AttributeError):
+            resources = security = None
+        sent = body["spec"]
+        if security != (
+            sent["securityContext"],
+            sent["containers"][0]["securityContext"],
+        ):
+            problems.append("dry run changed the compliant Pod's securityContext")
         if resources != {
             "requests": MOUSEION_DEFAULT_REQUESTS,
             "limits": MOUSEION_DEFAULT_LIMITS,
@@ -3602,22 +3627,24 @@ def _mouseion_permission_problems(context: Evaluation) -> list[str]:
     if allowed:
         problems.append(f"{MOUSEION_USER} is allowed: " + _summarize(allowed))
     # A grant on one name escapes the reviews, so look at the bindings too.
-    # Every account is in system:serviceaccounts, and the cluster's own
-    # ClusterRoleBinding names it; a RoleBinding has no such default.
+    # Every account is in system:serviceaccounts.
     named: list[str] = []
     for path, kind in (
         (ROLE_BINDINGS_PATH, "RoleBinding"),
         (CLUSTER_ROLE_BINDINGS_PATH, "ClusterRoleBinding"),
     ):
-        groups = {f"system:serviceaccounts:{MOUSEION_NAMESPACE}"}
-        if kind == "RoleBinding":
-            groups.add("system:serviceaccounts")
         for binding in _list_items(context, path, f"{kind}s"):
             subjects = binding.get("subjects") or []
             if not isinstance(subjects, list) or not all(
                 isinstance(subject, dict) for subject in subjects
             ):
                 raise ClusterUnreachable(f"malformed {kind} subjects")
+            groups = {f"system:serviceaccounts:{MOUSEION_NAMESPACE}"}
+            if (kind, _name(binding)) != (
+                "ClusterRoleBinding",
+                ISSUER_DISCOVERY_BINDING,
+            ):
+                groups.add("system:serviceaccounts")
             if any(
                 (subject.get("kind") == "User" and subject.get("name") == MOUSEION_USER)
                 or (subject.get("kind") == "Group" and subject.get("name") in groups)
@@ -3650,7 +3677,7 @@ def gate_mouseion_boundary(context: Evaluation) -> tuple[bool, str]:
         problems.append(f"Namespace carries {MOUSEION_GATEWAY_LABEL}")
     applications = _list_items(
         context,
-        "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications",
+        "/apis/argoproj.io/v1alpha1/applications",
         "Argo CD Applications",
     )
     using = sorted(
