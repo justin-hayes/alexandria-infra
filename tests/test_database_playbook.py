@@ -13,6 +13,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -88,15 +90,44 @@ TEST_SECONDS = {
     "test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere": 43,
     "test_missing_backup_share_and_cipher_variables_are_named": 29,
     "test_missing_certificate_vault_variables_are_named": 6,
+    "test_client_admission_lists_dev01_and_nodes": 1,
 }
 DEFAULT_TEST_SECONDS = 120
 
 
-def _shard_names(names: list[str], shard: str) -> set[str]:
+def _test_classes() -> list[type[unittest.TestCase]]:
+    """Return every TestCase subclass defined in this module."""
+    classes = {
+        value
+        for value in globals().values()
+        if isinstance(value, type)
+        and issubclass(value, unittest.TestCase)
+        and value is not unittest.TestCase
+        and value.__module__ == __name__
+    }
+    return sorted(classes, key=lambda cls: cls.__name__)
+
+
+def _test_names(
+    loader: unittest.TestLoader,
+) -> dict[str, tuple[type[unittest.TestCase], str]]:
+    cases: dict[str, tuple[type[unittest.TestCase], str]] = {}
+    for cls in _test_classes():
+        for method in loader.getTestCaseNames(cls):
+            cases[f"{cls.__name__}.{method}"] = (cls, method)
+    return cases
+
+
+def _shard_names(names: set[str], shard: str) -> set[str]:
     """Return the test names in ``shard`` ("INDEX/COUNT", counting from 1)."""
+    weights = {
+        name: TEST_SECONDS.get(name, TEST_SECONDS.get(name.rsplit(".", 1)[-1]))
+        for name in names
+        if name in TEST_SECONDS or name.rsplit(".", 1)[-1] in TEST_SECONDS
+    }
     return select_shard(
         names,
-        weights=TEST_SECONDS,
+        weights=weights,
         default_weight=DEFAULT_TEST_SECONDS,
         selector=shard,
         variable="DATABASE_TEST_SHARD",
@@ -110,8 +141,53 @@ def load_tests(
     shard = os.environ.get("DATABASE_TEST_SHARD")
     if not shard:
         return tests
-    selected = _shard_names(loader.getTestCaseNames(DatabasePlaybookTests), shard)
-    return unittest.TestSuite(DatabasePlaybookTests(name) for name in sorted(selected))
+    cases = _test_names(loader)
+    selected = _shard_names(set(cases), shard)
+    return unittest.TestSuite(
+        cases[name][0](cases[name][1]) for name in sorted(selected)
+    )
+
+
+class DatabaseClientGroupVarsTests(unittest.TestCase):
+    """The real group variables admit dev01 and the three Nodes."""
+
+    def test_client_admission_lists_dev01_and_nodes(self) -> None:
+        database_vars = yaml.safe_load(
+            (ROOT / "ansible/group_vars/database.yml").read_text(encoding="utf-8")
+        )
+        shared_vars = yaml.safe_load(
+            (ROOT / "ansible/group_vars/all/vars.yml").read_text(encoding="utf-8")
+        )
+        nodes = {node["name"]: node["address"] for node in shared_vars["talos_nodes"]}
+        self.assertEqual(
+            nodes,
+            {
+                "node01": "192.168.0.10",
+                "node02": "192.168.0.11",
+                "node03": "192.168.0.12",
+            },
+        )
+        clients = database_vars["postgresql_clients"]
+        mouseion = sorted(
+            (client["name"], client["address"], client["database"])
+            for client in clients
+            if client["login"] == "mouseion"
+        )
+        self.assertEqual(
+            mouseion,
+            sorted(
+                [
+                    ("dev01", "192.168.0.100", "mouseion"),
+                    *((name, address, "mouseion") for name, address in nodes.items()),
+                ]
+            ),
+        )
+        readonly = sorted(
+            (client["name"], client["address"], client["database"])
+            for client in clients
+            if client["login"] == "mouseion_readonly"
+        )
+        self.assertEqual(readonly, [("dev01", "192.168.0.100", "mouseion")])
 
 
 class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
@@ -266,6 +342,95 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             timeout=30,
             env={"PGPASSWORD": password, "PGCONNECT_TIMEOUT": "5"},
         )
+
+    def _start_held_psql_connection(
+        self,
+        harness: DockerHarness,
+        client: str,
+        *,
+        user: str,
+        dbname: str,
+        password: str,
+    ) -> None:
+        connection = (
+            f"host={CERT_NAME} port=5432 dbname={dbname} user={user} "
+            "sslmode=verify-full sslrootcert=/tmp/pg-ca.crt"
+        )
+        script = (
+            "import os, pathlib, subprocess, time\n"
+            "env = os.environ.copy()\n"
+            f"env['PGPASSWORD'] = {json.dumps(password)}\n"
+            "env['PGCONNECT_TIMEOUT'] = '5'\n"
+            f"connection = {json.dumps(connection)}\n"
+            "process = subprocess.Popen(\n"
+            "    ['stdbuf', '-oL', 'psql', connection, '-X', '-Atq', '-v', 'ON_ERROR_STOP=1'],\n"
+            "    stdin=subprocess.PIPE,\n"
+            "    stdout=subprocess.PIPE,\n"
+            "    stderr=subprocess.PIPE,\n"
+            "    text=True,\n"
+            "    bufsize=1,\n"
+            "    env=env,\n"
+            ")\n"
+            "def query(sql):\n"
+            "    process.stdin.write(sql + '\\n')\n"
+            "    process.stdin.flush()\n"
+            "    return process.stdout.readline().strip()\n"
+            "first = query(\"SELECT 'connected';\")\n"
+            "if first != 'connected':\n"
+            "    pathlib.Path('/tmp/hold-connected').write_text('failed\\n')\n"
+            "    raise SystemExit(1)\n"
+            "pathlib.Path('/tmp/hold-connected').write_text(first + '\\n')\n"
+            "deadline = time.time() + 300\n"
+            "while not os.path.exists('/tmp/hold-go'):\n"
+            "    if process.poll() is not None:\n"
+            "        pathlib.Path('/tmp/hold-after').write_text('connection-lost\\n')\n"
+            "        raise SystemExit(1)\n"
+            "    if time.time() > deadline:\n"
+            "        pathlib.Path('/tmp/hold-after').write_text('timeout\\n')\n"
+            "        raise SystemExit(1)\n"
+            "    time.sleep(0.1)\n"
+            "second = query(\"SELECT 'still-alive';\")\n"
+            "if second != 'still-alive':\n"
+            "    pathlib.Path('/tmp/hold-after').write_text('failed: ' + second + '\\n')\n"
+            "    raise SystemExit(1)\n"
+            "pathlib.Path('/tmp/hold-after').write_text(second + '\\n')\n"
+            "process.stdin.write('\\\\q\\n')\n"
+            "process.stdin.flush()\n"
+            "try:\n"
+            "    process.wait(timeout=10)\n"
+            "except subprocess.TimeoutExpired:\n"
+            "    process.kill()\n"
+        )
+        harness.exec_in(
+            client,
+            [
+                "sh",
+                "-c",
+                "cat > /tmp/hold-connection.py && chmod 0700 /tmp/hold-connection.py",
+            ],
+            input=script,
+        )
+        harness.exec_detached(client, ["python3", "/tmp/hold-connection.py"])
+
+    def _wait_for_client_file(
+        self,
+        harness: DockerHarness,
+        client: str,
+        path: str,
+        timeout: float = 30.0,
+    ) -> str:
+        deadline = time.monotonic() + timeout
+        content = ""
+        while time.monotonic() < deadline:
+            content = harness.exec_in(
+                client,
+                ["sh", "-c", f"test -s {path} && cat {path} || true"],
+                check=False,
+            ).stdout.strip()
+            if content:
+                return content
+            time.sleep(0.2)
+        return content
 
     def test_missing_certificate_vault_variables_are_named(self) -> None:
         harness = DockerHarness(image=self.image.name)
@@ -761,6 +926,12 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 extra_args=("--add-host", f"{CERT_NAME}:{harness.server_address}"),
             )
             refused = harness.start_client("refused", address=harness.address(21))
+            extra_address = harness.address(22)
+            second_client = harness.start_client(
+                "second",
+                address=extra_address,
+                extra_args=("--add-host", f"{CERT_NAME}:{harness.server_address}"),
+            )
 
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
@@ -797,6 +968,8 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
 
             self._install_client_tools(harness, allowed)
             self._write_ca_to_client(harness, allowed)
+            self._install_client_tools(harness, second_client)
+            self._write_ca_to_client(harness, second_client)
 
             harness.exec_in(
                 server,
@@ -1164,8 +1337,9 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 rotated_login.stdout + rotated_login.stderr,
             )
 
-            # Removing a client removes only its firewall rule; unrelated rules stay.
-            extra_address = harness.address(22)
+            # Adding a client applies pg_hba.conf with a reload, keeps an existing
+            # PostgreSQL connection alive, and updates only that client's firewall rule;
+            # removing it reverses both. Unrelated firewall rules stay.
             unrelated_ip = "203.0.113.250"
             harness.exec_in(
                 server,
@@ -1194,9 +1368,33 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             ]
             added_vars = dict(rotated_vars)
             added_vars["postgresql_clients"] = clients_with_extra
+            self._start_held_psql_connection(
+                harness,
+                allowed,
+                user=TEST_LOGIN,
+                dbname=TEST_DB,
+                password=TEST_PASSWORD,
+            )
+            held_ready = self._wait_for_client_file(
+                harness, allowed, "/tmp/hold-connected"
+            )
+            self.assertEqual(held_ready, "connected")
+            pid_before_admission = postmaster_pid()
             added = self._run_database(harness, server, added_vars)
             self._assert_server_ok(added, server, context="add second client")
             self.assertGreater(added.changed, 0, added.diagnostics())
+            self.assertEqual(
+                postmaster_pid(),
+                pid_before_admission,
+                "adding a client must reload PostgreSQL, not restart it",
+            )
+            harness.exec_in(allowed, ["touch", "/tmp/hold-go"])
+            held_after = self._wait_for_client_file(harness, allowed, "/tmp/hold-after")
+            self.assertEqual(
+                held_after,
+                "still-alive",
+                "adding a client must keep an existing PostgreSQL connection alive",
+            )
             ufw_added = harness.exec_in(server, ["ufw", "show", "added"]).stdout
             added_rules = [
                 line
@@ -1206,14 +1404,64 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             self.assertEqual(len(added_rules), 1, ufw_added)
             self.assertIn("comment 'secondclient'", added_rules[0])
             self.assertIn(unrelated_ip, ufw_added)
+            second_login = self._psql_from_client(
+                harness,
+                second_client,
+                user=TEST_LOGIN,
+                dbname=TEST_DB,
+                password=TEST_PASSWORD,
+            )
+            self.assertEqual(
+                second_login.returncode,
+                0,
+                second_login.stdout + second_login.stderr,
+            )
+            self.assertEqual(second_login.stdout.strip(), "1")
+            self.assertFalse(
+                harness.tcp_connect(refused, harness.server_address, 5432, timeout=3.0),
+                "adding a client must not admit an unlisted address",
+            )
+            hba_added = self._psql_value(
+                harness,
+                server,
+                "SELECT type || '|' || array_to_string(database, ',') || '|' || "
+                "array_to_string(user_name, ',') || '|' || coalesce(address, '') || '|' || "
+                "coalesce(netmask, '') || '|' || coalesce(auth_method, '') "
+                "FROM pg_hba_file_rules ORDER BY rule_number",
+            ).splitlines()
+            self.assertEqual(
+                {tuple(row.split("|")) for row in hba_added if row.startswith("hostssl|")},
+                expected_hostssl
+                | {
+                    (
+                        "hostssl",
+                        TEST_DB,
+                        TEST_LOGIN,
+                        extra_address,
+                        "255.255.255.255",
+                        "scram-sha-256",
+                    )
+                },
+            )
 
             removed = self._run_database(harness, server, rotated_vars)
             self._assert_server_ok(removed, server, context="remove second client")
             self.assertGreater(removed.changed, 0, removed.diagnostics())
+            self.assertEqual(
+                postmaster_pid(),
+                pid_before_admission,
+                "removing a client must reload PostgreSQL, not restart it",
+            )
             ufw_after = harness.exec_in(server, ["ufw", "show", "added"]).stdout
             self.assertNotIn(extra_address, ufw_after)
             self.assertIn(unrelated_ip, ufw_after)
             self.assertIn("comment 'testclient'", ufw_after)
+            self.assertFalse(
+                harness.tcp_connect(
+                    second_client, harness.server_address, 5432, timeout=3.0
+                ),
+                "removing a client must close port 5432 to that address",
+            )
             hba_after = self._psql_value(
                 harness,
                 server,

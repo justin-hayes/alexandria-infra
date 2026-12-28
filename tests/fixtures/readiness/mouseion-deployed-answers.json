@@ -1,0 +1,252 @@
+{
+  "requests": {
+    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "root",
+          "namespace": "argocd"
+        },
+        "status": {
+          "sync": {
+            "status": "Synced",
+            "revision": "93ea104cd3d0822211ce684bd0d913f62076842b"
+          }
+        }
+      }
+    },
+    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/mouseion": {
+      "status": 200,
+      "body": {
+        "apiVersion": "argoproj.io/v1alpha1",
+        "kind": "Application",
+        "metadata": {
+          "name": "mouseion",
+          "namespace": "argocd"
+        },
+        "spec": {
+          "project": "mouseion",
+          "source": {
+            "repoURL": "https://github.com/justin-hayes/alexandria-platform.git",
+            "targetRevision": "main",
+            "path": "workloads/mouseion"
+          }
+        },
+        "status": {
+          "sync": {
+            "status": "Synced"
+          },
+          "health": {
+            "status": "Healthy"
+          }
+        }
+      }
+    },
+    "GET /api/v1/namespaces/mouseion/persistentvolumeclaims/mouseion-stanza": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+          "name": "mouseion-stanza",
+          "namespace": "mouseion"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "storageClassName": "local-path",
+          "resources": {
+            "requests": {
+              "storage": "10Gi"
+            }
+          }
+        },
+        "status": {
+          "phase": "Bound"
+        }
+      }
+    },
+    "GET /api/v1/namespaces/mouseion/persistentvolumeclaims/mouseion-huggingface": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+          "name": "mouseion-huggingface",
+          "namespace": "mouseion"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "storageClassName": "local-path",
+          "resources": {
+            "requests": {
+              "storage": "5Gi"
+            }
+          }
+        },
+        "status": {
+          "phase": "Bound"
+        }
+      }
+    },
+    "GET /api/v1/namespaces/mouseion/pods": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "PodList",
+        "items": [
+          {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+              "name": "mouseion-web-6c4b7d8e5f-aaaaa",
+              "namespace": "mouseion",
+              "labels": {
+                "app.kubernetes.io/name": "mouseion",
+                "app.kubernetes.io/component": "web"
+              }
+            },
+            "spec": {
+              "containers": [
+                {
+                  "name": "web",
+                  "image": "ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                  "volumeMounts": [
+                    {
+                      "name": "dictionary",
+                      "mountPath": "/opt/mouseion/dictionary",
+                      "readOnly": true
+                    }
+                  ]
+                }
+              ],
+              "volumes": [
+                {
+                  "name": "ca",
+                  "configMap": {
+                    "name": "alexandria-ca"
+                  }
+                },
+                {
+                  "name": "tmp",
+                  "emptyDir": {}
+                },
+                {
+                  "name": "dictionary",
+                  "image": {
+                    "reference": "ghcr.io/justin-hayes/mouseion/dictionary@sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f",
+                    "pullPolicy": "IfNotPresent"
+                  }
+                }
+              ]
+            },
+            "status": {
+              "phase": "Running",
+              "containerStatuses": [
+                {
+                  "name": "web",
+                  "image": "ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                  "imageID": "docker-pullable://ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                  "state": {
+                    "running": {
+                      "startedAt": "2026-12-25T12:00:00Z"
+                    }
+                  },
+                  "ready": true,
+                  "restartCount": 0
+                }
+              ]
+            }
+          },
+          {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+              "name": "mouseion-nlp-7f5c8d9b6f-bbbbb",
+              "namespace": "mouseion",
+              "labels": {
+                "app.kubernetes.io/name": "mouseion",
+                "app.kubernetes.io/component": "nlp"
+              }
+            },
+            "spec": {
+              "initContainers": [
+                {
+                  "name": "provision",
+                  "image": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952"
+                }
+              ],
+              "containers": [
+                {
+                  "name": "nlp",
+                  "image": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952"
+                }
+              ],
+              "volumes": [
+                {
+                  "name": "stanza-cache",
+                  "persistentVolumeClaim": {
+                    "claimName": "mouseion-stanza"
+                  }
+                },
+                {
+                  "name": "huggingface-cache",
+                  "persistentVolumeClaim": {
+                    "claimName": "mouseion-huggingface"
+                  }
+                },
+                {
+                  "name": "tmp",
+                  "emptyDir": {}
+                }
+              ]
+            },
+            "status": {
+              "phase": "Running",
+              "initContainerStatuses": [
+                {
+                  "name": "provision",
+                  "image": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                  "imageID": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                  "state": {
+                    "terminated": {
+                      "exitCode": 0,
+                      "reason": "Completed"
+                    }
+                  },
+                  "ready": true,
+                  "restartCount": 0
+                }
+              ],
+              "containerStatuses": [
+                {
+                  "name": "nlp",
+                  "image": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                  "imageID": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                  "state": {
+                    "running": {
+                      "startedAt": "2026-12-25T12:00:05Z"
+                    }
+                  },
+                  "ready": true,
+                  "restartCount": 0
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  },
+  "probe": {
+    "release": {
+      "https://raw.githubusercontent.com/justin-hayes/alexandria-platform/93ea104cd3d0822211ce684bd0d913f62076842b/workloads/mouseion/release.yaml": {
+        "status": 200,
+        "body": "chart:\n  version: \"2.1.0\"\n  digest: sha256:bc3ed4ed4a6d1d6d5bd43086531ff0eebd60943b03d9b7362d5dcad4712fc0a5\nweb:\n  digest: sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707\nnlp:\n  digest: sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952\ndictionary:\n  version: \"14-2026-10-30\"\n  digest: sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f\n"
+      }
+    }
+  }
+}

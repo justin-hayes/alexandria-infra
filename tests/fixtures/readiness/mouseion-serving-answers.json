@@ -1,0 +1,27 @@
+{
+  "probe": {
+    "resolver": {
+      "queries": {
+        "A mouseion.apps.justinhayes.me": {
+          "rcode": "NOERROR",
+          "answers": [
+            {
+              "name": "mouseion.apps.justinhayes.me.",
+              "type": "A",
+              "ttl": 0,
+              "data": "192.168.0.240"
+            }
+          ]
+        }
+      }
+    },
+    "http": {
+      "https_requests": {
+        "https://mouseion.apps.justinhayes.me:443/login": {
+          "status": 200,
+          "body": "<html>sign in</html>"
+        }
+      }
+    }
+  }
+}
