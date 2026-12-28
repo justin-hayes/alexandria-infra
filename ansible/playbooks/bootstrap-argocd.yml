@@ -865,6 +865,7 @@
         (argocd_root_complete_status.resources[0].status.sync.comparedTo.source.targetRevision | default('')) == argocd_root_target_branch and
         (argocd_root_complete_status.resources[0].status.sync.comparedTo.destination.server | default('')) == argocd_root_destination_server and
         (argocd_root_complete_status.resources[0].status.sync.comparedTo.destination.namespace | default('')) == argocd_namespace
-      retries: 60
+      # On empty Nodes the whole catalog installs here: allow 20 minutes.
+      retries: 240
       delay: 5
       when: argocd_root_handoff_needed | bool
