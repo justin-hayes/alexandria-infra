@@ -76,9 +76,11 @@ back.
   database and object-store settings. `.env` and `compose.override.yaml` never
   enter Git, and the request-timing override is not carried over.
 - `docs/validation/readiness-allowlist.json` in `alexandria-infra`:
-  `PlatformReady` has no entries; `MouseionReady` allows only
+  `PlatformReady` has no entries; until move day `MouseionReady` allows only
   `mouseion-active`, `mouseion-deployed` and `mouseion-serving`, each naming
   [alexandria-infra#308](https://github.com/justin-hayes/alexandria-infra/issues/308).
+  After the move checks pass on move day, those three entries are removed so
+  `MouseionReady` has an empty allowlist and is granted (`alexandria-infra#308`).
 - `scripts/verify_platform.py` at the current `alexandria-infra` revision, run
   from `/home/justin/Code/alexandria-infra` with the
   [read-only credential](readonly-credential.md). `LIFE-05` in
@@ -254,16 +256,25 @@ never merge while either runs. If either still runs, do not go on.
 
 #### 6. Merge the prepared pull request and wait for web
 
+First check that all checks on the prepared pull request pass:
+
 ```bash
 cd /home/justin/Code/alexandria-infra
 gh pr checks 68 --repo justin-hayes/alexandria-platform --watch
+```
+
+Wait until every check passes. If any check fails, stop: do not mark the pull
+request ready or merge it, and go to the Way back. Only when every check has
+passed:
+
+```bash
+cd /home/justin/Code/alexandria-infra
 gh pr ready 68 --repo justin-hayes/alexandria-platform
 gh pr merge 68 --repo justin-hayes/alexandria-platform --squash
 gh pr view 68 --repo justin-hayes/alexandria-platform --json state,mergeCommit --jq '{state, mergeCommit: .mergeCommit.oid}'
 ```
 
-All checks pass before the merge. The last command shows `"state": "MERGED"` and
-the merge commit; record it.
+The last command shows `"state": "MERGED"` and the merge commit; record it.
 
 Now wait for the web Pod to be ready:
 
@@ -338,6 +349,39 @@ Then check by hand, in this order:
   **Test connection**.
 - Sign in again at `https://mouseion.apps.justinhayes.me` in each browser.
 
+#### 9. Move-day success: empty the allowlist and prove `MouseionReady`
+
+After steps 7 and 8 pass, the move has succeeded on the day of the move. In the
+`alexandria-infra` checkout on `main`, remove `mouseion-active`,
+`mouseion-deployed` and `mouseion-serving` from
+`docs/validation/readiness-allowlist.json`, leaving `"MouseionReady": {}` (an
+empty allowlist), and update the tests that still list those entries (in
+particular `tests/test_verify_platform.py`). Run the repository checks on the
+change:
+
+```bash
+cd /home/justin/Code/alexandria-infra
+python3 scripts/validate_repository.py all
+python3 -m unittest tests.test_verify_platform tests.test_platform_runbooks
+```
+
+Both exit 0. Commit the change through a reviewed pull request for
+`alexandria-infra#308` and merge it. Then on `main`:
+
+```bash
+cd /home/justin/Code/alexandria-infra
+git switch main
+git pull --ff-only
+python3 scripts/verify_platform.py --verdict MouseionReady --report docs/evidence/platform/
+```
+
+It ends with `MouseionReady: granted` and exits 0, with no allowlisted failure
+and an empty allowlist. Record its UTC time and result as the move-day success
+evidence for `alexandria-infra#308`. The move is not yet accepted: acceptance
+requires a second `MouseionReady: granted` verdict at least seven days later,
+which is recorded for acceptance in
+[alexandria-infra#311](https://github.com/justin-hayes/alexandria-infra/issues/311).
+
 ## Expected results
 
 - Before the outage: `PlatformReady: granted`; `MouseionReady: withheld` with only
@@ -360,11 +404,17 @@ Then check by hand, in this order:
   succeeds, each Calibre library is on the new address and connects, and each
   browser is signed in again at the new address.
 - The time from stopping Compose to the last check is under 60 minutes; if not,
-  the Way back is used. No newer Mouseion release is deployed until the move is
-  accepted.
-- If the move is accepted, the three allowlisted gates are removed from
-  `docs/validation/readiness-allowlist.json` in the change for
-  `alexandria-infra#308`, after which `MouseionReady` is granted.
+  the Way back is used. No newer Mouseion release is deployed and no schema
+  change is made until the move is accepted.
+- On move day, after the move checks pass, the three `mouseion-active`,
+  `mouseion-deployed` and `mouseion-serving` entries are removed from
+  `docs/validation/readiness-allowlist.json` so `MouseionReady` has an empty
+  allowlist, and `MouseionReady` ends with `MouseionReady: granted` (exit 0).
+  That granted verdict is move-day success evidence, not acceptance.
+- The move is accepted only after seven days with `MouseionReady` granted on the
+  first (move) day and again at least seven days later. The second
+  `MouseionReady: granted` verdict is recorded for acceptance in
+  [alexandria-infra#311](https://github.com/justin-hayes/alexandria-infra/issues/311).
 
 ## Hard stops
 
@@ -379,10 +429,13 @@ Then check by hand, in this order:
   deleted, its deletion has been confirmed in Argo CD, and namespace `mouseion`
   has no Pod. Never remove the Argo CD finalizer or delete its resources by hand
   to skip prune confirmation.
-- If the database migration version has changed since the start, Compose may not
-  run on it: fix forward, or restore both data services to the restore point.
-  Never point Compose at a newer schema.
-- Never deploy a newer Mouseion release until the move is accepted. Never commit
+- The way back checks the database migration version and dirty flag before
+  starting Compose on either path. If the version has changed since the start or
+  the flag is dirty, Compose may not run on it: never start Compose; fix forward,
+  or restore both data services to the restore point. Never point Compose at a
+  newer schema.
+- Never deploy a newer Mouseion release and never change the schema until the
+  move is accepted. Never commit
   `.env`, secret values, tokens, kubeconfigs, `talosconfig`, Vault values, the
   recovery bundle passphrase, tailnet names or addresses, or personal data to
   Git, logs or evidence.
@@ -392,33 +445,58 @@ Then check by hand, in this order:
 ### Way back
 
 The way back is Compose, on the same database and object store. It works while
-both use the same schema, and no newer release is deployed before acceptance. Go
-back if a check fails and one fix or 60 minutes of the outage, whichever comes
-first, does not solve it (`LIFE-05`). If the prepared pull request was never
-merged, skip the revert and confirmation and start Compose again with step 3.
+both use the same schema, and no newer release is deployed and no schema change
+is made before acceptance. Go back if a check fails and one fix or 60 minutes of
+the outage, whichever comes first, does not solve it (`LIFE-05`).
 
-1. Revert the activation pull request in `alexandria-platform`:
+If the activation pull request was never merged, skip steps 1, 2 and 5 and
+continue from step 3. On either path, do step 3 before starting Compose and do
+step 6 before declaring recovery complete.
+
+1. Revert the activation pull request in `alexandria-platform`, but keep the
+   `mouseion` AppProject source permission while Application `mouseion` is still
+   live. Argo CD validates the Application against its project when it confirms
+   the Application's deletion, so removing the project's
+   `ghcr.io/justin-hayes/mouseion` source first would make the confirmation
+   fail, as in [the Metrics Server rollback](rollback-or-rebuild.md#give-metrics-server-back-to-k3s).
 
    ```bash
    cd /home/justin/Code/alexandria-platform
    git switch main
    git pull --ff-only
    git switch -c revert-move-mouseion
-   git revert --no-edit "$(gh pr view 68 --repo justin-hayes/alexandria-platform --json mergeCommit --jq .mergeCommit.oid)"
+   MERGE=$(gh pr view 68 --repo justin-hayes/alexandria-platform --json mergeCommit --jq .mergeCommit.oid)
+   git revert --no-edit "$MERGE"
+   git checkout "$MERGE" -- clusters/homelab/bootstrap/projects.yaml
+   git commit --amend --no-edit
+   python3 scripts/validate_repository.py all
+   ```
+
+   The checkout and amend revert the Application, route and namespace labels
+   while leaving the `mouseion` project's `sourceRepos` entry
+   `ghcr.io/justin-hayes/mouseion` in place. `validate_repository.py all` must
+   exit 0 before pushing. If `git revert` reports a conflict, resolve it in the
+   revert pull request by restoring the declaration from before the activation
+   while keeping that project source permission and later unrelated changes;
+   never merge with conflict markers, and never edit live resources instead.
+
+   Push, open the pull request, and wait for its checks:
+
+   ```bash
+   cd /home/justin/Code/alexandria-platform
    git push -u origin revert-move-mouseion
-   gh pr create --base main --title "Go back to Compose Mouseion" --body "Reverts the Mouseion activation merged in #68 so Application mouseion is removed and Compose can run again."
-   gh pr checks --watch
-   gh pr merge --squash
+   gh pr create --base main --title "Go back to Compose Mouseion" --body "Reverts the Mouseion activation merged in #68 except the mouseion project source permission, which stays until Application mouseion deletion is confirmed."
+   gh pr checks revert-move-mouseion --watch
+   ```
+
+   All checks pass before merging; if a check fails, stop and fix it. Only then:
+
+   ```bash
+   cd /home/justin/Code/alexandria-platform
+   gh pr merge revert-move-mouseion --squash
    git switch main
    git pull --ff-only
    ```
-
-   Run the platform repository's own `python3 scripts/validate_repository.py all`
-   before pushing, and wait for the platform checks to pass before merging. If
-   `git revert` reports a conflict, resolve it in the revert pull request by
-   restoring the declaration from before the activation while keeping later
-   unrelated changes; never merge with conflict markers, and never edit live
-   resources instead.
 
 2. Confirm the deletion of Application `mouseion` in Argo CD. Deletion waits for
    that confirmation, so the revert alone does not stop Mouseion. In Argo CD at
@@ -432,34 +510,27 @@ merged, skip the revert and confirmation and start Compose again with step 3.
    argocd app confirm-deletion mouseion
    ```
 
-   Wait for the Application to disappear, then require that namespace `mouseion`
-   has no Pod:
+   The `mouseion` project source kept in step 1 lets the second confirmation
+   pass. Wait for the Application to disappear:
 
    ```bash
    cd /home/justin/Code/alexandria-infra
    kubectl --context alexandria-talos -n argocd get application mouseion
+   ```
+
+   It prints `Error from server (NotFound)`.
+
+3. Before starting Compose on either path, confirm that namespace `mouseion` has
+   no Pod and that the database schema is still clean and unchanged:
+
+   ```bash
+   cd /home/justin/Code/alexandria-infra
    kubectl --context alexandria-talos -n mouseion get pods
    ```
 
-   The first prints `Error from server (NotFound)`, and the second prints
-   `No resources found in mouseion namespace.` Hard stop: do not start Compose
-   before that. If any Pod remains, wait and repeat.
-
-3. Start Compose `web` and `nlp`, and check `check-objects` and sign-in:
-
-   ```bash
-   cd /home/justin/Code/mouseion
-   docker compose up -d web nlp
-   docker compose ps web nlp
-   docker compose run --rm --no-deps web check-objects
-   ```
-
-   `docker compose ps web nlp` shows both services Up (web healthy);
-   `check-objects` prints `checked N objects: 0 missing, 0 damaged`. Sign in at
-   the old address in `.env` (`MOUSEION_PUBLIC_URL`), and open a Book.
-
-4. Hard stop: if the database migration version has changed since the start,
-   Compose may not run on it. Read it again:
+   It prints `No resources found in mouseion namespace.` Hard stop: do not start
+   Compose before that. If any Pod remains, wait and repeat. Then read the
+   migration version:
 
    ```bash
    cd /home/justin/Code/mouseion
@@ -473,11 +544,95 @@ merged, skip the revert and confirmation and start Compose again with step 3.
    )
    ```
 
-   Compare the printed version with the one recorded before the move. If it is
-   unchanged, the way back is complete. If it has changed, fix forward, or
-   restore both data services to the restore point using
+   It prints `<version>|f`, with the same version recorded before the move and
+   dirty flag `f` (clean). Hard stop: if the version has changed or the flag is
+   `t`, do not start Compose. If it has changed, fix forward, or restore both
+   data services to the restore point using
    [PostgreSQL backup and recovery](../postgresql/backup-and-recovery.md) and
    [Garage backup and recovery](../garage/backup-and-recovery.md).
+
+4. Start Compose `web` and `nlp`, and check `check-objects` and sign-in:
+
+   ```bash
+   cd /home/justin/Code/mouseion
+   docker compose up -d web nlp
+   docker compose ps web nlp
+   docker compose run --rm --no-deps web check-objects
+   ```
+
+   `docker compose ps web nlp` shows both services Up (web healthy);
+   `check-objects` prints `checked N objects: 0 missing, 0 damaged`. Sign in at
+   the old address in `.env` (`MOUSEION_PUBLIC_URL`), and open a Book.
+
+   If step 8 had already changed client addresses, point every client back to
+   the Compose address in `MOUSEION_PUBLIC_URL`: in each KOReader Device restore
+   the plugin server address, progress sync custom server address and OPDS
+   catalog address; in each Calibre library's plugin settings restore the
+   Mouseion address; then sign in at that address in each browser. Signing in on
+   the Compose server alone is not enough while a client still points at
+   `https://mouseion.apps.justinhayes.me`; change every client back before
+   declaring recovery complete.
+
+5. Only if step 1 ran, remove the temporary `mouseion` project source permission
+   in a follow-up `alexandria-platform` pull request now that the Application is
+   gone. In `clusters/homelab/bootstrap/projects.yaml`, change the `mouseion`
+   project's `sourceRepos` entry `ghcr.io/justin-hayes/mouseion` back to
+   `oci://ghcr.io/justin-hayes/mouseion/chart` and restore its pre-activation
+   description:
+
+   ```bash
+   cd /home/justin/Code/alexandria-platform
+   git switch main
+   git pull --ff-only
+   git switch -c revert-mouseion-project
+   ```
+
+   Edit that file, then validate in the same checkout:
+
+   ```bash
+   cd /home/justin/Code/alexandria-platform
+   python3 scripts/validate_repository.py all
+   ```
+
+   `validate_repository.py all` must exit 0 before pushing. Push, open the
+   follow-up pull request, wait for its checks, and merge it:
+
+   ```bash
+   cd /home/justin/Code/alexandria-platform
+   git push -u origin revert-mouseion-project
+   gh pr create --base main --title "Restore the mouseion AppProject source" --body "Removes the temporary mouseion project source permission kept for the Application deletion confirmation."
+   gh pr checks revert-mouseion-project --watch
+   ```
+
+   All checks pass before merging; if a check fails, stop and fix it. Only then:
+
+   ```bash
+   cd /home/justin/Code/alexandria-platform
+   gh pr merge revert-mouseion-project --squash
+   git switch main
+   git pull --ff-only
+   ```
+
+6. On either path, rerun local validation and the applicable readiness gates
+   before declaring recovery complete:
+
+   ```bash
+   cd /home/justin/Code/alexandria-infra
+   git switch main
+   git pull --ff-only
+   python3 scripts/validate_repository.py all
+   python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/
+   python3 scripts/verify_platform.py --verdict MouseionReady --report docs/evidence/platform/
+   ```
+
+   `validate_repository.py all` exits 0; `PlatformReady` ends with
+   `PlatformReady: granted` and exits 0; `MouseionReady` ends with
+   `MouseionReady: withheld` and exits 1, with exactly the three allowlisted
+   `FAIL` lines `mouseion-active`, `mouseion-deployed` and `mouseion-serving`.
+   Any other result stops: fix the declaration and repeat this step before
+   declaring recovery complete. The two `--report` outputs are the `LIFE-03`
+   sanitized recovery reports; commit them and the failed-move evidence as
+   described in the next section.
 
 Record a failed move as evidence as in the next section; the move ticket stays
 open.
@@ -495,8 +650,16 @@ time, the newest object-store snapshot time and short ID; the `PlatformReady`
 and `MouseionReady` results before the move; the smoke and operator-device
 results; the rollout and `check-objects` summaries; every manual check, including
 the KOReader queued-report and new-sync result and the temporary-Pod refusal; the
-address changes and browser sign-ins; every hard gate; and, for a failed move,
-the reason and the way-back results. If a generated verifier report is committed,
+address changes and browser sign-ins; the move-day removal of the three
+allowlist entries and the `MouseionReady: granted` result with the empty
+allowlist; every hard gate; and, for a failed move, the reason and the way-back
+results, including the local validation, the recovered `PlatformReady: granted`
+and `MouseionReady: withheld` results (`mouseion-active`, `mouseion-deployed`
+and `mouseion-serving` allowlisted), client-address restoration and the
+committed sanitized recovery reports. The seven-day acceptance evidence in
+`alexandria-infra#311` records both the move-day `MouseionReady: granted` verdict
+and the second `MouseionReady: granted` verdict at least seven days later. If a
+generated verifier report is committed,
 commit only the sanitized report written by `verify_platform.py --report` under
 `docs/evidence/platform/`.
 

@@ -903,9 +903,12 @@ class PlatformRunbookTests(unittest.TestCase):
 
     def test_script_commands_run_from_the_repository_root(self) -> None:
         fence = re.compile(r"```bash\n(.*?)```", re.DOTALL)
-        canonical_root = "/home/justin/Code/alexandria-infra"
+        canonical_roots = (
+            "/home/justin/Code/alexandria-infra",
+            "/home/justin/Code/alexandria-platform",
+        )
         for name, text in self.document_texts.items():
-            cwd = canonical_root
+            cwd = canonical_roots[0]
             for block in fence.findall(text):
                 for line in block.splitlines():
                     command = line.strip()
@@ -915,10 +918,10 @@ class PlatformRunbookTests(unittest.TestCase):
                             target if target.startswith("/") else posixpath.join(cwd, target)
                         )
                     elif "python3 scripts/" in command:
-                        self.assertEqual(
+                        self.assertIn(
                             cwd,
-                            canonical_root,
-                            f"docs/platform/{name} runs {command!r} from {cwd}, not the repository root",
+                            canonical_roots,
+                            f"docs/platform/{name} runs {command!r} from {cwd}, not a repository root",
                         )
 
     def test_rotate_bundles_before_revoking_old_credentials(self) -> None:
@@ -1246,9 +1249,123 @@ class PlatformRunbookTests(unittest.TestCase):
             "argocd app confirm-deletion root",
             "argocd app confirm-deletion mouseion",
             "-n mouseion get pods",
-            "docker compose up -d web nlp",
             "schema_migrations",
+            "docker compose up -d web nlp",
         )
+
+    def test_move_mouseion_way_back_keeps_project_source_until_deletion_confirmed(
+        self,
+    ) -> None:
+        back = self.runbook_texts["move-mouseion.md"].split("## Rollback or rebuild")[1]
+        back = back.split("## Retained evidence")[0]
+        flat = flat_text(back)
+        self.assertIn(
+            'git checkout "$MERGE" -- clusters/homelab/bootstrap/projects.yaml',
+            back,
+        )
+        self.assertIn("Argo CD validates the Application against its project", flat)
+        self.assertLess(
+            back.index("argocd app confirm-deletion mouseion"),
+            back.index("oci://ghcr.io/justin-hayes/mouseion/chart"),
+        )
+        self.assertIn("follow-up", flat)
+
+    def test_move_mouseion_way_back_guards_both_paths_and_revalidates(self) -> None:
+        move = self.runbook_texts["move-mouseion.md"]
+        back = move.split("## Rollback or rebuild")[1].split("## Retained evidence")[0]
+        flat = flat_text(back)
+        self.assertIn(
+            "If the activation pull request was never merged, skip steps 1, 2 and 5 "
+            "and continue from step 3.",
+            flat,
+        )
+        step3 = back[back.index("3. Before starting Compose") : back.index("4. Start Compose")]
+        self.assertIn(
+            "kubectl --context alexandria-talos -n mouseion get pods", step3
+        )
+        self.assertIn("schema_migrations", step3)
+        self.assertIn("same version recorded before the move", flat_text(step3))
+        self.assertIn("dirty flag `f`", flat_text(step3))
+        self.assertLess(
+            back.index("schema_migrations"),
+            back.index("docker compose up -d web nlp"),
+        )
+        validation_blocks = [
+            block
+            for block in bash_blocks(back)
+            if "validate_repository.py all" in block
+        ]
+        self.assertTrue(validation_blocks)
+        for block in validation_blocks:
+            for forbidden in ("git push", "gh pr create", "gh pr merge"):
+                self.assertNotIn(forbidden, block)
+        step6 = back[back.index("6. On either path") :]
+        flat_step6 = flat_text(step6)
+        for expected in (
+            "python3 scripts/validate_repository.py all",
+            "python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/",
+            "python3 scripts/verify_platform.py --verdict MouseionReady --report docs/evidence/platform/",
+            "PlatformReady: granted",
+            "MouseionReady: withheld",
+            "mouseion-active",
+            "mouseion-deployed",
+            "mouseion-serving",
+            "LIFE-03",
+        ):
+            self.assertIn(expected, flat_step6)
+        self.assertLess(
+            flat_step6.index("python3 scripts/validate_repository.py all"),
+            flat_step6.index("PlatformReady --report"),
+        )
+        for expected in (
+            "point every client back",
+            "KOReader Device",
+            "Calibre library",
+            "Signing in on the Compose server alone is not enough",
+        ):
+            self.assertIn(expected, flat)
+
+    def test_move_mouseion_separates_move_day_success_from_seven_day_acceptance(
+        self,
+    ) -> None:
+        move = self.runbook_texts["move-mouseion.md"]
+        flat = flat_text(move)
+        for expected in (
+            'remove `mouseion-active`',
+            '`"MouseionReady": {}` (an empty allowlist)',
+            "move-day success evidence",
+            "no allowlisted failure and an empty allowlist",
+            "second `MouseionReady: granted` verdict at least seven days later",
+            "https://github.com/justin-hayes/alexandria-infra/issues/311",
+            "No newer Mouseion release is deployed and no schema change is made until "
+            "the move is accepted",
+            "The move is accepted only after seven days with `MouseionReady` granted on "
+            "the first (move) day and again at least seven days later",
+        ):
+            self.assertIn(expected, flat)
+        evidence = flat_text(move.split("## Retained evidence")[1])
+        for expected in (
+            "move-day removal of the three allowlist entries",
+            "`MouseionReady: granted` result with the empty allowlist",
+            "seven-day acceptance evidence in `alexandria-infra#311`",
+            "second `MouseionReady: granted` verdict at least seven days later",
+            "recovered `PlatformReady: granted` and `MouseionReady: withheld` results",
+        ):
+            self.assertIn(expected, evidence)
+
+    def test_move_mouseion_merge_check_stops_before_ready_and_merge(self) -> None:
+        move = self.runbook_texts["move-mouseion.md"]
+        step6 = move[move.index("#### 6.") : move.index("#### 7.")]
+        checks = [block for block in bash_blocks(step6) if "gh pr checks 68" in block]
+        actions = [block for block in bash_blocks(step6) if "gh pr merge 68" in block]
+        self.assertEqual(len(checks), 1)
+        self.assertEqual(len(actions), 1)
+        self.assertNotIn("gh pr ready 68", checks[0])
+        self.assertNotIn("gh pr merge 68", checks[0])
+        self.assertNotIn("gh pr checks", actions[0])
+        flat = flat_text(step6)
+        self.assertIn("If any check fails, stop: do not mark the pull request ready or merge it", flat)
+        self.assertIn("Only when every check has passed", flat)
 
     def test_move_mouseion_is_linked_beside_going_back(self) -> None:
         rollback = self.runbook_texts["rollback-or-rebuild.md"]
