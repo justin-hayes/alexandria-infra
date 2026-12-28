@@ -81,7 +81,14 @@ argocd login argocd.apps.justinhayes.me --sso --grpc-web
 argocd account can-i sync applications '*/*'
 ```
 
-The second command must answer `yes`. Keep the pattern `*/*`: Argo CD names an application `<project>/<name>`, so it answers `no` to a plain `*` even for an administrator.
+If the browser is on another machine, forward the port from there and open the link that the second command prints. Forward to `127.0.0.1`, not `localhost`: the CLI listens on IPv4 only, and `localhost` can mean `::1`.
+
+```bash
+ssh -L 8085:127.0.0.1:8085 justin@192.168.0.100
+argocd login argocd.apps.justinhayes.me --sso --grpc-web --sso-launch-browser=false
+```
+
+`argocd account can-i` must answer `yes`. Keep the pattern `*/*`: Argo CD names an application `<project>/<name>`, so it answers `no` to a plain `*` even for an administrator.
 
 A session ends 8 hours after sign-in, in the browser and in the CLI; no refresh
 token is issued, so sign in again. Restarting `argocd-dex-server` signs everyone
