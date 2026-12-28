@@ -25,7 +25,9 @@ this repository on `main`.
 
 - The admin kubeconfig at `~/.kube/config` with context `alexandria-talos` (the
   Ansible-held admin kubeconfig remains break-glass authority, `ACCESS-08`).
-  Never share or copy it into the repository or evidence.
+  Never share or copy it into the repository or evidence. Its certificate lasts a
+  year; to renew the entry, or to make it again, follow
+  [once a year](update-talos-nodes.md#once-a-year).
 - `talosconfig`, the other break-glass credential: it controls the Nodes
   themselves through the Talos API, which has no SSH beside it. The site
   playbook keeps it at `~/.config/alexandria/talos/talosconfig`, mode `0600`.

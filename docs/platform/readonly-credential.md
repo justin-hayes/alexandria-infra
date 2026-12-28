@@ -157,9 +157,13 @@ python3 scripts/verify_platform.py --gate readonly-credential
 - If issuing fails, the earlier credential file is left unchanged and works until
   it expires. Correct the reported cause and run the script again; each run uses
   a new request name.
-- A rebuilt cluster has a new CA, so the old file no longer works. Pass
-  `--context alexandria-talos` to the readiness command until the credential has been
-  issued again, as in [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
+- A rebuild with the same `vault_talos_secrets` keeps the CA, so a credential
+  that has not expired works again once Argo CD has restored its binding, and so
+  does a lost copy: keep the binding removed in Git, not only paused, until that
+  copy has expired. With new secrets the old file no longer works. In both cases
+  pass `--context alexandria-talos` to the readiness command until the credential
+  has been issued again, as in
+  [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
 - With no `--context` or `--kubeconfig`, a missing or expired file makes the
   readiness command exit 2 and name the script. It never switches to the admin
   file.

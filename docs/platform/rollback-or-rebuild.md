@@ -124,7 +124,27 @@ failed change was made live rather than in source, treat it as an emergency
 change and follow [return to Git](return-to-git.md); never keep the live value
 as the new declaration without a reviewed source change.
 
+### Check the result
+
+Rerun the local and end-to-end gates after the rollback:
+
+```bash
+python3 scripts/validate_repository.py all
+python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos
+python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos \
+  --report docs/evidence/platform/
+```
+
+If the hard gate persists after one source-level corrective attempt or 60
+minutes of diagnosis, restore the previous declaration and rerun both gates.
+If the prior declaration still cannot reproduce the previous verdict, stop
+rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
+
 ### Give local storage back to k3s
+
+This is #255's own rollback, on k3s. It is not part of going back from Talos,
+which is [Going back](switch-to-talos.md#going-back). It needs a checkout whose
+`cluster_platform` is `k3s` in `ansible/group_vars/all/vars.yml`; stop otherwise.
 
 Argo CD supplies the `local-path` StorageClass, and k3s runs with
 `--disable=local-storage` (`BOOT-03`, `WORKLOAD-07`, ADR 0010 §6). Going back
@@ -167,7 +187,19 @@ provisioners never own one class.
    kubectl --context k3s-ansible -n kube-system get deployment local-path-provisioner
    ```
 
+7. Run the local and end-to-end gates:
+
+   ```bash
+   python3 scripts/validate_repository.py all
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible \
+     --report docs/evidence/platform/
+   ```
+
 ### Give Metrics Server back to k3s
+
+This is #255's own rollback, on k3s. It is not part of going back from Talos,
+which is [Going back](switch-to-talos.md#going-back). It needs a checkout whose
+`cluster_platform` is `k3s` in `ansible/group_vars/all/vars.yml`; stop otherwise.
 
 Argo CD supplies Metrics Server, and k3s runs with `--disable=metrics-server`
 (`BOOT-03`, ADR 0010 §6). Both copies use the same `APIService` and
@@ -201,21 +233,13 @@ copy back. `kubectl top` does not work in between; nothing else uses metrics.
    kubectl --context k3s-ansible top nodes
    ```
 
-### Check the result
+6. Run the local and end-to-end gates:
 
-Rerun the local and end-to-end gates after the rollback:
-
-```bash
-python3 scripts/validate_repository.py all
-python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos
-python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos \
-  --report docs/evidence/platform/
-```
-
-If the hard gate persists after one source-level corrective attempt or 60
-minutes of diagnosis, restore the previous declaration and rerun both gates.
-If the prior declaration still cannot reproduce the previous verdict, stop
-rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
+   ```bash
+   python3 scripts/validate_repository.py all
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible \
+     --report docs/evidence/platform/
+   ```
 
 ## Expected results
 

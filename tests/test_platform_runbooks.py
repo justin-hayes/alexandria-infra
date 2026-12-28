@@ -580,6 +580,34 @@ class SwitchStepTests(BlockRunner):
                     self.assertNotIn("PROXMOX_VE_API_TOKEN=", command)
 
 
+def encrypt_vault(home: Path, vault: Path, content: str, passphrase: str) -> None:
+    """Encrypt a throwaway Vault. The passphrase and the content reach
+    ansible-vault through pipes, so neither is ever stored in clear text."""
+    reader, writer = os.pipe()
+    try:
+        with os.fdopen(writer, "w", encoding="utf-8") as pipe:
+            pipe.write(passphrase)
+        subprocess.run(
+            [
+                "ansible-vault",
+                "encrypt",
+                "--vault-password-file",
+                f"/dev/fd/{reader}",
+                "--output",
+                vault,
+                "-",
+            ],
+            env={**os.environ, "HOME": str(home)},
+            input=content,
+            pass_fds=(reader,),
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        os.close(reader)
+
+
 class TalosSecretCheckTests(BlockRunner):
     """The real ansible-vault and talosctl, with throwaway secrets and Vault."""
 
@@ -590,15 +618,14 @@ class TalosSecretCheckTests(BlockRunner):
         cls.talosctl = shutil.which("talosctl")
         if cls.talosctl is None or shutil.which("ansible-vault") is None:
             raise AssertionError("talosctl 1.15.0 and ansible-vault must be on PATH")
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "secrets.yaml"
-            subprocess.run(
-                [cls.talosctl, "gen", "secrets", "-o", str(path)],
-                check=True,
-                capture_output=True,
-                timeout=120,
-            )
-            cls.secrets = path.read_text(encoding="utf-8")
+        # To standard output, so that no file holds the secrets.
+        cls.secrets = subprocess.run(
+            [cls.talosctl, "gen", "secrets", "-o", "/dev/stdout", "--force"],
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        ).stdout
 
         def leaves(value: object):
             if isinstance(value, dict):
@@ -628,31 +655,7 @@ class TalosSecretCheckTests(BlockRunner):
     ) -> subprocess.CompletedProcess[str]:
         vault = self.repo / "ansible/group_vars/all/vault.yml"
         vault.parent.mkdir(parents=True, exist_ok=True)
-        # The passphrase and the content reach ansible-vault through pipes, so
-        # neither is ever stored in clear text.
-        reader, writer = os.pipe()
-        try:
-            with os.fdopen(writer, "w", encoding="utf-8") as pipe:
-                pipe.write(self.PASSPHRASE)
-            subprocess.run(
-                [
-                    "ansible-vault",
-                    "encrypt",
-                    "--vault-password-file",
-                    f"/dev/fd/{reader}",
-                    "--output",
-                    vault,
-                    "-",
-                ],
-                env={**os.environ, "HOME": str(self.home)},
-                input=content,
-                pass_fds=(reader,),
-                check=True,
-                capture_output=True,
-                text=True,
-            )
-        finally:
-            os.close(reader)
+        encrypt_vault(self.home, vault, content, self.PASSPHRASE)
         self.assertTrue(
             vault.read_text(encoding="utf-8").startswith("$ANSIBLE_VAULT;")
         )
@@ -1913,13 +1916,62 @@ class TalosEverydayRunbookTests(BlockRunner):
                 )
         rollback = self.read("rollback-or-rebuild.md")
         outside = re.sub(
-            r"### Give local storage back to k3s.*?### Check the result",
+            r"### Give local storage back to k3s.*?## Expected results",
             "",
             rollback,
             flags=re.DOTALL,
         )
         self.assertNotIn("k3s", outside)
         self.assertNotIn("reset.yml", rollback)
+
+    def test_the_k3s_sections_stay_apart_from_going_back(self) -> None:
+        rollback = self.read("rollback-or-rebuild.md")
+        self.stub("python3", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
+        for heading in ("local storage", "Metrics Server"):
+            with self.subTest(heading):
+                section = rollback.split(f"### Give {heading} back to k3s")[1]
+                section = re.split(r"\n##+ ", section)[0]
+                top = re.sub(r"\s+", " ", section.split("\n1. ")[0])
+                for expected in (
+                    "#255",
+                    "not part of going back from Talos",
+                    "(switch-to-talos.md#going-back)",
+                    "`cluster_platform` is `k3s`",
+                ):
+                    self.assertIn(expected, top)
+                self.assertNotIn("alexandria-talos", section)
+                self.log.write_text("", encoding="utf-8")
+                self.run_blocks(one_block(section, "verify_platform.py"))
+                self.assertEqual(
+                    self.log.read_text(encoding="utf-8").splitlines(),
+                    [
+                        "scripts/validate_repository.py all",
+                        "scripts/verify_platform.py --verdict BootstrapReady"
+                        " --context k3s-ansible --report docs/evidence/platform/",
+                    ],
+                )
+        self.assertLess(
+            rollback.index("### Check the result"),
+            rollback.index("### Give local storage back to k3s"),
+        )
+
+    def test_a_rebuild_does_not_end_an_old_read_only_credential(self) -> None:
+        flat = re.sub(r"\s+", " ", self.read("readonly-credential.md"))
+        self.assertNotIn("A rebuilt cluster has a new CA", flat)
+        self.assertIn("same `vault_talos_secrets` keeps the CA", flat)
+
+    def test_break_glass_links_the_admin_entry_renewal(self) -> None:
+        text = self.read("break-glass-argocd-port-forward.md")
+        self.assertIn(
+            "(update-talos-nodes.md#once-a-year)",
+            text.split("## Prerequisites")[1].split("\n## ")[0],
+        )
+        self.assertIn("\n### Once a year\n", self.read("update-talos-nodes.md"))
+
+    def test_the_readme_claims_no_verdict_that_talos_has_not_earned(self) -> None:
+        flat = re.sub(r"\s+", " ", (ROOT / "README.md").read_text(encoding="utf-8"))
+        self.assertNotIn("Argo CD, proven at `BootstrapReady`", flat)
+        self.assertIn("on Talos it is not proven until", flat)
 
     def test_a_node_is_inspected_with_talosctl(self) -> None:
         self.stub("talosctl", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
@@ -1963,8 +2015,54 @@ class TalosEverydayRunbookTests(BlockRunner):
     def test_the_build_spec_points_to_the_rebuild_runbook(self) -> None:
         text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
         self.assertIn("(../platform/rebuild-from-empty-nodes.md)", text)
-        for gone in ("playbooks/reset.yml", "playbooks/site.yml", "v1.36.8+k3s1"):
+        for gone in (
+            "playbooks/reset.yml",
+            "playbooks/site.yml",
+            "v1.36.8+k3s1",
+            "tofu destroy",
+        ):
             self.assertNotIn(gone, text)
+
+    def test_the_build_spec_creates_vms_only_on_an_empty_host(self) -> None:
+        text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
+        for link in ("switch-to-talos.md", "rebuild-from-empty-nodes.md"):
+            self.assertIn(f"(../platform/{link})", text)
+        self.assertLess(text.index("qm list"), text.index("tofu apply"))
+        check = one_block(text, "qm list")
+        header = "VMID NAME STATUS\\n"
+        for name, listed, stops in (
+            ("empty host", "", False),
+            ("only others", header + "200 db01 running\\n", False),
+            ("k3s Node", header + "101 node01 stopped\\n", True),
+            ("Talos Node", header + "203 talos-node03 running\\n", True),
+        ):
+            with self.subTest(name):
+                self.stub("qm", f"#!/usr/bin/env bash\nprintf '{listed}'\n")
+                result = self.run_blocks(check)
+                self.assertEqual("STOP" in result.stdout, stops, result.stderr)
+                self.assertEqual("no Node VM exists" in result.stdout, not stops)
+        self.stub("qm", "#!/usr/bin/env bash\nexit 1\n")
+        result = self.run_blocks(check)
+        self.assertIn("STOP", result.stdout)
+        self.assertNotIn("no Node VM exists", result.stdout)
+
+        (self.repo / "tofu/terraform.tfvars.example").touch()
+        self.run_blocks(one_block(text, "tofu apply"), stdin="throwaway-token\n")
+        self.assertEqual(
+            self.log.read_text(encoding="utf-8").splitlines(),
+            ["init", "apply -var running_nodes=none"],
+        )
+
+    def test_the_build_spec_names_the_pinned_tools(self) -> None:
+        text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
+        versions = (ROOT / "tofu/versions.tofu").read_text(encoding="utf-8")
+        [tofu] = re.findall(r'required_version = "([^"]+)"', versions)
+        self.assertIn(f"OpenTofu {tofu}", text)
+        workflow = (ROOT / ".github/workflows/validate.yml").read_text(encoding="utf-8")
+        for package in ("kubernetes", "ansible-core", "netaddr"):
+            [pin] = set(re.findall(rf"{package}==[0-9.]+", workflow))
+            self.assertIn(pin, text)
+        self.assertNotIn("terraform (", text)
 
 
 class TalosconfigAgainTests(BlockRunner):
@@ -1990,16 +2088,7 @@ class TalosconfigAgainTests(BlockRunner):
         self.talosconfig = self.home / ".config/alexandria/talos/talosconfig"
 
     def make(self, content: str) -> str:
-        password = self.home / "password"
-        password.write_text(self.PASSPHRASE, encoding="utf-8")
-        self.vault.write_text(content, encoding="utf-8")
-        subprocess.run(
-            ["ansible-vault", "encrypt", "--vault-password-file", password, self.vault],
-            env={**os.environ, "HOME": str(self.home)},
-            check=True,
-            capture_output=True,
-        )
-        password.unlink()
+        encrypt_vault(self.home, self.vault, content, self.PASSPHRASE)
         result = self.run_blocks(self.block, stdin=f"{self.PASSPHRASE}\n")
         output = result.stdout + result.stderr
         for value in self.values:

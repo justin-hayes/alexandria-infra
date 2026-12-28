@@ -1,13 +1,17 @@
 # Build spec
 
-Runbook from an empty checkout to the homelab's VMs (PVE 9.2.10, template `9000 debian-13-cloud`, Debian 13). The cluster itself is installed by [rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md).
+How to build the homelab's VMs on an empty Proxmox host (PVE 9.2.10, template
+`9000 debian-13-cloud`, Debian 13). It is not for a host that already has Node
+VMs: to move from k3s use [switch to Talos](../platform/switch-to-talos.md), and
+to rebuild the cluster use
+[rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md).
 
 ## 0. Prereqs on the control machine
 
-- `tofu` (OpenTofu 1.6+) or `terraform` (1.5+)
-- `ansible` (8.0+ / ansible-core 2.15+) + `netaddr` and `kubernetes==32.0.1` Python packages
-- `kubectl`
-- `helm` (3.x)
+- OpenTofu 1.13.13
+- `ansible-core==2.19.2`, `netaddr==1.3.0` and `kubernetes==32.0.1` Python packages
+- The other tools in the
+  [rebuild prerequisites](../platform/rebuild-from-empty-nodes.md#prerequisites)
 - Proxmox API token with the permissions below
 - SSH key matching the cloud-init key (user `justin`)
 
@@ -36,24 +40,38 @@ ssh-add ~/.ssh/id_ed25519     # enter passphrase once
 
 ## 1. Create the VMs (tofu)
 
+First, on the Proxmox host, check that it holds no Node VM:
+
+```bash
+if VMS="$(qm list)"; then
+  awk '$2 ~ /^(talos-)?node0[1-3]$/ { print "STOP: Node VM " $1 " " $2 " exists"; found = 1 }
+    END { if (!found) print "no Node VM exists" }' <<<"$VMS"
+else
+  echo "STOP: qm list failed"
+fi
 ```
+
+Go on only after `no Node VM exists`. Otherwise stop, and use the switch or the
+rebuild runbook. Then, on the control machine:
+
+```bash
 cd tofu
 cp terraform.tfvars.example terraform.tfvars   # fill endpoint, node, ssh key
-export PROXMOX_VE_ENDPOINT=... PROXMOX_VE_API_TOKEN=...
+export PROXMOX_VE_ENDPOINT=...
 # PVE serves a self-signed cert; skip TLS verification for it (homelab):
 export PROXMOX_VE_INSECURE=true
+read -rsp 'Proxmox API token: ' PROXMOX_VE_API_TOKEN && export PROXMOX_VE_API_TOKEN; echo
 tofu init
-tofu plan
-tofu apply
+tofu apply -var running_nodes=none
+cd ..
 ```
 
 > **TLS note:** the bpg provider verifies the PVE TLS cert by default. For the homelab's self-signed cert, set `PROXMOX_VE_INSECURE=true` (skips verification) or point the provider at the PVE CA via `PROXMOX_VE_CA_FILE` if you prefer to trust rather than disable verification. This is intentionally an env var, not committed config.
 
-The configuration also declares the three Talos VMs that are the cluster's Nodes,
-and `tofu apply` creates and starts them (see
-[Install the cluster](#2-install-the-cluster)). The three k3s VMs below, cloned
-from template `9000 debian-13-cloud` on `local-lvm`, are declared too and stay
-stopped:
+`running_nodes=none` creates every Node VM stopped, so that no Node runs before
+its firewall is set. The configuration declares the three Talos VMs that are the
+cluster's Nodes, and the three k3s VMs below, cloned from template
+`9000 debian-13-cloud` on `local-lvm`:
 
 | name   | role   | ipv4           | cores | ram  | disk |
 |--------|--------|----------------|-------|------|------|
@@ -74,8 +92,6 @@ For any declared Standalone VM, `site.yml` applies the Standalone VM baseline:
 LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and
 unattended security updates.
 
-## Teardown / rollback
+## Rollback
 
-- VMs: `tofu destroy`
-- Cluster rebuild:
-  [rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md).
+[Rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md).
