@@ -12,19 +12,16 @@ import yaml
 ROOT = Path(__file__).parents[1]
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 VARS = ROOT / "ansible/group_vars/all/vars.yml"
+SITE = ROOT / "ansible/playbooks/site.yml"
 BASELINE_VALUES = ROOT / "tests/fixtures/network/default-cilium-values.yml"
 DATAPATH_ASSERTION = "Confirm the active Cilium datapath settings"
 SOCKET_ASSERTION = (
     "cilium_config.resources[0].data['bpf-lb-sock-hostns-only'] == 'true'"
 )
+# What site.yml passes when it imports the playbook for Talos.
 TALOS_INPUTS = {
-    "kubeconfig_path": "/test/.config/alexandria/talos/kubeconfig",
-    "kube_context": "alexandria-talos",
-    "kube_api_endpoint": "192.168.0.17",
-    "expected_nodes": 2,
+    "expected_nodes": 3,
     "ipam_mode": "kubernetes",
-    "lb_ipam_pool_start": "192.168.0.248",
-    "lb_ipam_pool_stop": "192.168.0.248",
     "extra_cilium_values": {
         "cgroup": {
             "autoMount": {"enabled": False},
@@ -72,6 +69,12 @@ def load_playbook() -> dict:
 
 def load_variables() -> dict:
     return yaml.safe_load(VARS.read_text())
+
+
+def talos_variables() -> dict:
+    variables = {**load_variables(), "cluster_platform": "talos"}
+    variables["kube_context"] = render(variables["kube_context"], variables)
+    return variables
 
 
 def combine(first: Any, second: Any, recursive: bool = False) -> Any:
@@ -412,11 +415,25 @@ class BootstrapNetworkTests(unittest.TestCase):
             ready_condition(cluster_nodes={"resources": [{}, {}]}, **resolved)
         )
 
+    def test_site_playbook_passes_inputs_for_talos_only(self) -> None:
+        imports = {
+            item["when"]: item.get("vars")
+            for item in yaml.safe_load(SITE.read_text())
+            if item.get("ansible.builtin.import_playbook") == PLAYBOOK.name
+        }
+        self.assertEqual(
+            imports,
+            {
+                "cluster_platform == 'k3s'": None,
+                "cluster_platform == 'talos'": TALOS_INPUTS,
+            },
+        )
+
     def test_talos_inputs_render_cilium_values_pool_and_node_count(
         self,
     ) -> None:
         play = load_playbook()
-        variables = load_variables()
+        variables = talos_variables()
         resolved = play_variables(play, variables, TALOS_INPUTS)
         values = helm_values(play, variables, TALOS_INPUTS)
 
@@ -425,7 +442,7 @@ class BootstrapNetworkTests(unittest.TestCase):
             values["ipam"]["operator"]["clusterPoolIPv4PodCIDRList"],
             ["10.42.0.0/16"],
         )
-        self.assertEqual(values["k8sServiceHost"], "192.168.0.17")
+        self.assertEqual(values["k8sServiceHost"], "192.168.0.10")
         self.assertEqual(
             values["cgroup"],
             {"autoMount": {"enabled": False}, "hostRoot": "/sys/fs/cgroup"},
@@ -463,7 +480,7 @@ class BootstrapNetworkTests(unittest.TestCase):
         )
         self.assertEqual(
             definition["spec"]["blocks"],
-            [{"start": "192.168.0.248", "stop": "192.168.0.248"}],
+            [{"start": "192.168.0.240", "stop": "192.168.0.247"}],
         )
 
         namespace_task = task_by_name(
@@ -482,7 +499,7 @@ class BootstrapNetworkTests(unittest.TestCase):
             },
         )
 
-        self.assertEqual(resolved["expected_nodes"], 2)
+        self.assertEqual(resolved["expected_nodes"], 3)
         ready_task = task_by_name(
             play, "Confirm the complete three-Node cluster is Ready"
         )
@@ -490,12 +507,12 @@ class BootstrapNetworkTests(unittest.TestCase):
             ready_task["ansible.builtin.assert"]["that"]
         )
         self.assertTrue(
-            ready_condition(cluster_nodes={"resources": [{}, {}]}, **resolved)
-        )
-        self.assertFalse(
             ready_condition(
                 cluster_nodes={"resources": [{}, {}, {}]}, **resolved
             )
+        )
+        self.assertFalse(
+            ready_condition(cluster_nodes={"resources": [{}, {}]}, **resolved)
         )
 
         hubble_task = task_by_name(
@@ -505,12 +522,12 @@ class BootstrapNetworkTests(unittest.TestCase):
             hubble_task["until"]
         )
         self.assertTrue(
-            hubble_until(hubble_peers={"stdout": "true\ntrue"}, **resolved)
-        )
-        self.assertFalse(
             hubble_until(
                 hubble_peers={"stdout": "true\ntrue\ntrue"}, **resolved
             )
+        )
+        self.assertFalse(
+            hubble_until(hubble_peers={"stdout": "true\ntrue"}, **resolved)
         )
 
         datapath_task = task_by_name(play, DATAPATH_ASSERTION)
@@ -593,27 +610,10 @@ class BootstrapNetworkTests(unittest.TestCase):
             )
         )
 
-        talos = play_variables(play, load_variables(), TALOS_INPUTS)
-        self.assertTrue(
-            assertion_passes(
-                confirm,
-                **talos,
-                kubeconfig_cluster_server={
-                    "rc": 0,
-                    "stdout": "https://192.168.0.17:6443\n",
-                },
-            )
-        )
-        self.assertFalse(
-            assertion_passes(
-                confirm,
-                **talos,
-                kubeconfig_cluster_server={
-                    "rc": 0,
-                    "stdout": "https://192.168.0.10:6443\n",
-                },
-            )
-        )
+        talos = play_variables(play, talos_variables(), TALOS_INPUTS)
+        argv = render(read_task["ansible.builtin.command"]["argv"], talos)
+        self.assertIn("alexandria-talos", argv)
+        self.assertEqual(talos["kube_api_endpoint"], "192.168.0.10")
 
         task_names = [task.get("name") for task in play.get("tasks", [])]
         for mutation_name in (

@@ -1,6 +1,6 @@
 ---
-# A missing tool or package would otherwise stop the run after k3s has already
-# restarted. The Python that runs this playbook also runs the localhost modules
+# A missing tool or package would otherwise stop the run after the Nodes have
+# already changed. The Python that runs this playbook also runs the localhost modules
 # and the ansible.utils filters, so the packages must be there.
 - name: Check the control machine before a Node changes
   hosts: localhost
@@ -16,12 +16,6 @@
           "{{ cluster_platform | default('undefined') }}".
         quiet: true
 
-    - name: Refuse Talos until its playbook exists
-      ansible.builtin.assert:
-        that: cluster_platform != 'talos'
-        fail_msg: The Talos playbook does not exist yet.
-        quiet: true
-
     - name: Try the required tools and Python packages
       ansible.builtin.command:
         argv: "{{ item.argv }}"
@@ -31,11 +25,17 @@
         # The pinned kubernetes.core does not support Helm 4.
         - need: Helm 3.x
           argv: [helm, version, --short]
-          output: 'v3\.'
+          output: '^v3\.'
         - need: the Python package kubernetes
           argv: ["{{ ansible_playbook_python }}", -c, import kubernetes]
         - need: the Python package netaddr
           argv: ["{{ ansible_playbook_python }}", -c, import netaddr]
+        - need: "talosctl {{ talos_version | default('') }}"
+          platform: talos
+          argv: [talosctl, version, --client]
+          output: '(?m)^\s*Tag:\s*v{{ talos_version | default("") | regex_escape }}\s*$'
+          shows: 'Tag:'
+      when: item.platform | default(cluster_platform) == cluster_platform
       loop_control:
         label: "{{ item.need }}"
       register: control_machine
@@ -47,14 +47,16 @@
       ansible.builtin.assert:
         that:
           - item.rc == 0
-          - item.stdout is match(item.item.output | default(''))
+          - item.stdout is search(item.item.output | default(''))
         fail_msg: >-
+          {% set lines = (item.stdout or item.stderr or item.msg).splitlines() %}
           The control machine needs {{ item.item.need }}. See the prerequisites
           in docs/platform/rebuild-from-empty-nodes.md.
           "{{ item.item.argv | join(' ') }}" gave:
-          {{ (item.stdout or item.stderr or item.msg).splitlines()
-          | last | default('no output') }}
+          {{ (lines | select('search', item.item.shows | default('')) | list
+          or lines) | last | default('no output') }}
         quiet: true
+      when: item is not skipped
       loop: "{{ control_machine.results }}"
       loop_control:
         label: "{{ item.item.need }}"
@@ -111,14 +113,51 @@
         enabled: true
         state: started
 
-# A condition on an import also skips gathering facts, so no k3s Node is contacted
-# for another platform.
+# A condition on an import also skips gathering facts, so no Node of the other
+# platform is contacted.
 - name: Configure the k3s Nodes
   ansible.builtin.import_playbook: k3s.yml
   when: cluster_platform == 'k3s'
 
-- name: Install and verify the Cilium bootstrap datapath
+- name: Configure the Talos Nodes
+  ansible.builtin.import_playbook: talos.yml
+  when: cluster_platform == 'talos'
+
+- name: Install and verify the Cilium bootstrap datapath on k3s
   ansible.builtin.import_playbook: bootstrap-network.yml
+  when: cluster_platform == 'k3s'
+
+- name: Install and verify the Cilium bootstrap datapath on Talos
+  ansible.builtin.import_playbook: bootstrap-network.yml
+  when: cluster_platform == 'talos'
+  vars:
+    expected_nodes: 3
+    ipam_mode: kubernetes
+    extra_cilium_values:
+      cgroup:
+        autoMount:
+          enabled: false
+        hostRoot: /sys/fs/cgroup
+      securityContext:
+        capabilities:
+          cleanCiliumState:
+            - NET_ADMIN
+            - SYS_ADMIN
+            - SYS_RESOURCE
+          ciliumAgent:
+            - CHOWN
+            - KILL
+            - NET_ADMIN
+            - NET_RAW
+            - IPC_LOCK
+            - SYS_ADMIN
+            - SYS_RESOURCE
+            - DAC_OVERRIDE
+            - FOWNER
+            - SETGID
+            - SETUID
+    cilium_test_namespace_labels:
+      pod-security.kubernetes.io/enforce: privileged
 
 # Deliver the pre-ESO Bitwarden token Secrets before Argo CD waits for the
 # complete catalog. ESO stores and canaries in that catalog depend on them, so
