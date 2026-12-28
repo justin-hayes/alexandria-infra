@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only platform readiness verification (ADR 0008 §4)."""
+"""Platform readiness verification (ADR 0008 §4, ADR 0011)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,7 @@ import urllib.request
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, NamedTuple
 
 import yaml
 
@@ -40,6 +40,7 @@ OWNERSHIP_RELATIVE = Path("docs/validation/ownership.json")
 VARS_RELATIVE = Path("ansible/group_vars/all/vars.yml")
 INVENTORY_RELATIVE = Path("ansible/inventory.yml")
 ARGOCD_PLAYBOOK_RELATIVE = Path("ansible/playbooks/bootstrap-argocd.yml")
+POSTGRESQL_CA_RELATIVE = Path("ansible/files/postgresql-ca.crt")
 
 VERDICTS = ("BootstrapReady", "PlatformReady", "MouseionOnboardingReady")
 BOOTSTRAP_GATES = (
@@ -57,28 +58,40 @@ BOOTSTRAP_GATES = (
     "root-handoff",
     "ownership-disjoint",
 )
+PLATFORM_GATES = (
+    "certificates-internal",
+    "store-platform",
+    "store-mouseion",
+    "wildcard-certificate",
+    "tailscale-operator",
+    "private-dns",
+    "gateway",
+    "gateway-route",
+    "split-dns",
+    "smoke-path",
+    "smoke-denials",
+    "readonly-role",
+    "argocd-sso",
+    "argocd-local-access",
+    "readonly-credential",
+    "metrics",
+    "storage",
+)
 VERDICT_GATES: dict[str, tuple[str, ...]] = {
     "BootstrapReady": BOOTSTRAP_GATES,
-    "PlatformReady": (
-        "certificates-internal",
-        "store-platform",
-        "store-mouseion",
-        "wildcard-certificate",
-        "tailscale-operator",
-        "private-dns",
-        "gateway",
-        "gateway-route",
-        "split-dns",
-        "smoke-path",
-        "smoke-denials",
-        "readonly-role",
-        "argocd-sso",
-        "argocd-local-access",
-        "readonly-credential",
-        "metrics",
-        "storage",
+    "PlatformReady": PLATFORM_GATES,
+    "MouseionOnboardingReady": PLATFORM_GATES
+    + (
+        "mouseion-boundary",
+        "mouseion-bindings",
+        "mouseion-inputs",
+        "mouseion-release",
     ),
-    "MouseionOnboardingReady": (),
+}
+# A verdict also applies the allowlist entries of the verdicts it includes
+# (ADR 0008 §4).
+PREREQUISITE_VERDICTS: dict[str, tuple[str, ...]] = {
+    "MouseionOnboardingReady": ("PlatformReady",),
 }
 CLUSTER_LIVE = "live"
 CLUSTER_TRIAL = "trial"
@@ -151,6 +164,9 @@ ADMIN_GATES = frozenset(
         "gateway-route",
         "readonly-role",
         "argocd-local-access",
+        "mouseion-boundary",
+        "mouseion-bindings",
+        "mouseion-release",
     }
 )
 ADMIN_KUBECONFIG = "~/.kube/config"
@@ -325,7 +341,8 @@ READONLY_RESOURCES = tuple(
     for group, resources in (
         (
             "",
-            "configmaps endpoints events limitranges namespaces nodes pods "
+            "configmaps endpoints events limitranges namespaces nodes "
+            "persistentvolumeclaims pods "
             "resourcequotas serviceaccounts services",
         ),
         ("apps", "daemonsets deployments replicasets statefulsets"),
@@ -402,6 +419,309 @@ READONLY_MINIMUM_REMAINING = timedelta(days=7)
 READONLY_LOG_PODS_PATH = (
     "/api/v1/namespaces/kube-system/pods?labelSelector=k8s-app%3Dkube-dns"
 )
+MOUSEION_NAMESPACE = "mouseion"
+MOUSEION_SERVICE_ACCOUNT = "mouseion"
+MOUSEION_USER = (
+    f"system:serviceaccount:{MOUSEION_NAMESPACE}:{MOUSEION_SERVICE_ACCOUNT}"
+)
+# What the API server gives a ServiceAccount's token.
+MOUSEION_GROUPS = (
+    "system:serviceaccounts",
+    f"system:serviceaccounts:{MOUSEION_NAMESPACE}",
+    "system:authenticated",
+)
+_MOUSEION_PATH = f"/api/v1/namespaces/{MOUSEION_NAMESPACE}"
+MOUSEION_LABELS = {
+    "alexandria.io/tenancy": "workload",
+    "alexandria.io/workload": "mouseion",
+    "alexandria.io/lifecycle": "admitted",
+    **{
+        f"pod-security.kubernetes.io/{mode}{suffix}": value
+        for mode in ("enforce", "audit", "warn")
+        for suffix, value in (("", "restricted"), ("-version", "v1.36"))
+    },
+}
+MOUSEION_BOUNDARY_APPLICATION = "mouseion-boundary"
+MOUSEION_GATEWAY_LABEL = "alexandria.io/gateway-access"
+MOUSEION_QUOTA = {
+    "pods": "30",
+    "services": "10",
+    "configmaps": "20",
+    "secrets": "20",
+    "count/jobs.batch": "20",
+    "persistentvolumeclaims": "2",
+    "requests.storage": "15Gi",
+    "requests.cpu": "6",
+    "requests.memory": "12Gi",
+    "requests.ephemeral-storage": "10Gi",
+    "limits.cpu": "10",
+    "limits.memory": "18Gi",
+    "limits.ephemeral-storage": "30Gi",
+}
+MOUSEION_DEFAULT_REQUESTS = {
+    "cpu": "100m",
+    "memory": "128Mi",
+    "ephemeral-storage": "256Mi",
+}
+MOUSEION_DEFAULT_LIMITS = {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "2Gi"}
+MOUSEION_LIMITS = [
+    {
+        "type": "Container",
+        "defaultRequest": MOUSEION_DEFAULT_REQUESTS,
+        "default": MOUSEION_DEFAULT_LIMITS,
+        "max": {"cpu": "4", "memory": "8Gi", "ephemeral-storage": "10Gi"},
+    }
+]
+MOUSEION_DEFAULT_DENY = {"endpointSelector": {}, "ingress": [{}], "egress": [{}]}
+# The connections Mouseion's cluster contract (mouseion ADR 0210 §3) and its
+# host aliases need. Everything else in the namespace stays denied.
+MOUSEION_EGRESS_HOSTS = {
+    "web": ("raw.githubusercontent.com", "zenodo.org"),
+    "nlp": (
+        "raw.githubusercontent.com",
+        "huggingface.co",
+        "cas-server.xethub.hf.co",
+        "us.aws.cdn.hf.co",
+    ),
+}
+# The names and ports the web process reaches with TLS; the flag marks
+# PostgreSQL, which starts TLS only after an SSLRequest.
+MOUSEION_TLS_SERVERS = (
+    ("postgres.infra.justinhayes.me", 5432, True),
+    ("s3.infra.justinhayes.me", 443, False),
+)
+_MOUSEION_DNS_LABELS = {
+    "io.kubernetes.pod.namespace": "kube-system",
+    "k8s-app": "kube-dns",
+}
+# Cilium's "**." matches any number of labels; a single "*" stops at a dot.
+MOUSEION_CLUSTER_DNS = "**.cluster.local"
+
+
+class Term(NamedTuple):
+    """One part of a connection.
+
+    Reports show the text; the value, which they never show, tells apart what
+    the text cannot."""
+
+    text: str
+    value: str = ""
+
+
+class Connection(NamedTuple):
+    subject: Term
+    direction: str
+    peer: Term
+    port: Term
+
+    def __str__(self) -> str:
+        preposition = "from" if self.direction == "ingress" else "to"
+        return (
+            f"{self.subject.text} {self.direction} {preposition} "
+            f"{self.peer.text} on {self.port.text}"
+        )
+
+
+def _connection(
+    subject: str, direction: str, peer: str, port: str, port_value: str = ""
+) -> Connection:
+    return Connection(
+        Term(subject), direction, Term(peer), Term(port, port_value)
+    )
+
+
+def _canonical_l7(restrictions: dict[str, Any]) -> str:
+    """A port's restrictions as text, with the order of DNS rules ignored."""
+    rules = restrictions.get("rules")
+    if isinstance(rules, dict) and isinstance(rules.get("dns"), list):
+        ordered = sorted(
+            rules["dns"], key=lambda entry: json.dumps(entry, sort_keys=True)
+        )
+        restrictions = {**restrictions, "rules": {**rules, "dns": ordered}}
+    return json.dumps(restrictions, sort_keys=True)
+
+
+# The DNS names each component may look up: its internet hosts, and cluster
+# Services, including the search-path forms of every name.
+_MOUSEION_DNS_VALUES = {
+    component: _canonical_l7(
+        {
+            "rules": {
+                "dns": [
+                    *({"matchName": name} for name in names),
+                    {"matchPattern": MOUSEION_CLUSTER_DNS},
+                ]
+            }
+        }
+    )
+    for component, names in MOUSEION_EGRESS_HOSTS.items()
+}
+
+
+def _dns_egress(component: str) -> frozenset[Connection]:
+    return frozenset(
+        _connection(
+            component,
+            "egress",
+            "kube-dns",
+            f"53/{protocol} with DNS rule",
+            _MOUSEION_DNS_VALUES[component],
+        )
+        for protocol in ("UDP", "TCP")
+    )
+
+
+def _host_egress(component: str) -> frozenset[Connection]:
+    return frozenset(
+        _connection(component, "egress", f"name {name}", "443/TCP")
+        for name in MOUSEION_EGRESS_HOSTS[component]
+    )
+
+
+# The platform's policies by name, with what each allows. Everything else in
+# the namespace stays denied.
+MOUSEION_POLICIES: dict[str, frozenset[Connection]] = {
+    "default-deny": frozenset(),
+    "allow-gateway-to-web": frozenset(
+        {_connection("web", "ingress", "entity ingress", "8080/TCP")}
+    ),
+    "allow-web-dns-egress": _dns_egress("web"),
+    "allow-nlp-dns-egress": _dns_egress("nlp"),
+    "allow-web-egress-to-classical-hosts": _host_egress("web"),
+    "allow-nlp-egress-to-model-hosts": _host_egress("nlp"),
+    "allow-web-egress-to-data-services": frozenset(
+        {
+            _connection("web", "egress", "192.168.0.15/32", "5432/TCP"),
+            _connection("web", "egress", "192.168.0.16/32", "443/TCP"),
+        }
+    ),
+    "allow-web-egress-to-nlp": frozenset(
+        {_connection("web", "egress", "nlp", "50051/TCP")}
+    ),
+    "allow-nlp-ingress-from-web": frozenset(
+        {_connection("nlp", "ingress", "web", "50051/TCP")}
+    ),
+}
+MOUSEION_CONNECTIONS = frozenset().union(*MOUSEION_POLICIES.values())
+# The Secrets the platform syncs for Mouseion (never read), and its cache claims
+# with their sizes.
+MOUSEION_EXTERNAL_SECRETS = ("mouseion-database", "mouseion-object-store")
+MOUSEION_CLAIMS = {"mouseion-stanza": "10Gi", "mouseion-huggingface": "5Gi"}
+# A dry run pulls nothing; the image only has to be a valid pinned reference.
+MOUSEION_PROBE_IMAGE = (
+    "docker.io/rancher/mirrored-pause@sha256:"
+    "f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+)
+# The release alexandria-platform pins, read at the revision Argo CD reconciled.
+MOUSEION_RELEASE_PATH = "workloads/mouseion/release.yaml"
+MOUSEION_RELEASE_URL = (
+    "https://raw.githubusercontent.com/justin-hayes/alexandria-platform/"
+    "{revision}/" + MOUSEION_RELEASE_PATH
+)
+MOUSEION_IMAGES = ("web", "nlp", "dictionary")
+MOUSEION_IMAGE_REPOSITORY = "ghcr.io/justin-hayes/mouseion"
+IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+RELEASE_VERSION = re.compile(r"[0-9][A-Za-z0-9.+-]{0,63}")
+NODE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+# The only Pods readiness creates (ADR 0011).
+MOUSEION_PULL_PATH = (
+    f"{_MOUSEION_PATH}/pods?fieldManager=alexandria-readiness-release"
+)
+MOUSEION_PULL_LABEL = "alexandria.io/probe"
+POD_UID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+# The kubelet pulls one image at a time, and these are large. Both bounds are
+# approximate: they are checked between API calls, each with its own timeout.
+MOUSEION_PULL_SECONDS = 900.0
+MOUSEION_REMOVAL_SECONDS = 120.0
+MOUSEION_POLL_SECONDS = 5.0
+# Waiting reasons that the kubelet may clear by retrying, and those it cannot.
+PULL_RETRIES = frozenset({"ErrImagePull", "ImagePullBackOff"})
+PULL_FAILURES = frozenset({"ErrImageNeverPull", "InvalidImageName"})
+# What the ServiceAccount must not do, as (namespace, verb, group, resource,
+# subresource). An empty namespace asks cluster-wide.
+MOUSEION_REFUSED = tuple(
+    (namespace, verb, group, resource, "")
+    for namespace, resources in (
+        (
+            MOUSEION_NAMESPACE,
+            (
+                ("", "pods"),
+                ("", "secrets"),
+                ("", "configmaps"),
+                ("", "services"),
+                ("", "serviceaccounts"),
+                ("", "persistentvolumeclaims"),
+                ("", "resourcequotas"),
+                ("", "limitranges"),
+                ("", "events"),
+                ("apps", "daemonsets"),
+                ("apps", "deployments"),
+                ("apps", "replicasets"),
+                ("apps", "statefulsets"),
+                ("batch", "cronjobs"),
+                ("batch", "jobs"),
+                ("rbac.authorization.k8s.io", "roles"),
+                ("rbac.authorization.k8s.io", "rolebindings"),
+                ("cilium.io", "ciliumnetworkpolicies"),
+                ("external-secrets.io", "externalsecrets"),
+                ("gateway.networking.k8s.io", "httproutes"),
+            ),
+        ),
+        (
+            "",
+            (
+                ("", "namespaces"),
+                ("", "nodes"),
+                ("", "secrets"),
+                ("rbac.authorization.k8s.io", "clusterroles"),
+                ("rbac.authorization.k8s.io", "clusterrolebindings"),
+                ("argoproj.io", "applications"),
+            ),
+        ),
+    )
+    for group, resource in resources
+    for verb in ("get", "list", "watch", "create", "update", "patch", "delete")
+) + tuple(
+    (MOUSEION_NAMESPACE, verb, "", resource, subresource)
+    for verb, resource, subresource in (
+        ("create", "pods", "exec"),
+        ("create", "serviceaccounts", "token"),
+        ("get", "pods", "log"),
+    )
+)
+# The API server's own ClusterRoleBindings to groups a ServiceAccount is in, as
+# the most each may grant: (group, resource, verb) and nonResourceURLs to get.
+_SELF_REVIEWS = frozenset(
+    {
+        ("authorization.k8s.io", "selfsubjectaccessreviews", "create"),
+        ("authorization.k8s.io", "selfsubjectrulesreviews", "create"),
+        ("authentication.k8s.io", "selfsubjectreviews", "create"),
+    }
+)
+_HEALTH_URLS = frozenset(
+    {"/healthz", "/livez", "/readyz", "/version", "/version/"}
+)
+DEFAULT_GROUP_GRANTS: dict[
+    str, tuple[frozenset[tuple[str, str, str]], frozenset[str]]
+] = {
+    "system:basic-user": (_SELF_REVIEWS, frozenset()),
+    "system:discovery": (
+        frozenset(),
+        _HEALTH_URLS | {"/api", "/api/*", "/apis", "/apis/*", "/openapi", "/openapi/*"},
+    ),
+    "system:public-info-viewer": (frozenset(), _HEALTH_URLS),
+    "system:service-account-issuer-discovery": (
+        frozenset(),
+        frozenset(
+            {
+                "/.well-known/openid-configuration",
+                "/.well-known/openid-configuration/",
+                "/openid/v1/jwks",
+                "/openid/v1/jwks/",
+            }
+        ),
+    ),
+}
 # Refusal probes name an object that does not exist, or are server-side dry
 # runs, so nothing changes and no Secret is read even if one is allowed. The
 # name gets a new random suffix on every run, so nothing can have taken it.
@@ -467,6 +787,175 @@ def readonly_refusal_probes(
     )
 
 
+def mouseion_dry_run_probes(
+    absent: str,
+) -> tuple[tuple[str, str, str, dict[str, Any]], ...]:
+    """Server-side dry runs of Pods in the mouseion namespace.
+
+    As (label, method, path, body). The first two must be refused; the last, a
+    restricted Pod that names no resources, must be admitted with the defaults.
+    """
+
+    def pod(
+        label: str,
+        security: dict[str, Any],
+        resources: dict[str, Any] | None = None,
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        container: dict[str, Any] = {
+            "name": "probe",
+            "image": MOUSEION_PROBE_IMAGE,
+            "securityContext": security,
+        }
+        if resources is not None:
+            container["resources"] = resources
+        return (
+            label,
+            "POST",
+            f"{_MOUSEION_PATH}/pods?dryRun=All"
+            f"&fieldManager=alexandria-readiness-{label}",
+            {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": absent, "namespace": MOUSEION_NAMESPACE},
+                "spec": {
+                    "serviceAccountName": MOUSEION_SERVICE_ACCOUNT,
+                    "securityContext": {
+                        "runAsNonRoot": True,
+                        "runAsUser": 65535,
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    },
+                    "containers": [container],
+                },
+            },
+        )
+
+    restricted = {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    return (
+        # The API rejects a privileged container that forbids escalation.
+        pod(
+            "privileged",
+            {**restricted, "allowPrivilegeEscalation": True, "privileged": True},
+        ),
+        # A limit equal to the request, so only the maximum can refuse it.
+        pod(
+            "five-cpu",
+            restricted,
+            {"requests": {"cpu": "5"}, "limits": {"cpu": "5"}},
+        ),
+        pod("defaults", restricted),
+    )
+
+
+def mouseion_pull_probe(
+    name: str, run: str, node: str, digests: dict[str, str]
+) -> tuple[str, str, dict[str, Any]]:
+    """A Pod that makes one Node pull the release images with no pull secret.
+
+    As (method, path, body). Every image volume is mounted: the kubelet reports
+    a failed pull only for a volume that a container mounts.
+    """
+    return (
+        "POST",
+        MOUSEION_PULL_PATH,
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": name,
+                "namespace": MOUSEION_NAMESPACE,
+                "labels": {MOUSEION_PULL_LABEL: run},
+            },
+            "spec": {
+                "nodeName": node,
+                "serviceAccountName": MOUSEION_SERVICE_ACCOUNT,
+                "automountServiceAccountToken": False,
+                "restartPolicy": "Never",
+                "securityContext": {
+                    "runAsNonRoot": True,
+                    "runAsUser": 65535,
+                    "seccompProfile": {"type": "RuntimeDefault"},
+                },
+                "containers": [
+                    {
+                        "name": "probe",
+                        "image": MOUSEION_PROBE_IMAGE,
+                        "command": ["/pause"],
+                        "securityContext": {
+                            "allowPrivilegeEscalation": False,
+                            "readOnlyRootFilesystem": True,
+                            "capabilities": {"drop": ["ALL"]},
+                        },
+                        "volumeMounts": [
+                            {
+                                "name": image,
+                                "mountPath": f"/pull/{image}",
+                                "readOnly": True,
+                            }
+                            for image in MOUSEION_IMAGES
+                        ],
+                    }
+                ],
+                "volumes": [
+                    {
+                        "name": image,
+                        "image": {
+                            "reference": f"{MOUSEION_IMAGE_REPOSITORY}/{image}"
+                            f"@{digests[image]}",
+                            "pullPolicy": "Always",
+                        },
+                    }
+                    for image in MOUSEION_IMAGES
+                ],
+            },
+        },
+    )
+
+
+def mouseion_pull_delete(uid: str) -> dict[str, Any]:
+    """Delete options that remove only the Pod that was created."""
+    return {
+        "apiVersion": "v1",
+        "kind": "DeleteOptions",
+        "preconditions": {"uid": uid},
+    }
+
+
+def _is_mouseion_pull_request(
+    method: str, path: str, body: dict[str, Any] | None
+) -> bool:
+    """Whether this creates or deletes a pull probe Pod, exactly as generated."""
+    try:
+        if method == "DELETE":
+            prefix = f"{_MOUSEION_PATH}/pods/"
+            uid = body["preconditions"]["uid"]
+            return (
+                path.startswith(prefix)
+                and bool(ABSENT_NAME.fullmatch(path.removeprefix(prefix)))
+                and bool(POD_UID.fullmatch(uid))
+                and body == mouseion_pull_delete(uid)
+            )
+        if method != "POST" or path != MOUSEION_PULL_PATH:
+            return False
+        name = body["metadata"]["name"]
+        run = body["metadata"]["labels"][MOUSEION_PULL_LABEL]
+        node = body["spec"]["nodeName"]
+        digests = {
+            volume["name"]: volume["image"]["reference"].rpartition("@")[2]
+            for volume in body["spec"]["volumes"]
+        }
+        return (
+            all(ABSENT_NAME.fullmatch(value) for value in (name, run))
+            and bool(NODE_NAME.fullmatch(node))
+            and all(IMAGE_DIGEST.fullmatch(digest) for digest in digests.values())
+            and body == mouseion_pull_probe(name, run, node, digests)[2]
+        )
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
 def _is_access_review(body: Any) -> bool:
     return (
         isinstance(body, dict)
@@ -481,17 +970,22 @@ def _is_access_review(body: Any) -> bool:
 def check_kubernetes_request(
     method: str, path: str, body: dict[str, Any] | None
 ) -> None:
-    """Refuse everything but a read, an access review and the refusal probes."""
+    """Refuse all but reads, access reviews, refusal probes, dry-run Pods and
+    the pull probe Pods of mouseion-release (ADR 0011)."""
     if method == "GET" and body is None:
         segments = path.partition("?")[0].split("/")
         if not _CONNECT_SUBRESOURCES.intersection(segments):
             return
     if method == "POST" and path == SUBJECT_ACCESS_REVIEW_PATH and _is_access_review(body):
         return
-    # A refusal probe must match exactly: method, path, query and body.
+    if _is_mouseion_pull_request(method, path, body):
+        return
+    # A probe must match exactly: method, path, query and body.
     absent = ABSENT_NAME.search(f"{path} {json.dumps(body)}")
     if absent is not None and (method, path, body) in [
-        probe[1:] for probe in readonly_refusal_probes(absent.group())
+        probe[1:]
+        for probes in (readonly_refusal_probes, mouseion_dry_run_probes)
+        for probe in probes(absent.group())
     ]:
         return
     raise ValueError(f"readiness never sends {method} {path} with this body")
@@ -568,8 +1062,17 @@ class Response:
     body: Any
 
 
+def _refusal_status(body: Any) -> dict[str, Any]:
+    """The Status object of a refusal, or nothing. Never report its text."""
+    try:
+        document = json.loads(body)
+    except (TypeError, ValueError):
+        return {}
+    return document if isinstance(document, dict) else {}
+
+
 class KubernetesCluster:
-    """Kubernetes adapter that cannot mutate: see check_kubernetes_request."""
+    """Kubernetes adapter limited to what check_kubernetes_request allows."""
 
     def __init__(self, kubeconfig: str | None = None, context: str | None = None):
         try:
@@ -649,7 +1152,7 @@ class KubernetesCluster:
             )
         except ApiException as error:
             if any_status and error.status:
-                return Response(error.status, {})
+                return Response(error.status, _refusal_status(error.body))
             if error.status == 404:
                 return Response(404, {})
             if error.status in (401, 403):
@@ -673,6 +1176,9 @@ class RecordedCluster:
 
     def __init__(self, answers: Any):
         self._answers = answers
+        self._replayed: dict[str, int] = {}
+        # What "$pod1", "$pod2", ... and "$run" stand for in recorded answers.
+        self._names: dict[str, str] = {}
 
     def get(self, path: str) -> Response:
         return self._recorded("GET", path)
@@ -680,8 +1186,15 @@ class RecordedCluster:
     def probe(
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> Response:
-        del body
-        return self._recorded(method, path)
+        if method == "POST" and path == MOUSEION_PULL_PATH and body is not None:
+            count = sum(key.startswith("$pod") for key in self._names)
+            self._names[f"$pod{count + 1}"] = body["metadata"]["name"]
+            self._names["$run"] = body["metadata"]["labels"][MOUSEION_PULL_LABEL]
+        response = self._recorded(method, path)
+        text = json.dumps(response.body)
+        for placeholder, value in self._names.items():
+            text = text.replace(f'"{placeholder}"', json.dumps(value))
+        return Response(response.status, json.loads(text))
 
     def _recorded(self, method: str, path: str) -> Response:
         if not isinstance(self._answers, dict):
@@ -693,7 +1206,13 @@ class RecordedCluster:
             raise ClusterUnreachable("recorded answers must contain a requests object")
         # A recording holds no run's random suffix.
         recorded = ABSENT_NAME.sub(ABSENT_PREFIX.rstrip("-"), path)
-        entry = requests.get(f"{method} {recorded}")
+        key = f"{method} {recorded}"
+        entry = requests.get(key)
+        # A list of answers is replayed in order, and the last one repeats.
+        if isinstance(entry, list) and entry:
+            index = self._replayed.get(key, 0)
+            self._replayed[key] = index + 1
+            entry = entry[min(index, len(entry) - 1)]
         if not isinstance(entry, dict):
             raise ClusterUnreachable(
                 f"recorded answers have no answer for {method} {path}"
@@ -710,6 +1229,16 @@ class RecordedCluster:
     ) -> Response:
         answers = self._answers if isinstance(self._answers, dict) else {}
         reviews = answers.get("access_reviews")
+        # A list holds one recording per user.
+        if isinstance(reviews, list):
+            reviews = next(
+                (
+                    entry
+                    for entry in reviews
+                    if isinstance(entry, dict) and entry.get("user") == user
+                ),
+                None,
+            )
         if (
             not isinstance(reviews, dict)
             or reviews.get("user") != user
@@ -723,7 +1252,10 @@ class RecordedCluster:
             attributes["resource"],
             attributes.get("subresource", ""),
         )
-        return Response(200, {"status": {"allowed": action in reviews["allowed"]}})
+        status: dict[str, Any] = {"allowed": action in reviews["allowed"]}
+        if action in reviews.get("evaluation_errors", []):
+            status["evaluationError"] = "recorded"
+        return Response(200, {"status": status})
 
 
 class TailnetClient:
@@ -950,8 +1482,57 @@ def github_app_token(app_id: str, private_key: str, now: datetime) -> str | None
     return f"{signed}.{encode(signature)}"
 
 
+class ReleaseFileClient:
+    """GET one file of a public repository, with no credential."""
+
+    def __init__(self, opener: Callable[..., Any] | None = None, timeout: int = 30):
+        self._opener = opener
+        self._timeout = timeout
+
+    def fetch(self, url: str) -> tuple[int, str | None]:
+        """Return the status and, for 200, the text."""
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "alexandria-verify-platform"}, method="GET"
+        )
+        opener = self._opener or urllib.request.build_opener(_NoRedirect()).open
+        try:
+            with opener(request, timeout=self._timeout) as response:
+                status = getattr(response, "status", 200)
+                raw = response.read()
+            return status, raw.decode("utf-8") if status == 200 else None
+        except urllib.error.HTTPError as error:
+            return error.code, None
+        except Exception as error:
+            raise ClusterUnreachable(
+                f"release file request failed: {type(error).__name__}"
+            ) from None
+
+
+class RecordedReleaseFileClient:
+    """Replays recorded release files by URL without network access."""
+
+    def __init__(self, answers: Any):
+        self._answers = answers
+
+    def fetch(self, url: str) -> tuple[int, str | None]:
+        section = (
+            self._answers.get("release") if isinstance(self._answers, dict) else None
+        )
+        entry = section.get(url) if isinstance(section, dict) else None
+        if not isinstance(entry, dict):
+            raise ClusterUnreachable("recorded release file request failed")
+        status, body = entry.get("status"), entry.get("body")
+        if not isinstance(status, int) or not isinstance(body, str | None):
+            raise ClusterUnreachable("recorded release file answer is malformed")
+        return status, body
+
+
 class TlsCertificateError(Exception):
-    """The HTTPS server presented a certificate that failed verification."""
+    """The server presented a certificate that failed verification, or no TLS."""
+
+
+# Length 8, then the request code 80877103.
+POSTGRESQL_SSL_REQUEST = struct.pack("!II", 8, 80877103)
 
 
 class HttpProbeClient:
@@ -1002,6 +1583,43 @@ class HttpProbeClient:
         except OSError as error:
             raise ClusterUnreachable(
                 f"HTTPS connection to {hostname} via {address}:{port} failed: {type(error).__name__}"
+            ) from error
+
+    def verify_tls(
+        self, hostname: str, port: int, ca_pem: str, postgres: bool = False
+    ) -> None:
+        """Handshake trusting only ca_pem, checking the name. Sends no request."""
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        try:
+            context.load_verify_locations(cadata=ca_pem)
+        except (OSError, ValueError) as error:
+            raise ClusterUnreachable(
+                f"cannot load the CA certificate: {type(error).__name__}"
+            ) from error
+        try:
+            with socket.create_connection(
+                (hostname, port), timeout=self._timeout
+            ) as raw:
+                if postgres:
+                    raw.sendall(POSTGRESQL_SSL_REQUEST)
+                    answer = raw.recv(1)
+                    if not answer:
+                        raise ClusterUnreachable(
+                            f"{hostname}:{port} closed the connection on SSLRequest"
+                        )
+                    if answer != b"S":
+                        raise TlsCertificateError(f"{hostname}:{port} refused TLS")
+                with context.wrap_socket(raw, server_hostname=hostname):
+                    return
+        except ssl.SSLCertVerificationError as error:
+            detail = getattr(error, "verify_message", None) or "verification failed"
+            raise TlsCertificateError(
+                f"certificate verification failed for {hostname}:{port}: {detail}"
+            ) from error
+        except OSError as error:
+            raise ClusterUnreachable(
+                f"TLS connection to {hostname}:{port} failed: {type(error).__name__}"
             ) from error
 
     def _exchange(
@@ -1208,6 +1826,22 @@ class RecordedHttpProbeClient:
         if "alpn" not in section:
             raise ClusterUnreachable("recorded HTTP answers have no alpn")
         return section["alpn"]
+
+    def verify_tls(
+        self, hostname: str, port: int, ca_pem: str, postgres: bool = False
+    ) -> None:
+        del ca_pem, postgres
+        key = f"{hostname}:{port}"
+        answers = self._section().get("tls")
+        entry = answers.get(key) if isinstance(answers, dict) else None
+        if not isinstance(entry, dict):
+            raise ClusterUnreachable(f"recorded tls answers have no answer for {key}")
+        if entry.get("error") == "certificate":
+            raise TlsCertificateError(f"certificate verification failed for {key}")
+        if entry.get("error") == "refused":
+            raise TlsCertificateError(f"{key} refused TLS")
+        if entry.get("verified") is not True:
+            raise ClusterUnreachable(f"recorded TLS probe of {key} failed")
 
     def _https_entry(self, key: str) -> dict[str, Any]:
         section = self._section()
@@ -1940,6 +2574,7 @@ class Evaluation:
         cluster_name: str = CLUSTER_LIVE,
         readonly_kubeconfig: Path | None = None,
         github_client: Any = None,
+        release_client: Any = None,
     ):
         if cluster_name not in CLUSTER_EXPECTATIONS:
             raise ValueError(f"unknown cluster {cluster_name!r}")
@@ -1960,6 +2595,9 @@ class Evaluation:
         self._split_dns_client = split_dns_client
         self._route_probe = route_probe
         self._github_client = github_client
+        self._release_client = release_client
+        # The release mouseion-release probed, for the report.
+        self.mouseion_release: str | None = None
 
     @property
     def expected_nodes(self) -> int:
@@ -2054,12 +2692,24 @@ class Evaluation:
             self._http_probe = HttpProbeClient()
         return self._http_probe.negotiated_alpn(address, port, hostname)
 
+    def verify_tls(
+        self, hostname: str, port: int, ca_pem: str, postgres: bool = False
+    ) -> None:
+        if self._http_probe is None:
+            self._http_probe = HttpProbeClient()
+        self._http_probe.verify_tls(hostname, port, ca_pem, postgres)
+
     def github_installation(
         self, installation_id: str, token: str
     ) -> tuple[int, Any]:
         if self._github_client is None:
             self._github_client = GitHubAppClient()
         return self._github_client.installation(installation_id, token)
+
+    def release_file(self, url: str) -> tuple[int, str | None]:
+        if self._release_client is None:
+            self._release_client = ReleaseFileClient()
+        return self._release_client.fetch(url)
 
     def tcp_connect(
         self, address: str, port: int, timeout: float | None = None
@@ -2191,18 +2841,31 @@ def _access_action(verb: str, group: str, resource: str, subresource: str) -> st
 
 
 def _may(
-    context: Evaluation, verb: str, group: str, resource: str, subresource: str
+    context: Evaluation,
+    verb: str,
+    group: str,
+    resource: str,
+    subresource: str,
+    *,
+    user: str = READONLY_USER,
+    groups: tuple[str, ...] = READONLY_GROUPS,
+    namespace: str = "",
 ) -> bool:
     attributes = {"verb": verb, "group": group, "resource": resource}
     if subresource:
         attributes["subresource"] = subresource
-    response = context.access_review(READONLY_USER, READONLY_GROUPS, attributes)
+    if namespace:
+        attributes["namespace"] = namespace
+    response = context.access_review(user, groups, attributes)
     status = response.body.get("status") if isinstance(response.body, dict) else None
     allowed = status.get("allowed") if isinstance(status, dict) else None
     if response.status != 200 or not isinstance(allowed, bool):
         raise ClusterUnreachable(
             f"SubjectAccessReview returned no decision (HTTP {response.status})"
         )
+    # A refusal the authorizer could not fully work out is not a refusal.
+    if not allowed and status.get("evaluationError"):
+        raise ClusterUnreachable("SubjectAccessReview reported an evaluation error")
     return allowed
 
 
@@ -3260,33 +3923,33 @@ def _check_store_and_canary(
         problems.append(f"ClusterSecretStore {store_name} missing")
     elif not _has_condition(store, "Ready"):
         problems.append(f"ClusterSecretStore {store_name} is not Ready")
-    canary = _get_json(
+    _check_synced_secret(context, problems, "external-secrets", canary_name)
+
+
+def _check_synced_secret(
+    context: Evaluation, problems: list[str], namespace: str, name: str
+) -> None:
+    """Judge a sync by the ExternalSecret's status; the Secret is never read."""
+    label = f"ExternalSecret {namespace}/{name}"
+    secret = _get_json(
         context,
-        f"/apis/external-secrets.io/v1/namespaces/external-secrets/externalsecrets/{canary_name}",
-        f"ExternalSecret external-secrets/{canary_name}",
+        f"/apis/external-secrets.io/v1/namespaces/{namespace}/externalsecrets/{name}",
+        label,
     )
-    if canary is None:
-        problems.append(f"ExternalSecret external-secrets/{canary_name} missing")
-    else:
-        if not _has_condition(canary, "Ready"):
-            problems.append(
-                f"ExternalSecret external-secrets/{canary_name} is not Ready"
-            )
-        refresh_time = _parse_rfc3339(_status(canary).get("refreshTime"))
-        if refresh_time is None:
-            problems.append(
-                f"ExternalSecret external-secrets/{canary_name} has no valid refreshTime"
-            )
-        else:
-            age = context.now() - refresh_time
-            if age < timedelta(0):
-                problems.append(
-                    f"ExternalSecret external-secrets/{canary_name} refreshTime is in the future"
-                )
-            elif age > timedelta(hours=2):
-                problems.append(
-                    f"ExternalSecret external-secrets/{canary_name} last synced more than 2 hours ago"
-                )
+    if secret is None:
+        problems.append(f"{label} missing")
+        return
+    if not _has_condition(secret, "Ready"):
+        problems.append(f"{label} is not Ready")
+    refresh_time = _parse_rfc3339(_status(secret).get("refreshTime"))
+    if refresh_time is None:
+        problems.append(f"{label} has no valid refreshTime")
+        return
+    age = context.now() - refresh_time
+    if age < timedelta(0):
+        problems.append(f"{label} refreshTime is in the future")
+    elif age > timedelta(hours=2):
+        problems.append(f"{label} last synced more than 2 hours ago")
 
 
 def gate_store_platform(context: Evaluation) -> tuple[bool, str]:
@@ -3320,6 +3983,937 @@ def gate_store_mouseion(context: Evaluation) -> tuple[bool, str]:
     return (
         True,
         "deployment/external-secrets/bitwarden-sdk-server is available; ClusterSecretStore bitwarden-mouseion is Ready and ExternalSecret external-secrets/mouseion-canary synced within the last two hours",
+    )
+
+
+def _untracked(obj: dict[str, Any], group: str, kind: str) -> list[str]:
+    """The boundary Application must be what applied the object."""
+    name = _name(obj)
+    expected = (
+        f"{MOUSEION_BOUNDARY_APPLICATION}:{group}/{kind}:{MOUSEION_NAMESPACE}/{name}"
+    )
+    if _annotations(obj).get("argocd.argoproj.io/tracking-id") == expected:
+        return []
+    return [
+        f"{kind} {name} is not tracked by Application {MOUSEION_BOUNDARY_APPLICATION}"
+    ]
+
+
+def _mouseion_boundary_application_problems(context: Evaluation) -> list[str]:
+    name = MOUSEION_BOUNDARY_APPLICATION
+    application = _get_json(
+        context,
+        f"/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/{name}",
+        f"Application {name}",
+    )
+    if application is None:
+        return [f"Application argocd/{name} not found"]
+    spec = _spec(application)
+    source = spec.get("source")
+    if spec.get("project") != "platform" or "sources" in spec or not (
+        isinstance(source, dict)
+        and source.get("repoURL") == EXPECTED_REPOSITORY_URL
+        and source.get("path") == f"components/{name}"
+    ):
+        return [
+            f"Application {name} is not of project platform with the platform "
+            f"repository path components/{name}"
+        ]
+    return []
+
+
+def _mouseion_object_problems(context: Evaluation) -> list[str]:
+    problems: list[str] = []
+    for kind, path, field, expected in (
+        (
+            "ResourceQuota",
+            f"{_MOUSEION_PATH}/resourcequotas",
+            "hard",
+            MOUSEION_QUOTA,
+        ),
+        ("LimitRange", f"{_MOUSEION_PATH}/limitranges", "limits", MOUSEION_LIMITS),
+    ):
+        items = _list_items(context, path, f"{kind}s")
+        # The whole spec: a scoped quota would not hold every Pod.
+        if [_spec(item) for item in items] != [{field: expected}]:
+            problems.append(f"namespace does not hold exactly the declared {kind}")
+        for item in items:
+            problems.extend(_untracked(item, "", kind))
+    account = _get_json(
+        context,
+        f"{_MOUSEION_PATH}/serviceaccounts/{MOUSEION_SERVICE_ACCOUNT}",
+        "ServiceAccount",
+    )
+    name = f"{MOUSEION_NAMESPACE}/{MOUSEION_SERVICE_ACCOUNT}"
+    if account is not None:
+        problems.extend(_untracked(account, "", "ServiceAccount"))
+    if account is None:
+        problems.append(f"ServiceAccount {name} not found")
+    elif account.get("automountServiceAccountToken") is not False:
+        problems.append(f"ServiceAccount {name} does not turn token automount off")
+    if account is not None and account.get("imagePullSecrets"):
+        problems.append(f"ServiceAccount {name} names an image pull Secret")
+    policy = _get_json(
+        context,
+        f"/apis/cilium.io/v2/namespaces/{MOUSEION_NAMESPACE}"
+        "/ciliumnetworkpolicies/default-deny",
+        "CiliumNetworkPolicy default-deny",
+    )
+    if policy is None:
+        problems.append("CiliumNetworkPolicy default-deny not found")
+        return problems
+    problems.extend(_untracked(policy, "cilium.io", "CiliumNetworkPolicy"))
+    if _spec(policy) != MOUSEION_DEFAULT_DENY or "specs" in policy:
+        problems.append(
+            "CiliumNetworkPolicy default-deny does not deny all ingress and egress"
+        )
+    return problems
+
+
+def _mouseion_dry_run_problems(context: Evaluation) -> list[str]:
+    problems: list[str] = []
+    # Each refused Pod must be refused by the check it tests.
+    refusals = {
+        "privileged": ("a privileged Pod", "Pod Security"),
+        "five-cpu": ("a 5-CPU container", "LimitRange container CPU maximum"),
+    }
+    for label, method, path, body in mouseion_dry_run_probes(new_absent_name()):
+        response = context.probe(method, path, body)
+        status = response.status
+        cause = _admission_refusal(status, response.body)
+        # An unexplained 403 is this credential's refusal, not the Pod's.
+        if status == 401 or status >= 500 or (status == 403 and cause is None):
+            raise ClusterUnreachable(f"{label} dry run returned HTTP {status}")
+        if label in refusals:
+            subject, expected = refusals[label]
+            if status in (200, 201):
+                problems.append(f"dry run admitted {subject}")
+            elif cause is None:
+                problems.append(
+                    f"dry run of {subject} returned HTTP {status}, not a refusal"
+                )
+            elif cause != expected:
+                problems.append(
+                    f"dry run of {subject} was refused by {cause}, not {expected}"
+                )
+            continue
+        if status not in (200, 201):
+            problems.append(
+                f"dry run refused a compliant Pod by {cause or 'the API'} "
+                f"(HTTP {status})"
+            )
+            continue
+        try:
+            admitted = response.body["spec"]
+            container = admitted["containers"][0]
+            resources = container.get("resources")
+            security = (
+                admitted.get("securityContext"),
+                container.get("securityContext"),
+            )
+        except (KeyError, IndexError, TypeError, AttributeError):
+            resources = security = None
+        sent = body["spec"]
+        if security != (
+            sent["securityContext"],
+            sent["containers"][0]["securityContext"],
+        ):
+            problems.append("dry run changed the compliant Pod's securityContext")
+        if resources != {
+            "requests": MOUSEION_DEFAULT_REQUESTS,
+            "limits": MOUSEION_DEFAULT_LIMITS,
+        }:
+            problems.append("dry run did not apply the container defaults")
+    return problems
+
+
+def _is_default_grant(
+    context: Evaluation, kind: str, binding: dict[str, Any]
+) -> bool:
+    """Whether a binding is one of the API server's, judged by what it grants."""
+    name = _name(binding)
+    role = binding.get("roleRef")
+    if (
+        kind != "ClusterRoleBinding"
+        or name not in DEFAULT_GROUP_GRANTS
+        or not isinstance(role, dict)
+        or (role.get("kind"), role.get("name")) != ("ClusterRole", name)
+    ):
+        return False
+    document = _get_json(
+        context,
+        f"/apis/rbac.authorization.k8s.io/v1/clusterroles/{name}",
+        f"ClusterRole {name}",
+    )
+    if document is None:
+        return False
+    resources, urls = DEFAULT_GROUP_GRANTS[name]
+    for rule in _objects(document.get("rules"), f"ClusterRole {name} rules"):
+        try:
+            if "nonResourceURLs" in rule:
+                within = (
+                    set(rule) <= {"nonResourceURLs", "verbs"}
+                    and set(rule["verbs"]) <= {"get"}
+                    and set(rule["nonResourceURLs"]) <= urls
+                )
+            else:
+                within = {
+                    (group, resource, verb)
+                    for group in rule["apiGroups"]
+                    for resource in rule["resources"]
+                    for verb in rule["verbs"]
+                } <= resources
+        except (KeyError, TypeError) as error:
+            raise ClusterUnreachable(f"malformed ClusterRole {name} rules") from error
+        if not within:
+            return False
+    return True
+
+
+def _mouseion_permission_problems(context: Evaluation) -> list[str]:
+    problems: list[str] = []
+    allowed = [
+        _access_action(verb, group, resource, subresource)
+        + (f" in {namespace}" if namespace else "")
+        for namespace, verb, group, resource, subresource in MOUSEION_REFUSED
+        if _may(
+            context,
+            verb,
+            group,
+            resource,
+            subresource,
+            user=MOUSEION_USER,
+            groups=MOUSEION_GROUPS,
+            namespace=namespace,
+        )
+    ]
+    if allowed:
+        problems.append(f"{MOUSEION_USER} is allowed: " + _summarize(allowed))
+    # A grant on one name escapes the reviews, so look at the bindings too.
+    named: list[str] = []
+    for path, kind in (
+        (ROLE_BINDINGS_PATH, "RoleBinding"),
+        (CLUSTER_ROLE_BINDINGS_PATH, "ClusterRoleBinding"),
+    ):
+        for binding in _list_items(context, path, f"{kind}s"):
+            subjects = binding.get("subjects") or []
+            if not isinstance(subjects, list) or not all(
+                isinstance(subject, dict) for subject in subjects
+            ):
+                raise ClusterUnreachable(f"malformed {kind} subjects")
+            own = any(
+                (subject.get("kind") == "User" and subject.get("name") == MOUSEION_USER)
+                or (
+                    subject.get("kind") == "Group"
+                    and subject.get("name")
+                    == f"system:serviceaccounts:{MOUSEION_NAMESPACE}"
+                )
+                or (
+                    subject.get("kind") == "ServiceAccount"
+                    and subject.get("name") == MOUSEION_SERVICE_ACCOUNT
+                    and (subject.get("namespace") or _namespace(binding))
+                    == MOUSEION_NAMESPACE
+                )
+                for subject in subjects
+            )
+            shared = any(
+                subject.get("kind") == "Group"
+                and subject.get("name") in MOUSEION_GROUPS
+                for subject in subjects
+            )
+            if own or (shared and not _is_default_grant(context, kind, binding)):
+                namespace = _namespace(binding)
+                prefix = f"{namespace}/" if namespace else ""
+                named.append(f"{kind} {prefix}{_name(binding)}")
+    if named:
+        problems.append(f"{MOUSEION_USER} is granted by " + _summarize(sorted(named)))
+    return problems
+
+
+def _mouseion_application_problems(context: Evaluation) -> list[str]:
+    applications = _list_items(
+        context,
+        "/apis/argoproj.io/v1alpha1/applications",
+        "Argo CD Applications",
+    )
+    using = sorted(
+        _name(application)
+        for application in applications
+        if _spec(application).get("project") == MOUSEION_NAMESPACE
+    )
+    if not using:
+        return []
+    return [f"Applications use the {MOUSEION_NAMESPACE} project: " + _summarize(using)]
+
+
+def gate_mouseion_boundary(context: Evaluation) -> tuple[bool, str]:
+    namespace = _get_json(context, _MOUSEION_PATH, "Namespace mouseion")
+    if namespace is None:
+        return False, f"Namespace {MOUSEION_NAMESPACE} not found"
+    labels = _labels(namespace)
+    problems: list[str] = []
+    wrong = [key for key, value in MOUSEION_LABELS.items() if labels.get(key) != value]
+    if wrong:
+        problems.append("Namespace labels wrong or missing: " + _summarize(wrong))
+    if MOUSEION_GATEWAY_LABEL in labels:
+        problems.append(f"Namespace carries {MOUSEION_GATEWAY_LABEL}")
+    problems.extend(_mouseion_boundary_application_problems(context))
+    problems.extend(_untracked(namespace, "", "Namespace"))
+    problems.extend(_mouseion_application_problems(context))
+    problems.extend(_mouseion_object_problems(context))
+    problems.extend(_mouseion_dry_run_problems(context))
+    problems.extend(_mouseion_permission_problems(context))
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "Application mouseion-boundary owns Namespace mouseion, admitted without "
+        "Gateway access, with the declared labels, quota, container limits, "
+        "tokenless ServiceAccount and default deny; dry runs were refused by Pod "
+        "Security (privileged) and the LimitRange CPU maximum (5 CPUs) and "
+        f"applied the defaults; {MOUSEION_USER} is refused all "
+        f"{len(MOUSEION_REFUSED)} reviewed actions and no binding beyond the "
+        "default self-service grants reaches it; no Application uses the "
+        "mouseion project",
+    )
+
+
+_POLICY_PEERS = {
+    "ingress": ("fromEndpoints", "fromEntities", "fromCIDR", "fromCIDRSet"),
+    "egress": ("toEndpoints", "toEntities", "toCIDR", "toCIDRSet", "toFQDNs"),
+}
+
+
+def _objects(value: Any, what: str) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
+        raise ClusterUnreachable(f"malformed {what}")
+    return value
+
+
+def _field_names(value: dict[str, Any]) -> str:
+    return ", ".join(sorted(map(str, value))) or "nothing"
+
+
+def _opaque(kind: str, value: Any, fields: dict[str, Any]) -> Term:
+    """A part no declared connection has: report its field names only."""
+    return Term(f"{kind} with {_field_names(fields)}", json.dumps(value, sort_keys=True))
+
+
+def _policy_selector(selector: Any) -> Term:
+    """The Mouseion component an endpoint selector names, or the selector."""
+    if not isinstance(selector, dict):
+        raise ClusterUnreachable("malformed CiliumNetworkPolicy selector")
+    labels = selector.get("matchLabels") or {}
+    if not isinstance(labels, dict):
+        raise ClusterUnreachable("malformed CiliumNetworkPolicy matchLabels")
+    labels = {
+        key.removeprefix("k8s:").removeprefix("any:"): value
+        for key, value in labels.items()
+    }
+    # A namespaced policy selects in its own namespace anyway.
+    if labels.get("io.kubernetes.pod.namespace") == MOUSEION_NAMESPACE:
+        del labels["io.kubernetes.pod.namespace"]
+    if set(selector) <= {"matchLabels"}:
+        for component in MOUSEION_EGRESS_HOSTS:
+            if labels == {
+                "app.kubernetes.io/name": "mouseion",
+                "app.kubernetes.io/component": component,
+            }:
+                return Term(component)
+        if labels == _MOUSEION_DNS_LABELS:
+            return Term("kube-dns")
+        if not labels:
+            return Term("{}")
+        return _opaque("selector", labels, labels)
+    return _opaque("selector", {**selector, "matchLabels": labels}, selector)
+
+
+def _policy_peers(field: str, value: Any) -> list[Term]:
+    if field.endswith("Endpoints"):
+        return [_policy_selector(item) for item in _objects(value, field)]
+    if not isinstance(value, list):
+        raise ClusterUnreachable(f"malformed {field}")
+    if field.endswith("Entities"):
+        return [Term(f"entity {item}") for item in value]
+    if field.endswith("CIDR"):
+        return [Term(str(item)) for item in value]
+    key = "cidr" if field.endswith("CIDRSet") else "matchName"
+    prefix = "" if key == "cidr" else "name "
+    return [
+        Term(f"{prefix}{item[key]}")
+        if set(item) == {key}
+        else _opaque(field, item, item)
+        for item in _objects(value, field)
+    ]
+
+
+def _policy_ports(value: Any) -> list[Term]:
+    ports: list[Term] = []
+    for entry in _objects(value, "toPorts"):
+        # L7 rules and other restrictions are part of what is allowed.
+        extras = {key: item for key, item in entry.items() if key != "ports"}
+        for port in _objects(entry.get("ports"), "ports") or [{}]:
+            more = {
+                **extras,
+                **{k: v for k, v in port.items() if k not in ("port", "protocol")},
+            }
+            text = f"{port.get('port', 'any')}/{port.get('protocol', 'ANY')}"
+            exact = ""
+            if more:
+                exact = _canonical_l7(more)
+                if exact in _MOUSEION_DNS_VALUES.values():
+                    text += " with DNS rule"
+                else:
+                    text += f" with {_field_names(more)}"
+            ports.append(Term(text, exact))
+    return ports or [Term("all ports")]
+
+
+def _policy_connections(policy: dict[str, Any]) -> tuple[set[Connection], list[str]]:
+    """What one CiliumNetworkPolicy allows, and what cannot be compared."""
+    name = _name(policy)
+    connections: set[Connection] = set()
+    problems: list[str] = []
+    specs = _objects(policy.get("specs"), "CiliumNetworkPolicy specs")
+    if "spec" in policy:
+        specs = _objects([policy["spec"]], "CiliumNetworkPolicy spec") + specs
+    for spec in specs:
+        unknown = set(spec) - {"endpointSelector", "description", *_POLICY_PEERS}
+        if unknown:
+            problems.append(f"policy {name} uses {_summarize(sorted(unknown))}")
+        subject = _policy_selector(spec.get("endpointSelector"))
+        for direction, fields in _POLICY_PEERS.items():
+            for rule in _objects(spec.get(direction), direction):
+                # An empty rule only turns default deny on.
+                if not rule:
+                    continue
+                unknown = set(rule) - {"toPorts", *fields}
+                if unknown:
+                    problems.append(f"policy {name} uses {_summarize(sorted(unknown))}")
+                used = [field for field in fields if field in rule]
+                # Cilium rejects most mixtures and would enforce nothing.
+                if len(used) > 1:
+                    problems.append(f"policy {name} mixes peer kinds in one rule")
+                peers = [
+                    peer
+                    for field in used
+                    for peer in _policy_peers(field, rule[field])
+                ]
+                if not used:
+                    peers = [Term("any peer")]
+                connections.update(
+                    Connection(subject, direction, peer, port)
+                    for peer in peers
+                    for port in _policy_ports(rule.get("toPorts"))
+                )
+    return connections, problems
+
+
+def _certificate_der(pem: Any) -> bytes | None:
+    """The DER of a PEM text that holds one certificate and nothing else."""
+    match = isinstance(pem, str) and re.fullmatch(
+        r"\s*-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)"
+        r"-----END CERTIFICATE-----\s*",
+        pem,
+    )
+    if not match:
+        return None
+    try:
+        return base64.b64decode("".join(match[1].split()), validate=True)
+    except ValueError:
+        return None
+
+
+def gate_mouseion_bindings(context: Evaluation) -> tuple[bool, str]:
+    try:
+        ca_pem = (context.root / POSTGRESQL_CA_RELATIVE).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise ClusterUnreachable(
+            f"cannot read {POSTGRESQL_CA_RELATIVE}: {type(error).__name__}"
+        ) from error
+    ca = _certificate_der(ca_pem)
+    if ca is None:
+        raise ClusterUnreachable(f"{POSTGRESQL_CA_RELATIVE} is not one certificate")
+    problems: list[str] = []
+    allowed: set[Connection] = set()
+    policies = {
+        _name(policy): policy
+        for policy in _list_items(
+            context,
+            f"/apis/cilium.io/v2/namespaces/{MOUSEION_NAMESPACE}"
+            "/ciliumnetworkpolicies",
+            "CiliumNetworkPolicies",
+        )
+    }
+    wrong: list[str] = []
+    for name, policy in policies.items():
+        connections, unreadable = _policy_connections(policy)
+        allowed |= connections
+        problems.extend(unreadable)
+        if name not in MOUSEION_POLICIES:
+            continue
+        # A default-deny rule allows nothing, so compare the object itself.
+        if connections != MOUSEION_POLICIES[name] or (
+            name == "default-deny"
+            and (_spec(policy) != MOUSEION_DEFAULT_DENY or "specs" in policy)
+        ):
+            wrong.append(name)
+    for label, difference in (
+        ("extra", allowed - MOUSEION_CONNECTIONS),
+        ("missing", MOUSEION_CONNECTIONS - allowed),
+    ):
+        if difference:
+            problems.append(
+                f"{label}: " + _summarize(sorted(map(str, difference)), limit=2)
+            )
+    for label, names in (
+        ("missing policies", set(MOUSEION_POLICIES) - set(policies)),
+        ("unexpected policies", set(policies) - set(MOUSEION_POLICIES)),
+        ("policies not as declared", wrong),
+    ):
+        if names:
+            problems.append(f"{label}: " + _summarize(sorted(names), limit=3))
+    # Cluster-wide policies apply here too, and the platform project can make none.
+    for policy in _list_items(
+        context,
+        "/apis/cilium.io/v2/ciliumclusterwidenetworkpolicies",
+        "CiliumClusterwideNetworkPolicies",
+    ):
+        problems.append(f"unexpected CiliumClusterwideNetworkPolicy {_name(policy)}")
+    # Standard policies add to what the Cilium ones allow.
+    for policy in _list_items(
+        context,
+        f"/apis/networking.k8s.io/v1/namespaces/{MOUSEION_NAMESPACE}/networkpolicies",
+        "NetworkPolicies",
+    ):
+        problems.append(f"unexpected NetworkPolicy {_name(policy)}")
+    config_map = _get_json(
+        context,
+        f"{_MOUSEION_PATH}/configmaps/alexandria-ca",
+        "ConfigMap alexandria-ca",
+    )
+    if config_map is None:
+        problems.append(f"ConfigMap {MOUSEION_NAMESPACE}/alexandria-ca not found")
+    else:
+        data = config_map.get("data")
+        held = data.get("ca.crt") if isinstance(data, dict) else None
+        if _certificate_der(held) != ca:
+            problems.append(
+                f"ConfigMap {MOUSEION_NAMESPACE}/alexandria-ca does not hold "
+                "the repository CA"
+            )
+    for hostname, port, postgres in MOUSEION_TLS_SERVERS:
+        try:
+            context.verify_tls(hostname, port, ca_pem, postgres)
+        except TlsCertificateError as error:
+            problems.append(str(error))
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"the {len(MOUSEION_POLICIES)} declared Cilium policies in mouseion allow "
+        f"exactly the declared {len(MOUSEION_CONNECTIONS)} connections and no "
+        "cluster-wide policy exists; ConfigMap alexandria-ca holds "
+        "the repository CA, which verifies "
+        + " and ".join(f"{host}:{port}" for host, port, _ in MOUSEION_TLS_SERVERS),
+    )
+
+
+def gate_mouseion_inputs(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    for name in MOUSEION_EXTERNAL_SECRETS:
+        _check_synced_secret(context, problems, MOUSEION_NAMESPACE, name)
+    for name, size in MOUSEION_CLAIMS.items():
+        label = f"PersistentVolumeClaim {MOUSEION_NAMESPACE}/{name}"
+        claim = _get_json(
+            context, f"{_MOUSEION_PATH}/persistentvolumeclaims/{name}", label
+        )
+        if claim is None:
+            problems.append(f"{label} missing")
+            continue
+        if _metadata(claim).get("deletionTimestamp"):
+            problems.append(f"{label} is being deleted")
+        # A claim stays Pending until a Pod uses it, but a Lost one has no volume.
+        if _status(claim).get("phase") == "Lost":
+            problems.append(f"{label} is Lost")
+        spec = claim.get("spec")
+        resources = spec.get("resources") if isinstance(spec, dict) else None
+        requests = resources.get("requests") if isinstance(resources, dict) else None
+        if not isinstance(requests, dict):
+            raise ClusterUnreachable(f"malformed {label}")
+        if requests.get("storage") != size:
+            problems.append(f"{label} does not request {size}")
+        if spec.get("storageClassName") != STORAGE_CLASS_NAME:
+            problems.append(f"{label} is not of class {STORAGE_CLASS_NAME}")
+        if spec.get("accessModes") != ["ReadWriteOnce"]:
+            problems.append(f"{label} is not ReadWriteOnce only")
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "ExternalSecrets "
+        + " and ".join(MOUSEION_EXTERNAL_SECRETS)
+        + " synced within the last two hours; claims "
+        + " and ".join(f"{name} ({size})" for name, size in MOUSEION_CLAIMS.items())
+        + f" exist with class {STORAGE_CLASS_NAME}",
+    )
+
+
+class Release(NamedTuple):
+    digests: dict[str, str]
+    # What the report says was probed.
+    summary: str
+
+
+def _mouseion_release(context: Evaluation) -> Release:
+    application = _get_json(
+        context,
+        "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root",
+        "root Application",
+    )
+    sync = _status(application).get("sync") if application is not None else None
+    revision = sync.get("revision") if isinstance(sync, dict) else None
+    if not isinstance(revision, str) or not PLATFORM_REVISION.fullmatch(revision):
+        raise GateFailed("root Application has no synchronized commit revision")
+    # Otherwise the revision is only the one Argo CD compared with.
+    if sync.get("status") != "Synced":
+        raise GateFailed("root Application is not Synced")
+    status, text = context.release_file(
+        MOUSEION_RELEASE_URL.format(revision=revision)
+    )
+    if status == 404:
+        raise GateFailed(
+            f"{MOUSEION_RELEASE_PATH} is not in alexandria-platform at the root "
+            "Application's revision"
+        )
+    if status != 200 or not isinstance(text, str):
+        raise ClusterUnreachable(f"release file request returned HTTP {status}")
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise GateFailed(f"{MOUSEION_RELEASE_PATH} is not YAML") from None
+    entries: dict[str, dict[str, Any]] = {}
+    for key in ("chart", *MOUSEION_IMAGES):
+        entry = document.get(key) if isinstance(document, dict) else None
+        entries[key] = entry if isinstance(entry, dict) else {}
+    digests: dict[str, str] = {}
+    for key, entry in entries.items():
+        digest = entry.get("digest")
+        if not isinstance(digest, str) or not IMAGE_DIGEST.fullmatch(digest):
+            raise GateFailed(f"{MOUSEION_RELEASE_PATH} has no sha256 digest for {key}")
+        digests[key] = digest
+    versions: dict[str, str] = {}
+    for key in ("chart", "dictionary"):
+        version = entries[key].get("version")
+        if not isinstance(version, str) or not RELEASE_VERSION.fullmatch(version):
+            raise GateFailed(f"{MOUSEION_RELEASE_PATH} has no version for {key}")
+        versions[key] = version
+    pins = "; ".join(
+        " ".join(filter(None, (key, versions.get(key), digest)))
+        for key, digest in digests.items()
+    )
+    return Release(digests, f"alexandria-platform {revision}; {pins}")
+
+
+def _admitted_problem(pod: dict[str, Any], sent: dict[str, Any], uid: str) -> str | None:
+    """Why the cluster's Pod is not the probe that was submitted."""
+    metadata, spec, expected = _metadata(pod), _spec(pod), sent["spec"]
+    label = sent["metadata"]["labels"][MOUSEION_PULL_LABEL]
+    if metadata.get("name") != sent["metadata"]["name"] or metadata.get("uid") != uid:
+        return "Pod identity differs"
+    if metadata.get("namespace") != MOUSEION_NAMESPACE:
+        return "Pod namespace differs"
+    if _labels(pod).get(MOUSEION_PULL_LABEL) != label:
+        return "Pod lost its probe label"
+    if spec.get("imagePullSecrets"):
+        return "Pod was given an image pull Secret"
+    changed = [
+        key
+        for key in (
+            "nodeName",
+            "serviceAccountName",
+            "automountServiceAccountToken",
+            "securityContext",
+            "volumes",
+        )
+        if spec.get(key) != expected[key]
+    ]
+    changed += [
+        key
+        for key in (
+            "initContainers",
+            "ephemeralContainers",
+            "hostNetwork",
+            "hostPID",
+            "hostIPC",
+        )
+        if spec.get(key)
+    ]
+    containers = spec.get("containers")
+    wanted = expected["containers"][0]
+    if (
+        not isinstance(containers, list)
+        or len(containers) != 1
+        or not isinstance(containers[0], dict)
+    ):
+        changed.append("containers")
+    else:
+        changed += [
+            key for key, value in wanted.items() if containers[0].get(key) != value
+        ]
+    if changed:
+        return "Pod differs from the probe in " + _summarize(changed)
+    return None
+
+
+def _pull_outcome(pod: dict[str, Any]) -> tuple[str | None, str | None]:
+    """The settled outcome (empty once pulled), and a pull the kubelet retries."""
+    phase = _status(pod).get("phase")
+    if phase == "Running":
+        return "", None
+    if phase in ("Failed", "Succeeded"):
+        return f"Pod {phase}", None
+    retrying = None
+    for container in _status(pod).get("containerStatuses") or []:
+        state = container.get("state") if isinstance(container, dict) else None
+        waiting = state.get("waiting") if isinstance(state, dict) else None
+        reason = waiting.get("reason") if isinstance(waiting, dict) else None
+        if reason in PULL_FAILURES:
+            return reason, None
+        if reason in PULL_RETRIES:
+            retrying = reason
+    return None, retrying
+
+
+def _admission_refusal(status: int, body: Any) -> str | None:
+    """Which check on the object refused it, or None for any other refusal."""
+    if status == 422:
+        return "validation"
+    message = body.get("message") if isinstance(body, dict) else None
+    if status != 403 or not isinstance(message, str):
+        return None
+    if "violates PodSecurity" in message:
+        return "Pod Security"
+    if "exceeded quota" in message or "failed quota" in message:
+        return "ResourceQuota"
+    if "maximum cpu usage per Container" in message:
+        return "LimitRange container CPU maximum"
+    if re.search(r"(maximum|minimum) [a-z-]+ usage per (Container|Pod)", message):
+        return "LimitRange"
+    return None
+
+
+class _PullProbes:
+    """One probe Pod per Node, and the identity of each that was created."""
+
+    def __init__(
+        self, context: Evaluation, digests: dict[str, str], nodes: list[str]
+    ) -> None:
+        self.context = context
+        self.run = new_absent_name()
+        self.sent: dict[str, dict[str, Any]] = {
+            node: mouseion_pull_probe(new_absent_name(), self.run, node, digests)[2]
+            for node in nodes
+        }
+        # Name to UID, only as answered for a successful creation.
+        self.created: dict[str, str] = {}
+        # Names whose creation had no clear answer: never ours to delete.
+        self.unclear: set[str] = set()
+
+    def create(self) -> list[str]:
+        for node, body in self.sent.items():
+            name = body["metadata"]["name"]
+            self.unclear.add(name)
+            response = self.context.probe("POST", MOUSEION_PULL_PATH, body)
+            status = response.status
+            if status in (200, 201):
+                answered = response.body if isinstance(response.body, dict) else {}
+                uid = _metadata(answered).get("uid")
+                if (
+                    _name(answered) != name
+                    or not isinstance(uid, str)
+                    or not POD_UID.fullmatch(uid)
+                ):
+                    raise ClusterUnreachable(
+                        "creating a probe Pod answered without its identity"
+                    )
+                self.created[name] = uid
+                self.unclear.discard(name)
+                problem = _admitted_problem(answered, body, uid)
+                if problem:
+                    return [f"Node {node}: {problem}"]
+                continue
+            if status == 409:
+                # Someone else's Pod: leave it.
+                self.unclear.discard(name)
+                return [f"Node {node}: Pod name already exists (HTTP 409)"]
+            cause = _admission_refusal(status, response.body)
+            if status in (401, 403) and cause is None or status >= 500:
+                raise ClusterUnreachable(f"creating a probe Pod returned HTTP {status}")
+            self.unclear.discard(name)
+            return [f"Node {node}: Pod refused by {cause or 'the API'} (HTTP {status})"]
+        return []
+
+    def _listed(self) -> list[dict[str, Any]]:
+        selector = urllib.parse.quote(f"{MOUSEION_PULL_LABEL}={self.run}", safe="")
+        # Not context.get, which would cache the first answer.
+        response = self.context.probe(
+            "GET", f"{_MOUSEION_PATH}/pods?labelSelector={selector}"
+        )
+        items = response.body.get("items") if isinstance(response.body, dict) else None
+        if (
+            response.status != 200
+            or not isinstance(items, list)
+            or not all(isinstance(item, dict) for item in items)
+        ):
+            raise ClusterUnreachable(
+                f"listing the probe Pods returned HTTP {response.status}"
+            )
+        return items
+
+    def wait(self) -> list[str]:
+        """Wait for each Pod to run or fail for good."""
+        nodes = {body["metadata"]["name"]: node for node, body in self.sent.items()}
+        deadline = time.monotonic() + MOUSEION_PULL_SECONDS
+        outcomes: dict[str, str | None] = {}
+        retrying: dict[str, str] = {}
+        while True:
+            for pod in self._listed():
+                node = nodes.get(_name(pod))
+                if node is None:
+                    continue
+                name = _name(pod)
+                problem = _admitted_problem(pod, self.sent[node], self.created[name])
+                if problem:
+                    outcomes[node] = problem
+                    continue
+                outcomes[node], reason = _pull_outcome(pod)
+                if reason:
+                    retrying[node] = reason
+            if (
+                all(outcomes.get(node) is not None for node in self.sent)
+                or time.monotonic() >= deadline
+            ):
+                break
+            time.sleep(MOUSEION_POLL_SECONDS)
+        problems = []
+        for node in self.sent:
+            outcome = outcomes.get(node)
+            if outcome is None:
+                reason = f"{retrying[node]}, " if node in retrying else ""
+                problems.append(f"Node {node}: {reason}not Running in time")
+            elif outcome:
+                problems.append(f"Node {node}: {outcome}")
+        return problems
+
+    def remove(self) -> list[str]:
+        """Delete the created Pods by name and UID and confirm each is gone.
+
+        Never raises an evaluation error: an unconfirmed removal is a failure
+        of the gate."""
+        deadline = time.monotonic() + MOUSEION_REMOVAL_SECONDS
+        left = set(self.created) | self.unclear
+        undeleted = set(self.created)
+        failures: dict[str, None] = {}
+        while True:
+            for name in sorted(left):
+                path = f"{_MOUSEION_PATH}/pods/{name}"
+                with contextlib.suppress(ClusterUnreachable):
+                    if name in undeleted:
+                        response = self.context.probe(
+                            "DELETE", path, mouseion_pull_delete(self.created[name])
+                        )
+                        if response.status in (200, 202):
+                            undeleted.discard(name)
+                            pod = response.body if isinstance(response.body, dict) else {}
+                            if _labels(pod).get(MOUSEION_PULL_LABEL) != self.run:
+                                failures[f"probe Pod {name} lost its label"] = None
+                        elif response.status == 404:
+                            undeleted.discard(name)
+                        else:
+                            failures[
+                                f"deleting {name} returned HTTP {response.status}"
+                            ] = None
+                    if self.context.probe("GET", path).status == 404:
+                        left.discard(name)
+            if not left or time.monotonic() >= deadline:
+                break
+            time.sleep(MOUSEION_POLL_SECONDS)
+        if left:
+            failures[
+                f"probe Pods may remain in {MOUSEION_NAMESPACE}: "
+                + ", ".join(sorted(left))
+            ] = None
+        return list(failures)
+
+
+def _mouseion_pull_problems(
+    context: Evaluation, digests: dict[str, str], nodes: list[str]
+) -> list[str]:
+    probes = _PullProbes(context, digests, nodes)
+    failure: ClusterUnreachable | None = None
+    problems: list[str] = []
+    removal: list[str] = []
+    try:
+        problems = probes.create() or probes.wait()
+    except ClusterUnreachable as error:
+        failure = error
+    finally:
+        removal = probes.remove()
+        # An exception on its way out would otherwise hide them.
+        if removal and sys.exc_info()[0] is not None:
+            print(f"ERROR: {'; '.join(removal)}", file=sys.stderr)
+    if failure is not None:
+        if removal:
+            raise GateFailed("; ".join(removal + [str(failure)]))
+        raise failure
+    # First, so that a long report cannot cut them off.
+    return removal + problems
+
+
+def gate_mouseion_release(context: Evaluation) -> tuple[bool, str]:
+    problems = _mouseion_application_problems(context)
+    deployments = _list_items(
+        context,
+        f"/apis/apps/v1/namespaces/{MOUSEION_NAMESPACE}/deployments",
+        "Deployments",
+    )
+    if deployments:
+        problems.append(
+            f"Deployments exist in {MOUSEION_NAMESPACE}: "
+            + _summarize(sorted(map(_name, deployments)))
+        )
+    account = _get_json(
+        context,
+        f"{_MOUSEION_PATH}/serviceaccounts/{MOUSEION_SERVICE_ACCOUNT}",
+        "ServiceAccount mouseion",
+    )
+    if account is None:
+        problems.append(f"ServiceAccount {MOUSEION_SERVICE_ACCOUNT} not found")
+    elif account.get("imagePullSecrets"):
+        problems.append(
+            f"ServiceAccount {MOUSEION_SERVICE_ACCOUNT} names an image pull Secret"
+        )
+    # A gate that has already failed creates no Pod (ADR 0011).
+    if problems:
+        return False, "; ".join(problems)
+    nodes = [_name(node) for node in _list_items(context, "/api/v1/nodes", "Nodes")]
+    if len(nodes) < context.expected_nodes or not all(
+        NODE_NAME.fullmatch(node) for node in nodes
+    ):
+        return False, f"expected {context.expected_nodes} named Nodes"
+    release = _mouseion_release(context)
+    context.mouseion_release = release.summary
+    problems = _mouseion_pull_problems(context, release.digests, nodes)
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"each of {len(nodes)} Nodes pulled the web, NLP and dictionary images by "
+        "digest with no pull secret; the probe Pods are gone; no Application uses "
+        "the mouseion project and mouseion has no Deployment",
     )
 
 
@@ -5208,6 +6802,10 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "readonly-credential": gate_readonly_credential,
     "metrics": gate_metrics,
     "storage": gate_storage,
+    "mouseion-boundary": gate_mouseion_boundary,
+    "mouseion-bindings": gate_mouseion_bindings,
+    "mouseion-inputs": gate_mouseion_inputs,
+    "mouseion-release": gate_mouseion_release,
 }
 
 
@@ -5250,14 +6848,14 @@ def _ticket_for_gate(
     allowlist: dict[str, Any], gate: str, verdict: str | None
 ) -> str | None:
     if verdict is not None:
-        entries = allowlist.get(verdict, {})
-        if isinstance(entries, dict):
-            value = entries.get(gate)
-            if isinstance(value, str):
-                return value
-        return None
-    for candidate, gates in VERDICT_GATES.items():
-        if gate not in gates:
+        candidates: tuple[str, ...] = (
+            verdict,
+            *PREREQUISITE_VERDICTS.get(verdict, ()),
+        )
+    else:
+        candidates = tuple(VERDICT_GATES)
+    for candidate in candidates:
+        if gate not in VERDICT_GATES[candidate]:
             continue
         entries = allowlist.get(candidate, {})
         if isinstance(entries, dict) and isinstance(entries.get(gate), str):
@@ -5447,6 +7045,7 @@ def build_report(
     platform_revision: str | None = None,
     platform_pins: dict[str, str] | None = None,
     cluster: str = CLUSTER_LIVE,
+    mouseion_release: str | None = None,
 ) -> str:
     if not isinstance(platform_revision, str) or not PLATFORM_REVISION.fullmatch(
         platform_revision
@@ -5461,6 +7060,8 @@ def build_report(
         f"- Duration: {duration_seconds:.2f} s",
         f"- Source revisions: alexandria-infra {_source_revision(root)}; alexandria-platform {platform_revision}",
     ]
+    if mouseion_release:
+        lines.append(f"- Mouseion release probed: {mouseion_release}")
     pins = _component_pins(root, cluster)
     for name, _source, _key in CLUSTER_EXPECTATIONS[cluster]["component_pins"]:
         value = sanitize_detail(pins.get(name, "not declared yet"), limit=200)
@@ -5511,6 +7112,7 @@ def run(
     route_probe: Any = None,
     readonly_kubeconfig: Path | None = None,
     github_client: Any = None,
+    release_client: Any = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     repository_root = Path(root) if root is not None else ROOT
@@ -5682,6 +7284,7 @@ def run(
             route_probe=route_probe,
             readonly_kubeconfig=readonly_kubeconfig,
             github_client=github_client,
+            release_client=release_client,
             cluster_name=args.cluster,
         )
         try:
@@ -5835,6 +7438,10 @@ def run(
             platform_revision=platform_revision,
             platform_pins=platform_pins,
             cluster=args.cluster,
+            mouseion_release=next(
+                (e.mouseion_release for e in evaluations.values() if e.mouseion_release),
+                None,
+            ),
         )
         report_name = f"{timestamp.strftime('%Y%m%dT%H%M%SZ')}-{label}.md"
         report_path = args.report / report_name
