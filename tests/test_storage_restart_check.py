@@ -47,6 +47,20 @@ if "view" in args:
     raise SystemExit(0)
 if "storageclass" in args:
     raise SystemExit(int(os.environ["STUB_CLASS_RC"]))
+if "node" in args:
+    boot_id = os.environ["STUB_BOOT_ID"]
+    rebooted = os.environ["STUB_LOG"] + ".rebooted"
+    if os.path.exists(rebooted):
+        with open(rebooted, encoding="utf-8") as handle:
+            boot_id = handle.read() or boot_id
+    print(json.dumps({"status": {
+        "addresses": [
+            {"type": "InternalIP", "address": os.environ["STUB_NODE_ADDRESS"]},
+            {"type": "Hostname", "address": "node02"},
+        ],
+        "nodeInfo": {"bootID": boot_id},
+    }}))
+    raise SystemExit(int(os.environ["STUB_NODE_RC"]))
 raise SystemExit(2)
 """
 
@@ -57,6 +71,8 @@ import sys
 
 with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as handle:
     handle.write(json.dumps(["talosctl", *sys.argv[1:]]) + "\\n")
+with open(os.environ["STUB_LOG"] + ".rebooted", "w", encoding="utf-8") as handle:
+    handle.write(os.environ.get("STUB_BOOT_ID_AFTER", ""))
 """
 
 
@@ -156,94 +172,145 @@ def assertion_passes(task: dict, **variables: Any) -> bool:
 class StorageRestartCheckTests(unittest.TestCase):
     """local-path data on the live Talos Nodes survives a Worker restart."""
 
+    def run_stubbed(
+        self,
+        work: Path,
+        playbook: Path,
+        arguments: list[str],
+        **stub: str,
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        """Run a playbook against stubbed tools and a temporary HOME."""
+        home = work / "home"
+        stubs = work / "bin"
+        home.mkdir()
+        stubs.mkdir()
+        for name, source in (
+            ("kubectl", KUBECTL_STUB),
+            ("talosctl", TALOSCTL_STUB),
+        ):
+            executable = stubs / name
+            executable.write_text(source, encoding="utf-8")
+            executable.chmod(0o755)
+        log = work / "calls.jsonl"
+        environment = os.environ.copy()
+        for name in (
+            "ANSIBLE_VAULT_PASSWORD_FILE",
+            "ANSIBLE_CONFIG",
+            "ANSIBLE_INVENTORY",
+            "KUBECONFIG",
+        ):
+            environment.pop(name, None)
+        keep_ansible_collections(environment)
+        environment.update(
+            {
+                "HOME": str(home),
+                "KUBECONFIG": str(home / ".kube/config"),
+                "PATH": f"{stubs}{os.pathsep}{environment.get('PATH', '')}",
+                "ANSIBLE_NOCOLOR": "1",
+                "ANSIBLE_RETRY_FILES_ENABLED": "0",
+                "ANSIBLE_LOCAL_TEMP": str(work / "ansible-local"),
+                "ANSIBLE_REMOTE_TEMP": str(work / "ansible-remote"),
+                "STUB_LOG": str(log),
+                "STUB_SERVER": "https://192.168.0.10:6443",
+                "STUB_CLASS_RC": "0",
+                "STUB_NODE_ADDRESS": "192.168.0.11",
+                "STUB_NODE_RC": "0",
+                "STUB_BOOT_ID": "boot-before",
+                **stub,
+            }
+        )
+        command = [
+            find_ansible_playbook(),
+            "-i",
+            "localhost,",
+            "-c",
+            "local",
+            "-e",
+            f"@{VARS}",
+        ]
+        result = subprocess.run(
+            [*command, *arguments, str(playbook)],
+            cwd=work,
+            env=environment,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=180,
+        )
+        calls = [
+            json.loads(line)
+            for line in (
+                log.read_text(encoding="utf-8").splitlines()
+                if log.exists()
+                else []
+            )
+        ]
+        return result, calls
+
     def run_refusal(
         self,
         *,
         platform: str = "talos",
-        server: str = "https://192.168.0.10:6443",
-        class_rc: int = 0,
         confirm: str | None = "node02",
         extra: tuple[str, ...] = (),
+        **stub: str,
     ) -> tuple[str, list[list[str]]]:
         """Run the playbook expecting a refusal; return its output and calls."""
+        arguments = ["-e", f"cluster_platform={platform}"]
+        if confirm is not None:
+            arguments += ["-e", f"confirm_restart={confirm}"]
+        for item in extra:
+            arguments += ["-e", item]
         with tempfile.TemporaryDirectory() as directory:
-            work = Path(directory)
-            home = work / "home"
-            stubs = work / "bin"
-            home.mkdir()
-            stubs.mkdir()
-            for name, source in (
-                ("kubectl", KUBECTL_STUB),
-                ("talosctl", TALOSCTL_STUB),
-            ):
-                stub = stubs / name
-                stub.write_text(source, encoding="utf-8")
-                stub.chmod(0o755)
-            log = work / "calls.jsonl"
-            environment = os.environ.copy()
-            for name in (
-                "ANSIBLE_VAULT_PASSWORD_FILE",
-                "ANSIBLE_CONFIG",
-                "ANSIBLE_INVENTORY",
-                "KUBECONFIG",
-            ):
-                environment.pop(name, None)
-            keep_ansible_collections(environment)
-            environment.update(
-                {
-                    "HOME": str(home),
-                    "KUBECONFIG": str(home / ".kube/config"),
-                    "PATH": f"{stubs}{os.pathsep}{environment.get('PATH', '')}",
-                    "ANSIBLE_NOCOLOR": "1",
-                    "ANSIBLE_RETRY_FILES_ENABLED": "0",
-                    "ANSIBLE_LOCAL_TEMP": str(work / "ansible-local"),
-                    "ANSIBLE_REMOTE_TEMP": str(work / "ansible-remote"),
-                    "STUB_LOG": str(log),
-                    "STUB_SERVER": server,
-                    "STUB_CLASS_RC": str(class_rc),
-                }
+            result, calls = self.run_stubbed(
+                Path(directory), PLAYBOOK, arguments, **stub
             )
-            command = [
-                find_ansible_playbook(),
-                "-i",
-                "localhost,",
-                "-c",
-                "local",
-                "-e",
-                f"@{VARS}",
-                "-e",
-                f"cluster_platform={platform}",
-            ]
-            if confirm is not None:
-                command += ["-e", f"confirm_restart={confirm}"]
-            for item in extra:
-                command += ["-e", item]
-            result = subprocess.run(
-                [*command, str(PLAYBOOK)],
-                cwd=work,
-                env=environment,
-                stdin=subprocess.DEVNULL,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=180,
-            )
-            calls = [
-                json.loads(line)
-                for line in (
-                    log.read_text(encoding="utf-8").splitlines()
-                    if log.exists()
-                    else []
-                )
-            ]
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, output)
-        # Only the two reads: nothing is created and no Node is restarted.
+        # Only reads: nothing is created and no Node is restarted.
         for call in calls:
             self.assertEqual(call[0], "kubectl", call)
-            self.assertTrue("view" in call or "storageclass" in call, call)
+            self.assertTrue(
+                {"view", "storageclass", "node"}.intersection(call), call
+            )
         self.assertNotIn("Create the storage check namespace", output)
         return output, calls
+
+    def run_restart(
+        self, **stub: str
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        """Run the play's own identity check, restart and boot ID wait."""
+        play = load_play()
+        tasks = [
+            dict(task_by_name(play, name))
+            for name in (
+                "Read the Kubernetes Node of the Worker",
+                "Require the Worker to hold the address the restart targets",
+                "Record the Worker boot ID before the restart",
+                "Restart the Worker",
+                "Wait for the restarted Worker to report a new boot ID",
+            )
+        ]
+        tasks[-1].update(retries=1, delay=0)
+        subset = {
+            "hosts": "localhost",
+            "connection": "local",
+            "gather_facts": False,
+            "vars": play["vars"],
+            "tasks": tasks,
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            playbook = Path(directory) / "restart.yml"
+            playbook.write_text(
+                yaml.safe_dump([subset], sort_keys=False), encoding="utf-8"
+            )
+            return self.run_stubbed(
+                Path(directory),
+                playbook,
+                ["-e", "cluster_platform=talos"],
+                **stub,
+            )
 
     def test_playbook_targets_the_live_talos_cluster(self) -> None:
         play = load_play()
@@ -271,12 +338,13 @@ class StorageRestartCheckTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
     def test_refuses_a_wrong_server(self) -> None:
-        output, calls = self.run_refusal(server="https://192.168.0.17:6443")
+        output, calls = self.run_refusal(STUB_SERVER="https://192.168.0.17:6443")
         self.assertIn("does not target https://192.168.0.10:6443", output)
+        self.assertIn("Talos Master's API endpoint", output)
         self.assertEqual(len(calls), 1)
 
     def test_refuses_a_missing_storage_class(self) -> None:
-        output, calls = self.run_refusal(class_rc=1)
+        output, calls = self.run_refusal(STUB_CLASS_RC="1")
         self.assertIn("StorageClass local-path", output)
         self.assertIn(
             [
@@ -291,6 +359,31 @@ class StorageRestartCheckTests(unittest.TestCase):
             ],
             calls,
         )
+
+    def test_refuses_when_node02_is_not_at_the_address_to_be_restarted(
+        self,
+    ) -> None:
+        for case, stub in (
+            ("another address", {"STUB_NODE_ADDRESS": "192.168.0.12"}),
+            ("unreadable", {"STUB_NODE_RC": "1"}),
+            ("no boot ID", {"STUB_BOOT_ID": ""}),
+        ):
+            with self.subTest(case=case):
+                output, calls = self.run_refusal(**stub)
+                self.assertIn("nothing was created", output)
+                self.assertEqual(calls[-1][-5:], ["get", "node", "node02", "-o", "json"])
+
+    def test_a_new_boot_id_proves_the_restart(self) -> None:
+        result, calls = self.run_restart(STUB_BOOT_ID_AFTER="boot-after")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual([call[0] for call in calls], ["kubectl", "talosctl", "kubectl"])
+
+    def test_an_unchanged_boot_id_fails_the_restart(self) -> None:
+        result, calls = self.run_restart()
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("report a new boot ID", output)
+        self.assertIn("talosctl", [call[0] for call in calls])
 
     def test_refuses_to_restart_without_confirmation(self) -> None:
         for confirm in (None, "node03", "yes"):
@@ -404,6 +497,7 @@ class StorageRestartCheckTests(unittest.TestCase):
             "Write a 64 MiB random file to each claim and record its SHA-256",
             "Remove the storage check Pod before restarting the Worker",
             "Restart the Worker",
+            "Wait for the restarted Worker to report a new boot ID",
             "Wait for the restarted Worker to become Ready",
             "Recreate the storage check Pod on node02 after the restart",
             "Wait for the storage check Pod to become Ready after the restart",

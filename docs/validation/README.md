@@ -274,10 +274,11 @@ opens TCP connections with a three-second timeout and sends no bytes:
 | `talos` | `192.168.0.10` | `6443`, `50000` | `2379`, `4240`, `4244`, `10250`, `50001` |
 | `talos` | `192.168.0.11`, `.12` | `50000` | `2379`, `4240`, `4244`, `6443`, `10250`, `50001` |
 
-Refused and timed-out connections both count as no answer. A Node that answers
-none of its required ports is an evaluation error naming the Node, and otherwise
-every answering forbidden port or silent required port is a failure naming each
-wrong Node and port. UDP `8472` is not probed.
+Refused and timed-out connections both count as no answer. Every answering
+forbidden port is a failure naming the Node and port, as is every silent required
+port of a Node that answers something. A Node that answers none of its probed
+ports is an evaluation error naming the Node, unless another finding already
+fails the gate, which then names it too. UDP `8472` is not probed.
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
