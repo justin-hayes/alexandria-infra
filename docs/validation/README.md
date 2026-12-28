@@ -317,7 +317,12 @@ server `https://acme-v02.api.letsencrypt.org/directory`;
 `tailscale/operator` Deployment reports the `Available` condition with ready and
 available replicas meeting `spec.replicas`, its `operator-oauth` Secret provides
 `client_id`/`client_secret` for the Tailscale API, the `tailscale-operator`
-device is authorized and carries only `tag:k8s-operator`, and no cluster device
+device is authorized and carries only `tag:k8s-operator`, when several
+devices have that name exactly one of them is connected (those the Tailscale API
+reports as `connectedToControl: false` are not counted, so the device of a
+stopped cluster may stay; a missing or malformed field counts as connected, and
+the tag, authorization and route checks still apply to every one), and no cluster
+device
 tagged `tag:k8s-operator` or `tag:alexandria-platform` advertises or has enabled
 routes other than the Gateway route `192.168.0.240/32` (which only a
 `tag:alexandria-platform` device may carry); `private-dns` reads the
