@@ -1489,6 +1489,8 @@ class RecordedHttpProbeClient:
             raise ClusterUnreachable(f"recorded tls answers have no answer for {key}")
         if entry.get("error") == "certificate":
             raise TlsCertificateError(f"certificate verification failed for {key}")
+        if entry.get("error") == "refused":
+            raise TlsCertificateError(f"{key} refused TLS")
         if entry.get("verified") is not True:
             raise ClusterUnreachable(f"recorded TLS probe of {key} failed")
 

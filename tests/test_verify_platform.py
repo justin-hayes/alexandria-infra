@@ -4624,6 +4624,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ),
             (tls(POSTGRES_TLS_KEY, "certificate"), "postgres.infra.justinhayes.me"),
             (tls(S3_TLS_KEY, "certificate"), "s3.infra.justinhayes.me"),
+            (tls(POSTGRES_TLS_KEY, "refused"), "refused TLS"),
         )
         for change, expected in cases:
             with self.subTest(expected=expected):
