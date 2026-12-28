@@ -196,6 +196,22 @@ class PlatformRunbookTests(unittest.TestCase):
         cls.text = "\n".join(cls.runbook_texts.values())
         cls.specification = SPECIFICATION.read_text(encoding="utf-8")
 
+    def test_rebuild_lists_the_python_packages_and_rollback_links_to_it(self) -> None:
+        def prerequisites(name: str) -> str:
+            return self.runbook_texts[name].split("## Prerequisites")[1].split("\n## ")[0]
+
+        rebuild = prerequisites("rebuild-from-empty-nodes.md")
+        for package in (
+            "kubernetes==32.0.1",
+            "ansible-core==2.19.2",
+            "netaddr==1.3.0",
+        ):
+            self.assertIn(package, rebuild)
+        self.assertIn(
+            "(rebuild-from-empty-nodes.md#prerequisites)",
+            prerequisites("rollback-or-rebuild.md"),
+        )
+
     def test_required_runbooks_and_existing_documents_exist(self) -> None:
         for name in (*REQUIRED_RUNBOOKS, *EXISTING_DOCUMENTS):
             self.assertTrue((DOCS / name).is_file(), f"docs/platform/{name} is missing")
