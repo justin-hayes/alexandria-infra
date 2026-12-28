@@ -646,16 +646,34 @@ class TalosSecretCheckTests(BlockRunner):
     ) -> subprocess.CompletedProcess[str]:
         vault = self.repo / "ansible/group_vars/all/vault.yml"
         vault.parent.mkdir(parents=True, exist_ok=True)
-        password = self.home / "password"
-        password.write_text(self.PASSPHRASE, encoding="utf-8")
-        vault.write_text(content, encoding="utf-8")
-        subprocess.run(
-            ["ansible-vault", "encrypt", "--vault-password-file", password, vault],
-            env={**os.environ, "HOME": str(self.home)},
-            check=True,
-            capture_output=True,
+        # The passphrase and the content reach ansible-vault through pipes, so
+        # neither is ever stored in clear text.
+        reader, writer = os.pipe()
+        try:
+            with os.fdopen(writer, "w", encoding="utf-8") as pipe:
+                pipe.write(self.PASSPHRASE)
+            subprocess.run(
+                [
+                    "ansible-vault",
+                    "encrypt",
+                    "--vault-password-file",
+                    f"/dev/fd/{reader}",
+                    "--output",
+                    vault,
+                    "-",
+                ],
+                env={**os.environ, "HOME": str(self.home)},
+                input=content,
+                pass_fds=(reader,),
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+        finally:
+            os.close(reader)
+        self.assertTrue(
+            vault.read_text(encoding="utf-8").startswith("$ANSIBLE_VAULT;")
         )
-        password.unlink()
         result = self.run_blocks(
             self.block, stdin=f"{passphrase}\n", TMPDIR=str(self.temporary)
         )
