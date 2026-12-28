@@ -577,7 +577,7 @@
           {% for client in postgresql_clients_normalized %}
           hostssl {{ client.database }} {{ client.login }} {{ client.cidr }} scram-sha-256
           {% endfor %}
-      notify: Restart PostgreSQL
+      notify: Reload PostgreSQL configuration
 
     - name: Install the PostgreSQL server certificate
       ansible.builtin.copy:
