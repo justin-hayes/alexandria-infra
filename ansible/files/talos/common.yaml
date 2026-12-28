@@ -47,7 +47,9 @@ apiVersion: v1alpha1
 kind: VolumeConfig
 name: EPHEMERAL
 provisioning:
-  maxSize: 44GiB
+  # Talos's own partitions take the first 4.01 GiB of the 64 GiB disk. With 44GiB
+  # here, the 16 GiB volume below is 9 MiB short and is never created.
+  maxSize: 43GiB
 ---
 apiVersion: v1alpha1
 kind: UserVolumeConfig
