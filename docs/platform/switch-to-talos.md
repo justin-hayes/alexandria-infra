@@ -431,8 +431,14 @@ python3 scripts/verify_platform.py --verdict MouseionOnboardingReady --report do
 date -u +%FT%TZ | tee ~/.cache/scratch/switch-to-talos/finish
 ```
 
-All three are `granted`. The reports name Talos and Kubernetes. Confirm that
-OpenTofu has nothing left to do:
+All three are `granted`. The reports name Talos and Kubernetes.
+
+The operator device of the stopped k3s cluster stays in the tailnet beside the
+new one. The `tailscale-operator` gate ignores it only while it is offline, and
+fails if both are connected. Do not remove it before the k3s VMs are deleted:
+the old cluster needs it to connect after going back.
+
+Confirm that OpenTofu has nothing left to do:
 
 ```bash
 cd tofu
@@ -600,8 +606,10 @@ python3 scripts/recovery_bundle.py create --source-root /home/justin/Code/alexan
 python3 scripts/recovery_bundle.py verify
 ```
 
-The tailnet devices of the old cluster stay until its VMs are deleted: remove
-none of them. If the k3s VMs cannot reproduce their verdicts, follow
+The tailnet devices of the stopped Talos cluster, its operator device among
+them, stay too: remove none of them before its VMs are deleted. The
+`tailscale-operator` gate ignores that operator device only while it is offline,
+and fails if both are connected. If the k3s VMs cannot reproduce their verdicts, follow
 [rebuild from empty Nodes](rebuild-from-empty-nodes.md) (`LIFE-06`).
 
 A failed attempt gets a report too, and the planned rebuild stays open.

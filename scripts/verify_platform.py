@@ -3449,9 +3449,23 @@ def _check_tailnet_devices(
             f"tailnet device {TAILSCALE_OPERATOR_DEVICE} missing"
         )
     elif len(operator_devices) > 1:
-        problems.append(
-            f"tailnet has multiple devices named {TAILSCALE_OPERATOR_DEVICE}"
-        )
+        # The stopped cluster's device stays in the tailnet until its VMs are
+        # deleted. Only an explicit false means offline; a missing or malformed
+        # field counts as connected.
+        connected = [
+            device
+            for device in operator_devices
+            if device.get("connectedToControl") is not False
+        ]
+        if not connected:
+            problems.append(
+                f"tailnet has multiple devices named {TAILSCALE_OPERATOR_DEVICE}, "
+                "none of them connected"
+            )
+        elif len(connected) > 1:
+            problems.append(
+                f"tailnet has multiple devices named {TAILSCALE_OPERATOR_DEVICE}"
+            )
     checked_devices: set[int] = set()
     for device in operator_devices:
         checked_devices.add(id(device))

@@ -1874,6 +1874,97 @@ class VerifyPlatformTests(unittest.TestCase):
             "tailnet has multiple devices named tailscale-operator", output
         )
 
+    @staticmethod
+    def operator_answers(*connected: object) -> dict:
+        """Answers with one operator device per value of connectedToControl.
+
+        None leaves the field out.
+        """
+        answers = load_json(TAILSCALE_OPERATOR_FIXTURE)
+        devices = answers["probe"]["tailnet_devices"]["devices"]
+        operator = devices.pop(0)
+        for index, value in enumerate(connected):
+            device = copy.deepcopy(operator)
+            if index:
+                device["name"] = f"tailscale-operator-{index}.example.ts.net"
+            if value is not None:
+                device["connectedToControl"] = value
+            devices.append(device)
+        return answers
+
+    def test_tailscale_operator_ignores_offline_duplicate(self) -> None:
+        for connected in ((False, True), (True, False), (False, False, True)):
+            with self.subTest(connected=connected):
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"],
+                    answers=self.operator_answers(*connected),
+                )
+                self.assertEqual(code, 0, output)
+                self.assertIn("PASS tailscale-operator", output)
+
+    def test_tailscale_operator_fails_without_exactly_one_connected(self) -> None:
+        multiple = "tailnet has multiple devices named tailscale-operator"
+        none_connected = f"{multiple}, none of them connected"
+        for connected, expected in (
+            ((True, True), multiple),
+            ((False, True, True), multiple),
+            ((False, False), none_connected),
+            # A missing or malformed field counts as connected.
+            ((None, None), multiple),
+            ((None, True), multiple),
+            (("false", True), multiple),
+            ((0, True), multiple),
+        ):
+            with self.subTest(connected=connected):
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"],
+                    answers=self.operator_answers(*connected),
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"FAIL tailscale-operator: {expected}\n", output)
+
+    def test_tailscale_operator_checks_offline_duplicate(self) -> None:
+        for field, value, expected in (
+            ("tags", ["tag:other"], "operator device is missing tag:k8s-operator"),
+            (
+                "tags",
+                ["tag:k8s-operator", "tag:other"],
+                "operator device has unexpected tags: tag:other",
+            ),
+            ("authorized", False, "operator device is not authorized"),
+            (
+                "advertisedRoutes",
+                ["192.168.0.240/32"],
+                "operator device advertises routes: 192.168.0.240/32",
+            ),
+            (
+                "enabledRoutes",
+                ["192.168.0.240/32"],
+                "operator device has enabled routes: 192.168.0.240/32",
+            ),
+        ):
+            with self.subTest(field=field, value=value):
+                answers = self.operator_answers(True, False)
+                offline = answers["probe"]["tailnet_devices"]["devices"][-1]
+                self.assertIs(offline["connectedToControl"], False)
+                offline[field] = value
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"], answers=answers
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL tailscale-operator", output)
+                self.assertIn(expected, output)
+
+    def test_tailscale_operator_accepts_single_device_in_any_state(self) -> None:
+        for connected in (None, True, False):
+            with self.subTest(connected=connected):
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"],
+                    answers=self.operator_answers(connected),
+                )
+                self.assertEqual(code, 0, output)
+                self.assertIn("PASS tailscale-operator", output)
+
     def test_tailscale_operator_fails_with_wrong_or_additional_tags(self) -> None:
         cases = (
             (["tag:k8s-operator", "tag:alexandria-platform"], "unexpected tags: tag:alexandria-platform"),
@@ -5055,6 +5146,23 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn("FAIL gateway-route", output)
                 self.assertIn(expected, output)
+
+    def test_gateway_route_passes_with_offline_old_connector(self) -> None:
+        answers = load_json(GATEWAY_ROUTE_FIXTURE)
+        devices = answers["probe"]["tailnet_devices"]["devices"]
+        live = next(
+            device for device in devices if device["hostname"] == "gateway-route-0"
+        )
+        live["connectedToControl"] = True
+        old = copy.deepcopy(live)
+        old["name"] = "gateway-route-0-1.example.ts.net"
+        old["connectedToControl"] = False
+        devices.append(old)
+        code, output, _ = self.run_command(
+            ["--gate", "gateway-route"], answers=answers
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS gateway-route", output)
 
     def test_gateway_route_requires_tailscale_route_probe(self) -> None:
         for name, route, expected in (
