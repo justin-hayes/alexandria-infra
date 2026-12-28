@@ -1,5 +1,5 @@
 # Bootstrap substrate pins. These values are consumed by the localhost network
-# play after the K3s roles have established the API server.
+# play after the platform playbook has established the API server.
 kubeconfig_path: "~/.kube/config"
 # The platform the Nodes run, k3s or talos. The site playbook, the readiness
 # command and the read-only credential script follow it.

@@ -13,7 +13,7 @@ store on dev01 was then removed
 
 The decisions are in [ADR 0007](../adr/0007-garage-on-obj01.md). These
 procedures will satisfy `OBJ-01` through `OBJ-12` of the
-[k3s platform specification](../spec/k3s-platform.md).
+[platform specification](../spec/k3s-platform.md).
 
 ## Contents
 

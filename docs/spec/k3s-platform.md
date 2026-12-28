@@ -1,10 +1,10 @@
-# K3s platform implementation specification
+# Platform implementation specification
 
 Status: decision-complete implementation handoff
 
 ## Destination
 
-Evolve the existing three-Node k3s cluster into a recoverable Bootstrap substrate
+Evolve the existing three-Node cluster into a recoverable Bootstrap substrate
 and a Git-reconciled platform based on Cilium/Hubble, Argo CD, Gateway API,
 cert-manager, External Secrets, and Tailscale. The resulting platform must reach
 `MouseionOnboardingReady` without deploying Mouseion or PostgreSQL.

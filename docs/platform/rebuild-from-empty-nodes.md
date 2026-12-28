@@ -52,7 +52,7 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   files, every OpenTofu state and variable file from both `tofu/` and
   `tofu/external/`, the manifest, and `recovery/non-secret-inputs.json`.
 - `ansible/inventory.yml` and `ansible/group_vars/all/vars.yml`: the pinned
-  substrate values (K3s `v1.36.8+k3s1`, Cilium `1.20.6`, Gateway API `v1.6.3`,
+  substrate values (the Talos and Kubernetes pins, Cilium `1.20.6`, Gateway API `v1.6.3`,
   Argo CD chart `10.20.14` and `v3.6.7`, context `alexandria-talos`).
 - `scripts/recovery_bundle.py`, `scripts/verify_platform.py`,
   `scripts/validate_repository.py`, and the Bootstrap playbooks
@@ -286,7 +286,7 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   substrate; the second run exits 0 with `failed=0` and leaves the same
   persistent state.
 - `kubectl get nodes` shows exactly `node01`, `node02`, and `node03`, all
-  Ready on `v1.36.8+k3s1`.
+  Ready on the pinned `kubernetes_version`.
 - `verify_platform.py --verdict BootstrapReady --context alexandria-talos` exits 0
   with `BootstrapReady: granted` and an empty allowlist; the report is written
   under `docs/evidence/platform/`.
