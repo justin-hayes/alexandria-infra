@@ -1,0 +1,124 @@
+{
+  "requests": {
+    "GET /apis/external-secrets.io/v1/namespaces/mouseion/externalsecrets/mouseion-database": {
+      "status": 200,
+      "body": {
+        "apiVersion": "external-secrets.io/v1",
+        "kind": "ExternalSecret",
+        "metadata": {
+          "name": "mouseion-database",
+          "namespace": "mouseion"
+        },
+        "spec": {
+          "secretStoreRef": {
+            "kind": "ClusterSecretStore",
+            "name": "bitwarden-mouseion"
+          },
+          "data": [
+            {
+              "secretKey": "password",
+              "remoteRef": {
+                "key": "mouseion.database.password"
+              }
+            }
+          ]
+        },
+        "status": {
+          "refreshTime": "2026-12-25T12:00:00Z",
+          "conditions": [
+            {
+              "type": "Ready",
+              "status": "True",
+              "reason": "SecretSynced"
+            }
+          ]
+        }
+      }
+    },
+    "GET /apis/external-secrets.io/v1/namespaces/mouseion/externalsecrets/mouseion-object-store": {
+      "status": 200,
+      "body": {
+        "apiVersion": "external-secrets.io/v1",
+        "kind": "ExternalSecret",
+        "metadata": {
+          "name": "mouseion-object-store",
+          "namespace": "mouseion"
+        },
+        "spec": {
+          "secretStoreRef": {
+            "kind": "ClusterSecretStore",
+            "name": "bitwarden-mouseion"
+          },
+          "data": [
+            {
+              "secretKey": "secret-access-key",
+              "remoteRef": {
+                "key": "mouseion.object-store.secret-access-key"
+              }
+            }
+          ]
+        },
+        "status": {
+          "refreshTime": "2026-12-25T12:00:00Z",
+          "conditions": [
+            {
+              "type": "Ready",
+              "status": "True",
+              "reason": "SecretSynced"
+            }
+          ]
+        }
+      }
+    },
+    "GET /api/v1/namespaces/mouseion/persistentvolumeclaims/mouseion-stanza": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+          "name": "mouseion-stanza",
+          "namespace": "mouseion"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "storageClassName": "local-path",
+          "resources": {
+            "requests": {
+              "storage": "10Gi"
+            }
+          }
+        },
+        "status": {
+          "phase": "Pending"
+        }
+      }
+    },
+    "GET /api/v1/namespaces/mouseion/persistentvolumeclaims/mouseion-huggingface": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "PersistentVolumeClaim",
+        "metadata": {
+          "name": "mouseion-huggingface",
+          "namespace": "mouseion"
+        },
+        "spec": {
+          "accessModes": [
+            "ReadWriteOnce"
+          ],
+          "storageClassName": "local-path",
+          "resources": {
+            "requests": {
+              "storage": "5Gi"
+            }
+          }
+        },
+        "status": {
+          "phase": "Pending"
+        }
+      }
+    }
+  }
+}
