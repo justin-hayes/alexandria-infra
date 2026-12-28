@@ -203,21 +203,31 @@ Hard stop: a key is absent. Never invent a local password.
 ## P8: client admission
 
 Admission is one firewall rule and one `pg_hba.conf` line per client, database,
-and login (`DATA-04`). For dev01:
+and login (`DATA-04`). dev01 has both logins; the three Nodes have the
+`mouseion` login only (ADR 0013 §1):
 
 ```bash
 ufw allow from 192.168.0.100 to 192.168.0.15 port 5432 proto tcp comment 'dev01'
+ufw allow from 192.168.0.10 to 192.168.0.15 port 5432 proto tcp comment 'node01'
+ufw allow from 192.168.0.11 to 192.168.0.15 port 5432 proto tcp comment 'node02'
+ufw allow from 192.168.0.12 to 192.168.0.15 port 5432 proto tcp comment 'node03'
 ```
 
 ```conf
 hostssl mouseion mouseion          192.168.0.100/32 scram-sha-256
 hostssl mouseion mouseion_readonly 192.168.0.100/32 scram-sha-256
+hostssl mouseion mouseion          192.168.0.10/32 scram-sha-256
+hostssl mouseion mouseion          192.168.0.11/32 scram-sha-256
+hostssl mouseion mouseion          192.168.0.12/32 scram-sha-256
 ```
 
 Every client uses `postgres.infra.justinhayes.me` (`DATA-05`). On dev01, Compose's
 `extra_hosts` maps it for Mouseion, and `/etc/hosts` maps it for operator tools.
 Docker rewrites container traffic to dev01's address, so any container on dev01
-can reach the port; the password is what separates them.
+can reach the port; the password is what separates them. On the Nodes, Pod
+traffic leaves with the Node's address, which is why the Node addresses, not
+Pod addresses, are admitted (ADR 0013 §1). The read-only login stays on dev01
+until Compose is retired (ADR 0013 §5).
 
 Expected observation from dev01:
 
@@ -225,8 +235,9 @@ Expected observation from dev01:
 psql "host=postgres.infra.justinhayes.me dbname=mouseion user=mouseion sslmode=verify-full sslrootcert=postgresql-ca.crt" -c 'select 1'
 ```
 
-The same command fails with `sslmode=disable`, and port 5432 is closed to every
-other LAN address.
+From each Node, the same command succeeds with the `mouseion` login over
+`sslmode=verify-full` and `mouseion_readonly` is refused. The same command fails
+with `sslmode=disable`, and port 5432 is closed to every other LAN address.
 
 Hard stop: any `host` rule, `trust` rule, or address range.
 

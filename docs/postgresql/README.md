@@ -25,7 +25,8 @@ It shares the Proxmox failure domain and makes no high-availability claim
 than 15 minutes of committed-data loss for up to 20 GiB of live data, while
 Synology and the required hosted authorities remain available (`DATA-02`).
 
-Mouseion on dev01 is the first client. Kubernetes access, Garage, and
+Mouseion on dev01 and the three Nodes are the first clients of the `mouseion`
+login (`DATA-04`, ADR 0013 §1). dev01 keeps the read-only login. Garage and
 development or test databases are out of scope.
 
 Mouseion's database holds only references to its book files and covers. The files
@@ -49,13 +50,19 @@ Each authority owns exactly one surface. Overlap is a hard validation failure.
 ## Topology
 
 ```text
-dev01 192.168.0.100 (Mouseion web)
+dev01 192.168.0.100 (Mouseion web, until ADR 0013 §5)
+node01 192.168.0.10, node02 192.168.0.11, node03 192.168.0.12 (cluster Nodes)
    |  postgres.infra.justinhayes.me:5432, sslmode=verify-full
    v
 db01 192.168.0.15
    |-- /srv/pgdata      50 GiB local-lvm data disk (PGDATA, never NFS)
    `-- /srv/pgbackrest  Synology NFS share, 100 GiB quota (encrypted backups)
 ```
+
+Admission is by exact address. The Nodes are clients of the `mouseion` login
+only; Pod traffic leaves with the Node's address, which is why the Node
+addresses are admitted. dev01 is a client of both logins until its Compose
+deployment is retired (`DATA-04`, ADR 0013 §1, §5).
 
 ## Requirement traceability
 
@@ -79,7 +86,9 @@ db01 192.168.0.15
 
 The PostgreSQL part of `READY-06`, for moving Mouseion onto the cluster:
 
-- [ ] The Nodes are admitted to the `mouseion` database (`DATA-04`).
+- [ ] The Nodes are admitted to the `mouseion` database as the `mouseion`
+      login, from their exact addresses, and not as the read-only login
+      (`DATA-04`).
 - [ ] The platform maps `postgres.infra.justinhayes.me` inside the cluster
       (`DATA-05`).
 - [ ] The public CA and the Bitwarden password reach the `mouseion` namespace

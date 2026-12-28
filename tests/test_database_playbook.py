@@ -13,6 +13,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -88,15 +90,44 @@ TEST_SECONDS = {
     "test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere": 43,
     "test_missing_backup_share_and_cipher_variables_are_named": 29,
     "test_missing_certificate_vault_variables_are_named": 6,
+    "test_client_admission_lists_dev01_and_nodes": 1,
 }
 DEFAULT_TEST_SECONDS = 120
 
 
-def _shard_names(names: list[str], shard: str) -> set[str]:
+def _test_classes() -> list[type[unittest.TestCase]]:
+    """Return every TestCase subclass defined in this module."""
+    classes = {
+        value
+        for value in globals().values()
+        if isinstance(value, type)
+        and issubclass(value, unittest.TestCase)
+        and value is not unittest.TestCase
+        and value.__module__ == __name__
+    }
+    return sorted(classes, key=lambda cls: cls.__name__)
+
+
+def _test_names(
+    loader: unittest.TestLoader,
+) -> dict[str, tuple[type[unittest.TestCase], str]]:
+    cases: dict[str, tuple[type[unittest.TestCase], str]] = {}
+    for cls in _test_classes():
+        for method in loader.getTestCaseNames(cls):
+            cases[f"{cls.__name__}.{method}"] = (cls, method)
+    return cases
+
+
+def _shard_names(names: set[str], shard: str) -> set[str]:
     """Return the test names in ``shard`` ("INDEX/COUNT", counting from 1)."""
+    weights = {
+        name: TEST_SECONDS.get(name, TEST_SECONDS.get(name.rsplit(".", 1)[-1]))
+        for name in names
+        if name in TEST_SECONDS or name.rsplit(".", 1)[-1] in TEST_SECONDS
+    }
     return select_shard(
         names,
-        weights=TEST_SECONDS,
+        weights=weights,
         default_weight=DEFAULT_TEST_SECONDS,
         selector=shard,
         variable="DATABASE_TEST_SHARD",
@@ -110,8 +141,53 @@ def load_tests(
     shard = os.environ.get("DATABASE_TEST_SHARD")
     if not shard:
         return tests
-    selected = _shard_names(loader.getTestCaseNames(DatabasePlaybookTests), shard)
-    return unittest.TestSuite(DatabasePlaybookTests(name) for name in sorted(selected))
+    cases = _test_names(loader)
+    selected = _shard_names(set(cases), shard)
+    return unittest.TestSuite(
+        cases[name][0](cases[name][1]) for name in sorted(selected)
+    )
+
+
+class DatabaseClientGroupVarsTests(unittest.TestCase):
+    """The real group variables admit dev01 and the three Nodes."""
+
+    def test_client_admission_lists_dev01_and_nodes(self) -> None:
+        database_vars = yaml.safe_load(
+            (ROOT / "ansible/group_vars/database.yml").read_text(encoding="utf-8")
+        )
+        shared_vars = yaml.safe_load(
+            (ROOT / "ansible/group_vars/all/vars.yml").read_text(encoding="utf-8")
+        )
+        nodes = {node["name"]: node["address"] for node in shared_vars["talos_nodes"]}
+        self.assertEqual(
+            nodes,
+            {
+                "node01": "192.168.0.10",
+                "node02": "192.168.0.11",
+                "node03": "192.168.0.12",
+            },
+        )
+        clients = database_vars["postgresql_clients"]
+        mouseion = sorted(
+            (client["name"], client["address"], client["database"])
+            for client in clients
+            if client["login"] == "mouseion"
+        )
+        self.assertEqual(
+            mouseion,
+            sorted(
+                [
+                    ("dev01", "192.168.0.100", "mouseion"),
+                    *((name, address, "mouseion") for name, address in nodes.items()),
+                ]
+            ),
+        )
+        readonly = sorted(
+            (client["name"], client["address"], client["database"])
+            for client in clients
+            if client["login"] == "mouseion_readonly"
+        )
+        self.assertEqual(readonly, [("dev01", "192.168.0.100", "mouseion")])
 
 
 class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
