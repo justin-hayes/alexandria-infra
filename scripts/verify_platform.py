@@ -2004,6 +2004,20 @@ class Evaluation:
             self._vars = document
         return self._vars
 
+    def admin_context(self) -> str:
+        """The admin context of the platform that vars.yml names as current."""
+        variables = self.variables()
+        platform = variables.get("cluster_platform")
+        if platform not in ("k3s", "talos"):
+            raise ClusterUnreachable(
+                f"cluster_platform must be k3s or talos, not {platform!r}"
+            )
+        name = f"kube_context_{platform}"
+        context = variables.get(name)
+        if not isinstance(context, str) or not context:
+            raise ClusterUnreachable(f"{name} is missing from vars.yml")
+        return context
+
     def tailnet_devices(
         self, client_id: str, client_secret: str
     ) -> list[dict[str, Any]]:
@@ -5543,8 +5557,8 @@ def run(
         "--context",
         help=(
             "kubeconfig context for every gate except readonly-credential "
-            f"(default: {READONLY_CONTEXT}, and kube_context from group_vars for "
-            "the gates that need the admin context). "
+            f"(default: {READONLY_CONTEXT}, and for the gates that need the admin "
+            "context, the one cluster_platform selects in group_vars). "
             f"With --cluster trial: {trial_expectations['context']}"
         ),
     )
@@ -5709,9 +5723,7 @@ def run(
                     kubeconfig=str(readonly_file), context=READONLY_CONTEXT
                 )
             elif credential == "admin":
-                admin_context = candidate.variables().get("kube_context")
-                if not isinstance(admin_context, str) or not admin_context:
-                    raise ClusterUnreachable("kube_context is missing from vars.yml")
+                admin_context = candidate.admin_context()
                 marks[credential] = f"[admin context {admin_context}] "
                 candidate.cluster = KubernetesCluster(
                     kubeconfig=ADMIN_KUBECONFIG, context=admin_context

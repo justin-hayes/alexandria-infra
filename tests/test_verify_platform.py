@@ -4165,7 +4165,7 @@ class VerifyPlatformTests(unittest.TestCase):
                     cluster.probe(method, path, body)
         cluster._api.call_api.assert_not_called()
 
-    def run_with_kubeconfigs(self, arguments, *, readonly: Path, now=None):
+    def run_with_kubeconfigs(self, arguments, *, readonly: Path, now=None, root=None):
         """Run without an injected cluster, recording which credential loads."""
         answers = self.build_platform_ready_answers()
         loaded: list[tuple[str | None, str | None]] = []
@@ -4192,6 +4192,7 @@ class VerifyPlatformTests(unittest.TestCase):
         ), contextlib.redirect_stderr(stderr):
             code = verify.run(
                 list(arguments),
+                root=root,
                 allowlist_path=self.write_allowlist({}),
                 now=now,
                 readonly_kubeconfig=readonly,
@@ -4217,6 +4218,51 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         self.assertIn("PASS readonly-role: [admin context k3s-ansible] ", output)
         self.assertNotIn("PASS certificates-internal: [", output)
+
+    def root_with_variables(self, **variables: str) -> Path:
+        root = self.tmp / "repository"
+        (root / "ansible/group_vars/all").mkdir(parents=True, exist_ok=True)
+        (root / "ansible/group_vars/all/vars.yml").write_text(
+            yaml.safe_dump(variables), encoding="utf-8"
+        )
+        return root
+
+    def test_admin_context_follows_the_current_platform(self) -> None:
+        root = self.root_with_variables(
+            cluster_platform="talos",
+            kube_context_k3s="k3s-ansible",
+            kube_context_talos="alexandria-talos",
+        )
+        _, output, loaded, _ = self.run_with_kubeconfigs(
+            ["--gate", "readonly-role"], readonly=self.readonly_kubeconfig(), root=root
+        )
+        self.assertEqual(loaded, [("~/.kube/config", "alexandria-talos")], output)
+        self.assertIn("[admin context alexandria-talos] ", output)
+
+    def test_missing_or_unknown_platform_stops_the_admin_gates(self) -> None:
+        contexts = {
+            "kube_context_k3s": "k3s-ansible",
+            "kube_context_talos": "alexandria-talos",
+        }
+        for variables, message in (
+            ({**contexts, "cluster_platform": "k8s"}, "not 'k8s'"),
+            (contexts, "cluster_platform must be k3s or talos, not None"),
+            ({"cluster_platform": "k3s"}, "kube_context_k3s is missing"),
+            (
+                {"cluster_platform": "talos", "kube_context_k3s": "k3s-ansible"},
+                "kube_context_talos is missing",
+            ),
+        ):
+            with self.subTest(variables=variables):
+                code, output, loaded, _ = self.run_with_kubeconfigs(
+                    ["--gate", "readonly-role"],
+                    readonly=self.readonly_kubeconfig(),
+                    root=self.root_with_variables(**variables),
+                )
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR readonly-role", output)
+                self.assertIn(message, output)
+                self.assertEqual(loaded, [])
 
     def test_explicit_flags_apply_to_every_gate_but_readonly_credential(self) -> None:
         readonly = self.readonly_kubeconfig()

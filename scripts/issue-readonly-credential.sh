@@ -46,12 +46,23 @@ Running it again renews the credential.
 Defaults:
   --out               ~/.kube/alexandria-readonly.config
   --admin-kubeconfig  ~/.kube/config
-  --admin-context     kube_context from ansible/group_vars/all/vars.yml
+  --admin-context     the kube_context_* that cluster_platform selects in
+                      ansible/group_vars/all/vars.yml
 
 A file inside the repository, a symlink, the admin kubeconfig and any file
 that is not an earlier alexandria-readonly credential are never written. The
 private key is never printed.
 EOF
+}
+
+# The value of one plain top-level variable in group_vars.
+group_variable() {
+  local value
+  value=$(sed -n "s/^$1:[[:space:]]*\([^[:space:]#]*\).*$/\1/p" \
+    "$ROOT_DIR/ansible/group_vars/all/vars.yml") \
+    || die "cannot read $1 from group_vars"
+  [[ -n "$value" ]] || die "$1 is missing from group_vars"
+  printf '%s' "$value"
 }
 
 main() {
@@ -93,10 +104,11 @@ main() {
   [[ -n "$out" ]] || out="${HOME:?HOME is not set}/.kube/$IDENTITY.config"
   [[ -n "$admin_kubeconfig" ]] || admin_kubeconfig="${HOME:?HOME is not set}/.kube/config"
   if [[ -z "$admin_context" ]]; then
-    admin_context=$(sed -n 's/^kube_context:[[:space:]]*\([^[:space:]#]*\).*$/\1/p' \
-      "$ROOT_DIR/ansible/group_vars/all/vars.yml") \
-      || die "cannot read kube_context from group_vars"
-    [[ -n "$admin_context" ]] || die "kube_context is missing from group_vars"
+    local platform
+    platform=$(group_variable cluster_platform) || exit 1
+    [[ "$platform" == k3s || "$platform" == talos ]] \
+      || die "cluster_platform in group_vars must be k3s or talos, not '$platform'"
+    admin_context=$(group_variable "kube_context_$platform") || exit 1
   fi
 
   [[ ! -L "$out" ]] || die "refusing symlink for output file: $out"

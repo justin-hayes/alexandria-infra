@@ -1,7 +1,14 @@
 # Bootstrap substrate pins. These values are consumed by the localhost network
 # play after the K3s roles have established the API server.
 kubeconfig_path: "~/.kube/config"
-kube_context: k3s-ansible
+# The platform the Nodes run, k3s or talos. The site playbook, the readiness
+# command and the read-only credential script follow it.
+cluster_platform: k3s
+kube_context_k3s: k3s-ansible
+kube_context_talos: alexandria-talos
+kube_context: "{{ {'k3s': kube_context_k3s, 'talos': kube_context_talos}[cluster_platform] }}"
+talos_version: 1.15.0
+kubernetes_version: 1.36.8
 kube_api_endpoint: 192.168.0.10
 lan_cidr: 192.168.0.0/24
 pod_cidr: 10.42.0.0/16
