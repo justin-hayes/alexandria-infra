@@ -43,6 +43,9 @@ FIREWALL_TABLE = (
     ("tcp", 50001, "control plane", NODES),
     ("tcp", 10250, "both", NODES | PODS),
     ("tcp", 4244, "both", PODS),
+    # TCP 443 from Pods: the tailnet connector reaches the Gateway address, which
+    # is outside the Pod and Service ranges that Talos admits (#63).
+    ("tcp", 443, "both", PODS),
     ("tcp", 4240, "both", NODES),
     ("udp", 8472, "both", NODES),
 )
