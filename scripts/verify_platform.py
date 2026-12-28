@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only platform readiness verification (ADR 0008 §4)."""
+"""Platform readiness verification (ADR 0008 §4, ADR 0011)."""
 
 from __future__ import annotations
 
@@ -81,7 +81,12 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
     "BootstrapReady": BOOTSTRAP_GATES,
     "PlatformReady": PLATFORM_GATES,
     "MouseionOnboardingReady": PLATFORM_GATES
-    + ("mouseion-boundary", "mouseion-bindings", "mouseion-inputs"),
+    + (
+        "mouseion-boundary",
+        "mouseion-bindings",
+        "mouseion-inputs",
+        "mouseion-release",
+    ),
 }
 CLUSTER_LIVE = "live"
 CLUSTER_TRIAL = "trial"
@@ -155,6 +160,7 @@ ADMIN_GATES = frozenset(
         "readonly-role",
         "argocd-local-access",
         "mouseion-boundary",
+        "mouseion-release",
     }
 )
 ADMIN_KUBECONFIG = "~/.kube/config"
@@ -512,6 +518,29 @@ MOUSEION_PROBE_IMAGE = (
     "docker.io/rancher/mirrored-pause@sha256:"
     "f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
 )
+# The release alexandria-platform pins, read at the revision Argo CD reconciled.
+MOUSEION_RELEASE_PATH = "workloads/mouseion/release.yaml"
+MOUSEION_RELEASE_URL = (
+    "https://raw.githubusercontent.com/justin-hayes/alexandria-platform/"
+    "{revision}/" + MOUSEION_RELEASE_PATH
+)
+MOUSEION_IMAGES = ("web", "nlp", "dictionary")
+MOUSEION_IMAGE_REPOSITORY = "ghcr.io/justin-hayes/mouseion"
+IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+NODE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
+# The only Pods readiness creates (ADR 0011).
+MOUSEION_PULL_PATH = (
+    f"{_MOUSEION_PATH}/pods?fieldManager=alexandria-readiness-release"
+)
+MOUSEION_PULL_LABEL = "alexandria.io/probe"
+# The kubelet pulls one image at a time, and these are large.
+MOUSEION_PULL_SECONDS = 900.0
+MOUSEION_REMOVAL_SECONDS = 120.0
+MOUSEION_POLL_SECONDS = 5.0
+# Waiting reasons that mean a pull has failed.
+PULL_FAILURES = frozenset(
+    {"ErrImagePull", "ImagePullBackOff", "ErrImageNeverPull", "InvalidImageName"}
+)
 # What the ServiceAccount must not do, as (namespace, verb, group, resource,
 # subresource). An empty namespace asks cluster-wide.
 MOUSEION_REFUSED = tuple(
@@ -693,6 +722,100 @@ def mouseion_dry_run_probes(
     )
 
 
+def mouseion_pull_probe(
+    name: str, run: str, node: str, digests: dict[str, str]
+) -> tuple[str, str, dict[str, Any]]:
+    """A Pod that makes one Node pull the release images with no pull secret.
+
+    As (method, path, body). Every image volume is mounted: the kubelet reports
+    a failed pull only for a volume that a container mounts.
+    """
+    return (
+        "POST",
+        MOUSEION_PULL_PATH,
+        {
+            "apiVersion": "v1",
+            "kind": "Pod",
+            "metadata": {
+                "name": name,
+                "namespace": MOUSEION_NAMESPACE,
+                "labels": {MOUSEION_PULL_LABEL: run},
+            },
+            "spec": {
+                "nodeName": node,
+                "serviceAccountName": MOUSEION_SERVICE_ACCOUNT,
+                "automountServiceAccountToken": False,
+                "restartPolicy": "Never",
+                "securityContext": {
+                    "runAsNonRoot": True,
+                    "runAsUser": 65535,
+                    "seccompProfile": {"type": "RuntimeDefault"},
+                },
+                "containers": [
+                    {
+                        "name": "probe",
+                        "image": MOUSEION_PROBE_IMAGE,
+                        "command": ["/pause"],
+                        "securityContext": {
+                            "allowPrivilegeEscalation": False,
+                            "readOnlyRootFilesystem": True,
+                            "capabilities": {"drop": ["ALL"]},
+                        },
+                        "volumeMounts": [
+                            {
+                                "name": image,
+                                "mountPath": f"/pull/{image}",
+                                "readOnly": True,
+                            }
+                            for image in MOUSEION_IMAGES
+                        ],
+                    }
+                ],
+                "volumes": [
+                    {
+                        "name": image,
+                        "image": {
+                            "reference": f"{MOUSEION_IMAGE_REPOSITORY}/{image}"
+                            f"@{digests[image]}",
+                            "pullPolicy": "Always",
+                        },
+                    }
+                    for image in MOUSEION_IMAGES
+                ],
+            },
+        },
+    )
+
+
+def _is_mouseion_pull_request(
+    method: str, path: str, body: dict[str, Any] | None
+) -> bool:
+    """Whether this creates or deletes a pull probe Pod, exactly as generated."""
+    if method == "DELETE" and body is None:
+        prefix = f"{_MOUSEION_PATH}/pods/"
+        return path.startswith(prefix) and bool(
+            ABSENT_NAME.fullmatch(path.removeprefix(prefix))
+        )
+    if method != "POST" or path != MOUSEION_PULL_PATH:
+        return False
+    try:
+        name = body["metadata"]["name"]
+        run = body["metadata"]["labels"][MOUSEION_PULL_LABEL]
+        node = body["spec"]["nodeName"]
+        digests = {
+            volume["name"]: volume["image"]["reference"].rpartition("@")[2]
+            for volume in body["spec"]["volumes"]
+        }
+        return (
+            all(ABSENT_NAME.fullmatch(value) for value in (name, run))
+            and bool(NODE_NAME.fullmatch(node))
+            and all(IMAGE_DIGEST.fullmatch(digest) for digest in digests.values())
+            and body == mouseion_pull_probe(name, run, node, digests)[2]
+        )
+    except (KeyError, TypeError, AttributeError):
+        return False
+
+
 def _is_access_review(body: Any) -> bool:
     return (
         isinstance(body, dict)
@@ -707,12 +830,15 @@ def _is_access_review(body: Any) -> bool:
 def check_kubernetes_request(
     method: str, path: str, body: dict[str, Any] | None
 ) -> None:
-    """Refuse all but reads, access reviews, refusal probes and dry-run Pods."""
+    """Refuse all but reads, access reviews, refusal probes, dry-run Pods and
+    the pull probe Pods of mouseion-release (ADR 0011)."""
     if method == "GET" and body is None:
         segments = path.partition("?")[0].split("/")
         if not _CONNECT_SUBRESOURCES.intersection(segments):
             return
     if method == "POST" and path == SUBJECT_ACCESS_REVIEW_PATH and _is_access_review(body):
+        return
+    if _is_mouseion_pull_request(method, path, body):
         return
     # A probe must match exactly: method, path, query and body.
     absent = ABSENT_NAME.search(f"{path} {json.dumps(body)}")
@@ -797,7 +923,7 @@ class Response:
 
 
 class KubernetesCluster:
-    """Kubernetes adapter that cannot mutate: see check_kubernetes_request."""
+    """Kubernetes adapter limited to what check_kubernetes_request allows."""
 
     def __init__(self, kubeconfig: str | None = None, context: str | None = None):
         try:
@@ -901,6 +1027,7 @@ class RecordedCluster:
 
     def __init__(self, answers: Any):
         self._answers = answers
+        self._replayed: dict[str, int] = {}
 
     def get(self, path: str) -> Response:
         return self._recorded("GET", path)
@@ -921,7 +1048,13 @@ class RecordedCluster:
             raise ClusterUnreachable("recorded answers must contain a requests object")
         # A recording holds no run's random suffix.
         recorded = ABSENT_NAME.sub(ABSENT_PREFIX.rstrip("-"), path)
-        entry = requests.get(f"{method} {recorded}")
+        key = f"{method} {recorded}"
+        entry = requests.get(key)
+        # A list of answers is replayed in order, and the last one repeats.
+        if isinstance(entry, list) and entry:
+            index = self._replayed.get(key, 0)
+            self._replayed[key] = index + 1
+            entry = entry[min(index, len(entry) - 1)]
         if not isinstance(entry, dict):
             raise ClusterUnreachable(
                 f"recorded answers have no answer for {method} {path}"
@@ -1186,6 +1319,48 @@ def github_app_token(app_id: str, private_key: str, now: datetime) -> str | None
     )
     signature = key.sign(signed.encode("ascii"), padding.PKCS1v15(), hashes.SHA256())
     return f"{signed}.{encode(signature)}"
+
+
+class ReleaseFileClient:
+    """GET one file of a public repository, with no credential."""
+
+    def __init__(self, opener: Callable[..., Any] | None = None, timeout: int = 30):
+        self._opener = opener
+        self._timeout = timeout
+
+    def fetch(self, url: str) -> tuple[int, str | None]:
+        """Return the status and, for 200, the text."""
+        request = urllib.request.Request(
+            url, headers={"User-Agent": "alexandria-verify-platform"}, method="GET"
+        )
+        opener = self._opener or urllib.request.build_opener(_NoRedirect()).open
+        try:
+            with opener(request, timeout=self._timeout) as response:
+                status = getattr(response, "status", 200)
+                raw = response.read()
+            return status, raw.decode("utf-8") if status == 200 else None
+        except urllib.error.HTTPError as error:
+            return error.code, None
+        except Exception as error:
+            raise ClusterUnreachable(
+                f"release file request failed: {type(error).__name__}"
+            ) from None
+
+
+class RecordedReleaseFileClient:
+    """Replays recorded release files by URL without network access."""
+
+    def __init__(self, answers: Any):
+        self._answers = answers
+
+    def fetch(self, url: str) -> tuple[int, str | None]:
+        section = (
+            self._answers.get("release") if isinstance(self._answers, dict) else None
+        )
+        entry = section.get(url) if isinstance(section, dict) else None
+        if not isinstance(entry, dict):
+            raise ClusterUnreachable("recorded release file request failed")
+        return entry["status"], entry.get("body")
 
 
 class TlsCertificateError(Exception):
@@ -2230,6 +2405,7 @@ class Evaluation:
         cluster_name: str = CLUSTER_LIVE,
         readonly_kubeconfig: Path | None = None,
         github_client: Any = None,
+        release_client: Any = None,
     ):
         if cluster_name not in CLUSTER_EXPECTATIONS:
             raise ValueError(f"unknown cluster {cluster_name!r}")
@@ -2250,6 +2426,7 @@ class Evaluation:
         self._split_dns_client = split_dns_client
         self._route_probe = route_probe
         self._github_client = github_client
+        self._release_client = release_client
 
     @property
     def expected_nodes(self) -> int:
@@ -2357,6 +2534,11 @@ class Evaluation:
         if self._github_client is None:
             self._github_client = GitHubAppClient()
         return self._github_client.installation(installation_id, token)
+
+    def release_file(self, url: str) -> tuple[int, str | None]:
+        if self._release_client is None:
+            self._release_client = ReleaseFileClient()
+        return self._release_client.fetch(url)
 
     def tcp_connect(
         self, address: str, port: int, timeout: float | None = None
@@ -3773,6 +3955,22 @@ def _mouseion_permission_problems(context: Evaluation) -> list[str]:
     return problems
 
 
+def _mouseion_application_problems(context: Evaluation) -> list[str]:
+    applications = _list_items(
+        context,
+        "/apis/argoproj.io/v1alpha1/applications",
+        "Argo CD Applications",
+    )
+    using = sorted(
+        _name(application)
+        for application in applications
+        if _spec(application).get("project") == MOUSEION_NAMESPACE
+    )
+    if not using:
+        return []
+    return [f"Applications use the {MOUSEION_NAMESPACE} project: " + _summarize(using)]
+
+
 def gate_mouseion_boundary(context: Evaluation) -> tuple[bool, str]:
     namespace = _get_json(context, _MOUSEION_PATH, "Namespace mouseion")
     if namespace is None:
@@ -3784,20 +3982,7 @@ def gate_mouseion_boundary(context: Evaluation) -> tuple[bool, str]:
         problems.append("Namespace labels wrong or missing: " + _summarize(wrong))
     if MOUSEION_GATEWAY_LABEL in labels:
         problems.append(f"Namespace carries {MOUSEION_GATEWAY_LABEL}")
-    applications = _list_items(
-        context,
-        "/apis/argoproj.io/v1alpha1/applications",
-        "Argo CD Applications",
-    )
-    using = sorted(
-        _name(application)
-        for application in applications
-        if _spec(application).get("project") == MOUSEION_NAMESPACE
-    )
-    if using:
-        problems.append(
-            f"Applications use the {MOUSEION_NAMESPACE} project: " + _summarize(using)
-        )
+    problems.extend(_mouseion_application_problems(context))
     problems.extend(_mouseion_object_problems(context))
     problems.extend(_mouseion_dry_run_problems(context))
     problems.extend(_mouseion_permission_problems(context))
@@ -4046,6 +4231,175 @@ def gate_mouseion_inputs(context: Evaluation) -> tuple[bool, str]:
         + " synced within the last two hours; claims "
         + " and ".join(f"{name} ({size})" for name, size in MOUSEION_CLAIMS.items())
         + f" exist with class {STORAGE_CLASS_NAME}",
+    )
+
+
+def _mouseion_release_digests(context: Evaluation) -> dict[str, str]:
+    application = _get_json(
+        context,
+        "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root",
+        "root Application",
+    )
+    sync = _status(application).get("sync") if application is not None else None
+    revision = sync.get("revision") if isinstance(sync, dict) else None
+    if not isinstance(revision, str) or not PLATFORM_REVISION.fullmatch(revision):
+        raise GateFailed("root Application has no synchronized commit revision")
+    status, text = context.release_file(
+        MOUSEION_RELEASE_URL.format(revision=revision)
+    )
+    if status == 404:
+        raise GateFailed(
+            f"{MOUSEION_RELEASE_PATH} is not in alexandria-platform at the root "
+            "Application's revision"
+        )
+    if status != 200 or not isinstance(text, str):
+        raise ClusterUnreachable(f"release file request returned HTTP {status}")
+    try:
+        document = yaml.safe_load(text)
+    except yaml.YAMLError:
+        raise GateFailed(f"{MOUSEION_RELEASE_PATH} is not YAML") from None
+    digests: dict[str, str] = {}
+    for key in ("chart", *MOUSEION_IMAGES):
+        entry = document.get(key) if isinstance(document, dict) else None
+        digest = entry.get("digest") if isinstance(entry, dict) else None
+        if not isinstance(digest, str) or not IMAGE_DIGEST.fullmatch(digest):
+            raise GateFailed(f"{MOUSEION_RELEASE_PATH} has no sha256 digest for {key}")
+        digests[key] = digest
+    return digests
+
+
+def _pull_probe_pods(context: Evaluation, path: str) -> list[dict[str, Any]]:
+    # Not context.get, which would cache the first answer.
+    response = context.probe("GET", path)
+    items = response.body.get("items") if isinstance(response.body, dict) else None
+    if (
+        response.status != 200
+        or not isinstance(items, list)
+        or not all(isinstance(item, dict) for item in items)
+    ):
+        raise ClusterUnreachable(
+            f"listing the probe Pods returned HTTP {response.status}"
+        )
+    return items
+
+
+def _pull_outcome(pod: dict[str, Any]) -> str | None:
+    """Empty once pulled, a problem if failed, None while still pulling."""
+    if _spec(pod).get("imagePullSecrets"):
+        return "Pod was given an image pull Secret"
+    phase = _status(pod).get("phase")
+    if phase == "Running":
+        return ""
+    if phase in ("Failed", "Succeeded"):
+        return f"Pod {phase}"
+    for container in _status(pod).get("containerStatuses") or []:
+        state = container.get("state") if isinstance(container, dict) else None
+        waiting = state.get("waiting") if isinstance(state, dict) else None
+        reason = waiting.get("reason") if isinstance(waiting, dict) else None
+        if reason in PULL_FAILURES:
+            return reason
+    return None
+
+
+def _run_pull_probes(
+    context: Evaluation,
+    pods: dict[str, tuple[str, str, dict[str, Any]]],
+    list_path: str,
+) -> list[str]:
+    """Create one Pod per Node and wait for each to run or fail."""
+    for node, (method, path, body) in pods.items():
+        status = context.probe(method, path, body).status
+        if status == 401 or status >= 500:
+            raise ClusterUnreachable(f"creating a probe Pod returned HTTP {status}")
+        if status not in (200, 201):
+            return [f"Node {node}: Pod refused (HTTP {status})"]
+    deadline = time.monotonic() + MOUSEION_PULL_SECONDS
+    outcomes: dict[str, str | None] = {}
+    while True:
+        for pod in _pull_probe_pods(context, list_path):
+            node = _spec(pod).get("nodeName")
+            # The latest answer counts: the kubelet retries a failed pull.
+            if node in pods:
+                outcomes[node] = _pull_outcome(pod)
+        if all(outcomes.get(node) is not None for node in pods) or time.monotonic() >= deadline:
+            break
+        time.sleep(MOUSEION_POLL_SECONDS)
+    return [
+        f"Node {node}: {outcomes.get(node) or 'not Running in time'}"
+        for node in pods
+        if outcomes.get(node) != ""
+    ]
+
+
+def _remove_pull_probes(
+    context: Evaluation, run: str, names: list[str], list_path: str
+) -> list[str]:
+    """Delete the probe Pods and confirm that none is left. Never raises an
+    evaluation error: an unconfirmed removal is a failure of the gate."""
+    deadline = time.monotonic() + MOUSEION_REMOVAL_SECONDS
+    while True:
+        for name in names:
+            # The list below, not this answer, shows whether the Pod is gone.
+            with contextlib.suppress(ClusterUnreachable):
+                context.probe("DELETE", f"{_MOUSEION_PATH}/pods/{name}")
+        with contextlib.suppress(ClusterUnreachable):
+            if not _pull_probe_pods(context, list_path):
+                return []
+        if time.monotonic() >= deadline:
+            return [
+                f"probe Pods may remain: delete those labelled "
+                f"{MOUSEION_PULL_LABEL}={run} in {MOUSEION_NAMESPACE}"
+            ]
+        time.sleep(MOUSEION_POLL_SECONDS)
+
+
+def _mouseion_pull_problems(
+    context: Evaluation, digests: dict[str, str], nodes: list[str]
+) -> list[str]:
+    run = new_absent_name()
+    pods = {
+        node: mouseion_pull_probe(new_absent_name(), run, node, digests)
+        for node in nodes
+    }
+    names = [body["metadata"]["name"] for _, _, body in pods.values()]
+    selector = urllib.parse.quote(f"{MOUSEION_PULL_LABEL}={run}", safe="")
+    list_path = f"{_MOUSEION_PATH}/pods?labelSelector={selector}"
+    remaining: list[str] = []
+    try:
+        problems = _run_pull_probes(context, pods, list_path)
+    except ClusterUnreachable as error:
+        remaining = _remove_pull_probes(context, run, names, list_path)
+        if remaining:
+            raise GateFailed("; ".join(remaining + [str(error)])) from None
+        raise
+    except BaseException:
+        remaining = _remove_pull_probes(context, run, names, list_path)
+        if remaining:
+            print(f"ERROR: {remaining[0]}", file=sys.stderr)
+        raise
+    # First, so that a long report cannot cut it off.
+    return _remove_pull_probes(context, run, names, list_path) + problems
+
+
+def gate_mouseion_release(context: Evaluation) -> tuple[bool, str]:
+    problems = _mouseion_application_problems(context)
+    # A gate that has already failed creates no Pod (ADR 0011).
+    if problems:
+        return False, "; ".join(problems)
+    nodes = [_name(node) for node in _list_items(context, "/api/v1/nodes", "Nodes")]
+    if len(nodes) < context.expected_nodes or not all(
+        NODE_NAME.fullmatch(node) for node in nodes
+    ):
+        return False, f"expected {context.expected_nodes} named Nodes"
+    digests = _mouseion_release_digests(context)
+    problems = _mouseion_pull_problems(context, digests, nodes)
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"each of {len(nodes)} Nodes pulled the web, NLP and dictionary images by "
+        "digest with no pull secret; the probe Pods are gone; no Application uses "
+        "the mouseion project",
     )
 
 
@@ -5937,6 +6291,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "mouseion-boundary": gate_mouseion_boundary,
     "mouseion-bindings": gate_mouseion_bindings,
     "mouseion-inputs": gate_mouseion_inputs,
+    "mouseion-release": gate_mouseion_release,
 }
 
 
@@ -6240,6 +6595,7 @@ def run(
     route_probe: Any = None,
     readonly_kubeconfig: Path | None = None,
     github_client: Any = None,
+    release_client: Any = None,
 ) -> int:
     arguments = list(sys.argv[1:] if argv is None else argv)
     repository_root = Path(root) if root is not None else ROOT
@@ -6411,6 +6767,7 @@ def run(
             route_probe=route_probe,
             readonly_kubeconfig=readonly_kubeconfig,
             github_client=github_client,
+            release_client=release_client,
             cluster_name=args.cluster,
         )
         try:
