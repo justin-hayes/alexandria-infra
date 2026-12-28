@@ -94,7 +94,22 @@ MOUSEION_STANZA_CLAIM_KEY = (
     "GET /api/v1/namespaces/mouseion/persistentvolumeclaims/mouseion-stanza"
 )
 MOUSEION_RELEASE_FIXTURE = FIXTURE_DIR / "mouseion-release-answers.json"
+MOUSEION_ACTIVE_FIXTURE = FIXTURE_DIR / "mouseion-active-answers.json"
+MOUSEION_DEPLOYED_FIXTURE = FIXTURE_DIR / "mouseion-deployed-answers.json"
+MOUSEION_SERVING_FIXTURE = FIXTURE_DIR / "mouseion-serving-answers.json"
+MOUSEION_APPLICATION_KEY = (
+    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/mouseion"
+)
+MOUSEION_HUGGINGFACE_CLAIM_KEY = (
+    "GET /api/v1/namespaces/mouseion/persistentvolumeclaims/mouseion-huggingface"
+)
 MOUSEION_PODS = "/api/v1/namespaces/mouseion/pods"
+MOUSEION_PODS_KEY = f"GET {MOUSEION_PODS}"
+MOUSEION_LOGIN_KEY = "https://mouseion.apps.justinhayes.me:443/login"
+MOUSEION_RESOLVER_KEY = "A mouseion.apps.justinhayes.me"
+MOUSEION_READINESS_ISSUE = (
+    "https://github.com/justin-hayes/alexandria-infra/issues/308"
+)
 MOUSEION_PULL_CREATE_KEY = (
     f"POST {MOUSEION_PODS}?fieldManager=alexandria-readiness-release"
 )
@@ -3992,7 +4007,16 @@ class VerifyPlatformTests(unittest.TestCase):
         allowlist = load_json(ALLOWLIST)
         self.assertEqual(
             allowlist,
-            {"BootstrapReady": {}, "PlatformReady": {}, "MouseionOnboardingReady": {}},
+            {
+                "BootstrapReady": {},
+                "PlatformReady": {},
+                "MouseionOnboardingReady": {},
+                "MouseionReady": {
+                    "mouseion-active": MOUSEION_READINESS_ISSUE,
+                    "mouseion-deployed": MOUSEION_READINESS_ISSUE,
+                    "mouseion-serving": MOUSEION_READINESS_ISSUE,
+                },
+            },
         )
         self.assertEqual(self.verify.validate_allowlist(allowlist), [])
 
@@ -4589,6 +4613,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ("BootstrapReady", passing_answers(now)),
             ("PlatformReady", self.build_platform_ready_answers()),
             ("MouseionOnboardingReady", self.build_mouseion_ready_answers()),
+            ("MouseionReady", self.build_mouseion_cluster_ready_answers()),
         ):
             for gate in self.verify.VERDICT_GATES[verdict]:
                 if gate == "readonly-credential":
@@ -4608,15 +4633,17 @@ class VerifyPlatformTests(unittest.TestCase):
                     admin.add(gate)
         # readonly-role reads none: it is admin because it reviews access.
         # mouseion-boundary reads none either: it is admin because it reviews
-        # access and sends server-side dry runs. mouseion-release is admin
-        # because it creates and deletes probe Pods, and mouseion-bindings
-        # because it lists cluster-wide Cilium policies.
+        # access and sends server-side dry runs. mouseion-active shares those
+        # checks. mouseion-release is admin because it creates and deletes probe
+        # Pods, and mouseion-bindings because it lists cluster-wide Cilium
+        # policies.
         self.assertEqual(
             admin,
             self.verify.ADMIN_GATES
             - {
                 "readonly-role",
                 "mouseion-boundary",
+                "mouseion-active",
                 "mouseion-bindings",
                 "mouseion-release",
             },
@@ -4635,6 +4662,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ("BootstrapReady", passing_answers(now)),
             ("PlatformReady", self.build_platform_ready_answers()),
             ("MouseionOnboardingReady", self.build_mouseion_ready_answers()),
+            ("MouseionReady", self.build_mouseion_cluster_ready_answers()),
         ):
             arguments = ["--platform", "k3s"]
             for gate in self.verify.VERDICT_GATES[verdict]:
@@ -4720,17 +4748,135 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("FAIL mouseion-boundary", output)
         self.assertIn("MouseionOnboardingReady: withheld", output)
 
-    def test_a_platform_allowlist_entry_withholds_both_verdicts(self) -> None:
+    def build_mouseion_cluster_ready_answers(self) -> dict:
+        answers = self.build_platform_ready_answers()
+        active = load_json(MOUSEION_ACTIVE_FIXTURE)
+        for key, answer in active["requests"].items():
+            answers["requests"].setdefault(key, copy.deepcopy(answer))
+        answers["access_reviews"] = [
+            answers["access_reviews"],
+            active["access_reviews"],
+        ]
+        bindings = load_json(MOUSEION_BINDINGS_FIXTURE)
+        for key, answer in bindings["requests"].items():
+            answers["requests"].setdefault(key, copy.deepcopy(answer))
+        answers["probe"]["http"]["tls"] = bindings["probe"]["http"]["tls"]
+        answers["requests"].update(
+            copy.deepcopy(load_json(MOUSEION_INPUTS_FIXTURE)["requests"])
+        )
+        deployed = load_json(MOUSEION_DEPLOYED_FIXTURE)
+        for key, answer in deployed["requests"].items():
+            if "persistentvolumeclaims/" in key:
+                answers["requests"][key] = copy.deepcopy(answer)
+            else:
+                answers["requests"].setdefault(key, copy.deepcopy(answer))
+        answers["probe"]["release"] = deployed["probe"]["release"]
+        serving = load_json(MOUSEION_SERVING_FIXTURE)
+        merge_mapping(answers["probe"], serving["probe"])
+        return answers
+
+    def run_mouseion_cluster_ready(self, answers, allowlist=None):
+        return self.run_command(
+            ["--verdict", "MouseionReady"],
+            answers=answers,
+            allowlist=(
+                {"BootstrapReady": {}, "PlatformReady": {}, "MouseionReady": {}}
+                if allowlist is None
+                else allowlist
+            ),
+            root=self.repository_root_with_split_dns_tfvars(
+                f"mouseion-ready-{next(self.runs)}"
+            ),
+            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+        )
+
+    def test_mouseion_ready_verdict_holds_platform_and_mouseion_gates(self) -> None:
+        gates = self.verify.VERDICT_GATES["MouseionReady"]
+        self.assertEqual(
+            gates,
+            self.verify.VERDICT_GATES["PlatformReady"]
+            + (
+                "mouseion-bindings",
+                "mouseion-inputs",
+                "mouseion-active",
+                "mouseion-deployed",
+                "mouseion-serving",
+            ),
+        )
+        self.assertNotIn("mouseion-release", gates)
+        self.assertIn("MouseionReady", self.verify.PREREQUISITE_VERDICTS)
+        self.assertEqual(
+            self.verify.PREREQUISITE_VERDICTS["MouseionReady"], ("PlatformReady",)
+        )
+        code, output, _ = self.run_mouseion_cluster_ready(
+            self.build_mouseion_cluster_ready_answers()
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("MouseionReady: granted", output)
+        for gate in gates:
+            self.assertIn(f"PASS {gate}", output)
+
+        answers = self.build_mouseion_cluster_ready_answers()
+        answers["requests"]["GET /api/v1/namespaces/mouseion"]["body"]["metadata"][
+            "labels"
+        ]["alexandria.io/lifecycle"] = "admitted"
+        code, output, _ = self.run_mouseion_cluster_ready(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL mouseion-active", output)
+        self.assertIn("MouseionReady: withheld", output)
+
+    def test_mouseion_ready_is_withheld_by_exactly_the_three_new_gates_before_the_move(
+        self,
+    ) -> None:
+        answers = self.build_mouseion_ready_answers()
+        answers["requests"][MOUSEION_APPLICATION_KEY] = {"status": 404, "body": {}}
+        answers["requests"][MOUSEION_PODS_KEY] = {
+            "status": 200,
+            "body": {"items": []},
+        }
+        serving = load_json(MOUSEION_SERVING_FIXTURE)
+        serving["probe"]["http"]["https_requests"][MOUSEION_LOGIN_KEY] = {
+            "status": 404,
+            "body": "",
+        }
+        merge_mapping(answers["probe"], serving["probe"])
+        code, output, _ = self.run_command(
+            ["--verdict", "MouseionReady"],
+            answers=answers,
+            allowlist=load_json(ALLOWLIST),
+            root=self.repository_root_with_split_dns_tfvars(
+                f"mouseion-ready-before-move-{next(self.runs)}"
+            ),
+            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("MouseionReady: withheld", output)
+        failures = [line for line in output.splitlines() if line.startswith("FAIL ")]
+        self.assertEqual(len(failures), 3, output)
+        self.assertEqual(
+            [line.split(":", 1)[0] for line in failures],
+            ["FAIL mouseion-active", "FAIL mouseion-deployed", "FAIL mouseion-serving"],
+        )
+        for line in failures:
+            self.assertIn(f"[allowlisted: {MOUSEION_READINESS_ISSUE}]", line)
+
+    def test_a_platform_allowlist_entry_withholds_every_mouseion_verdict(
+        self,
+    ) -> None:
         allowlist = {
             "PlatformReady": {
                 "store-mouseion": "https://github.com/justin-hayes/x/issues/1"
             }
         }
-        for verdict in ("PlatformReady", "MouseionOnboardingReady"):
+        for verdict, answers in (
+            ("PlatformReady", self.build_platform_ready_answers()),
+            ("MouseionOnboardingReady", self.build_mouseion_ready_answers()),
+            ("MouseionReady", self.build_mouseion_cluster_ready_answers()),
+        ):
             with self.subTest(verdict):
                 code, output, _ = self.run_command(
                     ["--verdict", verdict],
-                    answers=self.build_mouseion_ready_answers(),
+                    answers=answers,
                     allowlist=allowlist,
                     root=self.repository_root_with_split_dns_tfvars(
                         f"mouseion-{next(self.runs)}"
@@ -5243,6 +5389,326 @@ class VerifyPlatformTests(unittest.TestCase):
             "dictionary 14-2026-10-30 sha256:0e80d9",
         ):
             self.assertIn(expected, text)
+
+    def run_mouseion_active(self, answers):
+        return self.run_command(["--gate", "mouseion-active"], answers=answers)
+
+    def test_mouseion_active_passes(self) -> None:
+        code, output, _ = self.run_mouseion_active(
+            load_json(MOUSEION_ACTIVE_FIXTURE)
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS mouseion-active", output)
+        self.assertIn("active with Gateway access", output)
+        self.assertIn("mouseion-active", self.verify.ADMIN_GATES)
+
+    def test_mouseion_active_fails_when_a_guardrail_is_wrong(self) -> None:
+        base = "GET /api/v1/namespaces/mouseion"
+
+        def labels(answers):
+            return answers["requests"][base]["body"]["metadata"]["labels"]
+
+        cases = {
+            "lifecycle admitted": (
+                lambda a: labels(a).update({"alexandria.io/lifecycle": "admitted"}),
+                "alexandria.io/lifecycle",
+            ),
+            "gateway access missing": (
+                lambda a: labels(a).pop("alexandria.io/gateway-access"),
+                "alexandria.io/gateway-access",
+            ),
+            "gateway access false": (
+                lambda a: labels(a).update({"alexandria.io/gateway-access": "false"}),
+                "alexandria.io/gateway-access",
+            ),
+            "privileged admitted": (
+                lambda a: a["requests"][MOUSEION_DRY_RUN_KEY + "privileged"].update(
+                    status=201, body={}
+                ),
+                "privileged Pod",
+            ),
+            "access allowed": (
+                lambda a: a["access_reviews"]["allowed"].append("get /pods/log"),
+                "get /pods/log in mouseion",
+            ),
+        }
+        for name, (change, message) in cases.items():
+            with self.subTest(name):
+                answers = load_json(MOUSEION_ACTIVE_FIXTURE)
+                change(answers)
+                code, output, _ = self.run_mouseion_active(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL mouseion-active", output)
+                self.assertIn(message, output)
+
+    def test_mouseion_active_error_answer_exits_two(self) -> None:
+        answers = load_json(MOUSEION_ACTIVE_FIXTURE)
+        answers["requests"]["GET /api/v1/namespaces/mouseion"] = {
+            "status": 500,
+            "body": {},
+        }
+        code, output, _ = self.run_mouseion_active(answers)
+        self.assertEqual(code, 2, output)
+        self.assertIn("ERROR mouseion-active", output)
+
+    def run_mouseion_deployed(self, answers):
+        return self.run_command(["--gate", "mouseion-deployed"], answers=answers)
+
+    def test_mouseion_deployed_passes(self) -> None:
+        code, output, _ = self.run_mouseion_deployed(
+            load_json(MOUSEION_DEPLOYED_FIXTURE)
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS mouseion-deployed", output)
+        self.assertIn("Synced and Healthy", output)
+        self.assertNotIn("mouseion-deployed", self.verify.ADMIN_GATES)
+
+    def test_mouseion_deployed_fails_on_application_or_claims(self) -> None:
+        def application(answers):
+            return answers["requests"][MOUSEION_APPLICATION_KEY]["body"]
+
+        def claim(answers, key=MOUSEION_STANZA_CLAIM_KEY):
+            return answers["requests"][key]["body"]["status"]
+
+        cases = (
+            (
+                "Application argocd/mouseion not found",
+                lambda a: a["requests"].update(
+                    {MOUSEION_APPLICATION_KEY: {"status": 404, "body": {}}}
+                ),
+            ),
+            (
+                "Application mouseion is not of project mouseion",
+                lambda a: application(a)["spec"].update(project="platform"),
+            ),
+            (
+                "Application mouseion is not Synced",
+                lambda a: application(a)["status"]["sync"].update(status="OutOfSync"),
+            ),
+            (
+                "Application mouseion is not Healthy",
+                lambda a: application(a)["status"]["health"].update(status="Degraded"),
+            ),
+            (
+                "PersistentVolumeClaim mouseion/mouseion-stanza is not Bound",
+                lambda a: claim(a).update(phase="Pending"),
+            ),
+            (
+                "PersistentVolumeClaim mouseion/mouseion-huggingface is not Bound",
+                lambda a: claim(a, MOUSEION_HUGGINGFACE_CLAIM_KEY).update(
+                    phase="Pending"
+                ),
+            ),
+            (
+                "PersistentVolumeClaim mouseion/mouseion-stanza missing",
+                lambda a: a["requests"].update(
+                    {MOUSEION_STANZA_CLAIM_KEY: {"status": 404, "body": {}}}
+                ),
+            ),
+            (
+                "PersistentVolumeClaim mouseion/mouseion-huggingface missing",
+                lambda a: a["requests"].update(
+                    {MOUSEION_HUGGINGFACE_CLAIM_KEY: {"status": 404, "body": {}}}
+                ),
+            ),
+        )
+        for message, change in cases:
+            with self.subTest(message=message):
+                answers = load_json(MOUSEION_DEPLOYED_FIXTURE)
+                change(answers)
+                code, output, _ = self.run_mouseion_deployed(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL mouseion-deployed", output)
+                self.assertIn(message, output)
+
+    def test_mouseion_deployed_fails_on_wrong_or_missing_images(self) -> None:
+        def pod(answers, component):
+            return next(
+                pod
+                for pod in answers["requests"][MOUSEION_PODS_KEY]["body"]["items"]
+                if pod["metadata"]["labels"]["app.kubernetes.io/component"] == component
+            )
+
+        def web_volume(answers):
+            return next(
+                volume
+                for volume in pod(answers, "web")["spec"]["volumes"]
+                if volume["name"] == "dictionary"
+            )
+
+        wrong = "ghcr.io/justin-hayes/mouseion/web@sha256:" + "a" * 64
+        wrong_nlp = "ghcr.io/justin-hayes/mouseion/nlp@sha256:" + "b" * 64
+        wrong_dictionary = (
+            "ghcr.io/justin-hayes/mouseion/dictionary@sha256:" + "c" * 64
+        )
+        cases = (
+            (
+                "web digest",
+                lambda a: pod(a, "web")["spec"]["containers"][0].update(image=wrong),
+                "does not run the pinned web image",
+            ),
+            (
+                "web image missing",
+                lambda a: pod(a, "web")["spec"]["containers"][0].pop("image"),
+                "container web has no image",
+            ),
+            (
+                "web containers missing",
+                lambda a: pod(a, "web")["spec"].update(containers=[]),
+                "has no containers",
+            ),
+            (
+                "nlp init digest",
+                lambda a: pod(a, "nlp")["spec"]["initContainers"][0].update(
+                    image=wrong_nlp
+                ),
+                "initContainer provision does not run the pinned nlp image",
+            ),
+            (
+                "nlp digest",
+                lambda a: pod(a, "nlp")["spec"]["containers"][0].update(
+                    image=wrong_nlp
+                ),
+                "container nlp does not run the pinned nlp image",
+            ),
+            (
+                "dictionary digest",
+                lambda a: web_volume(a)["image"].update(reference=wrong_dictionary),
+                "does not use the pinned dictionary image",
+            ),
+            (
+                "dictionary volume missing",
+                lambda a: pod(a, "web")["spec"].update(
+                    volumes=[
+                        volume
+                        for volume in pod(a, "web")["spec"]["volumes"]
+                        if volume["name"] != "dictionary"
+                    ]
+                ),
+                "has no image volume",
+            ),
+            (
+                "dictionary reference missing",
+                lambda a: web_volume(a)["image"].pop("reference"),
+                "image volume without a reference",
+            ),
+            (
+                "web pod missing",
+                lambda a: pod(a, "web")["status"].update(phase="Pending"),
+                "no Running web Pod in mouseion",
+            ),
+            (
+                "nlp pod missing",
+                lambda a: a["requests"][MOUSEION_PODS_KEY]["body"].update(
+                    items=[
+                        item
+                        for item in a["requests"][MOUSEION_PODS_KEY]["body"]["items"]
+                        if item["metadata"]["labels"]["app.kubernetes.io/component"]
+                        != "nlp"
+                    ]
+                ),
+                "no Running nlp Pod in mouseion",
+            ),
+        )
+        for name, change, message in cases:
+            with self.subTest(name):
+                answers = load_json(MOUSEION_DEPLOYED_FIXTURE)
+                change(answers)
+                code, output, _ = self.run_mouseion_deployed(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL mouseion-deployed", output)
+                self.assertIn(message, output)
+
+    def test_mouseion_deployed_fails_on_pin_read_and_errors_exit_two(self) -> None:
+        answers = load_json(MOUSEION_DEPLOYED_FIXTURE)
+        [entry] = answers["probe"]["release"].values()
+        entry.update(status=404)
+        code, output, _ = self.run_mouseion_deployed(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL mouseion-deployed", output)
+        self.assertIn("is not in alexandria-platform", output)
+
+        answers = load_json(MOUSEION_DEPLOYED_FIXTURE)
+        answers["requests"][ROOT_KEY]["body"]["status"]["sync"].update(
+            status="OutOfSync"
+        )
+        code, output, _ = self.run_mouseion_deployed(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("root Application is not Synced", output)
+
+        for key in (MOUSEION_PODS_KEY, MOUSEION_APPLICATION_KEY):
+            with self.subTest(key=key):
+                answers = load_json(MOUSEION_DEPLOYED_FIXTURE)
+                answers["requests"][key] = {"status": 500, "body": {}}
+                code, output, _ = self.run_mouseion_deployed(answers)
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR mouseion-deployed", output)
+
+    def run_mouseion_serving(self, answers):
+        return self.run_command(["--gate", "mouseion-serving"], answers=answers)
+
+    def test_mouseion_serving_passes(self) -> None:
+        code, output, _ = self.run_mouseion_serving(
+            load_json(MOUSEION_SERVING_FIXTURE)
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS mouseion-serving", output)
+        self.assertIn("mouseion.apps.justinhayes.me", output)
+        self.assertIn("returned 200 with a verified certificate", output)
+        self.assertNotIn("mouseion-serving", self.verify.ADMIN_GATES)
+
+    def test_mouseion_serving_fails_when_not_serving(self) -> None:
+        def entry(answers):
+            return answers["probe"]["http"]["https_requests"][MOUSEION_LOGIN_KEY]
+
+        def resolver(answers):
+            return answers["probe"]["resolver"]["queries"][MOUSEION_RESOLVER_KEY]
+
+        cases = (
+            (
+                "certificate",
+                lambda a: entry(a).update({"error": "certificate"}),
+                "certificate verification failed",
+            ),
+            (
+                "connection",
+                lambda a: entry(a).update({"error": "timeout"}),
+                "connection failed",
+            ),
+            (
+                "status 404",
+                lambda a: entry(a).update(status=404, body=""),
+                "returned HTTP 404, expected 200",
+            ),
+            (
+                "resolver wrong",
+                lambda a: resolver(a)["answers"][0].update(data="192.168.0.99"),
+                "system resolver mouseion.apps.justinhayes.me A did not return "
+                "exactly 192.168.0.240",
+            ),
+            (
+                "resolver nxdomain",
+                lambda a: resolver(a).update(rcode="NXDOMAIN", answers=[]),
+                "system resolver mouseion.apps.justinhayes.me A returned NXDOMAIN",
+            ),
+        )
+        for name, change, message in cases:
+            with self.subTest(name):
+                answers = load_json(MOUSEION_SERVING_FIXTURE)
+                change(answers)
+                code, output, _ = self.run_mouseion_serving(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL mouseion-serving", output)
+                self.assertIn(message, output)
+
+    def test_mouseion_serving_error_answer_exits_two(self) -> None:
+        answers = load_json(MOUSEION_SERVING_FIXTURE)
+        answers["probe"]["http"]["https_requests"][MOUSEION_LOGIN_KEY] = {
+            "malformed": True
+        }
+        code, output, _ = self.run_mouseion_serving(answers)
+        self.assertEqual(code, 2, output)
+        self.assertIn("ERROR mouseion-serving", output)
 
     def test_adapter_sends_only_the_generated_pull_probe(self) -> None:
         name = self.verify.new_absent_name()
@@ -7468,6 +7934,35 @@ class VerifyPlatformTests(unittest.TestCase):
                 "Node node02: Pod refused by Pod Security",
                 second_pod(500),
             ),
+            (
+                "mouseion-active",
+                MOUSEION_ACTIVE_FIXTURE,
+                lambda a: a["requests"][namespace]["body"]["metadata"]["labels"].update(
+                    {"alexandria.io/lifecycle": "admitted"}
+                ),
+                "alexandria.io/lifecycle",
+                answer(namespace, 500),
+            ),
+            (
+                "mouseion-deployed",
+                MOUSEION_DEPLOYED_FIXTURE,
+                lambda a: a["requests"][MOUSEION_STANZA_CLAIM_KEY]["body"]["status"].update(
+                    phase="Pending"
+                ),
+                "PersistentVolumeClaim mouseion/mouseion-stanza is not Bound",
+                answer(MOUSEION_PODS_KEY, 500),
+            ),
+            (
+                "mouseion-serving",
+                MOUSEION_SERVING_FIXTURE,
+                lambda a: a["probe"]["http"]["https_requests"][MOUSEION_LOGIN_KEY].update(
+                    status=404, body=""
+                ),
+                "returned HTTP 404, expected 200",
+                lambda a: a["probe"]["http"]["https_requests"][
+                    MOUSEION_LOGIN_KEY
+                ].update({"malformed": True}),
+            ),
         )
         for platform, (gate, fixture, wrong, message, unreadable) in itertools.product(
             ("k3s", "talos"), cases
@@ -7509,9 +8004,12 @@ class VerifyPlatformTests(unittest.TestCase):
         for platform, context in (("k3s", "k3s-ansible"), ("talos", "alexandria-talos")):
             for gate, expected in (
                 ("mouseion-boundary", ("~/.kube/config", context)),
+                ("mouseion-active", ("~/.kube/config", context)),
                 ("mouseion-bindings", ("~/.kube/config", context)),
                 ("mouseion-release", ("~/.kube/config", context)),
                 ("mouseion-inputs", (str(readonly), "alexandria-readonly")),
+                ("mouseion-deployed", (str(readonly), "alexandria-readonly")),
+                ("mouseion-serving", (str(readonly), "alexandria-readonly")),
             ):
                 with self.subTest(platform=platform, gate=gate):
                     _, output, loaded, _ = self.run_with_kubeconfigs(
