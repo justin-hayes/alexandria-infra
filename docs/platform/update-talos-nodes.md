@@ -26,6 +26,8 @@ is `/home/justin/Code/alexandria-infra`; every command block starts there.
 - The [read-only credential](readonly-credential.md), which the readiness command
   uses, and `api.github.com` reachable from the control machine.
 - For `PlatformReady`, the git-ignored `tofu/external/terraform.tfvars`.
+- `MouseionOnboardingReady` gets its gates from the remaining tickets of
+  `alexandria-platform` (#63 already waits for them).
 
 ## Authoritative inputs
 
@@ -136,7 +138,8 @@ Do the Talos patch or the Kubernetes patch, then
 
 2. [Upgrade Kubernetes](https://docs.siderolabs.com/kubernetes-guides/advanced-guides/upgrading-kubernetes#automated-kubernetes-upgrade).
    The command is sent to the Master and upgrades every Node, the control plane
-   first. Read the dry run before the upgrade:
+   first, because a kubelet must not be newer than the API server, and one
+   `BootstrapReady` verdict follows. Read the dry run before the upgrade:
 
    ```bash
    KUBERNETES_VERSION="$(sed -n 's/^kubernetes_version: //p' ansible/group_vars/all/vars.yml)"
@@ -228,7 +231,8 @@ certificates. Any Talos or Kubernetes update does that.
 - After a Talos patch, `kubectl get nodes -o wide` shows all three Nodes Ready
   with the new Talos version. After a Kubernetes patch, it shows all three Ready
   on the new Kubernetes version.
-- `BootstrapReady` is granted after each Node.
+- `BootstrapReady` is granted after each Node of a Talos patch, and after
+  `upgrade-k8s`.
 - The first site playbook run after an update may rewrite configuration. The
   second changes nothing on the Nodes.
 - The storage restart check passes: both files keep their checksums.
@@ -242,7 +246,7 @@ certificates. Any Talos or Kubernetes update does that.
   until `talosctl upgrade-k8s` has finished. The generated configuration would
   change every Node at once.
 - Never upgrade two Nodes in one command, and never start the next Node while
-  one is not Ready or `BootstrapReady` is not granted.
+  one is not Ready or, except when going back, `BootstrapReady` is not granted.
 - Never change Talos and Kubernetes in one update.
 - A new minor version of Talos or Kubernetes is not a patch update. It needs a
   new trial first (ADR 0010 §7).
@@ -258,41 +262,57 @@ Going back is bounded by `LIFE-05`. Revert the pin in a pull request, merge it,
 and update the trusted checkout.
 
 - **Talos:** install the previous `talosctl` as in step 2 of the
-  [Talos patch](#talos-patch). Then run the step 3 block of each upgraded Node
-  again, one at a time, which installs the previous image.
+  [Talos patch](#talos-patch) and set the variables of step 3. Then run the
+  first two lines of the step 3 block of each upgraded Node, one at a time,
+  which install the previous image. A Node still on the new image may block the
+  gates, so only when every upgraded Node is back, request `BootstrapReady`.
 - **Kubernetes:** run step 2 of the [Kubernetes patch](#kubernetes-patch) again,
   which upgrades to the previous version. The hard stop on the site playbook
-  applies until it has finished. If the upgrade path is refused, rebuild.
+  applies until it has finished. If the upgrade path is refused, rebuild with
+  [rebuild from empty Nodes](rebuild-from-empty-nodes.md), which #281 turns into
+  the Talos procedure.
 
 Then run [after either update](#after-either-update) and restore the previous
 verdicts.
 
 A Node whose new Talos image fails to boot returns to the previous one by
-itself. If a Node does not return, rebuild it: replace its VM with OpenTofu,
-with the Proxmox variables and saved plan of step 5 in
-[rebuild from empty Nodes](rebuild-from-empty-nodes.md). Its `local-path` data
-is lost. For a Worker, here `node02`:
+itself. If a Node does not return, rebuild it: replace its VM with OpenTofu. Its
+`local-path` data is lost. Give OpenTofu its Proxmox settings:
+
+```bash
+export PROXMOX_VE_ENDPOINT=...
+export PROXMOX_VE_INSECURE=true
+```
+
+Read the token with a hidden prompt. Paste this line alone:
+
+```bash
+read -rsp 'Proxmox API token: ' PROXMOX_VE_API_TOKEN && export PROXMOX_VE_API_TOKEN; echo
+```
+
+Plan into owner-only scratch storage. For a Worker, here `node02`:
 
 ```bash
 cd tofu
 tofu init
-tofu plan -replace='module.talos_vm["node02"].proxmox_virtual_environment_vm.vm' -out=node-rebuild-plan
-tofu show node-rebuild-plan
+PLAN="$HOME/.cache/scratch/node-rebuild/node.plan"
+install -d -m 0700 "${PLAN%/*}"
+rm -f "$PLAN"
+tofu plan -replace='module.talos_vm["node02"].proxmox_virtual_environment_vm.vm' -out="$PLAN" &&
+  tofu show "$PLAN"
+cd ..
 ```
 
 Apply only if the plan changes nothing but that Node's
 `module.talos_vm["node02"]` resources and, after a pin change,
 `proxmox_download_file.talos_image`. A plan that starts or stops any other VM
-means the `running_nodes` default is not `talos`: stop. Then run the site playbook, which
-configures the empty VM:
+means the `running_nodes` default is not `talos`: stop. Then run the site
+playbook, which configures the empty VM:
 
 ```bash
-cd tofu
-tofu apply node-rebuild-plan
-rm -f node-rebuild-plan
-cd ../ansible
-ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit localhost
-cd ..
+PLAN="$HOME/.cache/scratch/node-rebuild/node.plan"
+(cd tofu && tofu apply "$PLAN") && rm -f "$PLAN" &&
+  (cd ansible && ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit localhost)
 ```
 
 The Master holds the only copy of etcd. If `node01` does not return, the cluster

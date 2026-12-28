@@ -16,7 +16,8 @@ is healthy. Mouseion and the Standalone VMs `db01` (`192.168.0.15`) and `obj01`
   `/home/justin/Code/alexandria-infra`, and a shell on the Proxmox host that
   does not go through the cluster. Use **one terminal** on the control machine
   for the whole runbook: later steps use variables and functions set earlier.
-  If it closes, run the `export` lines and `plan_changes` of step 1 again.
+  If it closes, run the Proxmox blocks and define `plan_changes` of step 1
+  again.
 - The tools of
   [rebuild from empty Nodes](rebuild-from-empty-nodes.md#prerequisites), plus
   `talosctl` 1.15.0, OpenTofu 1.13.13, `jq`, `curl`, `gpg`, `tailscale`, `argocd`,
@@ -32,6 +33,9 @@ is healthy. Mouseion and the Standalone VMs `db01` (`192.168.0.15`) and `obj01`
   [read-only credential](readonly-credential.md), issued and unexpired.
 - `api.github.com` reachable from the control machine, for the
   `repository-scope` gate of `BootstrapReady`.
+- `MouseionOnboardingReady` gets its gates from the remaining tickets of
+  `alexandria-platform` (#63 already waits for them). Until they have landed, it
+  is withheld and the switch cannot start.
 - Time: a free half day, early enough that going back is still possible.
 
 ## Authoritative inputs
@@ -88,6 +92,20 @@ python3 scripts/verify_platform.py --verdict MouseionOnboardingReady
 Each ends with `granted`. `withheld`, also for "no gates are defined for this
 verdict yet", or an exit status other than 0 stops the switch.
 
+The Talos Nodes run `kubernetes_version`, so k3s must run the same Kubernetes
+version now:
+
+```bash
+PIN="$(sed -n 's/^kubernetes_version: //p' ansible/group_vars/all/vars.yml)"
+kubectl --context k3s-ansible get nodes \
+  -o jsonpath='{range .items[*]}{.status.nodeInfo.kubeletVersion}{"\n"}{end}' |
+  awk -v pin="v$PIN" '
+    { print; sub(/[+]k3s[0-9]+$/, ""); if ($0 != pin) other = 1 }
+    END { if (NR != 3 || other) print "STOP: not three Nodes at " pin }'
+```
+
+It lists three versions and no `STOP`. Otherwise do not go on.
+
 Make a new recovery bundle, so that it is less than a day old, and verify it
 (`LIFE-08`). The mount must show
 `192.168.0.189:/volume1/alexandria-recovery`:
@@ -123,27 +141,74 @@ All of these must hold:
   they take this space only as they fill.
 
 Back on the control machine, in the same checkout, which holds the current
-OpenTofu state, initialize OpenTofu and define the helper that lists what a saved
-plan would change. The plan must be empty:
+OpenTofu state, give OpenTofu its Proxmox settings:
 
 ```bash
 export PROXMOX_VE_ENDPOINT=...
-export PROXMOX_VE_API_TOKEN=...
 export PROXMOX_VE_INSECURE=true
+```
+
+Read the token with a hidden prompt, so that it stays out of the shell history.
+Paste this line alone:
+
+```bash
+read -rsp 'Proxmox API token: ' PROXMOX_VE_API_TOKEN && export PROXMOX_VE_API_TOKEN; echo
+```
+
+Define `plan_changes`. It removes the old plan of that name, plans again into
+owner-only scratch storage, and lists what the plan would change:
+
+```bash
 plan_changes() {
-  tofu show -json "$1" | jq -r '
-    .resource_changes[]?
-    | select(.change.actions != ["no-op"])
-    | "\(.change.actions | join(",")) \(.address)"'
+  (
+    set -o pipefail
+    plan="$HOME/.cache/scratch/switch-to-talos/$1.plan"
+    shift
+    rm -f "$plan" &&
+      tofu plan "$@" -out="$plan" &&
+      tofu show -json "$plan" | jq -er '
+        def unknown($u; $p): $u == true or
+          ($p != [] and ($u | type) != "boolean" and unknown($u[$p[0]]; $p[1:]));
+        if .format_version == null then error("not a plan") else . end
+        | [ .resource_changes[]?
+            | select(.change.actions != ["no-op"])
+            | .change as $c
+            | [ [$c.before, $c.after | paths(type != "object" and type != "array")]
+                | unique[] | . as $p
+                | select(unknown($c.after_unknown; $p) | not)
+                | select(($c.before | getpath($p)) != ($c.after | getpath($p)))
+              ] as $changed
+            | [ $c.after_unknown // {} | to_entries[]
+                | select(any(.value | ..; . == true)) | .key ] as $computed
+            | (if $c.actions == ["update"]
+                  and $changed - [["started"], ["on_boot"]] == []
+               then "" else "STOP " end)
+              + "\($c.actions | join(",")) \(.address) changes:"
+              + ([ $changed[]
+                   | " " + (map(tostring) | join("."))
+                     + (if . == ["started"] or . == ["on_boot"]
+                        then "=\($c.after[.[0]])" else "" end)
+                 ] | add // " none")
+              + " computed: \($computed | join(" "))"
+          ]
+        | if . == [] then "no changes" else .[] end'
+  ) || { echo "STOP: no plan to review"; false; }
 }
+```
+
+In every plan of this runbook, `changes:` may name only `started` and `on_boot`.
+`computed:` names the values that the provider fills in during the apply.
+`STOP` marks any other change or action: do not apply such a plan.
+
+```bash
 cd tofu
 tofu init
-tofu plan -out="$HOME/.cache/scratch/switch-to-talos/before.plan"
-plan_changes "$HOME/.cache/scratch/switch-to-talos/before.plan"
+plan_changes before
 cd ..
 ```
 
-This plan may contain only `no-op` entries, so the list is empty. Stop otherwise.
+This plan may contain only `no-op` entries, so it prints `no changes`. Stop
+otherwise.
 
 Each new cluster requests the public wildcard certificate
 `*.apps.justinhayes.me` again, and Let's Encrypt issues at most five identical
@@ -244,13 +309,39 @@ git status --short
 
 `git status --short` prints nothing: the restored files are ignored by Git.
 
+Before any VM stops, check that the restored Talos secrets give a valid
+configuration. The block prints no secret and removes what it generates:
+
+```bash
+(
+  umask 077
+  set -o pipefail
+  check="$(mktemp -d "$HOME/.cache/scratch/switch-to-talos/check.XXXXXX")" || exit
+  trap 'rm -rf "$check"' EXIT
+  ansible-vault view --ask-vault-pass ansible/group_vars/all/vault.yml |
+    python3 -c 'import sys, yaml
+try:
+    sys.stdout.write(yaml.safe_load(sys.stdin)["vault_talos_secrets"])
+except Exception:
+    sys.exit("vault_talos_secrets is missing or unreadable")' |
+    python3 scripts/talos_config.py --output "$check/config" >/dev/null &&
+    for node in node01 node02 node03; do
+      talosctl validate --mode cloud --config "$check/config/$node.yaml" \
+        >/dev/null 2>&1 || exit 1
+    done
+) && echo "Talos secrets: valid" ||
+  echo "STOP: the Talos secrets do not give a valid configuration"
+```
+
+It prints `Talos secrets: valid`. After `STOP`, stop no VM: k3s is still
+running, so revert the merge with step 3 of [Going back](#going-back).
+
 ### 3. Stop the k3s VMs
 
 ```bash
 cd tofu
 tofu init
-tofu plan -var running_nodes=none -out="$HOME/.cache/scratch/switch-to-talos/none.plan"
-plan_changes "$HOME/.cache/scratch/switch-to-talos/none.plan"
+plan_changes none -var running_nodes=none
 ```
 
 This plan may contain only these addresses, each as `update`:
@@ -272,12 +363,12 @@ silent:
 for address in 192.168.0.10 192.168.0.11 192.168.0.12; do
   sudo ip neigh flush to "$address"
   if ping -c 3 -W 1 "$address" >/dev/null; then echo "STOP: $address answers"; fi
-  ip neigh show to "$address"
+  if ip neigh show to "$address" | grep lladdr; then echo "STOP: $address has a lladdr"; fi
 done
 ```
 
-No line says `STOP`, and no line shows a `lladdr`. An address that still answers
-belongs to another machine or to a running VM: find it before going on.
+No line says `STOP`. An address that answers, or that has a `lladdr`, belongs to
+another machine or to a running VM: find it before going on.
 
 ### 4. Start the Talos VMs
 
@@ -285,8 +376,7 @@ Apply the committed value, `talos`, with no `-var`:
 
 ```bash
 cd tofu
-tofu plan -out="$HOME/.cache/scratch/switch-to-talos/talos.plan"
-plan_changes "$HOME/.cache/scratch/switch-to-talos/talos.plan"
+plan_changes talos
 ```
 
 This plan may contain only these addresses, each as `update`:
@@ -431,7 +521,22 @@ python3 scripts/verify_platform.py --verdict MouseionOnboardingReady --report do
 date -u +%FT%TZ | tee ~/.cache/scratch/switch-to-talos/finish
 ```
 
-All three are `granted`. The reports name Talos and Kubernetes.
+All three are `granted`. The reports name the pinned Talos and Kubernetes
+versions, so record what the three Nodes run:
+
+```bash
+TALOS_PIN="$(sed -n 's/^talos_version: //p' ansible/group_vars/all/vars.yml)"
+KUBERNETES_PIN="$(sed -n 's/^kubernetes_version: //p' ansible/group_vars/all/vars.yml)"
+kubectl --context alexandria-talos get nodes \
+  -o jsonpath='{range .items[*]}{.metadata.name} {.status.nodeInfo.osImage} {.status.nodeInfo.kubeletVersion}{"\n"}{end}' |
+  tee ~/.cache/scratch/switch-to-talos/versions |
+  awk -v os="(v$TALOS_PIN)" -v kubelet="v$KUBERNETES_PIN" '
+    { print } $2 != "Talos" || $3 != os || $4 != kubelet { other = 1 }
+    END { if (NR != 3 || other) print "STOP: the Nodes do not run " os " and " kubelet }'
+```
+
+No line says `STOP`. Otherwise the reports do not match what ran: the switch has
+not passed.
 
 The operator device of the stopped k3s cluster stays in the tailnet beside the
 new one. The `tailscale-operator` gate ignores it only while it is offline, and
@@ -442,13 +547,12 @@ Confirm that OpenTofu has nothing left to do:
 
 ```bash
 cd tofu
-tofu plan -out="$HOME/.cache/scratch/switch-to-talos/after.plan"
-plan_changes "$HOME/.cache/scratch/switch-to-talos/after.plan"
+plan_changes after
 cd ..
 ```
 
-This plan may contain only `no-op` entries, so the list is empty. Stop otherwise.
-Then make and verify a new recovery bundle (`LIFE-08`):
+This plan may contain only `no-op` entries, so it prints `no changes`. Stop
+otherwise. Then make and verify a new recovery bundle (`LIFE-08`):
 
 ```bash
 export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
@@ -499,12 +603,15 @@ is not touched.
 cd /home/justin/Code/alexandria-infra
 cd tofu
 tofu init
-tofu plan -var running_nodes=none -out="$HOME/.cache/scratch/switch-to-talos/back-none.plan"
-plan_changes "$HOME/.cache/scratch/switch-to-talos/back-none.plan"
+plan_changes back-none -var running_nodes=none
 ```
 
-This plan may contain only these addresses, each as `update`, or nothing if the
-Talos VMs were never started:
+A switch or a `none` step that stopped part way can leave VMs of either set
+running. This plan may contain only these six addresses, each as `update` and
+each only to stop it (`started=false`, `on_boot=false`), or print `no changes`:
+`module.vm["node01"].proxmox_virtual_environment_vm.vm`,
+`module.vm["node02"].proxmox_virtual_environment_vm.vm`,
+`module.vm["node03"].proxmox_virtual_environment_vm.vm`,
 `module.talos_vm["node01"].proxmox_virtual_environment_vm.vm`,
 `module.talos_vm["node02"].proxmox_virtual_environment_vm.vm`,
 `module.talos_vm["node03"].proxmox_virtual_environment_vm.vm`. Stop otherwise.
@@ -512,18 +619,26 @@ Talos VMs were never started:
 ```bash
 tofu apply "$HOME/.cache/scratch/switch-to-talos/back-none.plan"
 cd ..
+```
+
+On the Proxmox host, `qm list` shows all six Node VMs `stopped`. On the control
+machine:
+
+```bash
 for address in 192.168.0.10 192.168.0.11 192.168.0.12; do
   sudo ip neigh flush to "$address"
   if ping -c 3 -W 1 "$address" >/dev/null; then echo "STOP: $address answers"; fi
+  if ip neigh show to "$address" | grep lladdr; then echo "STOP: $address has a lladdr"; fi
 done
 ```
+
+No line says `STOP`. Do not start the k3s VMs until both checks hold.
 
 **2. Start the k3s VMs.**
 
 ```bash
 cd tofu
-tofu plan -var running_nodes=k3s -out="$HOME/.cache/scratch/switch-to-talos/back-k3s.plan"
-plan_changes "$HOME/.cache/scratch/switch-to-talos/back-k3s.plan"
+plan_changes back-k3s -var running_nodes=k3s
 ```
 
 This plan may contain only these addresses, each as `update`:
@@ -560,12 +675,12 @@ again. Now the committed value selects the running VMs:
 
 ```bash
 cd tofu
-tofu plan -out="$HOME/.cache/scratch/switch-to-talos/back-check.plan"
-plan_changes "$HOME/.cache/scratch/switch-to-talos/back-check.plan"
+plan_changes back-check
 cd ..
 ```
 
-This plan may contain only `no-op` entries, so the list is empty. Stop otherwise.
+This plan may contain only `no-op` entries, so it prints `no changes`. Stop
+otherwise.
 
 **4. Run the site playbook** so that rotated credentials are delivered. The first
 command waits for SSH on the Nodes:
@@ -619,7 +734,8 @@ A failed attempt gets a report too, and the planned rebuild stays open.
 Commit, through a pull request, the reports under `docs/evidence/platform/` and a
 dated `docs/evidence/platform/<UTC date>-talos-switch.md` (`LIFE-04`), for a
 success and for a failed attempt. It holds: start and finish time and duration,
-source revisions of both repositories, component pins, every gate and verdict,
+source revisions of both repositories, component pins, the observed versions of
+the Nodes (`versions`), every gate and verdict,
 the certificate count, the result of the `db01` probes, the storage restart
 check, the sign-in proof, the bundle `verify` result, and after a failure its
 reason and the steps taken to go back. Say that it proves recovery, not high
