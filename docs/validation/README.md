@@ -228,7 +228,7 @@ on the trusted control machine with the
 [read-only credential](../platform/readonly-credential.md)
 (`~/.kube/alexandria-readonly.config`). The gates `repository-scope`,
 `ownership-disjoint`, `tailscale-operator`, `gateway-route`, `readonly-role`,
-`argocd-local-access` and `mouseion-boundary`
+`argocd-local-access`, `mouseion-boundary` and `mouseion-release`
 need more, so they use the admin context named by `kube_context` in
 `group_vars` from `~/.kube/config`, and mark their output
 `[admin context <name>]`. With `--kubeconfig` or `--context`, every gate uses
@@ -239,9 +239,13 @@ admin file.
 
 The command reads the cluster with `GET` requests and `SubjectAccessReview`
 creations (which store nothing) and sends the refusal probes of
-`readonly-credential` and the server-side Pod dry runs of `mouseion-boundary`;
-its Kubernetes adapter refuses any other request, including a probe or Pod
-without its server-side dry run or with another body. It also
+`readonly-credential` and the server-side Pod dry runs of `mouseion-boundary`,
+and `mouseion-release` creates and deletes its probe Pods
+([ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md)); its Kubernetes
+adapter refuses any other request, including a refusal probe or dry-run Pod
+without its server-side dry run or with another body, and a probe Pod that
+differs from the one the command generates. It also reads one file of the public
+`alexandria-platform` repository without a credential and
 sends one `GET` to the GitHub API about the repository credential, queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
 `tailscale/operator-oauth` Secret, sends read-only UDP and TCP DNS queries
@@ -253,8 +257,9 @@ effective Tailscale split DNS mapping with the read-only
 address uses a `tailscale` interface, runs read-only HTTPS/TLS and TCP
 connection probes against the Gateway address `192.168.0.240` including the
 smoke `/dial` requests, makes the two TLS handshakes of `mouseion-bindings`,
-and sends one read-only gRPC-web POST to Argo CD. It
-never changes the cluster, the tailnet, either service, or port state; keys,
+and sends one read-only gRPC-web POST to Argo CD.
+Apart from the probe Pods of `mouseion-release`, it never changes the cluster,
+and it never changes the tailnet, either service, or port state; keys,
 OAuth credentials and tokens are never printed or written to reports.
 `--kubeconfig` and `--context` must not be empty.
 
@@ -456,7 +461,8 @@ repositories only, and permit exactly `contents:read` and `metadata:read`. HTTP
 401, 403 or 404 fails the gate; a network or server error is an evaluation
 error.
 `MouseionOnboardingReady` holds every `PlatformReady` gate,
-`mouseion-boundary`, `mouseion-bindings` and `mouseion-inputs`.
+`mouseion-boundary`, `mouseion-bindings`, `mouseion-inputs` and
+`mouseion-release`.
 `mouseion-boundary` uses the admin context for access reviews and dry runs,
 which store nothing. It reads the `mouseion` Namespace and
 passes only when its tenancy, identity and `admitted` lifecycle labels and its
@@ -495,6 +501,20 @@ firewalls of `db01` and `obj01` still refuse the Nodes.
 never a Secret. Claims `mouseion-stanza` (10Gi) and `mouseion-huggingface`
 (5Gi) must exist with class `local-path` and access mode `ReadWriteOnce`. A
 claim stays `Pending` until a Pod uses it, so its phase is not judged.
+`mouseion-release` uses the admin context because it creates Pods
+([ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md)). It fails when
+an Argo CD Application uses the `mouseion` project. It reads
+`workloads/mouseion/release.yaml` from the public `alexandria-platform`
+repository at the revision the root Application last synchronized, and requires
+a `sha256` digest for the chart and the web, NLP and dictionary images. It then
+creates one Pod per Node in `mouseion`, under ServiceAccount `mouseion`, with no
+image pull Secret, a `restricted` security context, and the three images as
+image volumes pulled `Always`. A pinned `pause` container mounts all three
+read-only, so a Pod reaches `Running` only when its Node pulled them: the gate
+fails on a Node whose Pod reports a failed pull or is not `Running` within 15
+minutes. It deletes the Pods whatever the outcome and lists them by their
+`alexandria.io/probe` label until none is left; if it cannot confirm that within
+two minutes it fails and names the label.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a

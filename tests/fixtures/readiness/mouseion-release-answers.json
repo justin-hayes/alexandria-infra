@@ -1,0 +1,112 @@
+{
+  "requests": {
+    "GET /apis/argoproj.io/v1alpha1/applications": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "mouseion-boundary",
+              "namespace": "argocd"
+            },
+            "spec": {
+              "project": "platform"
+            }
+          }
+        ]
+      }
+    },
+    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "root",
+          "namespace": "argocd"
+        },
+        "status": {
+          "sync": {
+            "status": "Synced",
+            "revision": "93ea104cd3d0822211ce684bd0d913f62076842b"
+          }
+        }
+      }
+    },
+    "GET /api/v1/nodes": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "node01"
+            }
+          },
+          {
+            "metadata": {
+              "name": "node02"
+            }
+          },
+          {
+            "metadata": {
+              "name": "node03"
+            }
+          }
+        ]
+      }
+    },
+    "POST /api/v1/namespaces/mouseion/pods?fieldManager=alexandria-readiness-release": {
+      "status": 201,
+      "body": {}
+    },
+    "GET /api/v1/namespaces/mouseion/pods?labelSelector=alexandria.io%2Fprobe%3Dalexandria-readiness-absent": [
+      {
+        "status": 200,
+        "body": {
+          "items": [
+            {
+              "spec": {
+                "nodeName": "node01"
+              },
+              "status": {
+                "phase": "Running"
+              }
+            },
+            {
+              "spec": {
+                "nodeName": "node02"
+              },
+              "status": {
+                "phase": "Running"
+              }
+            },
+            {
+              "spec": {
+                "nodeName": "node03"
+              },
+              "status": {
+                "phase": "Running"
+              }
+            }
+          ]
+        }
+      },
+      {
+        "status": 200,
+        "body": {
+          "items": []
+        }
+      }
+    ],
+    "DELETE /api/v1/namespaces/mouseion/pods/alexandria-readiness-absent": {
+      "status": 200,
+      "body": {}
+    }
+  },
+  "probe": {
+    "release": {
+      "https://raw.githubusercontent.com/justin-hayes/alexandria-platform/93ea104cd3d0822211ce684bd0d913f62076842b/workloads/mouseion/release.yaml": {
+        "status": 200,
+        "body": "chart:\n  version: \"2.1.0\"\n  digest: sha256:bc3ed4ed4a6d1d6d5bd43086531ff0eebd60943b03d9b7362d5dcad4712fc0a5\nweb:\n  digest: sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707\nnlp:\n  digest: sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952\ndictionary:\n  version: \"14-2026-10-30\"\n  digest: sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f\n"
+      }
+    }
+  }
+}
