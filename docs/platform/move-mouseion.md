@@ -23,7 +23,10 @@ it, go back; hard stops go to the Way back immediately.
 - The trusted control machine, which is also the Compose host, with:
   - a clean `/home/justin/Code/alexandria-infra` checkout on `main`, `python3`,
     `kubectl`, `curl`, `git`, `gh` signed in, `docker` with the live Compose
-    project, and `argocd` if the CLI is used;
+    project, `psql`, `jq`, and `argocd` if the CLI is used;
+  - the existing private git-ignored `tofu/external/terraform.tfvars` in the
+    `alexandria-infra` checkout, which holds the non-secret `split-dns` inputs
+    that `PlatformReady` reads; never print, log, or commit its contents;
   - the [read-only cluster credential](readonly-credential.md) issued and
     unexpired at `~/.kube/alexandria-readonly.config`, and the admin kubeconfig
     `~/.kube/config` with context `alexandria-talos`;
@@ -31,10 +34,12 @@ it, go back; hard stops go to the Way back immediately.
     way back;
   - the Mouseion checkout at `/home/justin/Code/mouseion`, with the live `.env`
     and built images, running Compose `web` and `nlp`;
-  - SSH access to `db01` (`192.168.0.15`) and `obj01` (`192.168.0.16`) with
-    passwordless `sudo`, and the passphrase-protected SSH key loaded in the
-    agent as in [build spec](../spec/build-spec.md), for the database archive and
-    object-store snapshot commands.
+  - the operator's SSH configuration for `db01` (`192.168.0.15`) and `obj01`
+    (`192.168.0.16`), passwordless `sudo` on both, and the operator's SSH agent
+    holding the passphrase-protected key from
+    [build spec](../spec/build-spec.md), for the read-only database archive and
+    object-store snapshot commands. The SSH commands below use the host name and
+    the operator's SSH configuration, not a login in this runbook.
 - A signed-in Argo CD session at `https://argocd.apps.justinhayes.me` with the
   operator's GitHub account. For the CLI, sign in as in
   [Sign in from the command line](argocd-oauth-app.md#sign-in-from-the-command-line).
@@ -47,11 +52,16 @@ it, go back; hard stops go to the Way back immediately.
 ## Authoritative inputs
 
 - [ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §3 and §4: Mouseion
-  becomes `active`; `MouseionReady` requires `mouseion-active`,
-  `mouseion-deployed` and `mouseion-serving` beside the `PlatformReady` gates;
-  the old and new servers never run together; the way back is Compose while both
-  use the same schema; no newer Mouseion release is deployed until the move is
-  accepted; the outage limit is 60 minutes.
+  becomes `active`; `MouseionReady` requires `PlatformReady` and the gates
+  `mouseion-bindings`, `mouseion-inputs`, `mouseion-active`, `mouseion-deployed`
+  and `mouseion-serving`; the old and new servers never run together; the way
+  back is Compose while both use the same schema; no newer Mouseion release is
+  deployed until the move is accepted; the outage limit is 60 minutes.
+- The existing git-ignored `tofu/external/terraform.tfvars` on the trusted
+  control machine, which supplies the non-secret `split-dns` inputs that the
+  `PlatformReady` check reads (see
+  [split DNS](private-dns-split.md)). It is kept in the recovery bundle; never
+  print, log, or commit its contents.
 - The prepared draft pull request
   [alexandria-platform#68](https://github.com/justin-hayes/alexandria-platform/pull/68),
   titled `Activate Mouseion on the cluster (do not merge before the move)`, from
@@ -272,7 +282,7 @@ On `obj01`, list the newest `mouseion` object-store snapshots (same SSH and
 
 ```bash
 set -o pipefail
-ssh justin@192.168.0.16 "sudo restic --repo /srv/garage-backup/restic \
+ssh 192.168.0.16 "sudo restic --repo /srv/garage-backup/restic \
   --password-file /etc/alexandria/object-restic-password --no-lock \
   snapshots --host obj01 --tag bucket=mouseion --json" |
   jq -r 'sort_by(.time) | .[-12:][] | "\(.time)  \(.short_id)"'
@@ -305,17 +315,18 @@ On `db01`, confirm the pgBackRest stanza and read its backups and archive (this
 operator check needs the SSH agent and `sudo`):
 
 ```bash
-ssh justin@192.168.0.15 "sudo -u postgres pgbackrest --stanza=main info"
+ssh 192.168.0.15 "sudo -u postgres pgbackrest --stanza=main info"
 ```
 
 It reports `status: ok` for stanza `main`, lists the backups with their start
 and stop times, and gives the archived WAL range. Require a completed backup
 (`status: ok`) whose stop time is before `T`. Require the archived WAL to cover
-past `T`: the `last_archived_time` from the query above must be newer than `T`,
-and `last_failed_time` must be older than `last_archived_time` (at writing the
-last failure was on 2026-12-23, before the last success). The newest snapshot
-must also be within 30 minutes. If any coverage check fails, wait for the next
-backup or snapshot timer and repeat the check, or stop before the outage.
+past `T`: the `pg_stat_archiver` query above is the archive check, and its
+`last_archived_time` must be newer than `T` with `last_failed_time` older than
+`last_archived_time` (a failure newer than the last success fails the check).
+The newest snapshot must also be within 30 minutes. If any coverage check fails,
+wait for the next backup or snapshot timer and repeat the check, or stop before
+the outage.
 
 ### Move
 

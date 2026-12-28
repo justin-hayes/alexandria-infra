@@ -183,6 +183,14 @@ def flat_text(text: str) -> str:
     return re.sub(r"\s+", " ", text)
 
 
+def assert_order(test: unittest.TestCase, text: str, *parts: str) -> None:
+    positions = []
+    for part in parts:
+        test.assertIn(part, text)
+        positions.append(text.index(part))
+    test.assertEqual(positions, sorted(positions), parts)
+
+
 def node_addresses(module: str) -> set[str]:
     return {
         f'module.{module}["{node}"].proxmox_virtual_environment_vm.vm'
@@ -1219,18 +1227,39 @@ class PlatformRunbookTests(unittest.TestCase):
         ):
             self.assertIn(expected, flat)
 
+    def test_move_mouseion_lists_prerequisites_and_read_only_inputs(self) -> None:
+        move = self.runbook_texts["move-mouseion.md"]
+        prerequisites = move.split("## Prerequisites")[1].split(
+            "## Authoritative inputs"
+        )[0]
+        inputs = move.split("## Authoritative inputs")[1].split("## Commands")[0]
+        for expected in (
+            "`psql`",
+            "`jq`",
+            "tofu/external/terraform.tfvars",
+            "SSH agent",
+        ):
+            self.assertIn(expected, prerequisites)
+        for expected in (
+            "tofu/external/terraform.tfvars",
+            "`PlatformReady`",
+            "`mouseion-bindings`",
+            "`mouseion-inputs`",
+            "`mouseion-active`",
+            "`mouseion-deployed`",
+            "`mouseion-serving`",
+        ):
+            self.assertIn(expected, inputs)
+        self.assertNotIn("justin@", move)
+        self.assertIn("ssh 192.168.0.15", move)
+        self.assertIn("ssh 192.168.0.16", move)
+        self.assertNotIn("2026-12-23", move)
+
     def test_move_mouseion_orders_the_outage_and_way_back(self) -> None:
         move = self.runbook_texts["move-mouseion.md"]
-
-        def assert_order(text: str, *parts: str) -> None:
-            positions = []
-            for part in parts:
-                self.assertIn(part, text)
-                positions.append(text.index(part))
-            self.assertEqual(positions, sorted(positions), parts)
-
         commands = move.split("## Commands")[1].split("## Expected results")[0]
         assert_order(
+            self,
             commands,
             "python3 scripts/verify_platform.py --verdict PlatformReady",
             "python3 scripts/verify_platform.py --verdict MouseionReady",
@@ -1246,6 +1275,7 @@ class PlatformRunbookTests(unittest.TestCase):
         )
         back = move.split("## Rollback or rebuild")[1].split("## Retained evidence")[0]
         assert_order(
+            self,
             back,
             "git revert",
             "argocd app confirm-deletion root",
@@ -1612,15 +1642,9 @@ class SwitchRunbookTests(unittest.TestCase):
             "## Retained evidence"
         )[0]
 
-    def assert_order(self, text: str, *parts: str) -> None:
-        positions = []
-        for part in parts:
-            self.assertIn(part, text)
-            positions.append(text.index(part))
-        self.assertEqual(positions, sorted(positions), parts)
-
     def test_switch_order(self) -> None:
-        self.assert_order(
+        assert_order(
+            self,
             self.switch,
             "running_nodes=none",
             "ansible 192.168.0.15 -i inventory.yml",
@@ -1632,7 +1656,8 @@ class SwitchRunbookTests(unittest.TestCase):
         )
 
     def test_going_back_selects_none_before_k3s(self) -> None:
-        self.assert_order(
+        assert_order(
+            self,
             self.back,
             "running_nodes=none",
             "running_nodes=k3s",
