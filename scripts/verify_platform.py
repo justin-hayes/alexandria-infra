@@ -56,6 +56,7 @@ BOOTSTRAP_GATES = (
     "repository-scope",
     "root-handoff",
     "ownership-disjoint",
+    "node-firewall",
 )
 VERDICT_GATES: dict[str, tuple[str, ...]] = {
     "BootstrapReady": BOOTSTRAP_GATES,
@@ -83,8 +84,6 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
 PLATFORM_K3S = "k3s"
 PLATFORM_TALOS = "talos"
 PLATFORM_NAMES = (PLATFORM_K3S, PLATFORM_TALOS)
-# node-firewall is in no verdict yet, so it is run by name.
-BY_NAME_GATES = ("node-firewall",)
 _SUBSTRATE_PINS = (
     ("Cilium", "vars", "cilium_version"),
     ("Gateway API", "vars", "gateway_api_version"),
@@ -108,14 +107,31 @@ PLATFORM_EXPECTATIONS: dict[str, dict[str, Any]] = {
     },
 }
 NODE_FIREWALL_PROBE_TIMEOUT = 3.0
-NODE_FIREWALL_RULES: dict[str, dict[str, tuple[int, ...]]] = {
-    "192.168.0.17": {
-        "required": (6443, 50000),
-        "forbidden": (2379, 4240, 10250, 50001),
+_K3S_WORKER_RULES: dict[str, tuple[int, ...]] = {
+    "required": (22,),
+    "forbidden": (2379, 4240, 4244, 5001, 6443, 10250),
+}
+_TALOS_WORKER_RULES: dict[str, tuple[int, ...]] = {
+    "required": (50000,),
+    "forbidden": (2379, 4240, 4244, 6443, 10250, 50001),
+}
+# The TCP ports each Node must and must not answer, by platform and address.
+NODE_FIREWALL_RULES: dict[str, dict[str, dict[str, tuple[int, ...]]]] = {
+    PLATFORM_K3S: {
+        "192.168.0.10": {
+            "required": (22, 6443),
+            "forbidden": (2379, 4240, 4244, 5001, 10250),
+        },
+        "192.168.0.11": _K3S_WORKER_RULES,
+        "192.168.0.12": _K3S_WORKER_RULES,
     },
-    "192.168.0.18": {
-        "required": (50000,),
-        "forbidden": (2379, 4240, 6443, 10250, 50001),
+    PLATFORM_TALOS: {
+        "192.168.0.10": {
+            "required": (6443, 50000),
+            "forbidden": (2379, 4240, 4244, 10250, 50001),
+        },
+        "192.168.0.11": _TALOS_WORKER_RULES,
+        "192.168.0.12": _TALOS_WORKER_RULES,
     },
 }
 # With no --kubeconfig or --context, these gates use the admin context because
@@ -4644,7 +4660,8 @@ def gate_smoke_denials(context: Evaluation) -> tuple[bool, str]:
 def gate_node_firewall(context: Evaluation) -> tuple[bool, str]:
     unanswered_nodes: list[str] = []
     problems: list[str] = []
-    for address, rules in NODE_FIREWALL_RULES.items():
+    node_rules = NODE_FIREWALL_RULES[context.platform]
+    for address, rules in node_rules.items():
         required = rules["required"]
         forbidden = rules["forbidden"]
         answers = {
@@ -4683,7 +4700,7 @@ def gate_node_firewall(context: Evaluation) -> tuple[bool, str]:
         return False, "; ".join(problems)
     summary = "; ".join(
         f"{address} answers required {', '.join(str(p) for p in rules['required'])}"
-        for address, rules in NODE_FIREWALL_RULES.items()
+        for address, rules in node_rules.items()
     )
     return True, summary + "; forbidden ports did not answer"
 
@@ -5572,7 +5589,7 @@ def run(
 
     all_known_gates = {
         gate for gates in VERDICT_GATES.values() for gate in gates
-    } | set(BY_NAME_GATES)
+    }
     requested_gates: list[str] = []
     if args.gates:
         for gate in args.gates:
