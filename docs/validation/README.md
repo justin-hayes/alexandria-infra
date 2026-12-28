@@ -8,7 +8,7 @@ credentials, or deployment authorities.
 The gate performs these checks:
 
 - exact OpenTofu formatting, backend-free initialization, and configuration validation for the `tofu` and `tofu/external` roots and the `tofu/modules/talos-vm` module, and `tofu test` with a mocked provider in the `tofu` root (which set of Node VMs runs);
-- installation of the pinned Ansible collections and syntax checks for the site, reset, database, object-store, talos, and talos-trial-storage playbooks;
+- installation of the pinned Ansible collections and syntax checks for the site, reset, database, object-store, talos, and storage-restart-check playbooks;
 - installation of `talosctl` 1.15.0 from its GitHub release after checking the Linux amd64 SHA-256, for the Talos configuration tests;
 - a check that every dependency of those collections is itself pinned in `ansible/requirements.yml`, at a compatible version, so that no install needs Ansible Galaxy (locally, a collection left over from an earlier install can hide a missing pin; CI starts clean);
 - a full-history gitleaks scan of every commit reachable from the pull request, including merge-commit diffs and commit messages, with redacted output, allowing only exact known fixture values by value and never by path;
@@ -49,7 +49,7 @@ ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/reset
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/database.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/object-store.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/talos.yml
-ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/talos-trial-storage.yml
+ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/storage-restart-check.yml
 python3 -m unittest -v --durations 0 $(ls tests/test_*.py | grep -v '^tests/test_database_playbook\.py$' | grep -v '^tests/test_object_store_playbook\.py$')
 (cd tofu && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate && tofu test)
 (cd tofu/external && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)
