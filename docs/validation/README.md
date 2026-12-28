@@ -252,7 +252,8 @@ effective Tailscale split DNS mapping with the read-only
 `tailscale dns status` command, checks that the local route to the Gateway
 address uses a `tailscale` interface, runs read-only HTTPS/TLS and TCP
 connection probes against the Gateway address `192.168.0.240` including the
-smoke `/dial` requests, and sends one read-only gRPC-web POST to Argo CD. It
+smoke `/dial` requests, makes the two TLS handshakes of `mouseion-bindings`,
+and sends one read-only gRPC-web POST to Argo CD. It
 never changes the cluster, the tailnet, either service, or port state; keys,
 OAuth credentials and tokens are never printed or written to reports.
 `--kubeconfig` and `--context` must not be empty.
@@ -454,8 +455,8 @@ installation must belong to the declared App, not be suspended, cover selected
 repositories only, and permit exactly `contents:read` and `metadata:read`. HTTP
 401, 403 or 404 fails the gate; a network or server error is an evaluation
 error.
-`MouseionOnboardingReady` holds every `PlatformReady` gate and
-`mouseion-boundary`. `mouseion-boundary` uses the admin context for access
+`MouseionOnboardingReady` holds every `PlatformReady` gate,
+`mouseion-boundary` and `mouseion-bindings`. `mouseion-boundary` uses the admin context for access
 reviews and dry runs, which store nothing. It reads the `mouseion` Namespace and
 passes only when its tenancy, identity and `admitted` lifecycle labels and its
 `restricted` `v1.36` Pod Security labels are as declared, it has no
@@ -471,6 +472,22 @@ requests for the ServiceAccount must refuse every reviewed read and change in
 the namespace and cluster-wide, and no `RoleBinding` or `ClusterRoleBinding` may
 name it, its namespace's ServiceAccount group or every ServiceAccount (the
 API server's own `system:service-account-issuer-discovery` binding excepted).
+`mouseion-bindings` uses the read-only credential. It compares what the
+`CiliumNetworkPolicy` objects in `mouseion` allow, whatever their names, with
+this list and fails on anything extra or missing: the Gateway to web on 8080;
+web to NLP on 50051; web to `192.168.0.15:5432` and `192.168.0.16:443`; web and
+NLP to kube-dns on 53, with the DNS rule that name-based egress needs; web to
+`raw.githubusercontent.com` and `zenodo.org`, and NLP to
+`raw.githubusercontent.com`, `huggingface.co`, `cas-server.xethub.hf.co` and
+`us.aws.cdn.hf.co`, on 443. It also fails on any `NetworkPolicy` in the
+namespace. ConfigMap `alexandria-ca` must hold, under `ca.crt`, only the
+certificate authority in `ansible/files/postgresql-ca.crt`. From the control
+machine it then makes a TLS handshake that trusts only that authority and checks
+the name, with `postgres.infra.justinhayes.me:5432` (after PostgreSQL's
+`SSLRequest`) and `s3.infra.justinhayes.me:443`; it sends no request on either.
+A failed verification or a refusal of TLS fails the gate, and a connection
+error is an evaluation error. It does not show that a Pod can connect: the
+firewalls of `db01` and `obj01` still refuse the Nodes.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a

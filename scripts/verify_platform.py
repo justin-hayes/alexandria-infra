@@ -40,6 +40,7 @@ OWNERSHIP_RELATIVE = Path("docs/validation/ownership.json")
 VARS_RELATIVE = Path("ansible/group_vars/all/vars.yml")
 INVENTORY_RELATIVE = Path("ansible/inventory.yml")
 ARGOCD_PLAYBOOK_RELATIVE = Path("ansible/playbooks/bootstrap-argocd.yml")
+POSTGRESQL_CA_RELATIVE = Path("ansible/files/postgresql-ca.crt")
 
 VERDICTS = ("BootstrapReady", "PlatformReady", "MouseionOnboardingReady")
 BOOTSTRAP_GATES = (
@@ -79,7 +80,8 @@ PLATFORM_GATES = (
 VERDICT_GATES: dict[str, tuple[str, ...]] = {
     "BootstrapReady": BOOTSTRAP_GATES,
     "PlatformReady": PLATFORM_GATES,
-    "MouseionOnboardingReady": PLATFORM_GATES + ("mouseion-boundary",),
+    "MouseionOnboardingReady": PLATFORM_GATES
+    + ("mouseion-boundary", "mouseion-bindings"),
 }
 CLUSTER_LIVE = "live"
 CLUSTER_TRIAL = "trial"
@@ -457,6 +459,49 @@ MOUSEION_LIMITS = [
     }
 ]
 MOUSEION_DEFAULT_DENY = {"endpointSelector": {}, "ingress": [{}], "egress": [{}]}
+# The connections Mouseion's cluster contract (mouseion ADR 0210 §3) and its
+# host aliases need. Everything else in the namespace stays denied.
+MOUSEION_EGRESS_HOSTS = {
+    "web": ("raw.githubusercontent.com", "zenodo.org"),
+    "nlp": (
+        "raw.githubusercontent.com",
+        "huggingface.co",
+        "cas-server.xethub.hf.co",
+        "us.aws.cdn.hf.co",
+    ),
+}
+# The names and ports the web process reaches with TLS; the flag marks
+# PostgreSQL, which starts TLS only after an SSLRequest.
+MOUSEION_TLS_SERVERS = (
+    ("postgres.infra.justinhayes.me", 5432, True),
+    ("s3.infra.justinhayes.me", 443, False),
+)
+_MOUSEION_DNS_LABELS = {
+    "io.kubernetes.pod.namespace": "kube-system",
+    "k8s-app": "kube-dns",
+}
+# toFQDNs works only for names Cilium saw looked up.
+_MOUSEION_DNS_RULES = {"rules": {"dns": [{"matchPattern": "*"}]}}
+# Written as _policy_connections writes what the namespace's policies allow.
+MOUSEION_CONNECTIONS = frozenset(
+    {
+        "web ingress from entity ingress on 8080/TCP",
+        "web egress to nlp on 50051/TCP",
+        "nlp ingress from web on 50051/TCP",
+        "web egress to 192.168.0.15/32 on 5432/TCP",
+        "web egress to 192.168.0.16/32 on 443/TCP",
+    }
+    | {
+        f"{component} egress to kube-dns on 53/{protocol} with DNS rule"
+        for component in MOUSEION_EGRESS_HOSTS
+        for protocol in ("UDP", "TCP")
+    }
+    | {
+        f"{component} egress to name {name} on 443/TCP"
+        for component, names in MOUSEION_EGRESS_HOSTS.items()
+        for name in names
+    }
+)
 # A dry run pulls nothing; the image only has to be a valid pinned reference.
 MOUSEION_PROBE_IMAGE = (
     "docker.io/rancher/mirrored-pause@sha256:"
@@ -1139,7 +1184,11 @@ def github_app_token(app_id: str, private_key: str, now: datetime) -> str | None
 
 
 class TlsCertificateError(Exception):
-    """The HTTPS server presented a certificate that failed verification."""
+    """The server presented a certificate that failed verification, or no TLS."""
+
+
+# Length 8, then the request code 80877103.
+POSTGRESQL_SSL_REQUEST = struct.pack("!II", 8, 80877103)
 
 
 class HttpProbeClient:
@@ -1190,6 +1239,38 @@ class HttpProbeClient:
         except OSError as error:
             raise ClusterUnreachable(
                 f"HTTPS connection to {hostname} via {address}:{port} failed: {type(error).__name__}"
+            ) from error
+
+    def verify_tls(
+        self, hostname: str, port: int, ca_pem: str, postgres: bool = False
+    ) -> None:
+        """Handshake trusting only ca_pem, checking the name. Sends no request."""
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        context.minimum_version = ssl.TLSVersion.TLSv1_2
+        context.load_verify_locations(cadata=ca_pem)
+        try:
+            with socket.create_connection(
+                (hostname, port), timeout=self._timeout
+            ) as raw:
+                if postgres:
+                    raw.sendall(POSTGRESQL_SSL_REQUEST)
+                    answer = raw.recv(1)
+                    if not answer:
+                        raise ClusterUnreachable(
+                            f"{hostname}:{port} closed the connection on SSLRequest"
+                        )
+                    if answer != b"S":
+                        raise TlsCertificateError(f"{hostname}:{port} refused TLS")
+                with context.wrap_socket(raw, server_hostname=hostname):
+                    return
+        except ssl.SSLCertVerificationError as error:
+            detail = getattr(error, "verify_message", None) or "verification failed"
+            raise TlsCertificateError(
+                f"certificate verification failed for {hostname}:{port}: {detail}"
+            ) from error
+        except OSError as error:
+            raise ClusterUnreachable(
+                f"TLS connection to {hostname}:{port} failed: {type(error).__name__}"
             ) from error
 
     def _exchange(
@@ -1396,6 +1477,22 @@ class RecordedHttpProbeClient:
         if "alpn" not in section:
             raise ClusterUnreachable("recorded HTTP answers have no alpn")
         return section["alpn"]
+
+    def verify_tls(
+        self, hostname: str, port: int, ca_pem: str, postgres: bool = False
+    ) -> None:
+        del ca_pem, postgres
+        key = f"{hostname}:{port}"
+        answers = self._section().get("tls")
+        entry = answers.get(key) if isinstance(answers, dict) else None
+        if not isinstance(entry, dict):
+            raise ClusterUnreachable(f"recorded tls answers have no answer for {key}")
+        if entry.get("error") == "certificate":
+            raise TlsCertificateError(f"certificate verification failed for {key}")
+        if entry.get("error") == "refused":
+            raise TlsCertificateError(f"{key} refused TLS")
+        if entry.get("verified") is not True:
+            raise ClusterUnreachable(f"recorded TLS probe of {key} failed")
 
     def _https_entry(self, key: str) -> dict[str, Any]:
         section = self._section()
@@ -2241,6 +2338,13 @@ class Evaluation:
         if self._http_probe is None:
             self._http_probe = HttpProbeClient()
         return self._http_probe.negotiated_alpn(address, port, hostname)
+
+    def verify_tls(
+        self, hostname: str, port: int, ca_pem: str, postgres: bool = False
+    ) -> None:
+        if self._http_probe is None:
+            self._http_probe = HttpProbeClient()
+        self._http_probe.verify_tls(hostname, port, ca_pem, postgres)
 
     def github_installation(
         self, installation_id: str, token: str
@@ -3702,6 +3806,205 @@ def gate_mouseion_boundary(context: Evaluation) -> tuple[bool, str]:
         f"the defaults; {MOUSEION_USER} is refused all {len(MOUSEION_REFUSED)} "
         "reviewed actions and no binding names it; no Application uses the "
         "mouseion project",
+    )
+
+
+_POLICY_PEERS = {
+    "ingress": ("fromEndpoints", "fromEntities", "fromCIDR", "fromCIDRSet"),
+    "egress": ("toEndpoints", "toEntities", "toCIDR", "toCIDRSet", "toFQDNs"),
+}
+
+
+def _objects(value: Any, what: str) -> list[dict[str, Any]]:
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(v, dict) for v in value):
+        raise ClusterUnreachable(f"malformed {what}")
+    return value
+
+
+def _policy_selector(selector: Any) -> str:
+    """The Mouseion component an endpoint selector names, or the selector."""
+    if not isinstance(selector, dict):
+        raise ClusterUnreachable("malformed CiliumNetworkPolicy selector")
+    labels = selector.get("matchLabels") or {}
+    if not isinstance(labels, dict):
+        raise ClusterUnreachable("malformed CiliumNetworkPolicy matchLabels")
+    labels = {
+        key.removeprefix("k8s:").removeprefix("any:"): value
+        for key, value in labels.items()
+    }
+    # A namespaced policy selects in its own namespace anyway.
+    if labels.get("io.kubernetes.pod.namespace") == MOUSEION_NAMESPACE:
+        del labels["io.kubernetes.pod.namespace"]
+    if set(selector) <= {"matchLabels"}:
+        for component in MOUSEION_EGRESS_HOSTS:
+            if labels == {
+                "app.kubernetes.io/name": "mouseion",
+                "app.kubernetes.io/component": component,
+            }:
+                return component
+    else:
+        labels = {**selector, "matchLabels": labels}
+    if labels == _MOUSEION_DNS_LABELS:
+        return "kube-dns"
+    return json.dumps(labels, sort_keys=True)
+
+
+def _policy_peers(field: str, value: Any) -> list[str]:
+    if field.endswith("Endpoints"):
+        peers = [_policy_selector(item) for item in _objects(value, field)]
+        return [f"endpoints {p}" if p.startswith("{") else p for p in peers]
+    if not isinstance(value, list):
+        raise ClusterUnreachable(f"malformed {field}")
+    if field.endswith("Entities"):
+        return [f"entity {item}" for item in value]
+    if field.endswith("CIDR"):
+        return [str(item) for item in value]
+    key = "cidr" if field.endswith("CIDRSet") else "matchName"
+    prefix = "" if key == "cidr" else "name "
+    return [
+        f"{prefix}{item[key]}" if set(item) == {key} else json.dumps(item)
+        for item in _objects(value, field)
+    ]
+
+
+def _policy_ports(value: Any) -> list[str]:
+    ports: list[str] = []
+    for entry in _objects(value, "toPorts"):
+        # L7 rules and other restrictions are part of what is allowed.
+        extras = {key: item for key, item in entry.items() if key != "ports"}
+        for port in _objects(entry.get("ports"), "ports") or [{}]:
+            more = {
+                **extras,
+                **{k: v for k, v in port.items() if k not in ("port", "protocol")},
+            }
+            text = f"{port.get('port', 'any')}/{port.get('protocol', 'ANY')}"
+            if more == _MOUSEION_DNS_RULES:
+                text += " with DNS rule"
+            elif more:
+                text += f" {json.dumps(more, sort_keys=True)}"
+            ports.append(text)
+    return ports or ["all ports"]
+
+
+def _policy_connections(policy: dict[str, Any]) -> tuple[set[str], list[str]]:
+    """What one CiliumNetworkPolicy allows, and what cannot be compared."""
+    name = _name(policy)
+    connections: set[str] = set()
+    problems: list[str] = []
+    specs = _objects(policy.get("specs"), "CiliumNetworkPolicy specs")
+    if "spec" in policy:
+        specs = _objects([policy["spec"]], "CiliumNetworkPolicy spec") + specs
+    for spec in specs:
+        unknown = set(spec) - {"endpointSelector", "description", *_POLICY_PEERS}
+        if unknown:
+            problems.append(f"policy {name} uses {_summarize(sorted(unknown))}")
+        subject = _policy_selector(spec.get("endpointSelector"))
+        for direction, fields in _POLICY_PEERS.items():
+            for rule in _objects(spec.get(direction), direction):
+                # An empty rule only turns default deny on.
+                if not rule:
+                    continue
+                unknown = set(rule) - {"toPorts", *fields}
+                if unknown:
+                    problems.append(f"policy {name} uses {_summarize(sorted(unknown))}")
+                used = [field for field in fields if field in rule]
+                # Cilium rejects most mixtures and would enforce nothing.
+                if len(used) > 1:
+                    problems.append(f"policy {name} mixes peer kinds in one rule")
+                peers = [
+                    peer
+                    for field in used
+                    for peer in _policy_peers(field, rule[field])
+                ]
+                if not used:
+                    peers = ["any peer"]
+                preposition = "from" if direction == "ingress" else "to"
+                connections.update(
+                    f"{subject} {direction} {preposition} {peer} on {port}"
+                    for peer in peers
+                    for port in _policy_ports(rule.get("toPorts"))
+                )
+    return connections, problems
+
+
+def _certificate_der(pem: Any) -> bytes | None:
+    """The DER of a PEM text that holds one certificate and nothing else."""
+    match = isinstance(pem, str) and re.fullmatch(
+        r"\s*-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)"
+        r"-----END CERTIFICATE-----\s*",
+        pem,
+    )
+    if not match:
+        return None
+    try:
+        return base64.b64decode("".join(match[1].split()), validate=True)
+    except ValueError:
+        return None
+
+
+def gate_mouseion_bindings(context: Evaluation) -> tuple[bool, str]:
+    try:
+        ca_pem = (context.root / POSTGRESQL_CA_RELATIVE).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as error:
+        raise ClusterUnreachable(
+            f"cannot read {POSTGRESQL_CA_RELATIVE}: {type(error).__name__}"
+        ) from error
+    ca = _certificate_der(ca_pem)
+    if ca is None:
+        raise ClusterUnreachable(f"{POSTGRESQL_CA_RELATIVE} is not one certificate")
+    problems: list[str] = []
+    allowed: set[str] = set()
+    for policy in _list_items(
+        context,
+        f"/apis/cilium.io/v2/namespaces/{MOUSEION_NAMESPACE}/ciliumnetworkpolicies",
+        "CiliumNetworkPolicies",
+    ):
+        connections, unreadable = _policy_connections(policy)
+        allowed |= connections
+        problems.extend(unreadable)
+    for label, difference in (
+        ("extra", allowed - MOUSEION_CONNECTIONS),
+        ("missing", MOUSEION_CONNECTIONS - allowed),
+    ):
+        if difference:
+            problems.append(f"{label}: " + _summarize(sorted(difference), limit=2))
+    # Standard policies add to what the Cilium ones allow.
+    for policy in _list_items(
+        context,
+        f"/apis/networking.k8s.io/v1/namespaces/{MOUSEION_NAMESPACE}/networkpolicies",
+        "NetworkPolicies",
+    ):
+        problems.append(f"unexpected NetworkPolicy {_name(policy)}")
+    config_map = _get_json(
+        context,
+        f"{_MOUSEION_PATH}/configmaps/alexandria-ca",
+        "ConfigMap alexandria-ca",
+    )
+    if config_map is None:
+        problems.append(f"ConfigMap {MOUSEION_NAMESPACE}/alexandria-ca not found")
+    else:
+        data = config_map.get("data")
+        held = data.get("ca.crt") if isinstance(data, dict) else None
+        if _certificate_der(held) != ca:
+            problems.append(
+                f"ConfigMap {MOUSEION_NAMESPACE}/alexandria-ca does not hold "
+                "the repository CA"
+            )
+    for hostname, port, postgres in MOUSEION_TLS_SERVERS:
+        try:
+            context.verify_tls(hostname, port, ca_pem, postgres)
+        except TlsCertificateError as error:
+            problems.append(str(error))
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "Cilium policies in mouseion allow exactly the declared "
+        f"{len(MOUSEION_CONNECTIONS)} connections; ConfigMap alexandria-ca holds "
+        "the repository CA, which verifies "
+        + " and ".join(f"{host}:{port}" for host, port, _ in MOUSEION_TLS_SERVERS),
     )
 
 
@@ -5591,6 +5894,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "metrics": gate_metrics,
     "storage": gate_storage,
     "mouseion-boundary": gate_mouseion_boundary,
+    "mouseion-bindings": gate_mouseion_bindings,
 }
 
 
