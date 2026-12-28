@@ -81,7 +81,7 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
     "BootstrapReady": BOOTSTRAP_GATES,
     "PlatformReady": PLATFORM_GATES,
     "MouseionOnboardingReady": PLATFORM_GATES
-    + ("mouseion-boundary", "mouseion-bindings"),
+    + ("mouseion-boundary", "mouseion-bindings", "mouseion-inputs"),
 }
 CLUSTER_LIVE = "live"
 CLUSTER_TRIAL = "trial"
@@ -329,7 +329,8 @@ READONLY_RESOURCES = tuple(
     for group, resources in (
         (
             "",
-            "configmaps endpoints events limitranges namespaces nodes pods "
+            "configmaps endpoints events limitranges namespaces nodes "
+            "persistentvolumeclaims pods "
             "resourcequotas serviceaccounts services",
         ),
         ("apps", "daemonsets deployments replicasets statefulsets"),
@@ -502,6 +503,10 @@ MOUSEION_CONNECTIONS = frozenset(
         for name in names
     }
 )
+# The Secrets the platform syncs for Mouseion (never read), and its cache claims
+# with their sizes.
+MOUSEION_EXTERNAL_SECRETS = ("mouseion-database", "mouseion-object-store")
+MOUSEION_CLAIMS = {"mouseion-stanza": "10Gi", "mouseion-huggingface": "5Gi"}
 # A dry run pulls nothing; the image only has to be a valid pinned reference.
 MOUSEION_PROBE_IMAGE = (
     "docker.io/rancher/mirrored-pause@sha256:"
@@ -3562,33 +3567,33 @@ def _check_store_and_canary(
         problems.append(f"ClusterSecretStore {store_name} missing")
     elif not _has_condition(store, "Ready"):
         problems.append(f"ClusterSecretStore {store_name} is not Ready")
-    canary = _get_json(
+    _check_synced_secret(context, problems, "external-secrets", canary_name)
+
+
+def _check_synced_secret(
+    context: Evaluation, problems: list[str], namespace: str, name: str
+) -> None:
+    """Judge a sync by the ExternalSecret's status; the Secret is never read."""
+    label = f"ExternalSecret {namespace}/{name}"
+    secret = _get_json(
         context,
-        f"/apis/external-secrets.io/v1/namespaces/external-secrets/externalsecrets/{canary_name}",
-        f"ExternalSecret external-secrets/{canary_name}",
+        f"/apis/external-secrets.io/v1/namespaces/{namespace}/externalsecrets/{name}",
+        label,
     )
-    if canary is None:
-        problems.append(f"ExternalSecret external-secrets/{canary_name} missing")
-    else:
-        if not _has_condition(canary, "Ready"):
-            problems.append(
-                f"ExternalSecret external-secrets/{canary_name} is not Ready"
-            )
-        refresh_time = _parse_rfc3339(_status(canary).get("refreshTime"))
-        if refresh_time is None:
-            problems.append(
-                f"ExternalSecret external-secrets/{canary_name} has no valid refreshTime"
-            )
-        else:
-            age = context.now() - refresh_time
-            if age < timedelta(0):
-                problems.append(
-                    f"ExternalSecret external-secrets/{canary_name} refreshTime is in the future"
-                )
-            elif age > timedelta(hours=2):
-                problems.append(
-                    f"ExternalSecret external-secrets/{canary_name} last synced more than 2 hours ago"
-                )
+    if secret is None:
+        problems.append(f"{label} missing")
+        return
+    if not _has_condition(secret, "Ready"):
+        problems.append(f"{label} is not Ready")
+    refresh_time = _parse_rfc3339(_status(secret).get("refreshTime"))
+    if refresh_time is None:
+        problems.append(f"{label} has no valid refreshTime")
+        return
+    age = context.now() - refresh_time
+    if age < timedelta(0):
+        problems.append(f"{label} refreshTime is in the future")
+    elif age > timedelta(hours=2):
+        problems.append(f"{label} last synced more than 2 hours ago")
 
 
 def gate_store_platform(context: Evaluation) -> tuple[bool, str]:
@@ -4005,6 +4010,42 @@ def gate_mouseion_bindings(context: Evaluation) -> tuple[bool, str]:
         f"{len(MOUSEION_CONNECTIONS)} connections; ConfigMap alexandria-ca holds "
         "the repository CA, which verifies "
         + " and ".join(f"{host}:{port}" for host, port, _ in MOUSEION_TLS_SERVERS),
+    )
+
+
+def gate_mouseion_inputs(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    for name in MOUSEION_EXTERNAL_SECRETS:
+        _check_synced_secret(context, problems, MOUSEION_NAMESPACE, name)
+    for name, size in MOUSEION_CLAIMS.items():
+        label = f"PersistentVolumeClaim {MOUSEION_NAMESPACE}/{name}"
+        claim = _get_json(
+            context, f"{_MOUSEION_PATH}/persistentvolumeclaims/{name}", label
+        )
+        if claim is None:
+            problems.append(f"{label} missing")
+            continue
+        # A claim stays Pending until a Pod uses it, so its phase is not judged.
+        spec = claim.get("spec")
+        resources = spec.get("resources") if isinstance(spec, dict) else None
+        requests = resources.get("requests") if isinstance(resources, dict) else None
+        if not isinstance(requests, dict):
+            raise ClusterUnreachable(f"malformed {label}")
+        if requests.get("storage") != size:
+            problems.append(f"{label} does not request {size}")
+        if spec.get("storageClassName") != STORAGE_CLASS_NAME:
+            problems.append(f"{label} is not of class {STORAGE_CLASS_NAME}")
+        if spec.get("accessModes") != ["ReadWriteOnce"]:
+            problems.append(f"{label} is not ReadWriteOnce only")
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "ExternalSecrets "
+        + " and ".join(MOUSEION_EXTERNAL_SECRETS)
+        + " synced within the last two hours; claims "
+        + " and ".join(f"{name} ({size})" for name, size in MOUSEION_CLAIMS.items())
+        + f" exist with class {STORAGE_CLASS_NAME}",
     )
 
 
@@ -5895,6 +5936,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "storage": gate_storage,
     "mouseion-boundary": gate_mouseion_boundary,
     "mouseion-bindings": gate_mouseion_bindings,
+    "mouseion-inputs": gate_mouseion_inputs,
 }
 
 
