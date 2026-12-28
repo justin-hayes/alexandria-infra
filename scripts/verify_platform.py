@@ -57,28 +57,29 @@ BOOTSTRAP_GATES = (
     "root-handoff",
     "ownership-disjoint",
 )
+PLATFORM_GATES = (
+    "certificates-internal",
+    "store-platform",
+    "store-mouseion",
+    "wildcard-certificate",
+    "tailscale-operator",
+    "private-dns",
+    "gateway",
+    "gateway-route",
+    "split-dns",
+    "smoke-path",
+    "smoke-denials",
+    "readonly-role",
+    "argocd-sso",
+    "argocd-local-access",
+    "readonly-credential",
+    "metrics",
+    "storage",
+)
 VERDICT_GATES: dict[str, tuple[str, ...]] = {
     "BootstrapReady": BOOTSTRAP_GATES,
-    "PlatformReady": (
-        "certificates-internal",
-        "store-platform",
-        "store-mouseion",
-        "wildcard-certificate",
-        "tailscale-operator",
-        "private-dns",
-        "gateway",
-        "gateway-route",
-        "split-dns",
-        "smoke-path",
-        "smoke-denials",
-        "readonly-role",
-        "argocd-sso",
-        "argocd-local-access",
-        "readonly-credential",
-        "metrics",
-        "storage",
-    ),
-    "MouseionOnboardingReady": (),
+    "PlatformReady": PLATFORM_GATES,
+    "MouseionOnboardingReady": PLATFORM_GATES + ("mouseion-boundary",),
 }
 CLUSTER_LIVE = "live"
 CLUSTER_TRIAL = "trial"
@@ -151,6 +152,7 @@ ADMIN_GATES = frozenset(
         "gateway-route",
         "readonly-role",
         "argocd-local-access",
+        "mouseion-boundary",
     }
 )
 ADMIN_KUBECONFIG = "~/.kube/config"
@@ -402,6 +404,107 @@ READONLY_MINIMUM_REMAINING = timedelta(days=7)
 READONLY_LOG_PODS_PATH = (
     "/api/v1/namespaces/kube-system/pods?labelSelector=k8s-app%3Dkube-dns"
 )
+MOUSEION_NAMESPACE = "mouseion"
+MOUSEION_SERVICE_ACCOUNT = "mouseion"
+MOUSEION_USER = (
+    f"system:serviceaccount:{MOUSEION_NAMESPACE}:{MOUSEION_SERVICE_ACCOUNT}"
+)
+# What the API server gives a ServiceAccount's token.
+MOUSEION_GROUPS = (
+    "system:serviceaccounts",
+    f"system:serviceaccounts:{MOUSEION_NAMESPACE}",
+    "system:authenticated",
+)
+_MOUSEION_PATH = f"/api/v1/namespaces/{MOUSEION_NAMESPACE}"
+MOUSEION_LABELS = {
+    "alexandria.io/tenancy": "workload",
+    "alexandria.io/workload": "mouseion",
+    "alexandria.io/lifecycle": "admitted",
+    **{
+        f"pod-security.kubernetes.io/{mode}{suffix}": value
+        for mode in ("enforce", "audit", "warn")
+        for suffix, value in (("", "restricted"), ("-version", "v1.36"))
+    },
+}
+MOUSEION_GATEWAY_LABEL = "alexandria.io/gateway-access"
+MOUSEION_QUOTA = {
+    "pods": "30",
+    "services": "10",
+    "configmaps": "20",
+    "secrets": "20",
+    "count/jobs.batch": "20",
+    "persistentvolumeclaims": "2",
+    "requests.storage": "15Gi",
+    "requests.cpu": "6",
+    "requests.memory": "12Gi",
+    "requests.ephemeral-storage": "10Gi",
+    "limits.cpu": "10",
+    "limits.memory": "18Gi",
+    "limits.ephemeral-storage": "30Gi",
+}
+MOUSEION_DEFAULT_REQUESTS = {
+    "cpu": "100m",
+    "memory": "128Mi",
+    "ephemeral-storage": "256Mi",
+}
+MOUSEION_DEFAULT_LIMITS = {"cpu": "1", "memory": "1Gi", "ephemeral-storage": "2Gi"}
+MOUSEION_LIMITS = [
+    {
+        "type": "Container",
+        "defaultRequest": MOUSEION_DEFAULT_REQUESTS,
+        "default": MOUSEION_DEFAULT_LIMITS,
+        "max": {"cpu": "4", "memory": "8Gi", "ephemeral-storage": "10Gi"},
+    }
+]
+MOUSEION_DEFAULT_DENY = {"endpointSelector": {}, "ingress": [{}], "egress": [{}]}
+# A dry run pulls nothing; the image only has to be a valid pinned reference.
+MOUSEION_PROBE_IMAGE = (
+    "docker.io/rancher/mirrored-pause@sha256:"
+    "f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4"
+)
+# What the ServiceAccount must not do, as (namespace, verb, group, resource,
+# subresource). An empty namespace asks cluster-wide.
+MOUSEION_REFUSED = tuple(
+    (namespace, verb, group, resource, "")
+    for namespace, resources in (
+        (
+            MOUSEION_NAMESPACE,
+            (
+                ("", "pods"),
+                ("", "secrets"),
+                ("", "configmaps"),
+                ("", "services"),
+                ("", "serviceaccounts"),
+                ("", "persistentvolumeclaims"),
+                ("", "resourcequotas"),
+                ("", "limitranges"),
+                ("apps", "deployments"),
+                ("batch", "jobs"),
+                ("rbac.authorization.k8s.io", "roles"),
+                ("rbac.authorization.k8s.io", "rolebindings"),
+                ("cilium.io", "ciliumnetworkpolicies"),
+                ("external-secrets.io", "externalsecrets"),
+                ("gateway.networking.k8s.io", "httproutes"),
+            ),
+        ),
+        (
+            "",
+            (
+                ("", "namespaces"),
+                ("", "nodes"),
+                ("", "secrets"),
+                ("rbac.authorization.k8s.io", "clusterroles"),
+                ("rbac.authorization.k8s.io", "clusterrolebindings"),
+                ("argoproj.io", "applications"),
+            ),
+        ),
+    )
+    for group, resource in resources
+    for verb in ("get", "list", "watch", "create", "update", "patch", "delete")
+) + tuple(
+    (MOUSEION_NAMESPACE, "create", "", resource, subresource)
+    for resource, subresource in (("pods", "exec"), ("serviceaccounts", "token"))
+)
 # Refusal probes name an object that does not exist, or are server-side dry
 # runs, so nothing changes and no Secret is read even if one is allowed. The
 # name gets a new random suffix on every run, so nothing can have taken it.
@@ -467,6 +570,68 @@ def readonly_refusal_probes(
     )
 
 
+def mouseion_dry_run_probes(
+    absent: str,
+) -> tuple[tuple[str, str, str, dict[str, Any]], ...]:
+    """Server-side dry runs of Pods in the mouseion namespace.
+
+    As (label, method, path, body). The first two must be refused; the last, a
+    restricted Pod that names no resources, must be admitted with the defaults.
+    """
+
+    def pod(
+        label: str,
+        security: dict[str, Any],
+        resources: dict[str, Any] | None = None,
+    ) -> tuple[str, str, str, dict[str, Any]]:
+        container: dict[str, Any] = {
+            "name": "probe",
+            "image": MOUSEION_PROBE_IMAGE,
+            "securityContext": security,
+        }
+        if resources is not None:
+            container["resources"] = resources
+        return (
+            label,
+            "POST",
+            f"{_MOUSEION_PATH}/pods?dryRun=All"
+            f"&fieldManager=alexandria-readiness-{label}",
+            {
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {"name": absent, "namespace": MOUSEION_NAMESPACE},
+                "spec": {
+                    "serviceAccountName": MOUSEION_SERVICE_ACCOUNT,
+                    "securityContext": {
+                        "runAsNonRoot": True,
+                        "runAsUser": 65535,
+                        "seccompProfile": {"type": "RuntimeDefault"},
+                    },
+                    "containers": [container],
+                },
+            },
+        )
+
+    restricted = {
+        "allowPrivilegeEscalation": False,
+        "capabilities": {"drop": ["ALL"]},
+    }
+    return (
+        # The API rejects a privileged container that forbids escalation.
+        pod(
+            "privileged",
+            {**restricted, "allowPrivilegeEscalation": True, "privileged": True},
+        ),
+        # A limit equal to the request, so only the maximum can refuse it.
+        pod(
+            "five-cpu",
+            restricted,
+            {"requests": {"cpu": "5"}, "limits": {"cpu": "5"}},
+        ),
+        pod("defaults", restricted),
+    )
+
+
 def _is_access_review(body: Any) -> bool:
     return (
         isinstance(body, dict)
@@ -481,17 +646,19 @@ def _is_access_review(body: Any) -> bool:
 def check_kubernetes_request(
     method: str, path: str, body: dict[str, Any] | None
 ) -> None:
-    """Refuse everything but a read, an access review and the refusal probes."""
+    """Refuse all but reads, access reviews, refusal probes and dry-run Pods."""
     if method == "GET" and body is None:
         segments = path.partition("?")[0].split("/")
         if not _CONNECT_SUBRESOURCES.intersection(segments):
             return
     if method == "POST" and path == SUBJECT_ACCESS_REVIEW_PATH and _is_access_review(body):
         return
-    # A refusal probe must match exactly: method, path, query and body.
+    # A probe must match exactly: method, path, query and body.
     absent = ABSENT_NAME.search(f"{path} {json.dumps(body)}")
     if absent is not None and (method, path, body) in [
-        probe[1:] for probe in readonly_refusal_probes(absent.group())
+        probe[1:]
+        for probes in (readonly_refusal_probes, mouseion_dry_run_probes)
+        for probe in probes(absent.group())
     ]:
         return
     raise ValueError(f"readiness never sends {method} {path} with this body")
@@ -710,6 +877,16 @@ class RecordedCluster:
     ) -> Response:
         answers = self._answers if isinstance(self._answers, dict) else {}
         reviews = answers.get("access_reviews")
+        # A list holds one recording per user.
+        if isinstance(reviews, list):
+            reviews = next(
+                (
+                    entry
+                    for entry in reviews
+                    if isinstance(entry, dict) and entry.get("user") == user
+                ),
+                None,
+            )
         if (
             not isinstance(reviews, dict)
             or reviews.get("user") != user
@@ -2191,12 +2368,22 @@ def _access_action(verb: str, group: str, resource: str, subresource: str) -> st
 
 
 def _may(
-    context: Evaluation, verb: str, group: str, resource: str, subresource: str
+    context: Evaluation,
+    verb: str,
+    group: str,
+    resource: str,
+    subresource: str,
+    *,
+    user: str = READONLY_USER,
+    groups: tuple[str, ...] = READONLY_GROUPS,
+    namespace: str = "",
 ) -> bool:
     attributes = {"verb": verb, "group": group, "resource": resource}
     if subresource:
         attributes["subresource"] = subresource
-    response = context.access_review(READONLY_USER, READONLY_GROUPS, attributes)
+    if namespace:
+        attributes["namespace"] = namespace
+    response = context.access_review(user, groups, attributes)
     status = response.body.get("status") if isinstance(response.body, dict) else None
     allowed = status.get("allowed") if isinstance(status, dict) else None
     if response.status != 200 or not isinstance(allowed, bool):
@@ -3320,6 +3507,174 @@ def gate_store_mouseion(context: Evaluation) -> tuple[bool, str]:
     return (
         True,
         "deployment/external-secrets/bitwarden-sdk-server is available; ClusterSecretStore bitwarden-mouseion is Ready and ExternalSecret external-secrets/mouseion-canary synced within the last two hours",
+    )
+
+
+def _mouseion_object_problems(context: Evaluation) -> list[str]:
+    problems: list[str] = []
+    for kind, path, field, expected in (
+        (
+            "ResourceQuota",
+            f"{_MOUSEION_PATH}/resourcequotas",
+            "hard",
+            MOUSEION_QUOTA,
+        ),
+        ("LimitRange", f"{_MOUSEION_PATH}/limitranges", "limits", MOUSEION_LIMITS),
+    ):
+        items = _list_items(context, path, f"{kind}s")
+        # The whole spec: a scoped quota would not hold every Pod.
+        if [_spec(item) for item in items] != [{field: expected}]:
+            problems.append(f"namespace does not hold exactly the declared {kind}")
+    account = _get_json(
+        context,
+        f"{_MOUSEION_PATH}/serviceaccounts/{MOUSEION_SERVICE_ACCOUNT}",
+        "ServiceAccount",
+    )
+    name = f"{MOUSEION_NAMESPACE}/{MOUSEION_SERVICE_ACCOUNT}"
+    if account is None:
+        problems.append(f"ServiceAccount {name} not found")
+    elif account.get("automountServiceAccountToken") is not False:
+        problems.append(f"ServiceAccount {name} does not turn token automount off")
+    policy = _get_json(
+        context,
+        f"/apis/cilium.io/v2/namespaces/{MOUSEION_NAMESPACE}"
+        "/ciliumnetworkpolicies/default-deny",
+        "CiliumNetworkPolicy default-deny",
+    )
+    if policy is None:
+        problems.append("CiliumNetworkPolicy default-deny not found")
+    elif _spec(policy) != MOUSEION_DEFAULT_DENY or "specs" in policy:
+        problems.append(
+            "CiliumNetworkPolicy default-deny does not deny all ingress and egress"
+        )
+    return problems
+
+
+def _mouseion_dry_run_problems(context: Evaluation) -> list[str]:
+    problems: list[str] = []
+    subjects = {"privileged": "a privileged Pod", "five-cpu": "a 5-CPU container"}
+    for label, method, path, body in mouseion_dry_run_probes(new_absent_name()):
+        response = context.probe(method, path, body)
+        status = response.status
+        if status == 401 or status >= 500:
+            raise ClusterUnreachable(f"{label} dry run returned HTTP {status}")
+        if label in subjects:
+            if status in (200, 201):
+                problems.append(f"dry run admitted {subjects[label]}")
+            elif status not in (403, 422):
+                problems.append(
+                    f"dry run of {subjects[label]} returned HTTP {status}, "
+                    "not a refusal"
+                )
+            continue
+        if status not in (200, 201):
+            problems.append(f"dry run refused a compliant Pod (HTTP {status})")
+            continue
+        try:
+            resources = response.body["spec"]["containers"][0]["resources"]
+        except (KeyError, IndexError, TypeError):
+            resources = None
+        if resources != {
+            "requests": MOUSEION_DEFAULT_REQUESTS,
+            "limits": MOUSEION_DEFAULT_LIMITS,
+        }:
+            problems.append("dry run did not apply the container defaults")
+    return problems
+
+
+def _mouseion_permission_problems(context: Evaluation) -> list[str]:
+    problems: list[str] = []
+    allowed = [
+        _access_action(verb, group, resource, subresource)
+        + (f" in {namespace}" if namespace else "")
+        for namespace, verb, group, resource, subresource in MOUSEION_REFUSED
+        if _may(
+            context,
+            verb,
+            group,
+            resource,
+            subresource,
+            user=MOUSEION_USER,
+            groups=MOUSEION_GROUPS,
+            namespace=namespace,
+        )
+    ]
+    if allowed:
+        problems.append(f"{MOUSEION_USER} is allowed: " + _summarize(allowed))
+    # A grant on one name escapes the reviews, so look at the bindings too.
+    # Every account is in system:serviceaccounts, and the cluster's own
+    # ClusterRoleBinding names it; a RoleBinding has no such default.
+    named: list[str] = []
+    for path, kind in (
+        (ROLE_BINDINGS_PATH, "RoleBinding"),
+        (CLUSTER_ROLE_BINDINGS_PATH, "ClusterRoleBinding"),
+    ):
+        groups = {f"system:serviceaccounts:{MOUSEION_NAMESPACE}"}
+        if kind == "RoleBinding":
+            groups.add("system:serviceaccounts")
+        for binding in _list_items(context, path, f"{kind}s"):
+            subjects = binding.get("subjects") or []
+            if not isinstance(subjects, list) or not all(
+                isinstance(subject, dict) for subject in subjects
+            ):
+                raise ClusterUnreachable(f"malformed {kind} subjects")
+            if any(
+                (subject.get("kind") == "User" and subject.get("name") == MOUSEION_USER)
+                or (subject.get("kind") == "Group" and subject.get("name") in groups)
+                or (
+                    subject.get("kind") == "ServiceAccount"
+                    and subject.get("name") == MOUSEION_SERVICE_ACCOUNT
+                    and (subject.get("namespace") or _namespace(binding))
+                    == MOUSEION_NAMESPACE
+                )
+                for subject in subjects
+            ):
+                namespace = _namespace(binding)
+                prefix = f"{namespace}/" if namespace else ""
+                named.append(f"{kind} {prefix}{_name(binding)}")
+    if named:
+        problems.append(f"{MOUSEION_USER} is named by " + _summarize(sorted(named)))
+    return problems
+
+
+def gate_mouseion_boundary(context: Evaluation) -> tuple[bool, str]:
+    namespace = _get_json(context, _MOUSEION_PATH, "Namespace mouseion")
+    if namespace is None:
+        return False, f"Namespace {MOUSEION_NAMESPACE} not found"
+    labels = _labels(namespace)
+    problems: list[str] = []
+    wrong = [key for key, value in MOUSEION_LABELS.items() if labels.get(key) != value]
+    if wrong:
+        problems.append("Namespace labels wrong or missing: " + _summarize(wrong))
+    if MOUSEION_GATEWAY_LABEL in labels:
+        problems.append(f"Namespace carries {MOUSEION_GATEWAY_LABEL}")
+    applications = _list_items(
+        context,
+        "/apis/argoproj.io/v1alpha1/namespaces/argocd/applications",
+        "Argo CD Applications",
+    )
+    using = sorted(
+        _name(application)
+        for application in applications
+        if _spec(application).get("project") == MOUSEION_NAMESPACE
+    )
+    if using:
+        problems.append(
+            f"Applications use the {MOUSEION_NAMESPACE} project: " + _summarize(using)
+        )
+    problems.extend(_mouseion_object_problems(context))
+    problems.extend(_mouseion_dry_run_problems(context))
+    problems.extend(_mouseion_permission_problems(context))
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "Namespace mouseion is admitted without Gateway access, with the declared "
+        "labels, quota, container limits, tokenless ServiceAccount and default "
+        "deny; dry runs refused a privileged Pod and a 5-CPU container and applied "
+        f"the defaults; {MOUSEION_USER} is refused all {len(MOUSEION_REFUSED)} "
+        "reviewed actions and no binding names it; no Application uses the "
+        "mouseion project",
     )
 
 
@@ -5208,6 +5563,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "readonly-credential": gate_readonly_credential,
     "metrics": gate_metrics,
     "storage": gate_storage,
+    "mouseion-boundary": gate_mouseion_boundary,
 }
 
 

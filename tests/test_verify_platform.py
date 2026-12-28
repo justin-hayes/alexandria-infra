@@ -6,6 +6,7 @@ import copy
 import errno
 import importlib.util
 import io
+import itertools
 import json
 import socket
 import struct
@@ -75,6 +76,10 @@ GATEWAY_ROUTE_DEPLOYMENT_PATH = "GET /apis/apps/v1/namespaces/tailscale/deployme
 TAILSCALE_FIXTURE_CLIENT_ID = "readiness-fixture-client-id"
 TAILSCALE_FIXTURE_SECRET_VALUE = "readiness-fixture-client-secret"
 READONLY_ROLE_FIXTURE = FIXTURE_DIR / "readonly-role-answers.json"
+MOUSEION_BOUNDARY_FIXTURE = FIXTURE_DIR / "mouseion-boundary-answers.json"
+MOUSEION_DRY_RUN_KEY = (
+    "POST /api/v1/namespaces/mouseion/pods?dryRun=All&fieldManager=alexandria-readiness-"
+)
 READONLY_CREDENTIAL_FIXTURE = FIXTURE_DIR / "readonly-credential-answers.json"
 METRICS_FIXTURE = FIXTURE_DIR / "metrics-answers.json"
 METRICS_APISERVICE_PATH = (
@@ -3745,7 +3750,10 @@ class VerifyPlatformTests(unittest.TestCase):
             ),
         )
         allowlist = load_json(ALLOWLIST)
-        self.assertEqual(allowlist, {"BootstrapReady": {}, "PlatformReady": {}})
+        self.assertEqual(
+            allowlist,
+            {"BootstrapReady": {}, "PlatformReady": {}, "MouseionOnboardingReady": {}},
+        )
         self.assertEqual(self.verify.validate_allowlist(allowlist), [])
 
         answers = load_json(CERTIFICATES_FIXTURE)
@@ -4287,6 +4295,7 @@ class VerifyPlatformTests(unittest.TestCase):
         for verdict, answers in (
             ("BootstrapReady", passing_answers(now)),
             ("PlatformReady", self.build_platform_ready_answers()),
+            ("MouseionOnboardingReady", self.build_mouseion_ready_answers()),
         ):
             for gate in self.verify.VERDICT_GATES[verdict]:
                 if gate == "readonly-credential":
@@ -4298,14 +4307,19 @@ class VerifyPlatformTests(unittest.TestCase):
                     code, output, _ = self.run_command(
                         ["--gate", gate],
                         answers=answers,
-                        root=self.repository_root_with_split_dns_tfvars(gate),
+                        root=self.repository_root_with_split_dns_tfvars(f"{verdict}-{gate}"),
                         now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
                     )
                 self.assertEqual(code, 0, output)
                 if any("/secrets" in path or "/proxy/" in path for path in requested):
                     admin.add(gate)
         # readonly-role reads none: it is admin because it reviews access.
-        self.assertEqual(admin, self.verify.ADMIN_GATES - {"readonly-role"})
+        # mouseion-boundary reads none either: it is admin because it reviews
+        # access and sends server-side dry runs.
+        self.assertEqual(
+            admin,
+            self.verify.ADMIN_GATES - {"readonly-role", "mouseion-boundary"},
+        )
 
     def test_readonly_role_covers_every_read_of_the_non_admin_gates(self) -> None:
         paths: set[str] = set()
@@ -4319,6 +4333,7 @@ class VerifyPlatformTests(unittest.TestCase):
         for verdict, answers in (
             ("BootstrapReady", passing_answers(now)),
             ("PlatformReady", self.build_platform_ready_answers()),
+            ("MouseionOnboardingReady", self.build_mouseion_ready_answers()),
         ):
             arguments = []
             for gate in self.verify.VERDICT_GATES[verdict]:
@@ -4345,19 +4360,306 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertIn((group, rest[0]), self.verify.READONLY_RESOURCES)
                 self.assertLessEqual(len(rest), 2, "subresource reads are not granted")
 
-    def test_mouseion_onboarding_verdict_is_withheld_without_gates(self) -> None:
-        verdict = "MouseionOnboardingReady"
-        report_dir = self.tmp / f"reports-{verdict}"
-        code, output, _ = self.run_command(
-            ["--verdict", verdict], report=report_dir
+    def build_mouseion_ready_answers(self) -> dict:
+        answers = self.build_platform_ready_answers()
+        boundary = load_json(MOUSEION_BOUNDARY_FIXTURE)
+        # Lists that PlatformReady's gates also read keep their recordings.
+        for key, answer in boundary["requests"].items():
+            answers["requests"].setdefault(key, answer)
+        answers["access_reviews"] = [
+            answers["access_reviews"],
+            boundary["access_reviews"],
+        ]
+        return answers
+
+    runs = itertools.count()
+
+    def run_mouseion_ready(self, answers):
+        return self.run_command(
+            ["--verdict", "MouseionOnboardingReady"],
+            answers=answers,
+            allowlist=load_json(ALLOWLIST),
+            root=self.repository_root_with_split_dns_tfvars(f"mouseion-{next(self.runs)}"),
+            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
         )
-        self.assertEqual(code, 1)
-        self.assertIn(f"{verdict}: withheld", output)
-        reports = list(report_dir.glob(f"*-{verdict}.md"))
-        self.assertEqual(len(reports), 1)
-        report_text = reports[0].read_text(encoding="utf-8")
-        self.assertIn(f"{verdict}: withheld", report_text)
-        self.assertIn("No gates are defined", report_text)
+
+    def test_mouseion_onboarding_verdict_holds_platform_and_mouseion_gates(
+        self,
+    ) -> None:
+        gates = self.verify.VERDICT_GATES["MouseionOnboardingReady"]
+        self.assertEqual(
+            gates,
+            self.verify.VERDICT_GATES["PlatformReady"] + ("mouseion-boundary",),
+        )
+        code, output, _ = self.run_mouseion_ready(self.build_mouseion_ready_answers())
+        self.assertEqual(code, 0, output)
+        self.assertIn("MouseionOnboardingReady: granted", output)
+        for gate in gates:
+            self.assertIn(f"PASS {gate}", output)
+
+        answers = self.build_mouseion_ready_answers()
+        answers["requests"][MOUSEION_DRY_RUN_KEY + "privileged"]["status"] = 201
+        code, output, _ = self.run_mouseion_ready(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL mouseion-boundary", output)
+        self.assertIn("MouseionOnboardingReady: withheld", output)
+
+    def run_mouseion_boundary(self, answers):
+        return self.run_command(["--gate", "mouseion-boundary"], answers=answers)
+
+    def test_mouseion_boundary_passes(self) -> None:
+        code, output, _ = self.run_mouseion_boundary(
+            load_json(MOUSEION_BOUNDARY_FIXTURE)
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS mouseion-boundary", output)
+
+    def test_mouseion_boundary_fails_when_a_guardrail_is_wrong(self) -> None:
+        base = "GET /api/v1/namespaces/mouseion"
+        deny = (
+            "GET /apis/cilium.io/v2/namespaces/mouseion/ciliumnetworkpolicies/"
+            "default-deny"
+        )
+        applications = "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications"
+        bindings = "GET /apis/rbac.authorization.k8s.io/v1/"
+        account = {
+            "kind": "ServiceAccount",
+            "name": "mouseion",
+            "namespace": "mouseion",
+        }
+
+        def body(answers, key):
+            return answers["requests"][key]["body"]
+
+        def labels(answers):
+            return body(answers, base)["metadata"]["labels"]
+
+        def bind(kind, subject, namespace=None):
+            metadata = {"name": "extra"}
+            if namespace:
+                metadata["namespace"] = namespace
+            return lambda answers: body(answers, bindings + kind)["items"].append(
+                {"metadata": metadata, "subjects": [subject]}
+            )
+
+        def status(suffix, value):
+            return lambda answers: answers["requests"][
+                MOUSEION_DRY_RUN_KEY + suffix
+            ].update(status=value, body={})
+
+        def defaults(answers):
+            return body(answers, MOUSEION_DRY_RUN_KEY + "defaults")["spec"][
+                "containers"
+            ][0]["resources"]
+
+        quota = f"{base}/resourcequotas"
+        ranges = f"{base}/limitranges"
+        cases = {
+            "namespace missing": (
+                lambda a: a["requests"].update(
+                    {base: {"status": 404, "body": {}}}
+                ),
+                "Namespace mouseion not found",
+            ),
+            "tenancy label": (
+                lambda a: labels(a).update({"alexandria.io/tenancy": "platform"}),
+                "alexandria.io/tenancy",
+            ),
+            "identity label": (
+                lambda a: labels(a).pop("alexandria.io/workload"),
+                "alexandria.io/workload",
+            ),
+            "lifecycle label": (
+                lambda a: labels(a).update({"alexandria.io/lifecycle": "active"}),
+                "alexandria.io/lifecycle",
+            ),
+            "gateway label": (
+                lambda a: labels(a).update({"alexandria.io/gateway-access": "true"}),
+                "alexandria.io/gateway-access",
+            ),
+            "pod security level": (
+                lambda a: labels(a).update(
+                    {"pod-security.kubernetes.io/enforce": "baseline"}
+                ),
+                "pod-security.kubernetes.io/enforce",
+            ),
+            "pod security version": (
+                lambda a: labels(a).update(
+                    {"pod-security.kubernetes.io/warn-version": "latest"}
+                ),
+                "pod-security.kubernetes.io/warn-version",
+            ),
+            "quota value": (
+                lambda a: body(a, quota)["items"][0]["spec"]["hard"].update(
+                    {"limits.cpu": "12"}
+                ),
+                "ResourceQuota",
+            ),
+            "quota scope": (
+                lambda a: body(a, quota)["items"][0]["spec"].update(
+                    scopes=["BestEffort"]
+                ),
+                "ResourceQuota",
+            ),
+            "no quota": (
+                lambda a: body(a, quota)["items"].clear(),
+                "ResourceQuota",
+            ),
+            "limit default": (
+                lambda a: body(a, ranges)["items"][0]["spec"]["limits"][0][
+                    "max"
+                ].update(cpu="8"),
+                "LimitRange",
+            ),
+            "second limit range": (
+                lambda a: body(a, ranges)["items"].append({"spec": {"limits": []}}),
+                "LimitRange",
+            ),
+            "service account missing": (
+                lambda a: a["requests"].update(
+                    {f"{base}/serviceaccounts/mouseion": {"status": 404, "body": {}}}
+                ),
+                "ServiceAccount mouseion/mouseion not found",
+            ),
+            "service account token": (
+                lambda a: body(a, f"{base}/serviceaccounts/mouseion").pop(
+                    "automountServiceAccountToken"
+                ),
+                "automount",
+            ),
+            "default deny missing": (
+                lambda a: a["requests"].update(
+                    {deny: {"status": 404, "body": {}}}
+                ),
+                "default-deny not found",
+            ),
+            "default deny widened": (
+                lambda a: body(a, deny)["spec"].update(egress=[{"toEntities": ["all"]}]),
+                "default-deny",
+            ),
+            "application in project": (
+                lambda a: body(a, applications)["items"].append(
+                    {"metadata": {"name": "mouseion"}, "spec": {"project": "mouseion"}}
+                ),
+                "mouseion project: mouseion",
+            ),
+            "privileged admitted": (status("privileged", 201), "privileged Pod"),
+            "five CPUs admitted": (status("five-cpu", 201), "5-CPU"),
+            "privileged unexplained": (status("privileged", 404), "HTTP 404"),
+            "compliant refused": (status("defaults", 403), "compliant"),
+            "no default request": (
+                lambda a: defaults(a)["requests"].update(cpu="200m"),
+                "defaults",
+            ),
+            "no default limit": (
+                lambda a: defaults(a).pop("limits"),
+                "defaults",
+            ),
+            "secrets allowed": (
+                lambda a: a["access_reviews"]["allowed"].append("list /secrets"),
+                "list /secrets in mouseion",
+            ),
+            "cluster-wide allowed": (
+                lambda a: a["access_reviews"]["allowed"].append("list /nodes"),
+                "list /nodes",
+            ),
+            "token allowed": (
+                lambda a: a["access_reviews"]["allowed"].append(
+                    "create /serviceaccounts/token"
+                ),
+                "create /serviceaccounts/token",
+            ),
+            "role binding": (
+                bind("rolebindings", account, "mouseion"),
+                "RoleBinding mouseion/extra",
+            ),
+            "role binding without subject namespace": (
+                bind(
+                    "rolebindings",
+                    {"kind": "ServiceAccount", "name": "mouseion"},
+                    "mouseion",
+                ),
+                "RoleBinding mouseion/extra",
+            ),
+            "cluster role binding": (
+                bind("clusterrolebindings", account),
+                "ClusterRoleBinding extra",
+            ),
+            "user binding": (
+                bind(
+                    "clusterrolebindings",
+                    {"kind": "User", "name": "system:serviceaccount:mouseion:mouseion"},
+                ),
+                "ClusterRoleBinding extra",
+            ),
+            "namespace group binding": (
+                bind(
+                    "clusterrolebindings",
+                    {"kind": "Group", "name": "system:serviceaccounts:mouseion"},
+                ),
+                "ClusterRoleBinding extra",
+            ),
+        }
+        for name, (change, message) in cases.items():
+            with self.subTest(name):
+                answers = load_json(MOUSEION_BOUNDARY_FIXTURE)
+                change(answers)
+                code, output, _ = self.run_mouseion_boundary(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL mouseion-boundary", output)
+                self.assertIn(message, output)
+
+    def test_mouseion_boundary_error_answer_exits_two(self) -> None:
+        namespace = "GET /api/v1/namespaces/mouseion"
+        for key, status in (
+            (namespace, 500),
+            (namespace + "/resourcequotas", 403),
+            (MOUSEION_DRY_RUN_KEY + "privileged", 500),
+            (MOUSEION_DRY_RUN_KEY + "five-cpu", 401),
+        ):
+            with self.subTest(key=key, status=status):
+                answers = load_json(MOUSEION_BOUNDARY_FIXTURE)
+                answers["requests"][key] = {"status": status, "body": {}}
+                code, output, _ = self.run_mouseion_boundary(answers)
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR mouseion-boundary", output)
+
+    def test_mouseion_boundary_dry_runs_change_only_what_they_test(self) -> None:
+        name = self.verify.new_absent_name()
+        probes = {
+            label: (method, path, body)
+            for label, method, path, body in self.verify.mouseion_dry_run_probes(name)
+        }
+        self.assertEqual(list(probes), ["privileged", "five-cpu", "defaults"])
+        for label, (method, path, body) in probes.items():
+            with self.subTest(label):
+                self.assertEqual(method, "POST")
+                self.assertEqual(
+                    path,
+                    MOUSEION_DRY_RUN_KEY.removeprefix("POST ") + label,
+                )
+                self.assertEqual(body["metadata"]["name"], name)
+                self.verify.check_kubernetes_request(method, path, body)
+        compliant = probes["defaults"][2]["spec"]
+        self.assertNotIn("resources", compliant["containers"][0])
+        privileged = probes["privileged"][2]["spec"]["containers"][0]
+        self.assertTrue(privileged["securityContext"]["privileged"])
+        five = probes["five-cpu"][2]["spec"]["containers"][0]["resources"]
+        self.assertEqual(five, {"requests": {"cpu": "5"}, "limits": {"cpu": "5"}})
+
+        method, path, body = probes["defaults"]
+        for variant in (
+            (method, path.replace("dryRun=All&", ""), body),
+            (method, path + "&extra=1", body),
+            (method, path, {**body, "spec": {}}),
+            (method, path.replace("mouseion", "default"), body),
+            (method, path, self.verify.mouseion_dry_run_probes(
+                "alexandria-readiness-absent")[2][3]),
+            ("PUT", path, body),
+        ):
+            with self.subTest(refused=variant[:2]):
+                with self.assertRaises(ValueError):
+                    self.verify.check_kubernetes_request(*variant)
 
     def test_cli_requires_one_verdict_or_gate_selection(self) -> None:
         for arguments in (
