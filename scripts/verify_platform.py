@@ -4027,11 +4027,11 @@ def gate_mouseion_inputs(context: Evaluation) -> tuple[bool, str]:
             continue
         # A claim stays Pending until a Pod uses it, so its phase is not judged.
         spec = claim.get("spec")
-        if not isinstance(spec, dict):
-            raise ClusterUnreachable(f"malformed {label}")
-        resources = spec.get("resources")
+        resources = spec.get("resources") if isinstance(spec, dict) else None
         requests = resources.get("requests") if isinstance(resources, dict) else None
-        if not isinstance(requests, dict) or requests.get("storage") != size:
+        if not isinstance(requests, dict):
+            raise ClusterUnreachable(f"malformed {label}")
+        if requests.get("storage") != size:
             problems.append(f"{label} does not request {size}")
         if spec.get("storageClassName") != STORAGE_CLASS_NAME:
             problems.append(f"{label} is not of class {STORAGE_CLASS_NAME}")

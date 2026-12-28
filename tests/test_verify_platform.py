@@ -4596,6 +4596,15 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 2, output)
                 self.assertIn("ERROR mouseion-inputs", output)
 
+    def test_mouseion_inputs_malformed_claim_exits_two(self) -> None:
+        for spec in (None, {}, {"resources": None}, {"resources": {}}):
+            with self.subTest(spec=spec):
+                answers = load_json(MOUSEION_INPUTS_FIXTURE)
+                answers["requests"][MOUSEION_STANZA_CLAIM_KEY]["body"]["spec"] = spec
+                code, output, _ = self.run_mouseion_inputs(answers)
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR mouseion-inputs", output)
+
     def run_mouseion_bindings(self, answers):
         return self.run_command(["--gate", "mouseion-bindings"], answers=answers)
 
