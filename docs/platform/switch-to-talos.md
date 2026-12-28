@@ -119,10 +119,12 @@ All of these must hold:
   least 8 GiB `available`. The Talos VMs take exactly the memory the k3s VMs
   give back.
 - `pvesm status` shows at least 201326592 KiB (192 GiB) available on
-  `local-lvm`, the full size of the three Talos disks.
+  `local-lvm`, the full size of the three Talos disks. The disks are thin, so
+  they take this space only as they fill.
 
-Back on the control machine, initialize OpenTofu and define the helper that
-lists what a saved plan would change. The plan must be empty:
+Back on the control machine, in the same checkout, which holds the current
+OpenTofu state, initialize OpenTofu and define the helper that lists what a saved
+plan would change. The plan must be empty:
 
 ```bash
 export PROXMOX_VE_ENDPOINT=...
@@ -169,7 +171,7 @@ and repeat the context sweep:
 gh pr update-branch switch/talos-current
 gh pr checks switch/talos-current --watch
 git fetch origin
-git grep -n 'k3s-ansible' origin/switch/talos-current -- docs/platform
+git grep -n 'context k3s-ansible' origin/switch/talos-current -- docs/platform
 ```
 
 If `update-branch` reports that the branch is already up to date, go on. If
@@ -325,9 +327,10 @@ All three must **fail** with `Timeout when waiting for` and the address. Any
 other error, such as `db01` being unreachable, proves nothing: correct it and
 probe again.
 
-**If one answers, stop: the Proxmox firewall does not work.** Select `none` at
-once by following [Going back](#going-back) from its step 1. Never configure a
-Node that the LAN can reach.
+**If one answers, stop: the Proxmox firewall does not work.** The switch is over,
+with no corrective attempt. Select `none` at once with step 1 of
+[Going back](#going-back), then do its other steps to restore k3s. Never
+configure a Node that the LAN can reach.
 
 ### 6. Configure the Nodes
 
