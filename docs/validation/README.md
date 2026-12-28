@@ -229,8 +229,8 @@ on the trusted control machine with the
 (`~/.kube/alexandria-readonly.config`). The gates `repository-scope`,
 `ownership-disjoint`, `tailscale-operator`, `gateway-route`, `readonly-role` and
 `argocd-local-access`
-need more, so they use the admin context that `cluster_platform` selects in
-`group_vars` from `~/.kube/config`, and mark their output
+need more, so they use the admin context of the platform being checked (see
+`--platform` below) from `~/.kube/config`, and mark their output
 `[admin context <name>]`. With `--kubeconfig` or `--context`, every gate uses
 that instead, except `readonly-credential`, which always uses the read-only
 file. With neither flag, a missing or expired read-only file exits `2` and names
@@ -256,34 +256,33 @@ never changes the cluster, the tailnet, either service, or port state; keys,
 OAuth credentials and tokens are never printed or written to reports.
 `--kubeconfig` and `--context` must not be empty.
 
-`--cluster live|trial` selects the cluster to check; `live` is the default and
-uses the credentials described above. The trial needs neither of them. The
-expectations live in one table by cluster:
-`live` expects 3 Nodes, Cilium `cluster-pool` IPAM, and the K3s pin; `trial`
-expects 2 Nodes, Cilium `kubernetes` IPAM, uses
-`~/.config/alexandria/talos-trial/kubeconfig` and context `admin@talos-trial`
-unless `--kubeconfig` or `--context` overrides them, and reports the Talos
-`1.15.0` and Kubernetes `1.36.8` pins instead of K3s. `--cluster trial` accepts
-the nine gates `api-reachable`, `nodes-ready`, `gateway-crds`,
-`coredns-healthy`, `cilium-healthy`, `kube-proxy-replaced`, `hubble-relay`,
-`legacy-datapath-absent`, and `cross-node-connectivity`, plus the trial-only
-`node-firewall`; any `--verdict` or any other gate exits `2` naming the reason,
-and trial gate selections do not consult
-`docs/validation/readiness-allowlist.json`. The `node-firewall` gate joins no
-verdict and is accepted only for `--cluster trial`: it opens TCP connections
-from the trusted control machine with a three-second timeout and sends no
-bytes, requiring `192.168.0.17` to answer `6443` and `50000` and
-`192.168.0.18` to answer `50000`, while neither Node may answer `2379`, `4240`,
-`10250`, or `50001` (and `192.168.0.18` must not answer `6443`). Refused and
-timed-out connections both count as no answer; a Node that answers none of its
-required ports is an evaluation error naming the Node, and otherwise every
-answering forbidden port or silent required port is a failure naming each wrong
-Node and port. UDP `8472` is not probed.
+`--platform k3s|talos` selects the platform to check; the default is
+`cluster_platform` in `group_vars`, and any other committed value exits `2`.
+Every verdict and gate can be requested on both, with the same credentials, the
+same readiness allowlist and the same observed platform pins. The option also
+selects the admin context, `kube_context_k3s` or `kube_context_talos`;
+`--kubeconfig` and `--context` still override it, and the read-only credential
+is always the one file. The expectations live in one table by platform. Both
+expect 3 Nodes. `k3s` expects Cilium `cluster-pool` IPAM and reports the K3s
+pin. `talos` expects Cilium `kubernetes` IPAM and reports the Talos and
+Kubernetes pins (`talos_version` and `kubernetes_version`) instead of K3s.
+
+The `node-firewall` gate joins no verdict yet and runs only when requested by
+name, on either platform. Its table still holds the addresses of the two Nodes
+used to prove Talos, so it does not yet describe either platform. It opens TCP connections from the trusted control
+machine with a three-second timeout and sends no bytes, requiring
+`192.168.0.17` to answer `6443` and `50000` and `192.168.0.18` to answer
+`50000`, while neither may answer `2379`, `4240`, `10250`, or `50001` (and
+`192.168.0.18` must not answer `6443`). Refused and timed-out connections both
+count as no answer; a Node that answers none of its required ports is an
+evaluation error naming the Node, and otherwise every answering forbidden port
+or silent required port is a failure naming each wrong Node and port. UDP
+`8472` is not probed.
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
 python3 scripts/verify_platform.py --gate cilium-healthy
-python3 scripts/verify_platform.py --cluster trial --gate nodes-ready --gate cilium-healthy
+python3 scripts/verify_platform.py --platform talos --gate nodes-ready --gate cilium-healthy
 ```
 
 Use exactly one of `--verdict BootstrapReady|PlatformReady|MouseionOnboardingReady`
@@ -474,7 +473,7 @@ duration, source revisions, component pins, each gate, and the final verdicts.
 Source revisions include the Infra commit and the reconciled
 `alexandria-platform` revision observed from the root Application when
 available; otherwise the report says it was not observed. Component pins
-include the substrate versions read from the repository plus literal platform
+include the substrate versions read from the repository plus platform
 pins observed read-only from Argo CD Applications (cert-manager, External
 Secrets, cert-manager-desec-webhook, and Tailscale Operator chart
 targetRevisions) and Deployments (CoreDNS and agnhost image digests); any pin

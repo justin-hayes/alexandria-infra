@@ -20,7 +20,8 @@ read a Secret, change anything, or open a shell.
   machine, requests a 30-day certificate for `CN=alexandria-readonly` with no
   organisation, approves the request with the admin context, and writes the
   kubeconfig.
-- `kube_context` in `ansible/group_vars/all/vars.yml`, the admin context.
+- `cluster_platform`, `kube_context_k3s` and `kube_context_talos` in
+  `ansible/group_vars/all/vars.yml`, which select the admin context.
 - `~/.kube/alexandria-readonly.config`, the credential, mode `0600`, with context
   and user `alexandria-readonly`. It holds the private key: never copy it into a
   repository, a recovery bundle, a ticket or a chat.
