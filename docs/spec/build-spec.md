@@ -64,6 +64,7 @@ apply with it; it stays in the older bundles.
 ```bash
 export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
 mkdir -p "$HOME/.cache/scratch"
+python3 scripts/recovery_bundle.py verify
 RESTORE_DIR="$(mktemp -d "$HOME/.cache/scratch/alexandria-restore.XXXXXX")"
 python3 scripts/recovery_bundle.py restore --to "$RESTORE_DIR"
 install -d -m 0700 ansible/group_vars/all tofu tofu/external
@@ -104,7 +105,8 @@ python3 scripts/recovery_bundle.py create --source-root "$(pwd)" &&
   python3 scripts/recovery_bundle.py verify
 ```
 
-After a failed apply, compare the Node VMs with the state as in step 5 of
+If `create` finds no state file and the `qm list` check above still prints
+`no Node VM exists`, only repeat the apply. After any other failed apply, compare the Node VMs with the state as in step 5 of
 [rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md), then repeat
 the apply and the bundle in the same checkout.
 
