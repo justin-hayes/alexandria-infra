@@ -32,6 +32,7 @@ REQUIRED_RUNBOOKS = (
     "tailnet-routing.md",
     "readonly-credential.md",
     "switch-to-talos.md",
+    "move-mouseion.md",
     "update-talos-nodes.md",
 )
 EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md", "argocd-oauth-app.md")
@@ -101,6 +102,7 @@ RUNBOOK_REQUIREMENTS = {
     ),
     "readonly-credential.md": ("ACCESS-07", "ACCESS-08", "LIFE-11"),
     "switch-to-talos.md": ("LIFE-04", "LIFE-05", "LIFE-08", "LIFE-11"),
+    "move-mouseion.md": ("LIFE-04", "LIFE-05", "LIFE-11"),
     "update-talos-nodes.md": ("LIFE-02", "LIFE-05", "LIFE-10", "LIFE-11"),
 }
 EXPECTED_REFERENCES = {
@@ -1186,6 +1188,79 @@ class PlatformRunbookTests(unittest.TestCase):
             self.assertNotIn("gets its gates from", self.runbook_texts[name])
             self.assertNotIn("until its gates", flat_text(self.runbook_texts[name]))
             self.assertNotIn("no gates are defined", self.runbook_texts[name])
+
+    def test_move_mouseion_runbook_names_the_prepared_pr_and_its_commands(self) -> None:
+        move = self.runbook_texts["move-mouseion.md"]
+        flat = re.sub(r"\s+", " ", move)
+        for expected in (
+            "https://github.com/justin-hayes/alexandria-platform/pull/68",
+            "Activate Mouseion on the cluster (do not merge before the move)",
+            "PlatformReady: granted",
+            "MouseionReady: withheld",
+            "https://smoke.apps.justinhayes.me",
+            "404",
+            "docker compose stop web nlp",
+            "gh pr ready 68 --repo justin-hayes/alexandria-platform",
+            "gh pr merge 68 --repo justin-hayes/alexandria-platform --squash",
+            "check-objects",
+            "mouseion-web.mouseion.svc.cluster.local:8080",
+            "git revert",
+            "argocd app confirm-deletion root",
+            "argocd app confirm-deletion mouseion",
+            "kubectl --context alexandria-talos -n mouseion get pods",
+            "docker compose up -d web nlp",
+            "60 minutes",
+            "fix forward",
+            "restore point",
+            "docs/evidence/platform/",
+        ):
+            self.assertIn(expected, flat)
+
+    def test_move_mouseion_orders_the_outage_and_way_back(self) -> None:
+        move = self.runbook_texts["move-mouseion.md"]
+
+        def assert_order(text: str, *parts: str) -> None:
+            positions = []
+            for part in parts:
+                self.assertIn(part, text)
+                positions.append(text.index(part))
+            self.assertEqual(positions, sorted(positions), parts)
+
+        commands = move.split("## Commands")[1].split("## Expected results")[0]
+        assert_order(
+            commands,
+            "python3 scripts/verify_platform.py --verdict PlatformReady",
+            "python3 scripts/verify_platform.py --verdict MouseionReady",
+            "https://smoke.apps.justinhayes.me",
+            "docker compose stop web nlp",
+            "gh pr ready 68",
+            "gh pr merge 68",
+            "rollout status deployment/mouseion-web",
+            "check-objects",
+            "mouseion-web.mouseion.svc.cluster.local:8080",
+        )
+        back = move.split("## Rollback or rebuild")[1].split("## Retained evidence")[0]
+        assert_order(
+            back,
+            "git revert",
+            "argocd app confirm-deletion root",
+            "argocd app confirm-deletion mouseion",
+            "-n mouseion get pods",
+            "docker compose up -d web nlp",
+            "schema_migrations",
+        )
+
+    def test_move_mouseion_is_linked_beside_going_back(self) -> None:
+        rollback = self.runbook_texts["rollback-or-rebuild.md"]
+        paragraphs = re.split(r"\n\s*\n", rollback)
+        self.assertTrue(
+            any(
+                "(move-mouseion.md)" in paragraph
+                and "(switch-to-talos.md#going-back)" in paragraph
+                for paragraph in paragraphs
+            ),
+            "rollback-or-rebuild.md must link move-mouseion.md beside Going back",
+        )
 
     def test_going_back_after_an_update_restores_every_node_before_the_verdict(
         self,
