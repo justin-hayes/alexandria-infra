@@ -21,7 +21,7 @@ checkout. The canonical trusted checkout is
 - The trusted control machine (`192.168.0.100`) and a shell on the Proxmox host
   that does not go through the cluster. Use **one terminal** for the whole
   runbook: later steps use variables and functions set earlier. If it closes,
-  repeat the Proxmox blocks of step 5.
+  repeat the blocks of step 5 that set variables and define functions.
 - `python3`, `kubectl`, `helm` 3.x (not 4), `ansible-playbook`, and the Ansible
   collections from `ansible/requirements.yml` on the trusted control machine.
 - The Python packages `kubernetes==32.0.1`, `ansible-core==2.19.2`, and
@@ -110,6 +110,10 @@ data.
 
 ### 3. Restore the bundle
 
+A retry after step 5 has applied anything continues in the same checkout, and
+skips this step. If that checkout is gone, restore the newest bundle, never an
+older one: only its state knows the new VMs.
+
 Verify the newest bundle on the share and restore it into the checkout:
 
 ```bash
@@ -159,8 +163,8 @@ except Exception:
   echo "STOP: the Talos secrets do not give a valid configuration"
 ```
 
-It prints `Talos secrets: valid`. After `STOP`, change nothing: restore an
-earlier bundle that passes this check.
+It prints `Talos secrets: valid`. After `STOP`, change nothing. Before any apply,
+restore an earlier bundle that passes this check.
 
 ### 5. Replace the three Talos VMs
 
@@ -219,38 +223,162 @@ plan_changes() {
 }
 ```
 
-Then plan the replacement of the three VMs:
+Before any new plan, also on a retry, check that the state knows every Node VM
+that Proxmox lists. On the control machine:
 
 ```bash
 cd tofu
 tofu init
-plan_changes rebuild \
-  -replace='module.talos_vm["node01"].proxmox_virtual_environment_vm.vm' \
-  -replace='module.talos_vm["node02"].proxmox_virtual_environment_vm.vm' \
-  -replace='module.talos_vm["node03"].proxmox_virtual_environment_vm.vm'
+tofu show -json | jq -er '
+  if .format_version == null then error("no state") else . end
+  | [ .values.root_module.child_modules[]?.resources[]?
+      | select(.type == "proxmox_virtual_environment_vm")
+      | "\(.values.vm_id):\(.values.name)" ]
+  | "STATE_VMS=\u0027\(join(" "))\u0027"' || echo "STOP: the state cannot be read"
+cd ..
 ```
 
-A replacement is more than a start or a stop, so here every line starts with
-`STOP`: check each one yourself. This plan may contain only these addresses:
-`module.talos_vm["node01"].proxmox_virtual_environment_vm.vm`,
-`module.talos_vm["node02"].proxmox_virtual_environment_vm.vm`,
-`module.talos_vm["node03"].proxmox_virtual_environment_vm.vm`, each as
-`delete,create`, or `create` for a VM that is already gone; their firewall
-resources
-`module.talos_vm["node01"].proxmox_virtual_environment_firewall_options.vm`,
-`module.talos_vm["node02"].proxmox_virtual_environment_firewall_options.vm`,
-`module.talos_vm["node03"].proxmox_virtual_environment_firewall_options.vm`,
-`module.talos_vm["node01"].proxmox_virtual_environment_firewall_rules.allowed_sources`,
-`module.talos_vm["node02"].proxmox_virtual_environment_firewall_rules.allowed_sources`,
-`module.talos_vm["node03"].proxmox_virtual_environment_firewall_rules.allowed_sources`;
-and `proxmox_download_file.talos_image`, if the pin changed or the image is
-gone. Stop otherwise, and above all on any `module.vm[...]`,
-`module.standalone_vm["db01"]` or `module.standalone_vm["obj01"]`. The new VMs
-are built from the committed declaration, so make sure that you expect whatever
-`changes:` names.
+On the Proxmox host, paste the `STATE_VMS=...` line that it printed, then:
+
+```bash
+qm list | awk -v state="$STATE_VMS" '
+  BEGIN { split(state, list, " "); for (i in list) known[list[i]] = 1 }
+  NR > 1 && $2 ~ /^(talos-)?node0[1-3]$/ && !(($1 ":" $2) in known) {
+    print "STOP: not in the state: VM " $1 " " $2; unknown = 1 }
+  END { if (NR < 2) print "STOP: qm list shows no VM"
+        else if (!unknown) print "every Node VM is in the state" }'
+```
+
+It prints `every Node VM is in the state`. After `STOP`, do not plan: a plan could
+create a second VM at that address. Restore the newest bundle if the checkout
+holds an older one. A `talos-node` VM that an interrupted apply of this rebuild
+left behind holds nothing: remove it with `qm destroy <vmid>`.
+
+A new VM's firewall is set only after the VM exists, so the replacements are
+created stopped, with `running_nodes=none`. Name the Nodes to replace:
+
+```bash
+NODES='node01 node02 node03'
+TARGET=()
+```
+
+Define `plan_replacement`. It passes only a plan that replaces exactly the VMs
+of those Nodes and their firewall resources, creates them stopped, and changes
+nothing else but the Talos image. Any other plan it deletes:
+
+```bash
+plan_replacement() {
+  (
+    set -o pipefail
+    plan="$HOME/.cache/scratch/switch-to-talos/rebuild.plan"
+    replace=()
+    for node; do
+      replace+=("-replace=module.talos_vm[\"$node\"].proxmox_virtual_environment_vm.vm")
+    done
+    [ "$#" -gt 0 ] && install -d -m 0700 "${plan%/*}" && rm -f "$plan" &&
+      tofu plan -var running_nodes=none "${replace[@]}" "${TARGET[@]}" -out="$plan" &&
+      tofu show -json "$plan" | jq -er '
+        if .format_version == null then error("not a plan") else . end
+        | ["delete,create", "create,delete", "create"] as $new
+        | [ .resource_changes[]? | select(.change.actions != ["no-op"])
+            | {address, after: .change.after, how: (.change.actions | join(","))} ] as $changes
+        | [ $ARGS.positional[]
+            | "module.talos_vm[\"\(.)\"].proxmox_virtual_environment_"
+              + ("vm.vm", "firewall_options.vm", "firewall_rules.allowed_sources") ] as $wanted
+        | [ ( ($wanted - [ $changes[] | select(.how | IN($new[])) | .address ])[]
+              | "STOP: not replaced: \(.)" ),
+            ( $changes[]
+              | select((.address | IN($wanted[], "proxmox_download_file.talos_image") | not)
+                       or (.how | IN($new[]) | not))
+              | "STOP: not expected: \(.how) \(.address)" ),
+            ( $changes[]
+              | select(.address | endswith("_vm.vm"))
+              | select(.after.started != false or .after.on_boot != false)
+              | "STOP: would not be stopped: \(.address)" )
+          ] as $stops
+        | ($changes[] | "\(.how) \(.address)"), $stops[],
+          (if $stops == [] then "replaces exactly what was asked"
+           else ("" | halt_error(1)) end)' --args "$@"
+  ) || {
+    rm -f "$HOME/.cache/scratch/switch-to-talos/rebuild.plan"
+    echo "STOP: no replacement to apply"
+    false
+  }
+}
+```
+
+```bash
+cd tofu
+plan_replacement $NODES
+```
+
+It ends with `replaces exactly what was asked`. Apply, and make a new recovery
+bundle at once (`LIFE-08`), also when the apply failed part way: only this state
+knows the new VMs. A retry starts again at the comparison with Proxmox.
 
 ```bash
 tofu apply "$HOME/.cache/scratch/switch-to-talos/rebuild.plan"
+cd ..
+RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py create --source-root "$(pwd)" &&
+  RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py verify
+```
+
+Before any VM starts, check each new one on the Proxmox host:
+
+```bash
+python3 - ${NODES:-node01 node02 node03} <<'PY'
+import json, re, socket, subprocess, sys
+
+SOURCES = {"192.168.0.10/32", "192.168.0.11/32", "192.168.0.12/32",
+           "192.168.0.100/32", "10.42.0.0/16"}
+
+
+def run(*command):
+    return subprocess.run(command, check=True, capture_output=True, text=True).stdout
+
+
+def firewall(vmid, part):
+    path = f"/nodes/{socket.gethostname().split('.')[0]}/qemu/{vmid}/firewall/{part}"
+    return json.loads(run("pvesh", "get", path, "--output-format", "json"))
+
+
+for node in sys.argv[1:]:
+    name = f"talos-{node}"
+    try:
+        [vmid] = [line.split()[0] for line in run("qm", "list").splitlines()
+                  if line.split()[1:2] == [name]]
+        options = firewall(vmid, "options")
+        rules = [rule for rule in firewall(vmid, "rules") if rule.get("enable") == 1]
+        wrong = [what for what, good in (
+            ("not stopped", run("qm", "status", vmid).split() == ["status:", "stopped"]),
+            ("net0 has no firewall=1", re.search(
+                r"(?m)^net0: (.*,)?firewall=1(,|$)", run("qm", "config", vmid))),
+            ("firewall not enabled", options.get("enable") == 1),
+            ("input policy is not DROP", options.get("policy_in") == "DROP"),
+            ("rules do not admit exactly the five sources",
+             {rule.get("source") for rule in rules} == SOURCES
+             and all((rule.get("type"), rule.get("action"), rule.get("iface"))
+                     == ("in", "ACCEPT", "net0") for rule in rules)),
+        ) if not good]
+    except Exception as error:
+        wrong = [f"cannot be read ({type(error).__name__})"]
+    print(f"STOP: {name}: {', '.join(wrong)}" if wrong else f"{name}: stopped and firewalled")
+PY
+```
+
+Each VM is `stopped and firewalled`. After `STOP`, start none. Then start them
+with the committed value, `talos`, with no `-var` and no `-target`:
+
+```bash
+cd tofu
+plan_changes talos
+```
+
+This plan may contain only the Talos VMs of those Nodes, each as `update` with
+`on_boot=true started=true`. Stop otherwise.
+
+```bash
+tofu apply "$HOME/.cache/scratch/switch-to-talos/talos.plan"
 cd ..
 ```
 
@@ -393,7 +521,8 @@ user's, here `1`:
 argocd admin settings rbac can 1644362 sync applications '*/*' \
   --namespace argocd --context alexandria-talos
 argocd admin settings rbac can 1 get applications '*/*' \
-  --namespace argocd --context alexandria-talos
+  --namespace argocd --context alexandria-talos &&
+  echo "STOP: user ID 1 is allowed"
 ```
 
 The first answers `Yes`. The second answers `No` and exits 1. A warning that
@@ -468,9 +597,10 @@ python3 scripts/recovery_bundle.py verify
   file count; `restore` exits 0 and the temporary directory is removed.
   `git status --short` shows no restored file, and the Talos secrets are
   `valid`.
-- The applied plan listed only the Talos VMs, their firewall resources and, at
-  most, the Talos image, with no change to `module.standalone_vm["db01"]` or
-  `module.standalone_vm["obj01"]`.
+- The replacement plan passed `plan_replacement`: only the Talos VMs, their
+  firewall resources and, at most, the Talos image, with no change to
+  `module.standalone_vm["db01"]` or `module.standalone_vm["obj01"]`. Each new VM
+  was stopped and firewalled before it started.
 - The `db01` probes of port 50000 time out on all three Nodes.
 - The first `site.yml` run installs the pinned substrate; the second run exits 0
   with `failed=0` and changes nothing on the Nodes.
@@ -504,8 +634,11 @@ python3 scripts/recovery_bundle.py verify
   secrets that do not give a valid configuration; or a missing requirement in
   `docs/bitwarden/runtime-authority.md`.
 - Never run OpenTofu before restoring the newest verified bundle and installing
-  its OpenTofu state and variables. Never apply a plan with an address or action
-  that its step does not list, above all one that changes `db01` or `obj01`.
+  its OpenTofu state and variables. Never restore an older bundle after an apply,
+  and never plan while Proxmox lists a Node VM that the state does not know.
+- Never apply a plan that its check refused or with an address or action that its
+  step does not list, above all one that changes `db01` or `obj01`. Never start a
+  new VM that the Proxmox check has not passed.
 - A `db01` probe that answers. Never configure a Node that the LAN can reach.
 - Never run `playbooks/site.yml` without `--limit localhost`, and never start a
   k3s VM beside the Talos VMs: two machines would claim one address.
@@ -538,14 +671,15 @@ python3 scripts/recovery_bundle.py verify
 ## Rollback or rebuild
 
 - If `verify` or `restore` fails, keep the newest good bundle and follow
-  [docs/platform/recovery-bundle.md](recovery-bundle.md); restore the previous
-  verified bundle before diagnosing.
+  [docs/platform/recovery-bundle.md](recovery-bundle.md); before any apply,
+  restore the previous verified bundle.
 - If `site.yml` fails before the network or Argo CD stage, correct the reported
   input at the source and run it again; if the failure is after a hard gate,
   restore the prior declaration and choose rollback or a clean rebuild as in
   [rollback or rebuild](rollback-or-rebuild.md).
 - If the recreated network is ambiguous or a legacy datapath resource appears,
-  run this runbook again, which replaces the VMs (`BOOT-07`, `LIFE-06`).
+  replace the VMs again from step 5, in the same checkout (`BOOT-07`,
+  `LIFE-06`).
 - If Argo CD access is needed while Git, DNS, or sign-in is down, use
   [break-glass access](break-glass-argocd-port-forward.md), then
   [return to Git](return-to-git.md). Do not leave a temporary local login.

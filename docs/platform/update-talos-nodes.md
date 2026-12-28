@@ -293,36 +293,26 @@ Read the token with a hidden prompt. Paste this line alone:
 read -rsp 'Proxmox API token: ' PROXMOX_VE_API_TOKEN && export PROXMOX_VE_API_TOKEN; echo
 ```
 
-Plan into owner-only scratch storage. For a Worker, here `node02`:
+Then replace the VM as in
+[step 5 of the rebuild runbook](rebuild-from-empty-nodes.md#5-replace-the-three-talos-vms),
+from the definition of `plan_changes` on. In place of its `NODES` block, name the
+one Node, here the Worker `node02`, and set `NODES=node02` on the Proxmox host
+too. The target keeps `running_nodes=none` off the other Nodes:
 
 ```bash
-cd tofu
-tofu init
-PLAN="$HOME/.cache/scratch/node-rebuild/node.plan"
-install -d -m 0700 "${PLAN%/*}"
-rm -f "$PLAN"
-tofu plan -replace='module.talos_vm["node02"].proxmox_virtual_environment_vm.vm' -out="$PLAN" &&
-  tofu show "$PLAN"
-cd ..
+NODES=node02
+TARGET=(-target='module.talos_vm["node02"]')
 ```
 
-Apply only if the plan changes nothing but that Node's
-`module.talos_vm["node02"]` resources and, after a pin change,
-`proxmox_download_file.talos_image`. A plan that starts or stops any other VM
-means the `running_nodes` default is not `talos`: stop. Then run the site
-playbook, which configures the empty VM:
+Then run the site playbook, which configures the empty VM:
 
 ```bash
-PLAN="$HOME/.cache/scratch/node-rebuild/node.plan"
-(cd tofu && tofu apply "$PLAN") && rm -f "$PLAN" &&
-  (cd ansible && ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit localhost)
+(cd ansible && ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit localhost)
 ```
 
 The Master holds the only copy of etcd. If `node01` does not return, the cluster
-is rebuilt: replace all three VMs with one `-replace` for each, run the site
-playbook, wait for the catalog, and issue the
-[read-only credential](readonly-credential.md) again. See
-[rollback or rebuild](rollback-or-rebuild.md) (`LIFE-06`).
+is rebuilt: follow [rebuild from empty Nodes](rebuild-from-empty-nodes.md#commands)
+(`LIFE-06`).
 
 ## Retained evidence
 

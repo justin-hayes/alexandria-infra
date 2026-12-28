@@ -78,11 +78,10 @@ commit an API access token, state contents, or tfvars contents.
 
 ## Commands
 
-1. Load the administration credentials without echo. Keep the same shell for
-   the remaining steps:
+1. From the root of the checkout that holds the state, load the administration
+   credentials without echo. Keep the same shell for the remaining steps:
 
    ```bash
-   cd /home/justin/Code/alexandria-infra
    read -rsp "Tailscale API access token: " TAILSCALE_API_KEY; echo
    read -rsp "deSEC administration token: " DESEC_API_TOKEN; echo
    export TAILSCALE_API_KEY DESEC_API_TOKEN
@@ -324,8 +323,7 @@ jq . ~/.cache/scratch/private-dns-split/before.json
 
    ```bash
    export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
-   python3 scripts/recovery_bundle.py create \
-     --source-root /home/justin/Code/alexandria-infra
+   python3 scripts/recovery_bundle.py create --source-root "$(pwd)"
    python3 scripts/recovery_bundle.py verify
    unset TAILSCALE_API_KEY DESEC_API_TOKEN
    ```
@@ -333,16 +331,25 @@ jq . ~/.cache/scratch/private-dns-split/before.json
 ### Rebuilt cluster or new private DNS address
 
 A rebuilt cluster can get a new Tailscale Service address for
-`svc:private-dns`. Rerun step 2; when the live Service address differs from
+`svc:private-dns`. The switch and rebuild runbooks send you here. Start a shell
+of its own in the checkout you are working in, so that step 2's `set -e` and the
+tokens end with it and leave your runbook's shell as it was:
+
+```bash
+bash
+```
+
+In it, run step 1, then step 2. When the live Service address differs from
 `private_dns_address` in git-ignored `tofu/external/terraform.tfvars` (or the
-Service is not ready yet), step 2 stops before applying. Once the Service has
-one stable IPv4 address, update `private_dns_address` in
-`tofu/external/terraform.tfvars` on the trusted control machine (never in a
-tracked file) to that address, then repeat step 2's comparison (it must print
-that the live and configured addresses match), create and review a new plan in
-steps 3–4, and apply the reviewed plan in step 5. Then run step 6 to verify the
-mapping and gate, and step 8 to create a new recovery bundle containing the
-updated `tofu/external` state and tfvars. Never skip the repeated comparison
+Service is not ready yet), step 2 stops before applying, which also ends that
+shell. Once the Service has one stable IPv4 address, update
+`private_dns_address` in `tofu/external/terraform.tfvars` on the trusted control
+machine (never in a tracked file) to that address, start the shell again, and
+repeat step 1 and step 2's comparison (it must print that the live and
+configured addresses match). Create and review a new plan in steps 3–4, apply
+the reviewed plan in step 5, run step 6 to verify the mapping and gate, and step
+8 to create a new recovery bundle containing the updated `tofu/external` state
+and tfvars. Then `exit` back to your runbook. Never skip the repeated comparison
 after changing the tfvars value. Do not edit the address in the Tailscale admin
 console directly; OpenTofu owns it and would remove the edit on the next apply.
 If the state was lost, restore the newest verified recovery bundle first, then
