@@ -3745,16 +3745,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ),
         )
         allowlist = load_json(ALLOWLIST)
-        self.assertEqual(
-            allowlist,
-            {
-                "BootstrapReady": {},
-                "PlatformReady": {
-                    "metrics": "https://github.com/justin-hayes/alexandria-infra/issues/260",
-                },
-            },
-        )
-        self.assertEqual(list(allowlist["PlatformReady"]), ["metrics"])
+        self.assertEqual(allowlist, {"BootstrapReady": {}, "PlatformReady": {}})
         self.assertEqual(self.verify.validate_allowlist(allowlist), [])
 
         answers = load_json(CERTIFICATES_FIXTURE)
