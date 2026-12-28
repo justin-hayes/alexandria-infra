@@ -483,13 +483,21 @@ the `mouseion` project is left out.
 `mouseion-deployed` uses the read-only credential. Application
 `argocd/mouseion` must exist in project `mouseion` and report `Synced` and
 `Healthy`; claims `mouseion-stanza` and `mouseion-huggingface` must be `Bound`.
-It reads `workloads/mouseion/release.yaml` as `mouseion-release` does, and
-requires at least one Running `web` Pod and one Running NLP Pod labelled
-`app.kubernetes.io/name: mouseion` in `mouseion`; every container and
-initContainer image of those Pods must equal the corresponding pinned image, and
-the web Pod's image volume must use the pinned dictionary image. A missing
-Application, claim, Pod or image, a pin-read failure, or any image mismatch
-fails the gate.
+It reads `workloads/mouseion/release.yaml` as `mouseion-release` does: a missing
+file (HTTP 404) fails the gate, while an unavailable or non-200 source other than
+404 is an evaluation error. It requires at least one Running `web` Pod and one
+Running NLP Pod labelled `app.kubernetes.io/name: mouseion` in `mouseion`. Every
+container and initContainer image in those Pods must equal the corresponding
+pinned image, and each must have a matching `.status.containerStatuses` (or, for
+an init container, `.status.initContainerStatuses`) entry whose observed
+`imageID` identifies the same pinned digest. Regular containers must show a
+`running` state; init containers must show a successful completed state
+(`terminated.exitCode` 0) or `running`. The web Pod's image volume(s) must all
+use the pinned dictionary image, and the web container must mount each read-only
+with a mount path. A missing Application, claim, Pod, image, status or image
+digest, a non-running or failed container state, an unmounted or read-write
+dictionary mount, a missing release file (HTTP 404), or any image mismatch fails
+the gate; an unavailable release source other than 404 is an evaluation error.
 `mouseion-serving` makes no Kubernetes read and uses the connection method of
 `smoke-path`: it resolves `mouseion.apps.justinhayes.me` through the control
 machine's normal system resolver to `192.168.0.240` and sends a
@@ -546,7 +554,9 @@ that `db01` and `obj01` admit, and must map both names to them. No SQL or S3
 request is sent; PostgreSQL does receive the `SSLRequest` that starts TLS. A
 failed verification or a refusal of TLS fails the gate, and a connection error or
 a CA that cannot be loaded is an evaluation error. It does not show that a Pod
-can connect: the firewalls of `db01` and `obj01` still refuse the Nodes.
+can connect: a control-machine handshake does not prove Pod connectivity from a
+Node address, through Node DNS, or under the network policy; Node admission
+changes happen through the admission runbooks.
 `mouseion-inputs` uses the read-only credential. ExternalSecrets
 `mouseion-database`, `mouseion-object-store` and `mouseion-llm` in `mouseion`
 must report `Ready` and a refresh within the last two hours; the gate reads

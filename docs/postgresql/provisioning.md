@@ -202,9 +202,9 @@ Hard stop: a key is absent. Never invent a local password.
 
 ## P8: client admission
 
-Admission is one firewall rule and one `pg_hba.conf` line per client, database,
-and login (`DATA-04`). dev01 has both logins; the three Nodes have the
-`mouseion` login only (ADR 0013 §1):
+Admission is one firewall rule per exact client address and one `pg_hba.conf`
+line per address, database, and login tuple (`DATA-04`). dev01 has both logins;
+the three Nodes have the `mouseion` login only (ADR 0013 §1):
 
 ```bash
 ufw allow from 192.168.0.100 to 192.168.0.15 port 5432 proto tcp comment 'dev01'
@@ -235,9 +235,99 @@ Expected observation from dev01:
 psql "host=postgres.infra.justinhayes.me dbname=mouseion user=mouseion sslmode=verify-full sslrootcert=postgresql-ca.crt" -c 'select 1'
 ```
 
-From each Node, the same command succeeds with the `mouseion` login over
-`sslmode=verify-full` and `mouseion_readonly` is refused. The same command fails
-with `sslmode=disable`, and port 5432 is closed to every other LAN address.
+From each Node, the same check succeeds with the `mouseion` login over
+`sslmode=verify-full`; `mouseion_readonly` is refused and the same command fails
+with `sslmode=disable`. Talos Nodes have no shell or SSH, so run the check as a
+temporary `kubectl` Pod in namespace `mouseion`, pinned to each Node in turn.
+The Pod carries the chart's web labels so cluster policy admits it, and never
+starts the Mouseion web server:
+
+```bash
+for node in node01 node02 node03; do
+  kubectl --context alexandria-talos -n mouseion delete pod database-node-check \
+    --ignore-not-found
+  kubectl --context alexandria-talos -n mouseion apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: database-node-check
+  namespace: mouseion
+  labels:
+    app.kubernetes.io/name: mouseion
+    app.kubernetes.io/component: web
+spec:
+  restartPolicy: Never
+  serviceAccountName: mouseion
+  automountServiceAccountToken: false
+  nodeName: $node
+  hostAliases:
+    - ip: "192.168.0.15"
+      hostnames:
+        - postgres.infra.justinhayes.me
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: psql
+      image: postgres:19
+      imagePullPolicy: IfNotPresent
+      env:
+        - name: PGPASSWORD
+          valueFrom:
+            secretKeyRef:
+              name: mouseion-database
+              key: password
+        - name: PGCONNECT_TIMEOUT
+          value: "5"
+      command:
+        - psql
+        - -X
+        - -Atq
+        - -v
+        - ON_ERROR_STOP=1
+        - -c
+        - select 1
+        - "host=postgres.infra.justinhayes.me dbname=mouseion user=mouseion sslmode=verify-full sslrootcert=/etc/mouseion/ca/ca.crt"
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: ca
+          mountPath: /etc/mouseion/ca
+          readOnly: true
+  volumes:
+    - name: ca
+      configMap:
+        name: alexandria-ca
+        items:
+          - key: ca.crt
+            path: ca.crt
+EOF
+  kubectl --context alexandria-talos -n mouseion wait \
+    --for=jsonpath='{.status.phase}'=Succeeded pod/database-node-check --timeout=90s
+  kubectl --context alexandria-talos -n mouseion logs pod/database-node-check
+  kubectl --context alexandria-talos -n mouseion delete pod database-node-check
+done
+```
+
+Expected observation: each Pod reaches phase `Succeeded`, its log prints `1`,
+and `user=mouseion_readonly` in place of `user=mouseion` is refused at
+`pg_hba.conf`. Port 5432 is closed to every other LAN address.
+
+Rerunning `ansible/playbooks/database.yml` applies admission changes by updating
+the firewall and reloading `pg_hba.conf`; PostgreSQL does not restart, so live
+connections stay up.
+
+Rollback: remove the Node entry from `postgresql_clients` in
+`ansible/group_vars/database.yml`, rerun `ansible-playbook playbooks/database.yml`
+from `ansible/`, and repeat the Node check. Expected observation: the Pod's
+connection fails and port 5432 is refused from that Node. Reapply by restoring
+the entry and rerunning the playbook.
 
 Hard stop: any `host` rule, `trust` rule, or address range.
 

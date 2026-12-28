@@ -239,6 +239,107 @@ is closed; an address not listed receives no answer; removing a client from the
 list closes port 443 to it on the next run; and a second run reports
 `changed=0`.
 
+From each Node, the S3 endpoint answers with the `mouseion` app key over
+verified TLS. Talos Nodes have no shell or SSH, so run the check with the pinned
+Mouseion web image by digest and its `wait-s3` argument in a temporary `kubectl`
+Pod in namespace `mouseion`, pinned to each Node in turn. The Pod carries the
+chart's web labels so cluster policy admits it, and never starts the Mouseion
+web server. From an `alexandria-platform` checkout, read `web.digest` from
+`workloads/mouseion/release.yaml` and `web.objectStore.accessKeyId` from
+`workloads/mouseion/values.yaml`:
+
+```bash
+PLATFORM=/path/to/alexandria-platform
+WEB_DIGEST=$(python3 -c \
+  'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["web"]["digest"])' \
+  "$PLATFORM/workloads/mouseion/release.yaml")
+WEB_IMAGE="ghcr.io/justin-hayes/mouseion/web@$WEB_DIGEST"
+ACCESS_KEY_ID=$(python3 -c \
+  'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["web"]["objectStore"]["accessKeyId"])' \
+  "$PLATFORM/workloads/mouseion/values.yaml")
+for node in node01 node02 node03; do
+  kubectl --context alexandria-talos -n mouseion delete pod s3-node-check \
+    --ignore-not-found
+  kubectl --context alexandria-talos -n mouseion apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata:
+  name: s3-node-check
+  namespace: mouseion
+  labels:
+    app.kubernetes.io/name: mouseion
+    app.kubernetes.io/component: web
+spec:
+  restartPolicy: Never
+  serviceAccountName: mouseion
+  automountServiceAccountToken: false
+  nodeName: $node
+  hostAliases:
+    - ip: "192.168.0.16"
+      hostnames:
+        - s3.infra.justinhayes.me
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65532
+    runAsGroup: 65532
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: wait-s3
+      image: "$WEB_IMAGE"
+      imagePullPolicy: IfNotPresent
+      args: ["wait-s3"]
+      env:
+        - name: MOUSEION_S3_ENDPOINT
+          value: "https://s3.infra.justinhayes.me"
+        - name: MOUSEION_S3_BUCKET
+          value: "mouseion"
+        - name: MOUSEION_S3_REGION
+          value: "garage"
+        - name: MOUSEION_S3_ACCESS_KEY_ID
+          value: "$ACCESS_KEY_ID"
+        - name: MOUSEION_S3_SECRET_ACCESS_KEY
+          valueFrom:
+            secretKeyRef:
+              name: mouseion-object-store
+              key: secret-access-key
+        - name: AWS_CA_BUNDLE
+          value: "/etc/mouseion/ca/ca.crt"
+      securityContext:
+        allowPrivilegeEscalation: false
+        readOnlyRootFilesystem: true
+        capabilities:
+          drop: ["ALL"]
+      volumeMounts:
+        - name: ca
+          mountPath: /etc/mouseion/ca
+          readOnly: true
+  volumes:
+    - name: ca
+      configMap:
+        name: alexandria-ca
+        items:
+          - key: ca.crt
+            path: ca.crt
+EOF
+  kubectl --context alexandria-talos -n mouseion wait \
+    --for=jsonpath='{.status.phase}'=Succeeded pod/s3-node-check --timeout=90s
+  kubectl --context alexandria-talos -n mouseion logs pod/s3-node-check
+  kubectl --context alexandria-talos -n mouseion delete pod s3-node-check
+done
+```
+
+Expected observation: each Pod reaches phase `Succeeded` and exits 0, proving
+the `mouseion` bucket answers over verified TLS with the app key.
+
+Rollback: remove the Node's `clients` entry from the `mouseion` entry in
+`ansible/group_vars/object_store.yml`, rerun
+`ansible-playbook playbooks/object-store.yml --limit 192.168.0.16` from
+`ansible/`, and repeat the Node check. Expected observation: the Pod fails and
+port 443 gives no answer from that Node. Reapply by restoring the client entry
+and rerunning the playbook; removing a client leaves its bucket, key, and
+objects in place.
+
 Hard stops: address ranges, hostnames, wildcards, incomplete or invalid
 addresses, `0.0.0.0`, and `255.255.255.255` are refused. Never admit an address
 range or hostname.

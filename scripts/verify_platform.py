@@ -642,6 +642,7 @@ MOUSEION_IMAGES = ("web", "nlp", "dictionary")
 MOUSEION_IMAGE_REPOSITORY = "ghcr.io/justin-hayes/mouseion"
 MOUSEION_PODS_PATH = f"{_MOUSEION_PATH}/pods"
 IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+OBSERVED_IMAGE_DIGEST = re.compile(r"(?:^|@)(sha256:[0-9a-f]{64})$")
 RELEASE_VERSION = re.compile(r"[0-9][A-Za-z0-9.+-]{0,63}")
 NODE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
 # The only Pods readiness creates (ADR 0011).
@@ -4697,11 +4698,19 @@ def _pinned_image(name: str, digest: str) -> str:
     return f"{MOUSEION_IMAGE_REPOSITORY}/{name}@{digest}"
 
 
+def _observed_image_digest(image_id: Any) -> str | None:
+    if not isinstance(image_id, str):
+        return None
+    match = OBSERVED_IMAGE_DIGEST.search(image_id)
+    return match.group(1) if match else None
+
+
 def _mouseion_deployed_pod_problems(
     pod: dict[str, Any], component: str, release: Release
 ) -> list[str]:
     name = _name(pod)
     spec = _spec(pod)
+    status = _status(pod)
     expected = _pinned_image(component, release.digests[component])
     problems: list[str] = []
     containers = _objects(spec.get("containers"), f"Pod {name} containers")
@@ -4710,7 +4719,16 @@ def _mouseion_deployed_pod_problems(
     )
     if not containers:
         problems.append(f"{component} Pod {name} has no containers")
-    for field, entries in (("container", containers), ("initContainer", init_containers)):
+    for field, entries, statuses_key in (
+        ("container", containers, "containerStatuses"),
+        ("initContainer", init_containers, "initContainerStatuses"),
+    ):
+        statuses = _objects(status.get(statuses_key), f"Pod {name} {statuses_key}")
+        by_name = {
+            entry.get("name"): entry
+            for entry in statuses
+            if isinstance(entry.get("name"), str)
+        }
         for entry in entries:
             container = entry.get("name")
             label = container if isinstance(container, str) and container else field
@@ -4724,9 +4742,59 @@ def _mouseion_deployed_pod_problems(
                     f"{component} Pod {name} {field} {label} does not run the "
                     f"pinned {component} image"
                 )
+            observed = (
+                by_name.get(container)
+                if isinstance(container, str) and container
+                else None
+            )
+            if observed is None:
+                problems.append(
+                    f"{component} Pod {name} {field} {label} has no "
+                    f"{statuses_key} entry"
+                )
+                continue
+            state = observed.get("state")
+            running = (
+                state.get("running")
+                if isinstance(state, dict) and "running" in state
+                else None
+            )
+            if field == "container":
+                if not isinstance(running, dict):
+                    problems.append(
+                        f"{component} Pod {name} container {label} is not running"
+                    )
+            else:
+                terminated = (
+                    state.get("terminated") if isinstance(state, dict) else None
+                )
+                exit_code = (
+                    terminated.get("exitCode") if isinstance(terminated, dict) else None
+                )
+                completed = (
+                    isinstance(exit_code, int)
+                    and not isinstance(exit_code, bool)
+                    and exit_code == 0
+                )
+                if not isinstance(running, dict) and not completed:
+                    problems.append(
+                        f"{component} Pod {name} initContainer {label} has not "
+                        "completed successfully"
+                    )
+            image_id = observed.get("imageID")
+            if not isinstance(image_id, str) or not image_id:
+                problems.append(
+                    f"{component} Pod {name} {field} {label} has no observed imageID"
+                )
+            elif _observed_image_digest(image_id) != release.digests[component]:
+                problems.append(
+                    f"{component} Pod {name} {field} {label} observed imageID "
+                    "does not match the pinned digest"
+                )
     if component == "web":
         dictionary = _pinned_image("dictionary", release.digests["dictionary"])
         references: list[str] = []
+        volume_names: list[str] = []
         for volume in _objects(spec.get("volumes"), f"Pod {name} volumes"):
             if "image" not in volume:
                 continue
@@ -4740,12 +4808,53 @@ def _mouseion_deployed_pod_problems(
                 )
             else:
                 references.append(reference)
+            volume_name = volume.get("name")
+            if not isinstance(volume_name, str) or not volume_name:
+                problems.append(
+                    f"web Pod {name} has an image volume without a name"
+                )
+            else:
+                volume_names.append(volume_name)
         if not references:
             problems.append(f"web Pod {name} has no image volume")
         elif any(reference != dictionary for reference in references):
             problems.append(
                 f"web Pod {name} image volume does not use the pinned dictionary image"
             )
+        web_containers = [
+            container for container in containers if container.get("name") == "web"
+        ]
+        if not web_containers:
+            problems.append(f"web Pod {name} has no web container")
+        for container in web_containers:
+            mounts = _objects(
+                container.get("volumeMounts"), f"Pod {name} web volumeMounts"
+            )
+            by_name = {
+                mount.get("name"): mount
+                for mount in mounts
+                if isinstance(mount.get("name"), str)
+            }
+            for volume_name in volume_names:
+                mount = by_name.get(volume_name)
+                if mount is None:
+                    problems.append(
+                        f"web Pod {name} does not mount dictionary volume "
+                        f"{volume_name}"
+                    )
+                elif mount.get("readOnly") is not True:
+                    problems.append(
+                        f"web Pod {name} mounts dictionary volume "
+                        f"{volume_name} read-write"
+                    )
+                elif (
+                    not isinstance(mount.get("mountPath"), str)
+                    or not mount.get("mountPath")
+                ):
+                    problems.append(
+                        f"web Pod {name} mounts dictionary volume "
+                        f"{volume_name} without a mountPath"
+                    )
     return problems
 
 
@@ -4822,8 +4931,8 @@ def gate_mouseion_deployed(context: Evaluation) -> tuple[bool, str]:
         f"Application {MOUSEION_APPLICATION} in project {MOUSEION_NAMESPACE} is "
         "Synced and Healthy; claims "
         + " and ".join(MOUSEION_CLAIMS)
-        + " are Bound; Running web and NLP Pods run the pinned images from "
-        f"{release.summary} and the web Pod mounts the pinned dictionary image",
+        + " Bound; Running web and NLP Pods run pinned images at matching "
+        "observed digests; web mounts the pinned dictionary image read-only",
     )
 
 
