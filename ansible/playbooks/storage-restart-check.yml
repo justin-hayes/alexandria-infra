@@ -166,7 +166,7 @@
                   app: storage-restart-check
               spec:
                 nodeSelector:
-                  kubernetes.io/hostname: node02
+                  kubernetes.io/hostname: "{{ storage_worker_name }}"
                 containers:
                   - name: writer
                     image: "{{ storage_agnhost_image }}"
@@ -254,6 +254,8 @@
           ansible.builtin.command:
             argv:
               - kubectl
+              - --kubeconfig
+              - "{{ admin_kubeconfig }}"
               - --context
               - "{{ kube_context }}"
               - --namespace
@@ -263,13 +265,13 @@
               - "pod/{{ storage_pod_name }}"
               - --timeout=5m
           changed_when: false
-          environment:
-            KUBECONFIG: "{{ admin_kubeconfig }}"
 
         - name: Write a 64 MiB random file to each claim and record its SHA-256
           ansible.builtin.command:
             argv:
               - kubectl
+              - --kubeconfig
+              - "{{ admin_kubeconfig }}"
               - --context
               - "{{ kube_context }}"
               - --namespace
@@ -288,8 +290,6 @@
             label: "{{ item.name }}"
           register: storage_write_results
           changed_when: true
-          environment:
-            KUBECONFIG: "{{ admin_kubeconfig }}"
 
         - name: Initialize the recorded pre-restart SHA-256 checksums
           ansible.builtin.set_fact:
@@ -332,6 +332,8 @@
           ansible.builtin.command:
             argv:
               - kubectl
+              - --kubeconfig
+              - "{{ admin_kubeconfig }}"
               - --context
               - "{{ kube_context }}"
               - wait
@@ -339,8 +341,6 @@
               - "node/{{ storage_worker_name }}"
               - --timeout=10m
           changed_when: false
-          environment:
-            KUBECONFIG: "{{ admin_kubeconfig }}"
 
         - name: Recreate the storage check Pod on node02 after the restart
           kubernetes.core.k8s:
@@ -353,6 +353,8 @@
           ansible.builtin.command:
             argv:
               - kubectl
+              - --kubeconfig
+              - "{{ admin_kubeconfig }}"
               - --context
               - "{{ kube_context }}"
               - --namespace
@@ -362,13 +364,13 @@
               - "pod/{{ storage_pod_name }}"
               - --timeout=10m
           changed_when: false
-          environment:
-            KUBECONFIG: "{{ admin_kubeconfig }}"
 
         - name: Read the SHA-256 checksums after the Node restart
           ansible.builtin.command:
             argv:
               - kubectl
+              - --kubeconfig
+              - "{{ admin_kubeconfig }}"
               - --context
               - "{{ kube_context }}"
               - --namespace
@@ -383,8 +385,6 @@
             label: "{{ item.name }}"
           register: storage_read_results
           changed_when: false
-          environment:
-            KUBECONFIG: "{{ admin_kubeconfig }}"
 
         - name: Initialize the recorded post-restart SHA-256 checksums
           ansible.builtin.set_fact:
