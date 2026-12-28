@@ -1,0 +1,231 @@
+{
+  "requests": {
+    "GET /api/v1/namespaces/mouseion": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "Namespace",
+        "metadata": {
+          "name": "mouseion",
+          "labels": {
+            "kubernetes.io/metadata.name": "mouseion",
+            "alexandria.io/tenancy": "workload",
+            "alexandria.io/workload": "mouseion",
+            "alexandria.io/lifecycle": "admitted",
+            "pod-security.kubernetes.io/enforce": "restricted",
+            "pod-security.kubernetes.io/enforce-version": "v1.36",
+            "pod-security.kubernetes.io/audit": "restricted",
+            "pod-security.kubernetes.io/audit-version": "v1.36",
+            "pod-security.kubernetes.io/warn": "restricted",
+            "pod-security.kubernetes.io/warn-version": "v1.36"
+          }
+        }
+      }
+    },
+    "GET /api/v1/namespaces/mouseion/resourcequotas": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "mouseion",
+              "namespace": "mouseion"
+            },
+            "spec": {
+              "hard": {
+                "pods": "30",
+                "services": "10",
+                "configmaps": "20",
+                "secrets": "20",
+                "count/jobs.batch": "20",
+                "persistentvolumeclaims": "2",
+                "requests.storage": "15Gi",
+                "requests.cpu": "6",
+                "requests.memory": "12Gi",
+                "requests.ephemeral-storage": "10Gi",
+                "limits.cpu": "10",
+                "limits.memory": "18Gi",
+                "limits.ephemeral-storage": "30Gi"
+              }
+            }
+          }
+        ]
+      }
+    },
+    "GET /api/v1/namespaces/mouseion/limitranges": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "mouseion",
+              "namespace": "mouseion"
+            },
+            "spec": {
+              "limits": [
+                {
+                  "type": "Container",
+                  "defaultRequest": {
+                    "cpu": "100m",
+                    "memory": "128Mi",
+                    "ephemeral-storage": "256Mi"
+                  },
+                  "default": {
+                    "cpu": "1",
+                    "memory": "1Gi",
+                    "ephemeral-storage": "2Gi"
+                  },
+                  "max": {
+                    "cpu": "4",
+                    "memory": "8Gi",
+                    "ephemeral-storage": "10Gi"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "GET /api/v1/namespaces/mouseion/serviceaccounts/mouseion": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "mouseion",
+          "namespace": "mouseion"
+        },
+        "automountServiceAccountToken": false
+      }
+    },
+    "GET /apis/cilium.io/v2/namespaces/mouseion/ciliumnetworkpolicies/default-deny": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "default-deny",
+          "namespace": "mouseion"
+        },
+        "spec": {
+          "endpointSelector": {},
+          "ingress": [
+            {}
+          ],
+          "egress": [
+            {}
+          ]
+        }
+      }
+    },
+    "GET /apis/rbac.authorization.k8s.io/v1/rolebindings": {
+      "status": 200,
+      "body": {
+        "items": []
+      }
+    },
+    "GET /apis/rbac.authorization.k8s.io/v1/clusterrolebindings": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "system:service-account-issuer-discovery"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "name": "system:serviceaccounts"
+              }
+            ]
+          },
+          {
+            "metadata": {
+              "name": "system:basic-user"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "name": "system:authenticated"
+              }
+            ]
+          }
+        ]
+      }
+    },
+    "POST /api/v1/namespaces/mouseion/pods?dryRun=All&fieldManager=alexandria-readiness-privileged": {
+      "status": 403,
+      "body": {}
+    },
+    "POST /api/v1/namespaces/mouseion/pods?dryRun=All&fieldManager=alexandria-readiness-five-cpu": {
+      "status": 403,
+      "body": {}
+    },
+    "POST /api/v1/namespaces/mouseion/pods?dryRun=All&fieldManager=alexandria-readiness-defaults": {
+      "status": 201,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "Pod",
+        "metadata": {
+          "namespace": "mouseion"
+        },
+        "spec": {
+          "containers": [
+            {
+              "name": "probe",
+              "resources": {
+                "requests": {
+                  "cpu": "100m",
+                  "memory": "128Mi",
+                  "ephemeral-storage": "256Mi"
+                },
+                "limits": {
+                  "cpu": "1",
+                  "memory": "1Gi",
+                  "ephemeral-storage": "2Gi"
+                }
+              },
+              "securityContext": {
+                "allowPrivilegeEscalation": false,
+                "capabilities": {
+                  "drop": [
+                    "ALL"
+                  ]
+                }
+              }
+            }
+          ],
+          "securityContext": {
+            "runAsNonRoot": true,
+            "runAsUser": 65535,
+            "seccompProfile": {
+              "type": "RuntimeDefault"
+            }
+          }
+        }
+      }
+    },
+    "GET /apis/argoproj.io/v1alpha1/applications": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "mouseion-boundary",
+              "namespace": "argocd"
+            },
+            "spec": {
+              "project": "platform"
+            }
+          }
+        ]
+      }
+    }
+  },
+  "access_reviews": {
+    "user": "system:serviceaccount:mouseion:mouseion",
+    "groups": [
+      "system:serviceaccounts",
+      "system:serviceaccounts:mouseion",
+      "system:authenticated"
+    ],
+    "allowed": []
+  }
+}

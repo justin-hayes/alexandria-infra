@@ -227,8 +227,8 @@ verdicts (`docs/adr/0008-cilium-gateway-and-readiness-command.md` §4). It runs
 on the trusted control machine with the
 [read-only credential](../platform/readonly-credential.md)
 (`~/.kube/alexandria-readonly.config`). The gates `repository-scope`,
-`ownership-disjoint`, `tailscale-operator`, `gateway-route`, `readonly-role` and
-`argocd-local-access`
+`ownership-disjoint`, `tailscale-operator`, `gateway-route`, `readonly-role`,
+`argocd-local-access` and `mouseion-boundary`
 need more, so they use the admin context named by `kube_context` in
 `group_vars` from `~/.kube/config`, and mark their output
 `[admin context <name>]`. With `--kubeconfig` or `--context`, every gate uses
@@ -239,8 +239,9 @@ admin file.
 
 The command reads the cluster with `GET` requests and `SubjectAccessReview`
 creations (which store nothing) and sends the refusal probes of
-`readonly-credential`; its Kubernetes adapter refuses any other request,
-including a probe without its server-side dry run or with another body. It also
+`readonly-credential` and the server-side Pod dry runs of `mouseion-boundary`;
+its Kubernetes adapter refuses any other request, including a probe or Pod
+without its server-side dry run or with another body. It also
 sends one `GET` to the GitHub API about the repository credential, queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
 `tailscale/operator-oauth` Secret, sends read-only UDP and TCP DNS queries
@@ -453,7 +454,23 @@ installation must belong to the declared App, not be suspended, cover selected
 repositories only, and permit exactly `contents:read` and `metadata:read`. HTTP
 401, 403 or 404 fails the gate; a network or server error is an evaluation
 error.
-`MouseionOnboardingReady` has no gates yet, so it stays withheld.
+`MouseionOnboardingReady` holds every `PlatformReady` gate and
+`mouseion-boundary`. `mouseion-boundary` uses the admin context for access
+reviews and dry runs, which store nothing. It reads the `mouseion` Namespace and
+passes only when its tenancy, identity and `admitted` lifecycle labels and its
+`restricted` `v1.36` Pod Security labels are as declared, it has no
+`alexandria.io/gateway-access` label, it holds exactly the declared
+`ResourceQuota` and `LimitRange`, ServiceAccount `mouseion` turns token
+automount off and names no image pull Secret, the `default-deny` `CiliumNetworkPolicy` denies all ingress and
+egress, and no Argo CD Application in any namespace uses the `mouseion` project. It submits three
+Pods as server-side dry runs: a privileged Pod and a container asking for 5 CPUs
+must be refused (HTTP 403 or 422), and a `restricted` Pod that names no resources
+must be admitted with its `securityContext` unchanged and the `LimitRange`
+defaults applied. `SubjectAccessReview`
+requests for the ServiceAccount must refuse every reviewed read and change in
+the namespace and cluster-wide, and no `RoleBinding` or `ClusterRoleBinding` may
+name it, its namespace's ServiceAccount group or every ServiceAccount (the
+API server's own `system:service-account-issuer-discovery` binding excepted).
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a
