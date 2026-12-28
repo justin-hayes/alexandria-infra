@@ -125,9 +125,10 @@ Expected:
   the keys `mouseion.canary.value`, `mouseion.database.password`,
   `mouseion.database-readonly.password`
   ([P7](../postgresql/provisioning.md#p7-passwords)),
-  `mouseion.object-store.access-key-id`, and
+  `mouseion.object-store.access-key-id`,
   `mouseion.object-store.secret-access-key`
-  ([G6](../garage/provisioning.md#g6-app-buckets-and-keys)).
+  ([G6](../garage/provisioning.md#g6-app-buckets-and-keys)), and
+  `mouseion.llm.api-key`.
 
 Any additional project or key is a cross-project grant. Remove it in Bitwarden
 before continuing.
