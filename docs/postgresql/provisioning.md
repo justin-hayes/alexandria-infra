@@ -226,8 +226,8 @@ Every client uses `postgres.infra.justinhayes.me` (`DATA-05`). On dev01, Compose
 Docker rewrites container traffic to dev01's address, so any container on dev01
 can reach the port; the password is what separates them. On the Nodes, Pod
 traffic leaves with the Node's address, which is why the Node addresses, not
-Pod addresses, are admitted (ADR 0013 §1). The read-only login stays on dev01
-until Compose is retired (ADR 0013 §5).
+Pod addresses, are admitted (ADR 0013 §1). The read-only login stays on dev01;
+only dev01's `mouseion` login admission ends with Compose (ADR 0013 §5).
 
 Expected observation from dev01:
 

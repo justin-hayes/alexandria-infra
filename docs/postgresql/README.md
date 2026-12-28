@@ -61,8 +61,9 @@ db01 192.168.0.15
 
 Admission is by exact address. The Nodes are clients of the `mouseion` login
 only; Pod traffic leaves with the Node's address, which is why the Node
-addresses are admitted. dev01 is a client of both logins until its Compose
-deployment is retired (`DATA-04`, ADR 0013 §1, §5).
+addresses are admitted. dev01's `mouseion` login is admitted until its Compose
+deployment is retired, and dev01 keeps the read-only login (`DATA-04`,
+ADR 0013 §1, §5).
 
 ## Requirement traceability
 
