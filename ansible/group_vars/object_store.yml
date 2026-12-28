@@ -18,6 +18,12 @@ object_store_apps:
     clients:
       - name: dev01
         address: 192.168.0.100
+      - name: node01
+        address: 192.168.0.10
+      - name: node02
+        address: 192.168.0.11
+      - name: node03
+        address: 192.168.0.12
 object_store_garage_version: "2.6.0"
 object_store_garage_download_url: https://garagehq.deuxfleurs.fr/_releases/v2.6.0/x86_64-unknown-linux-musl/garage
 object_store_garage_sha256: c270bd65431ca32f0b0d5df23bab71e3b64a08517fdf9037968f146ed17c51c7

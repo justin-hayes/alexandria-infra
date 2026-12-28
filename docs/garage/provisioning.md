@@ -208,11 +208,19 @@ ADR 0007 §3). Access to a bucket is decided by its key, not the client address.
 
 `object_store_apps` in `ansible/group_vars/object_store.yml` lists each app and
 its `clients`, each an entry with `name` and an exact IPv4 `address`; an
-optional `/32` is accepted. It ships one entry, `mouseion`, with `dev01` at
-`192.168.0.100`. The playbook generates rules equivalent to:
+optional `/32` is accepted. It ships one entry, `mouseion`, with four clients:
+`dev01` at `192.168.0.100`, and the three Nodes `node01` at `192.168.0.10`,
+`node02` at `192.168.0.11`, and `node03` at `192.168.0.12`, matching
+`talos_nodes` in `ansible/group_vars/all/vars.yml`. The Nodes are clients
+because Pod traffic leaves the cluster with the Node's address (ADR 0013 §1);
+`dev01` stays a client until Compose on it is retired. The playbook generates
+rules equivalent to:
 
 ```bash
 ufw allow from 192.168.0.100 to 192.168.0.16 port 443 proto tcp comment 'dev01'
+ufw allow from 192.168.0.10 to 192.168.0.16 port 443 proto tcp comment 'node01'
+ufw allow from 192.168.0.11 to 192.168.0.16 port 443 proto tcp comment 'node02'
+ufw allow from 192.168.0.12 to 192.168.0.16 port 443 proto tcp comment 'node03'
 ```
 
 It removes stale rules for the same destination and port while leaving
@@ -226,9 +234,10 @@ Prerequisites and authoritative inputs:
 
 Apply the playbook as in [G4](#g4-tls).
 
-Expected observation: from dev01 port 443 answers and port 80 is closed; an
-address not listed receives no answer; removing a client from the list closes
-port 443 to it on the next run; and a second run reports `changed=0`.
+Expected observation: from `dev01` and each Node port 443 answers and port 80
+is closed; an address not listed receives no answer; removing a client from the
+list closes port 443 to it on the next run; and a second run reports
+`changed=0`.
 
 Hard stops: address ranges, hostnames, wildcards, incomplete or invalid
 addresses, `0.0.0.0`, and `255.255.255.255` are refused. Never admit an address
