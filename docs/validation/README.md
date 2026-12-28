@@ -243,8 +243,9 @@ creations (which store nothing) and sends the refusal probes of
 and `mouseion-release` creates and deletes its probe Pods
 ([ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md)); its Kubernetes
 adapter refuses any other request, including a refusal probe or dry-run Pod
-without its server-side dry run or with another body, and a probe Pod that
-differs from the one the command generates. It also reads one file of the public
+without its server-side dry run or with another body, a probe Pod that differs
+from the one the command generates, and a probe Pod deletion without a UID
+precondition. It also reads one file of the public
 `alexandria-platform` repository without a credential and
 sends one `GET` to the GitHub API about the repository credential, queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
@@ -502,19 +503,44 @@ never a Secret. Claims `mouseion-stanza` (10Gi) and `mouseion-huggingface`
 (5Gi) must exist with class `local-path` and access mode `ReadWriteOnce`. A
 claim stays `Pending` until a Pod uses it, so its phase is not judged.
 `mouseion-release` uses the admin context because it creates Pods
-([ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md)). It fails when
-an Argo CD Application uses the `mouseion` project. It reads
+([ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md)). Before it
+creates any, it fails when an Argo CD Application uses the `mouseion` project,
+when any Deployment exists in `mouseion`, or when ServiceAccount `mouseion` is
+missing or names an image pull Secret. It reads
 `workloads/mouseion/release.yaml` from the public `alexandria-platform`
-repository at the revision the root Application last synchronized, and requires
-a `sha256` digest for the chart and the web, NLP and dictionary images. It then
-creates one Pod per Node in `mouseion`, under ServiceAccount `mouseion`, with no
-image pull Secret, a `restricted` security context, and the three images as
-image volumes pulled `Always`. A pinned `pause` container mounts all three
-read-only, so a Pod reaches `Running` only when its Node pulled them: the gate
-fails on a Node whose Pod reports a failed pull or is not `Running` within 15
-minutes. It deletes the Pods whatever the outcome and lists them by their
-`alexandria.io/probe` label until none is left; if it cannot confirm that within
-two minutes it fails and names the label.
+repository at the root Application's revision, which it takes only while that
+Application is `Synced`, and requires a `sha256` digest for the chart and the
+web, NLP and dictionary images and a version for the chart and the dictionary.
+It then creates one Pod per Node in `mouseion`, under ServiceAccount `mouseion`,
+with no image pull Secret, a `restricted` security context, and the three images
+as image volumes pulled `Always`. A pinned `pause` container mounts all three
+read-only, so a Pod reaches `Running` only when its Node resolved them. A
+server error, or a refusal to create a Pod that is not from Pod Security, the
+quota, the `LimitRange` or validation (authorization included), is an evaluation
+error; those four fail the gate and are named, never quoted. The gate credits a
+Pod only when the cluster's copy has the name and UID that creating it returned,
+its Node, ServiceAccount, security context, the three image volumes and their
+read-only mounts as submitted, one container and no image pull Secret. It waits
+for every Pod to run, letting the kubelet retry `ErrImagePull` and
+`ImagePullBackOff`, and fails on a Node whose Pod does not run within about 15
+minutes. Whatever the outcome, it then deletes each Pod it created, by name with
+a UID precondition, and reads each by name until it is gone; it never deletes by
+label, or a Pod whose creation answered `409`. A failed delete, a Pod that lost
+its `alexandria.io/probe` label, or a removal not confirmed within about two
+minutes fails the gate, naming the Pod. Both time bounds are approximate: they
+are checked between API calls, each with its own request timeout.
+
+The gate proves that each Node can pull the three exact digests with
+`pullPolicy: Always` for a Pod with no pull secret. It does not clear a Node's
+image cache or inspect its containerd configuration, so it is not by itself
+proof of an anonymous clean pull (`READY-05`). The evidence summary recorded
+after reconciliation under `docs/evidence/platform/` also records that the
+platform repository's anonymous chart and image checks passed, that
+`repository-scope` passed, that a read-only check from the trusted control
+machine found no container registry credentials configured on the Nodes (for
+example, no `auth` in `/etc/rancher/k3s/registries.yaml`), and the result of
+an anonymous OCI manifest request, with its anonymous token, for each of the
+three digests.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a
@@ -522,8 +548,10 @@ gate cannot be evaluated (including unreachable API, authorization failure, or
 a malformed recorded answer). Error precedence is `2`, then `1`, then `0`.
 
 Known failures live in `docs/validation/readiness-allowlist.json` as
-`{"BootstrapReady": {"<gate-id>": "<GitHub issue URL>"}}`; empty verdict maps
-such as `{"BootstrapReady": {}, "PlatformReady": {}}` are valid. Every entry must name
+`{"BootstrapReady": {"<gate-id>": "<GitHub issue URL>"}}`; empty verdict maps,
+as in
+`{"BootstrapReady": {}, "PlatformReady": {}, "MouseionOnboardingReady": {}}`,
+are valid. Every entry must name
 an existing gate and an issue URL. An allowlisted failure prints its ticket and
 still withholds the verdict; a passing gate that is still allowlisted is itself
 a failure in the console, report and exit status, so un-allowlist gates when
@@ -532,6 +560,9 @@ their tickets land.
 With `--report <directory>` the command writes a sanitized Markdown report
 named `<UTC compact timestamp>-<verdict or gates>.md` containing the date,
 duration, source revisions, component pins, each gate, and the final verdicts.
+When `mouseion-release` probed a release, the report also names the
+`alexandria-platform` revision it read and the chart, image and dictionary
+versions and digests it took from that revision.
 Source revisions include the Infra commit and the reconciled
 `alexandria-platform` revision observed from the root Application when
 available; otherwise the report says it was not observed. Component pins
