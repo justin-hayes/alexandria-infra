@@ -67,9 +67,11 @@ resource "proxmox_virtual_environment_vm" "vm" {
 # The Proxmox per-VM firewall requires the datacenter firewall to be enabled
 # separately (`enable: 1` in `/etc/pve/firewall/cluster.fw`, or the cluster
 # firewall `enabled` option in the UI/API). This module intentionally does not
-# manage that cluster-wide setting, because changing it would also change the
-# existing live VMs. This configuration has not been live-verified: the trial
-# VMs were removed before it was added.
+# manage that cluster-wide setting, because it also applies to the other VMs on
+# the host: their bridged traffic then passes the host's connection tracking.
+# The host firewall option `nf_conntrack_allow_invalid: 1` must be set first.
+# Without it Proxmox would likely drop traffic from a Pod to another Node's own
+# address, because the replies return inside the Cilium tunnel.
 #
 # Ingress is accepted only from `var.firewall_allowed_sources`; other hosts on
 # the LAN are dropped before Talos machine configuration loads and opens the

@@ -129,6 +129,7 @@ qm list | awk '$3 == "running" { sum += $4 } END { print sum " MiB assigned to r
 free -g
 pvesm status
 pve-firewall status
+iptables -S PVEFW-FORWARD
 ```
 
 All of these must hold:
@@ -137,6 +138,10 @@ All of these must hold:
   For each of their VM IDs, `qm config <vmid>` shows a `net0` with `firewall=1`
   and a 64 GiB `scsi0`, and no `onboot: 1`.
 - `pve-firewall status` reports `enabled/running`.
+- `iptables -S PVEFW-FORWARD` lists no rule that drops `INVALID`. The host
+  firewall option `nf_conntrack_allow_invalid: 1` removes it. With that rule,
+  Proxmox would likely drop traffic from a Pod to another Node's own address,
+  because the replies return inside the Cilium tunnel.
 - At most 61440 MiB (60 GiB) is assigned to running VMs, and `free -g` shows at
   least 8 GiB `available`. The Talos VMs take exactly the memory the k3s VMs
   give back.
