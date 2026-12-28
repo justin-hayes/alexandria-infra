@@ -1,7 +1,7 @@
 from __future__ import annotations
 
+import json
 import os
-import re
 import shutil
 import subprocess
 import sys
@@ -19,21 +19,45 @@ from playbook_test_support import keep_ansible_collections  # noqa: E402
 
 
 ROOT = Path(__file__).parents[1]
-PLAYBOOK = ROOT / "ansible/playbooks/talos-trial-storage.yml"
+PLAYBOOK = ROOT / "ansible/playbooks/storage-restart-check.yml"
+VARS = ROOT / "ansible/group_vars/all/vars.yml"
 WORKFLOW = ROOT / ".github/workflows/validate.yml"
 VALIDATION_DOC = ROOT / "docs/validation/README.md"
-PLATFORM_REPO = "https://github.com/justin-hayes/alexandria-platform.git"
-PLATFORM_COMMIT = "0c8ba7661f9a09dab11e89f9587019b19ddf5feb"
-PLATFORM_COMPONENT = "components/local-path-storage"
-NAMESPACE = "talos-trial-storage"
+NAMESPACE = "storage-restart-check"
 AGNHOST_IMAGE = (
     "registry.k8s.io/e2e-test-images/agnhost:2.53@"
     "sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85"
 )
 SYNTAX_CHECK_COMMAND = (
     "ansible-playbook --syntax-check -i ansible/inventory.yml "
-    "ansible/playbooks/talos-trial-storage.yml"
+    "ansible/playbooks/storage-restart-check.yml"
 )
+
+# Answers the two reads the refusals need and records every call.
+KUBECTL_STUB = """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(["kubectl", *args]) + "\\n")
+if "view" in args:
+    print(os.environ["STUB_SERVER"], end="")
+    raise SystemExit(0)
+if "storageclass" in args:
+    raise SystemExit(int(os.environ["STUB_CLASS_RC"]))
+raise SystemExit(2)
+"""
+
+TALOSCTL_STUB = """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+with open(os.environ["STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(["talosctl", *sys.argv[1:]]) + "\\n")
+"""
 
 
 def find_ansible_playbook() -> str:
@@ -44,7 +68,7 @@ def find_ansible_playbook() -> str:
     if sibling.is_file():
         return str(sibling)
     raise AssertionError(
-        "ansible-playbook is required to run Talos trial storage tests"
+        "ansible-playbook is required to run the storage restart check tests"
     )
 
 
@@ -56,9 +80,7 @@ def load_play() -> dict:
 def jinja_environment() -> jinja2.Environment:
     environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
     environment.globals["lookup"] = lambda *args, **kwargs: "/test-home"
-    environment.tests["match"] = (
-        lambda value, pattern: re.match(pattern, str(value)) is not None
-    )
+    environment.filters["expanduser"] = lambda value: str(value)
     environment.filters["intersect"] = (
         lambda first, second: [item for item in first if item in second]
     )
@@ -85,7 +107,9 @@ def render(value: Any, variables: dict) -> Any:
 
 
 def resolve_variables(play: dict) -> dict:
-    variables: dict[str, Any] = {}
+    variables: dict[str, Any] = yaml.safe_load(VARS.read_text(encoding="utf-8"))
+    variables["cluster_platform"] = "talos"
+    variables["kube_context"] = variables["kube_context_talos"]
     for key, value in play.get("vars", {}).items():
         variables[key] = render(value, variables)
     return variables
@@ -129,321 +153,161 @@ def assertion_passes(task: dict, **variables: Any) -> bool:
     )
 
 
-class TalosTrialStorageTests(unittest.TestCase):
-    """Trial local-path storage proves data survives a trial Node restart."""
+class StorageRestartCheckTests(unittest.TestCase):
+    """local-path data on the live Talos Nodes survives a Worker restart."""
 
-    def test_playbook_targets_only_the_trial_cluster(self) -> None:
+    def run_refusal(
+        self,
+        *,
+        platform: str = "talos",
+        server: str = "https://192.168.0.10:6443",
+        class_rc: int = 0,
+        confirm: str | None = "node02",
+        extra: tuple[str, ...] = (),
+    ) -> tuple[str, list[list[str]]]:
+        """Run the playbook expecting a refusal; return its output and calls."""
+        with tempfile.TemporaryDirectory() as directory:
+            work = Path(directory)
+            home = work / "home"
+            stubs = work / "bin"
+            home.mkdir()
+            stubs.mkdir()
+            for name, source in (
+                ("kubectl", KUBECTL_STUB),
+                ("talosctl", TALOSCTL_STUB),
+            ):
+                stub = stubs / name
+                stub.write_text(source, encoding="utf-8")
+                stub.chmod(0o755)
+            log = work / "calls.jsonl"
+            environment = os.environ.copy()
+            for name in (
+                "ANSIBLE_VAULT_PASSWORD_FILE",
+                "ANSIBLE_CONFIG",
+                "ANSIBLE_INVENTORY",
+                "KUBECONFIG",
+            ):
+                environment.pop(name, None)
+            keep_ansible_collections(environment)
+            environment.update(
+                {
+                    "HOME": str(home),
+                    "KUBECONFIG": str(home / ".kube/config"),
+                    "PATH": f"{stubs}{os.pathsep}{environment.get('PATH', '')}",
+                    "ANSIBLE_NOCOLOR": "1",
+                    "ANSIBLE_RETRY_FILES_ENABLED": "0",
+                    "ANSIBLE_LOCAL_TEMP": str(work / "ansible-local"),
+                    "ANSIBLE_REMOTE_TEMP": str(work / "ansible-remote"),
+                    "STUB_LOG": str(log),
+                    "STUB_SERVER": server,
+                    "STUB_CLASS_RC": str(class_rc),
+                }
+            )
+            command = [
+                find_ansible_playbook(),
+                "-i",
+                "localhost,",
+                "-c",
+                "local",
+                "-e",
+                f"@{VARS}",
+                "-e",
+                f"cluster_platform={platform}",
+            ]
+            if confirm is not None:
+                command += ["-e", f"confirm_restart={confirm}"]
+            for item in extra:
+                command += ["-e", item]
+            result = subprocess.run(
+                [*command, str(PLAYBOOK)],
+                cwd=work,
+                env=environment,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=180,
+            )
+            calls = [
+                json.loads(line)
+                for line in (
+                    log.read_text(encoding="utf-8").splitlines()
+                    if log.exists()
+                    else []
+                )
+            ]
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        # Only the two reads: nothing is created and no Node is restarted.
+        for call in calls:
+            self.assertEqual(call[0], "kubectl", call)
+            self.assertTrue("view" in call or "storageclass" in call, call)
+        self.assertNotIn("Create the storage check namespace", output)
+        return output, calls
+
+    def test_playbook_targets_the_live_talos_cluster(self) -> None:
         play = load_play()
         self.assertEqual(play.get("hosts"), "localhost")
         self.assertEqual(play.get("connection"), "local")
         self.assertIs(play.get("gather_facts"), False)
 
         variables = resolve_variables(play)
-        self.assertEqual(variables["kube_context"], "admin@talos-trial")
-        self.assertEqual(
-            variables["kubeconfig_path"],
-            "/test-home/.config/alexandria/talos-trial/kubeconfig",
-        )
+        self.assertEqual(variables["kube_context"], "alexandria-talos")
         self.assertEqual(
             variables["talosconfig_path"],
-            "/test-home/.config/alexandria/talos-trial/talosconfig",
+            "/test-home/.config/alexandria/talos/talosconfig",
         )
-        self.assertEqual(variables["local_path_platform_repo"], PLATFORM_REPO)
-        self.assertEqual(variables["local_path_platform_commit"], PLATFORM_COMMIT)
-        self.assertEqual(
-            variables["local_path_component_path"], PLATFORM_COMPONENT
-        )
+        self.assertEqual(variables["storage_worker_name"], "node02")
+        self.assertEqual(variables["storage_worker_address"], "192.168.0.11")
 
-    def test_platform_commit_is_a_full_40_character_sha(self) -> None:
-        play = load_play()
-        variables = resolve_variables(play)
-        commit = variables["local_path_platform_commit"]
-        self.assertEqual(len(commit), 40)
-        self.assertRegex(commit, r"^[0-9a-f]{40}$")
-        self.assertEqual(commit, PLATFORM_COMMIT)
+    def test_refuses_the_k3s_platform(self) -> None:
+        output, calls = self.run_refusal(platform="k3s")
+        self.assertIn("cluster_platform is talos", output)
+        self.assertEqual(calls, [])
 
-        requirement = task_by_name(
-            play, "Require a full 40-character lowercase platform commit SHA"
-        )
-        self.assertTrue(assertion_passes(requirement, **variables))
-        self.assertFalse(
-            assertion_passes(
-                requirement,
-                **{**variables, "local_path_platform_commit": commit[:39]},
-            )
-        )
-        self.assertFalse(
-            assertion_passes(
-                requirement,
-                **{**variables, "local_path_platform_commit": commit[:12]},
-            )
-        )
-        self.assertFalse(
-            assertion_passes(
-                requirement,
-                **{**variables, "local_path_platform_commit": commit.upper()},
-            )
-        )
+    def test_refuses_another_context(self) -> None:
+        output, calls = self.run_refusal(extra=("kube_context=k3s-ansible",))
+        self.assertIn("only alexandria-talos is allowed", output)
+        self.assertEqual(calls, [])
 
-    def test_fetches_renders_and_applies_the_pinned_component(self) -> None:
-        play = load_play()
-        variables = resolve_variables(play)
-        temp_vars = {
-            **variables,
-            "storage_temp_dir": {"path": "/tmp/trial-platform"},
-        }
+    def test_refuses_a_wrong_server(self) -> None:
+        output, calls = self.run_refusal(server="https://192.168.0.17:6443")
+        self.assertIn("does not target https://192.168.0.10:6443", output)
+        self.assertEqual(len(calls), 1)
 
-        clone = task_by_name(play, "Clone the public platform repository")
-        clone_argv = render(clone["ansible.builtin.command"]["argv"], temp_vars)
-        self.assertIn(PLATFORM_REPO, clone_argv)
-        self.assertIs(clone.get("changed_when"), False)
-
-        permissions = task_by_name(
-            play, "Restrict the temporary platform directory permissions"
-        )
-        self.assertEqual(permissions["ansible.builtin.file"]["mode"], "0700")
-
-        checkout = task_by_name(play, "Check out the pinned platform commit")
-        checkout_argv = render(checkout["ansible.builtin.command"]["argv"], temp_vars)
-        self.assertIn("checkout", checkout_argv)
-        self.assertIn(PLATFORM_COMMIT, checkout_argv)
-
-        render_task = task_by_name(
-            play, "Render the pinned local-path storage component"
-        )
-        render_argv = render(
-            render_task["ansible.builtin.command"]["argv"], temp_vars
-        )
-        self.assertEqual(render_argv[:2], ["kubectl", "kustomize"])
+    def test_refuses_a_missing_storage_class(self) -> None:
+        output, calls = self.run_refusal(class_rc=1)
+        self.assertIn("StorageClass local-path", output)
         self.assertIn(
-            f"/tmp/trial-platform/platform/{PLATFORM_COMPONENT}", render_argv
-        )
-
-        apply = task_by_name(
-            play, "Apply the pinned local-path storage component to the trial"
-        )
-        apply_argv = [
-            render(item, temp_vars)
-            for item in apply["ansible.builtin.command"]["argv"]
-        ]
-        self.assertEqual(
-            apply_argv,
-            ["kubectl", "--context", "admin@talos-trial", "apply", "-f", "-"],
-        )
-        self.assertEqual(
-            render(apply["environment"]["KUBECONFIG"], temp_vars),
-            variables["kubeconfig_path"],
-        )
-        self.assertIn(
-            "local_path_manifest", apply["ansible.builtin.command"]["stdin"]
-        )
-
-    def test_refuses_k3s_ansible_context_before_any_cluster_task(self) -> None:
-        play = load_play()
-        variables = resolve_variables(play)
-        pre_tasks = play.get("pre_tasks") or []
-        self.assertGreaterEqual(len(pre_tasks), 1)
-        self.assertEqual(
-            pre_tasks[0].get("name"),
-            "Refuse any trial storage context other than admin@talos-trial",
-        )
-        refusal = task_by_name(
-            play, "Refuse any trial storage context other than admin@talos-trial"
-        )
-        self.assertTrue(assertion_passes(refusal, **variables))
-        self.assertFalse(
-            assertion_passes(
-                refusal, **{**variables, "kube_context": "k3s-ansible"}
-            )
-        )
-        self.assertFalse(
-            assertion_passes(
-                refusal, **{**variables, "kube_context": "some-other-context"}
-            )
-        )
-
-    def test_ansible_playbook_refuses_the_k3s_ansible_context(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            work = Path(directory)
-            home = work / "home"
-            home.mkdir()
-            environment = os.environ.copy()
-            for name in (
-                "ANSIBLE_VAULT_PASSWORD_FILE",
-                "ANSIBLE_CONFIG",
-                "ANSIBLE_INVENTORY",
-            ):
-                environment.pop(name, None)
-            keep_ansible_collections(environment)
-            environment.update(
-                {
-                    "HOME": str(home),
-                    "ANSIBLE_NOCOLOR": "1",
-                    "ANSIBLE_RETRY_FILES_ENABLED": "0",
-                    "ANSIBLE_LOCAL_TEMP": str(work / "ansible-local"),
-                    "ANSIBLE_REMOTE_TEMP": str(work / "ansible-remote"),
-                }
-            )
-            result = subprocess.run(
-                [
-                    find_ansible_playbook(),
-                    "-i",
-                    "localhost,",
-                    "-c",
-                    "local",
-                    "-e",
-                    "kube_context=k3s-ansible",
-                    str(PLAYBOOK),
-                ],
-                cwd=work,
-                env=environment,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=180,
-            )
-        output = result.stdout + result.stderr
-        self.assertNotEqual(result.returncode, 0, output)
-        self.assertIn("only admin@talos-trial is allowed", output)
-        self.assertFalse((home / ".config/alexandria/talos-trial").exists())
-
-    def test_refuses_alternative_kubeconfig_and_wrong_server_before_cluster_tasks(
-        self,
-    ) -> None:
-        play = load_play()
-        variables = resolve_variables(play)
-        pre_tasks = play.get("pre_tasks") or []
-        pre_task_names = [task.get("name") for task in pre_tasks]
-
-        path_task = task_by_name(
-            play, "Refuse any trial storage kubeconfig other than the fixed trial path"
-        )
-        self.assertIn(path_task, pre_tasks)
-        self.assertTrue(assertion_passes(path_task, **variables))
-        for alternative in (
-            "/test-home/.kube/config",
-            "/tmp/other-kubeconfig",
-            "/test-home/.config/alexandria/talos-trial/other-kubeconfig",
-        ):
-            with self.subTest(alternative=alternative):
-                self.assertFalse(
-                    assertion_passes(
-                        path_task, **{**variables, "kubeconfig_path": alternative}
-                    )
-                )
-
-        read_task = task_by_name(
-            play, "Read the trial storage kubeconfig server for the fixed context"
-        )
-        self.assertIn(read_task, pre_tasks)
-        self.assertIs(read_task.get("changed_when"), False)
-        self.assertIs(read_task.get("failed_when"), False)
-        argv = [
-            render(item, variables)
-            for item in read_task["ansible.builtin.command"]["argv"]
-        ]
-        self.assertEqual(
-            argv,
             [
                 "kubectl",
                 "--kubeconfig",
-                variables["kubeconfig_path"],
-                "config",
-                "view",
-                "--minify",
+                calls[0][2],
                 "--context",
-                "admin@talos-trial",
-                "-o",
-                "jsonpath={.clusters[0].cluster.server}",
+                "alexandria-talos",
+                "get",
+                "storageclass",
+                "local-path",
             ],
-        )
-        self.assertNotIn("--raw", argv)
-
-        server_assert = task_by_name(
-            play, "Require the trial storage kubeconfig server to be the control plane"
-        )
-        self.assertIn(server_assert, pre_tasks)
-        self.assertTrue(
-            assertion_passes(
-                server_assert,
-                **variables,
-                trial_storage_kubeconfig_server={
-                    "rc": 0,
-                    "stdout": "https://192.168.0.17:6443\n",
-                },
-            )
-        )
-        self.assertFalse(
-            assertion_passes(
-                server_assert,
-                **variables,
-                trial_storage_kubeconfig_server={
-                    "rc": 0,
-                    "stdout": "https://192.168.0.18:6443\n",
-                },
-            )
-        )
-        self.assertFalse(
-            assertion_passes(
-                server_assert,
-                **variables,
-                trial_storage_kubeconfig_server={"rc": 1, "stdout": ""},
-            )
-        )
-        self.assertLess(
-            pre_task_names.index(path_task["name"]),
-            pre_task_names.index(read_task["name"]),
-        )
-        self.assertLess(
-            pre_task_names.index(read_task["name"]),
-            pre_task_names.index(server_assert["name"]),
+            calls,
         )
 
-    def test_ansible_playbook_refuses_an_alternative_kubeconfig(self) -> None:
-        with tempfile.TemporaryDirectory() as directory:
-            work = Path(directory)
-            home = work / "home"
-            home.mkdir()
-            environment = os.environ.copy()
-            for name in (
-                "ANSIBLE_VAULT_PASSWORD_FILE",
-                "ANSIBLE_CONFIG",
-                "ANSIBLE_INVENTORY",
-            ):
-                environment.pop(name, None)
-            keep_ansible_collections(environment)
-            environment.update(
-                {
-                    "HOME": str(home),
-                    "ANSIBLE_NOCOLOR": "1",
-                    "ANSIBLE_RETRY_FILES_ENABLED": "0",
-                    "ANSIBLE_LOCAL_TEMP": str(work / "ansible-local"),
-                    "ANSIBLE_REMOTE_TEMP": str(work / "ansible-remote"),
-                }
-            )
-            result = subprocess.run(
-                [
-                    find_ansible_playbook(),
-                    "-i",
-                    "localhost,",
-                    "-c",
-                    "local",
-                    "-e",
-                    "kubeconfig_path=/tmp/other-kubeconfig",
-                    str(PLAYBOOK),
-                ],
-                cwd=work,
-                env=environment,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=180,
-            )
-        output = result.stdout + result.stderr
-        self.assertNotEqual(result.returncode, 0, output)
-        self.assertIn("kubeconfig_path", output)
-        self.assertIn("only", output)
-        self.assertFalse((home / ".config/alexandria/talos-trial").exists())
+    def test_refuses_to_restart_without_confirmation(self) -> None:
+        for confirm in (None, "node03", "yes"):
+            with self.subTest(confirm=confirm):
+                output, _ = self.run_refusal(confirm=confirm)
+                self.assertIn("-e confirm_restart=node02", output)
+
+    def test_confirmation_is_accepted_from_the_variable_or_the_prompt(self) -> None:
+        play = load_play()
+        variables = resolve_variables(play)
+        task = task_by_name(play, "Require confirmation before restarting node02")
+        for given in (
+            {"confirm_restart": "node02", "storage_confirmation": {"skipped": True}},
+            {"storage_confirmation": {"user_input": "node02"}},
+        ):
+            with self.subTest(given=given):
+                self.assertTrue(assertion_passes(task, **variables, **given))
 
     def test_claims_are_ten_and_five_gib_on_local_path_read_write_once(
         self,
@@ -455,7 +319,7 @@ class TalosTrialStorageTests(unittest.TestCase):
         self.assertEqual({claim["size"] for claim in claims}, {"10Gi", "5Gi"})
         self.assertEqual(len({claim["name"] for claim in claims}), 2)
 
-        task = task_by_name(play, "Create the trial storage claims")
+        task = task_by_name(play, "Create the storage check claims")
         self.assertEqual(task.get("loop"), "{{ storage_claims }}")
         definition = task["kubernetes.core.k8s"]["definition"]
         rendered_claims = [
@@ -479,7 +343,7 @@ class TalosTrialStorageTests(unittest.TestCase):
             {"10Gi", "5Gi"},
         )
 
-    def test_pod_runs_restricted_agnhost_on_trial02_mounting_both_claims(
+    def test_pod_runs_restricted_agnhost_on_node02_mounting_both_claims(
         self,
     ) -> None:
         play = load_play()
@@ -487,7 +351,7 @@ class TalosTrialStorageTests(unittest.TestCase):
         claims = variables["storage_claims"]
 
         namespace_task = task_by_name(
-            play, "Create the temporary trial storage namespace"
+            play, "Create the storage check namespace"
         )
         namespace = render(
             namespace_task["kubernetes.core.k8s"]["definition"], variables
@@ -498,13 +362,13 @@ class TalosTrialStorageTests(unittest.TestCase):
             "restricted",
         )
 
-        pod_task = task_by_name(play, "Create the trial storage Pod on trial02")
+        pod_task = task_by_name(play, "Create the storage check Pod on node02")
         pod = render(pod_task["kubernetes.core.k8s"]["definition"], variables)
         self.assertEqual(pod["kind"], "Pod")
         self.assertEqual(pod["metadata"]["namespace"], NAMESPACE)
         self.assertEqual(
             pod["spec"]["nodeSelector"],
-            {"kubernetes.io/hostname": "trial02"},
+            {"kubernetes.io/hostname": "node02"},
         )
         containers = pod["spec"]["containers"]
         self.assertEqual(len(containers), 1)
@@ -538,11 +402,11 @@ class TalosTrialStorageTests(unittest.TestCase):
         names = [task.get("name") for task in tasks]
         required = [
             "Write a 64 MiB random file to each claim and record its SHA-256",
-            "Remove the trial storage Pod before restarting the trial worker Node",
-            "Restart the trial worker Node",
-            "Wait for the restarted trial worker Node to become Ready",
-            "Recreate the trial storage Pod on trial02 after the restart",
-            "Wait for the trial storage Pod to become Ready after the restart",
+            "Remove the storage check Pod before restarting the Worker",
+            "Restart the Worker",
+            "Wait for the restarted Worker to become Ready",
+            "Recreate the storage check Pod on node02 after the restart",
+            "Wait for the storage check Pod to become Ready after the restart",
             "Read the SHA-256 checksums after the Node restart",
             "Confirm both stored files match their pre-restart SHA-256 checksums",
         ]
@@ -565,7 +429,7 @@ class TalosTrialStorageTests(unittest.TestCase):
         self.assertIn("bs=1M count=64", write_command)
         self.assertIn("sha256sum", write_command)
 
-        reboot_task = task_by_name(play, "Restart the trial worker Node")
+        reboot_task = task_by_name(play, "Restart the Worker")
         reboot_argv = [
             render(item, variables)
             for item in reboot_task["ansible.builtin.command"]["argv"]
@@ -577,7 +441,7 @@ class TalosTrialStorageTests(unittest.TestCase):
                 "--talosconfig",
                 variables["talosconfig_path"],
                 "--nodes",
-                "192.168.0.18",
+                "192.168.0.11",
                 "reboot",
                 "--wait",
             ],
@@ -625,13 +489,13 @@ class TalosTrialStorageTests(unittest.TestCase):
         main_tasks = block["block"]
         main_names = [task.get("name") for task in main_tasks]
 
-        read_first = task_by_name(play, "Read the first bound trial storage claim")
+        read_first = task_by_name(play, "Read the first bound storage check claim")
         record_first = task_by_name(
-            play, "Record the first bound trial storage volume name"
+            play, "Record the first bound storage check volume name"
         )
-        read_second = task_by_name(play, "Read the second bound trial storage claim")
+        read_second = task_by_name(play, "Read the second bound storage check claim")
         record_second = task_by_name(
-            play, "Record the second bound trial storage volume name"
+            play, "Record the second bound storage check volume name"
         )
         self.assertIn("volumeName", str(read_first["until"]))
         self.assertIn("volumeName", str(read_second["until"]))
@@ -657,7 +521,7 @@ class TalosTrialStorageTests(unittest.TestCase):
                 {
                     **variables,
                     "storage_volume_names": [],
-                    "trial_storage_claim_first": {
+                    "storage_claim_first": {
                         "resources": [
                             {
                                 "status": {"phase": "Bound"},
@@ -678,7 +542,7 @@ class TalosTrialStorageTests(unittest.TestCase):
                 {
                     **variables,
                     "storage_volume_names": ["pv-first"],
-                    "trial_storage_claim_second": {
+                    "storage_claim_second": {
                         "resources": [
                             {
                                 "status": {"phase": "Bound"},
@@ -692,21 +556,21 @@ class TalosTrialStorageTests(unittest.TestCase):
         )
 
         wait = task_by_name(
-            play, "Wait for both recorded trial storage PersistentVolumes to be gone"
+            play, "Wait for both recorded storage check PersistentVolumes to be gone"
         )
         until_expression = jinja_environment().compile_expression(wait["until"])
         confirm = task_by_name(
-            play, "Confirm both recorded trial storage PersistentVolumes are gone"
+            play, "Confirm both recorded storage check PersistentVolumes are gone"
         )
         partial_vars = {**variables, "storage_volume_names": ["pv-first"]}
         self.assertTrue(
             until_expression(
-                remaining_trial_storage_volumes={"resources": []}, **partial_vars
+                remaining_storage_volumes={"resources": []}, **partial_vars
             )
         )
         self.assertTrue(
             until_expression(
-                remaining_trial_storage_volumes={
+                remaining_storage_volumes={
                     "resources": [{"metadata": {"name": "pv-unrelated"}}]
                 },
                 **partial_vars,
@@ -714,7 +578,7 @@ class TalosTrialStorageTests(unittest.TestCase):
         )
         self.assertFalse(
             until_expression(
-                remaining_trial_storage_volumes={
+                remaining_storage_volumes={
                     "resources": [{"metadata": {"name": "pv-first"}}]
                 },
                 **partial_vars,
@@ -724,14 +588,14 @@ class TalosTrialStorageTests(unittest.TestCase):
             assertion_passes(
                 confirm,
                 **partial_vars,
-                remaining_trial_storage_volumes={"resources": []},
+                remaining_storage_volumes={"resources": []},
             )
         )
         self.assertTrue(
             assertion_passes(
                 confirm,
                 **partial_vars,
-                remaining_trial_storage_volumes={
+                remaining_storage_volumes={
                     "resources": [{"metadata": {"name": "pv-unrelated"}}]
                 },
             )
@@ -740,7 +604,7 @@ class TalosTrialStorageTests(unittest.TestCase):
             assertion_passes(
                 confirm,
                 **partial_vars,
-                remaining_trial_storage_volumes={
+                remaining_storage_volumes={
                     "resources": [{"metadata": {"name": "pv-first"}}]
                 },
             )
@@ -750,26 +614,14 @@ class TalosTrialStorageTests(unittest.TestCase):
         play = load_play()
         variables = resolve_variables(play)
         block = storage_block(play)
-        self.assertIn("always", block)
-        outer_always = block["always"]
-        self.assertEqual(len(outer_always), 1)
-        outer_cleanup = outer_always[0]
-        self.assertIn("block", outer_cleanup)
-        self.assertIn("always", outer_cleanup)
+        self.assertEqual(len(block["always"]), 1)
+        cleanup = block["always"][0]
 
-        create = task_by_name(
-            play, "Create the temporary trial storage namespace"
-        )
+        create = task_by_name(play, "Create the storage check namespace")
         self.assertIn(create, block["block"])
 
-        inner_cleanup = outer_cleanup["block"][0]
-        self.assertIn("block", inner_cleanup)
-        self.assertIn("always", inner_cleanup)
-
-        delete = task_by_name(
-            play, "Remove the temporary trial storage namespace"
-        )
-        self.assertIn(delete, inner_cleanup["block"])
+        delete = task_by_name(play, "Remove the storage check namespace")
+        self.assertIn(delete, cleanup["block"])
         self.assertEqual(delete["kubernetes.core.k8s"]["state"], "absent")
         self.assertEqual(delete["kubernetes.core.k8s"]["kind"], "Namespace")
         self.assertEqual(
@@ -777,27 +629,21 @@ class TalosTrialStorageTests(unittest.TestCase):
         )
 
         wait = task_by_name(
-            play, "Wait for both recorded trial storage PersistentVolumes to be gone"
+            play, "Wait for both recorded storage check PersistentVolumes to be gone"
         )
-        self.assertIn(wait, inner_cleanup["always"])
+        self.assertIn(wait, cleanup["always"])
         self.assertEqual(
             wait["kubernetes.core.k8s_info"]["kind"], "PersistentVolume"
         )
         self.assertIn("storage_volume_names", str(wait["until"]))
 
         confirm = task_by_name(
-            play, "Confirm both recorded trial storage PersistentVolumes are gone"
+            play, "Confirm both recorded storage check PersistentVolumes are gone"
         )
-        self.assertIn(confirm, inner_cleanup["always"])
+        self.assertIn(confirm, cleanup["always"])
         self.assertIn(
             "storage_volume_names", " ".join(assertion_conditions(confirm))
         )
-
-        remove_temp = task_by_name(
-            play, "Remove the temporary platform checkout"
-        )
-        self.assertIn(remove_temp, outer_cleanup["always"])
-        self.assertEqual(remove_temp["ansible.builtin.file"]["state"], "absent")
 
     def test_syntax_check_is_in_the_validate_job_and_docs(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
