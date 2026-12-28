@@ -503,6 +503,16 @@ class TalosPlaybookTests(unittest.TestCase):
         config = yaml.safe_load(self.kubeconfig.read_text(encoding="utf-8"))
         return {item["name"]: item["context"] for item in config["contexts"]}
 
+    def test_playbook_stays_local_and_installs_nothing_on_the_cluster(self) -> None:
+        text = PLAYBOOK.read_text(encoding="utf-8")
+        for forbidden in ("k3s-ansible", "bootstrap-credentials", "bootstrap-argocd"):
+            self.assertNotIn(forbidden, text)
+        plays = yaml.safe_load(text)
+        self.assertEqual(len(plays), 1)
+        self.assertEqual(plays[0]["hosts"], "localhost")
+        self.assertEqual(plays[0]["connection"], "local")
+        self.assertIs(plays[0]["gather_facts"], False)
+
     def test_first_run_builds_the_cluster(self) -> None:
         result = self.run_playbook()
         self.assert_passed(result)
