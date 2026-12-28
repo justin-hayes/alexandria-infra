@@ -18,6 +18,9 @@
             "pod-security.kubernetes.io/audit-version": "v1.36",
             "pod-security.kubernetes.io/warn": "restricted",
             "pod-security.kubernetes.io/warn-version": "v1.36"
+          },
+          "annotations": {
+            "argocd.argoproj.io/tracking-id": "mouseion-boundary:/Namespace:mouseion/mouseion"
           }
         }
       }
@@ -29,7 +32,10 @@
           {
             "metadata": {
               "name": "mouseion",
-              "namespace": "mouseion"
+              "namespace": "mouseion",
+              "annotations": {
+                "argocd.argoproj.io/tracking-id": "mouseion-boundary:/ResourceQuota:mouseion/mouseion"
+              }
             },
             "spec": {
               "hard": {
@@ -59,7 +65,10 @@
           {
             "metadata": {
               "name": "mouseion",
-              "namespace": "mouseion"
+              "namespace": "mouseion",
+              "annotations": {
+                "argocd.argoproj.io/tracking-id": "mouseion-boundary:/LimitRange:mouseion/mouseion"
+              }
             },
             "spec": {
               "limits": [
@@ -92,7 +101,10 @@
       "body": {
         "metadata": {
           "name": "mouseion",
-          "namespace": "mouseion"
+          "namespace": "mouseion",
+          "annotations": {
+            "argocd.argoproj.io/tracking-id": "mouseion-boundary:/ServiceAccount:mouseion/mouseion"
+          }
         },
         "automountServiceAccountToken": false
       }
@@ -102,7 +114,10 @@
       "body": {
         "metadata": {
           "name": "default-deny",
-          "namespace": "mouseion"
+          "namespace": "mouseion",
+          "annotations": {
+            "argocd.argoproj.io/tracking-id": "mouseion-boundary:cilium.io/CiliumNetworkPolicy:mouseion/default-deny"
+          }
         },
         "spec": {
           "endpointSelector": {},
@@ -127,17 +142,11 @@
         "items": [
           {
             "metadata": {
-              "name": "system:service-account-issuer-discovery"
+              "name": "system:basic-user"
             },
-            "subjects": [
-              {
-                "kind": "Group",
-                "name": "system:serviceaccounts"
-              }
-            ]
-          },
-          {
-            "metadata": {
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
               "name": "system:basic-user"
             },
             "subjects": [
@@ -146,17 +155,69 @@
                 "name": "system:authenticated"
               }
             ]
+          },
+          {
+            "metadata": {
+              "name": "system:discovery"
+            },
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:discovery"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "name": "system:authenticated"
+              }
+            ]
+          },
+          {
+            "metadata": {
+              "name": "system:public-info-viewer"
+            },
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:public-info-viewer"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "name": "system:authenticated"
+              }
+            ]
+          },
+          {
+            "metadata": {
+              "name": "system:service-account-issuer-discovery"
+            },
+            "roleRef": {
+              "apiGroup": "rbac.authorization.k8s.io",
+              "kind": "ClusterRole",
+              "name": "system:service-account-issuer-discovery"
+            },
+            "subjects": [
+              {
+                "kind": "Group",
+                "name": "system:serviceaccounts"
+              }
+            ]
           }
         ]
       }
     },
     "POST /api/v1/namespaces/mouseion/pods?dryRun=All&fieldManager=alexandria-readiness-privileged": {
       "status": 403,
-      "body": {}
+      "body": {
+        "message": "pods is forbidden: violates PodSecurity \"restricted:v1.36\": privileged"
+      }
     },
     "POST /api/v1/namespaces/mouseion/pods?dryRun=All&fieldManager=alexandria-readiness-five-cpu": {
       "status": 403,
-      "body": {}
+      "body": {
+        "message": "pods is forbidden: maximum cpu usage per Container is 4, but limit is 5"
+      }
     },
     "POST /api/v1/namespaces/mouseion/pods?dryRun=All&fieldManager=alexandria-readiness-defaults": {
       "status": 201,
@@ -214,6 +275,127 @@
             "spec": {
               "project": "platform"
             }
+          }
+        ]
+      }
+    },
+    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/mouseion-boundary": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "mouseion-boundary",
+          "namespace": "argocd"
+        },
+        "spec": {
+          "project": "platform",
+          "source": {
+            "repoURL": "https://github.com/justin-hayes/alexandria-platform.git",
+            "targetRevision": "main",
+            "path": "components/mouseion-boundary"
+          }
+        }
+      }
+    },
+    "GET /apis/rbac.authorization.k8s.io/v1/clusterroles/system:basic-user": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "system:basic-user"
+        },
+        "rules": [
+          {
+            "apiGroups": [
+              "authorization.k8s.io"
+            ],
+            "resources": [
+              "selfsubjectaccessreviews",
+              "selfsubjectrulesreviews"
+            ],
+            "verbs": [
+              "create"
+            ]
+          },
+          {
+            "apiGroups": [
+              "authentication.k8s.io"
+            ],
+            "resources": [
+              "selfsubjectreviews"
+            ],
+            "verbs": [
+              "create"
+            ]
+          }
+        ]
+      }
+    },
+    "GET /apis/rbac.authorization.k8s.io/v1/clusterroles/system:discovery": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "system:discovery"
+        },
+        "rules": [
+          {
+            "nonResourceURLs": [
+              "/healthz",
+              "/livez",
+              "/readyz",
+              "/version",
+              "/version/",
+              "/api",
+              "/api/*",
+              "/apis",
+              "/apis/*",
+              "/openapi",
+              "/openapi/*"
+            ],
+            "verbs": [
+              "get"
+            ]
+          }
+        ]
+      }
+    },
+    "GET /apis/rbac.authorization.k8s.io/v1/clusterroles/system:public-info-viewer": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "system:public-info-viewer"
+        },
+        "rules": [
+          {
+            "nonResourceURLs": [
+              "/healthz",
+              "/livez",
+              "/readyz",
+              "/version",
+              "/version/"
+            ],
+            "verbs": [
+              "get"
+            ]
+          }
+        ]
+      }
+    },
+    "GET /apis/rbac.authorization.k8s.io/v1/clusterroles/system:service-account-issuer-discovery": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "system:service-account-issuer-discovery"
+        },
+        "rules": [
+          {
+            "nonResourceURLs": [
+              "/.well-known/openid-configuration",
+              "/.well-known/openid-configuration/",
+              "/openid/v1/jwks",
+              "/openid/v1/jwks/"
+            ],
+            "verbs": [
+              "get"
+            ]
           }
         ]
       }

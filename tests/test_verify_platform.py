@@ -111,6 +111,7 @@ MOUSEION_POLICIES_KEY = (
 MOUSEION_NETWORK_POLICIES_KEY = (
     "GET /apis/networking.k8s.io/v1/namespaces/mouseion/networkpolicies"
 )
+MOUSEION_CLUSTERWIDE_KEY = "GET /apis/cilium.io/v2/ciliumclusterwidenetworkpolicies"
 MOUSEION_CA_KEY = "GET /api/v1/namespaces/mouseion/configmaps/alexandria-ca"
 POSTGRES_TLS_KEY = "postgres.infra.justinhayes.me:5432"
 S3_TLS_KEY = "s3.infra.justinhayes.me:443"
@@ -4429,10 +4430,17 @@ class VerifyPlatformTests(unittest.TestCase):
         # readonly-role reads none: it is admin because it reviews access.
         # mouseion-boundary reads none either: it is admin because it reviews
         # access and sends server-side dry runs. mouseion-release is admin
-        # because it creates and deletes probe Pods.
+        # because it creates and deletes probe Pods, and mouseion-bindings
+        # because it lists cluster-wide Cilium policies.
         self.assertEqual(
             admin,
-            self.verify.ADMIN_GATES - {"readonly-role", "mouseion-boundary", "mouseion-release"},
+            self.verify.ADMIN_GATES
+            - {
+                "readonly-role",
+                "mouseion-boundary",
+                "mouseion-bindings",
+                "mouseion-release",
+            },
         )
 
     def test_readonly_role_covers_every_read_of_the_non_admin_gates(self) -> None:
@@ -4533,6 +4541,29 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("FAIL mouseion-boundary", output)
         self.assertIn("MouseionOnboardingReady: withheld", output)
 
+    def test_a_platform_allowlist_entry_withholds_both_verdicts(self) -> None:
+        allowlist = {
+            "PlatformReady": {
+                "store-mouseion": "https://github.com/justin-hayes/x/issues/1"
+            }
+        }
+        for verdict in ("PlatformReady", "MouseionOnboardingReady"):
+            with self.subTest(verdict):
+                code, output, _ = self.run_command(
+                    ["--verdict", verdict],
+                    answers=self.build_mouseion_ready_answers(),
+                    allowlist=allowlist,
+                    root=self.repository_root_with_split_dns_tfvars(
+                        f"mouseion-{next(self.runs)}"
+                    ),
+                    now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn(
+                    "FAIL store-mouseion: passing gate is still allowlisted", output
+                )
+                self.assertIn(f"{verdict}: withheld (stale allowlist)", output)
+
     def run_mouseion_inputs(self, answers, now=None):
         return self.run_command(
             ["--gate", "mouseion-inputs"],
@@ -4609,6 +4640,23 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn("FAIL mouseion-inputs", output)
                 self.assertIn(expected, output)
+
+    def test_mouseion_inputs_refuses_a_lost_or_deleted_claim(self) -> None:
+        for field, value, message in (
+            ("status", {"phase": "Lost"}, "mouseion-stanza is Lost"),
+            (
+                "metadata",
+                {"deletionTimestamp": "2026-12-25T12:00:00Z"},
+                "mouseion-stanza is being deleted",
+            ),
+        ):
+            with self.subTest(message):
+                answers = load_json(MOUSEION_INPUTS_FIXTURE)
+                claim = answers["requests"][MOUSEION_STANZA_CLAIM_KEY]["body"]
+                claim.setdefault(field, {}).update(value)
+                code, output, _ = self.run_mouseion_inputs(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn(message, output)
 
     def test_mouseion_inputs_error_answer_exits_two(self) -> None:
         for key, status in (
@@ -4840,7 +4888,12 @@ class VerifyPlatformTests(unittest.TestCase):
         for status, message, cause in (
             (403, "pods is forbidden: violates PodSecurity", "Pod Security"),
             (403, "exceeded quota: mouseion", "ResourceQuota"),
-            (403, "maximum cpu usage per Container is 4", "LimitRange"),
+            (
+                403,
+                "maximum cpu usage per Container is 4",
+                "LimitRange container CPU maximum",
+            ),
+            (403, "maximum memory usage per Container is 8Gi", "LimitRange"),
             (422, "Pod is invalid", "validation"),
         ):
             with self.subTest(cause=cause):
@@ -5095,14 +5148,15 @@ class VerifyPlatformTests(unittest.TestCase):
         answers = load_json(MOUSEION_BINDINGS_FIXTURE)
         items = answers["requests"][MOUSEION_POLICIES_KEY]["body"]["items"]
         policies = {item["metadata"]["name"]: item for item in items}
-        hosts = policies["allow-web-egress-to-hosts"]["spec"]
+        hosts = policies["allow-web-egress-to-data-services"]["spec"]
         for rule in hosts["egress"]:
             rule["toCIDRSet"] = [{"cidr": cidr} for cidr in rule.pop("toCIDR")]
         nlp = policies["allow-nlp-ingress-from-web"]
         peer = nlp["spec"]["ingress"][0]["fromEndpoints"][0]["matchLabels"]
         peer["k8s:io.kubernetes.pod.namespace"] = "mouseion"
         nlp["specs"] = [nlp.pop("spec")]
-        nlp["metadata"]["name"] = "renamed"
+        rules = policies["allow-nlp-dns-egress"]["spec"]["egress"][0]["toPorts"][0]
+        rules["rules"]["dns"].reverse()
         code, output, _ = self.run_mouseion_bindings(answers)
         self.assertEqual(code, 0, output)
 
@@ -5113,12 +5167,30 @@ class VerifyPlatformTests(unittest.TestCase):
 
         def add(rule):
             def change(answers):
-                spec(answers, "allow-web-egress-to-hosts")["egress"].append(rule)
+                spec(answers, "allow-web-egress-to-data-services")["egress"].append(rule)
 
             return change
 
         def port(number):
             return [{"ports": [{"port": number, "protocol": "TCP"}]}]
+
+        def dns(change):
+            def apply(answers):
+                port = spec(answers, "allow-web-dns-egress")["egress"][0]["toPorts"][0]
+                change(port["rules"]["dns"])
+
+            return apply
+
+        def rename(answers):
+            items = answers["requests"][MOUSEION_POLICIES_KEY]["body"]["items"]
+            for item in items:
+                if item["metadata"]["name"] == "allow-web-egress-to-nlp":
+                    item["metadata"]["name"] = "renamed"
+
+        def swap(answers):
+            first = spec(answers, "allow-web-egress-to-classical-hosts")["egress"]
+            second = spec(answers, "allow-web-egress-to-data-services")["egress"]
+            second.append(first.pop())
 
         def remove(answers):
             items = answers["requests"][MOUSEION_POLICIES_KEY]["body"]["items"]
@@ -5127,6 +5199,35 @@ class VerifyPlatformTests(unittest.TestCase):
             ]
 
         cases = (
+            (rename, "missing policies: allow-web-egress-to-nlp"),
+            (rename, "unexpected policies: renamed"),
+            (swap, "policies not as declared: allow-web-egress-to-classical-hosts"),
+            (
+                lambda a: spec(a, "default-deny").update(
+                    endpointSelector={"matchLabels": {"a": "b"}}
+                ),
+                "policies not as declared: default-deny",
+            ),
+            (
+                lambda a: a["requests"][MOUSEION_CLUSTERWIDE_KEY]["body"].update(
+                    items=[{"metadata": {"name": "open"}}]
+                ),
+                "unexpected CiliumClusterwideNetworkPolicy open",
+            ),
+            (
+                dns(lambda r: r.__setitem__(slice(None), [{"matchPattern": "*"}])),
+                "53/UDP with rules",
+            ),
+            (dns(lambda r: r.pop()), "53/UDP with rules"),
+            (
+                dns(lambda r: r[-1].update(matchPattern="*.cluster.local")),
+                "53/UDP with rules",
+            ),
+            (dns(lambda r: r.pop(0)), "53/UDP with rules"),
+            (
+                dns(lambda r: r.append({"matchName": "private-detail.example"})),
+                "53/UDP with rules",
+            ),
             (
                 add({"toCIDR": ["192.168.0.15/32"], "toPorts": port("22")}),
                 "extra: web egress to 192.168.0.15/32 on 22/TCP",
@@ -5139,7 +5240,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ),
             (remove, "missing: web ingress from entity ingress on 8080/TCP"),
             (
-                lambda a: spec(a, "allow-web-egress-to-internet")["egress"][0][
+                lambda a: spec(a, "allow-web-egress-to-classical-hosts")["egress"][0][
                     "toFQDNs"
                 ].pop(),
                 "missing: web egress to name zenodo.org on 443/TCP",
@@ -5231,6 +5332,7 @@ class VerifyPlatformTests(unittest.TestCase):
         cases = (
             lambda a: a["requests"][MOUSEION_POLICIES_KEY].update(status=403),
             lambda a: a["requests"][MOUSEION_CA_KEY].update(status=500),
+            lambda a: a["requests"][MOUSEION_CLUSTERWIDE_KEY].update(status=403),
             lambda a: a["requests"].pop(MOUSEION_NETWORK_POLICIES_KEY),
             lambda a: a["requests"][MOUSEION_POLICIES_KEY]["body"]["items"][1][
                 "spec"
@@ -5264,6 +5366,13 @@ class VerifyPlatformTests(unittest.TestCase):
                     with tls_server(chain, postgres=postgres) as (port, _):
                         with self.assertRaises(self.verify.TlsCertificateError):
                             probe.verify_tls(hostname, port, trusted, postgres)
+
+    def test_tls_probe_cannot_evaluate_an_unloadable_ca(self) -> None:
+        probe = self.verify.HttpProbeClient(timeout=5.0)
+        for ca_pem in ("", "not a certificate"):
+            with self.subTest(ca_pem=ca_pem):
+                with self.assertRaises(self.verify.ClusterUnreachable):
+                    probe.verify_tls("localhost", 1, ca_pem)
 
     def test_tls_probe_fails_a_postgresql_server_without_tls(self) -> None:
         ca_pem, chain = issue_certificate("localhost")
@@ -5312,6 +5421,37 @@ class VerifyPlatformTests(unittest.TestCase):
             return lambda answers: body(answers, bindings + kind)["items"].append(
                 {"metadata": metadata, "subjects": [subject]}
             )
+
+        application = (
+            "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/"
+            "mouseion-boundary"
+        )
+        clusterrole = "GET /apis/rbac.authorization.k8s.io/v1/clusterroles/"
+        everyone = {"kind": "Group", "name": "system:authenticated"}
+
+        def app(change):
+            return lambda answers: change(body(answers, application)["spec"])
+
+        def untrack(key, item=False):
+            def change(answers):
+                obj = body(answers, key)
+                if item:
+                    obj = obj["items"][0]
+                obj["metadata"]["annotations"] = {
+                    "argocd.argoproj.io/tracking-id": "other:/Kind:mouseion/x"
+                }
+
+            return change
+
+        def widen(name, rule):
+            return lambda answers: body(answers, clusterrole + name)["rules"].append(
+                rule
+            )
+
+        def refusal(suffix, status, message):
+            return lambda answers: answers["requests"][
+                MOUSEION_DRY_RUN_KEY + suffix
+            ].update(status=status, body={"message": message})
 
         def status(suffix, value):
             return lambda answers: answers["requests"][
@@ -5450,7 +5590,92 @@ class VerifyPlatformTests(unittest.TestCase):
             "privileged admitted": (status("privileged", 201), "privileged Pod"),
             "five CPUs admitted": (status("five-cpu", 201), "5-CPU"),
             "privileged unexplained": (status("privileged", 404), "HTTP 404"),
-            "compliant refused": (status("defaults", 403), "compliant"),
+            "compliant refused": (
+                refusal("defaults", 403, "exceeded quota: mouseion"),
+                "compliant Pod by ResourceQuota",
+            ),
+            "privileged refused by quota": (
+                refusal("privileged", 403, "exceeded quota: mouseion"),
+                "refused by ResourceQuota, not Pod Security",
+            ),
+            "privileged refused by validation": (
+                status("privileged", 422),
+                "refused by validation, not Pod Security",
+            ),
+            "five CPUs refused by quota": (
+                refusal("five-cpu", 403, "exceeded quota: mouseion"),
+                "refused by ResourceQuota",
+            ),
+            "five CPUs refused for memory": (
+                refusal("five-cpu", 403, "maximum memory usage per Container is 8Gi"),
+                "refused by LimitRange,",
+            ),
+            "application missing": (
+                lambda a: a["requests"].update(
+                    {application: {"status": 404, "body": {}}}
+                ),
+                "Application argocd/mouseion-boundary not found",
+            ),
+            "application project": (
+                app(lambda spec: spec.update(project="mouseion")),
+                "is not of project platform",
+            ),
+            "application path": (
+                app(lambda spec: spec["source"].update(path="components/other")),
+                "is not of project platform",
+            ),
+            "application repository": (
+                app(lambda spec: spec["source"].update(repoURL="https://example.com/r")),
+                "is not of project platform",
+            ),
+            "namespace not owned": (
+                untrack(base),
+                "Namespace mouseion is not tracked",
+            ),
+            "quota not owned": (
+                untrack(quota, item=True),
+                "ResourceQuota mouseion is not tracked",
+            ),
+            "limits not owned": (
+                untrack(ranges, item=True),
+                "LimitRange mouseion is not tracked",
+            ),
+            "account not owned": (
+                untrack(f"{base}/serviceaccounts/mouseion"),
+                "ServiceAccount mouseion is not tracked",
+            ),
+            "deny not owned": (
+                untrack(deny),
+                "CiliumNetworkPolicy default-deny is not tracked",
+            ),
+            "authenticated role binding": (
+                bind("rolebindings", everyone, "mouseion"),
+                "RoleBinding mouseion/extra",
+            ),
+            "authenticated cluster role binding": (
+                bind("clusterrolebindings", everyone),
+                "ClusterRoleBinding extra",
+            ),
+            "default binding grants more": (
+                widen(
+                    "system:basic-user",
+                    {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
+                ),
+                "ClusterRoleBinding system:basic-user",
+            ),
+            "default binding reads more URLs": (
+                widen(
+                    "system:discovery",
+                    {"nonResourceURLs": ["/metrics"], "verbs": ["get"]},
+                ),
+                "ClusterRoleBinding system:discovery",
+            ),
+            "default binding with another role": (
+                lambda a: body(a, bindings + "clusterrolebindings")["items"][0][
+                    "roleRef"
+                ].update(name="cluster-admin"),
+                "ClusterRoleBinding system:basic-user",
+            ),
             "no default request": (
                 lambda a: defaults(a)["requests"].update(cpu="200m"),
                 "defaults",
@@ -5520,6 +5745,8 @@ class VerifyPlatformTests(unittest.TestCase):
             (namespace + "/resourcequotas", 403),
             (MOUSEION_DRY_RUN_KEY + "privileged", 500),
             (MOUSEION_DRY_RUN_KEY + "five-cpu", 401),
+            (MOUSEION_DRY_RUN_KEY + "privileged", 403),
+            (MOUSEION_DRY_RUN_KEY + "defaults", 403),
         ):
             with self.subTest(key=key, status=status):
                 answers = load_json(MOUSEION_BOUNDARY_FIXTURE)
@@ -5527,6 +5754,15 @@ class VerifyPlatformTests(unittest.TestCase):
                 code, output, _ = self.run_mouseion_boundary(answers)
                 self.assertEqual(code, 2, output)
                 self.assertIn("ERROR mouseion-boundary", output)
+
+    def test_mouseion_boundary_does_not_take_an_evaluation_error_as_a_refusal(
+        self,
+    ) -> None:
+        answers = load_json(MOUSEION_BOUNDARY_FIXTURE)
+        answers["access_reviews"]["evaluation_errors"] = ["list /nodes"]
+        code, output, _ = self.run_mouseion_boundary(answers)
+        self.assertEqual(code, 2, output)
+        self.assertIn("evaluation error", output)
 
     def test_mouseion_boundary_dry_runs_change_only_what_they_test(self) -> None:
         name = self.verify.new_absent_name()

@@ -228,8 +228,8 @@ on the trusted control machine with the
 [read-only credential](../platform/readonly-credential.md)
 (`~/.kube/alexandria-readonly.config`). The gates `repository-scope`,
 `ownership-disjoint`, `tailscale-operator`, `gateway-route`, `readonly-role`,
-`argocd-local-access`, `mouseion-boundary` and `mouseion-release`
-need more, so they use the admin context named by `kube_context` in
+`argocd-local-access`, `mouseion-boundary`, `mouseion-bindings` and
+`mouseion-release` need more, so they use the admin context named by `kube_context` in
 `group_vars` from `~/.kube/config`, and mark their output
 `[admin context <name>]`. With `--kubeconfig` or `--context`, every gate uses
 that instead, except `readonly-credential`, which always uses the read-only
@@ -465,43 +465,63 @@ error.
 `mouseion-boundary`, `mouseion-bindings`, `mouseion-inputs` and
 `mouseion-release`.
 `mouseion-boundary` uses the admin context for access reviews and dry runs,
-which store nothing. It reads the `mouseion` Namespace and
-passes only when its tenancy, identity and `admitted` lifecycle labels and its
-`restricted` `v1.36` Pod Security labels are as declared, it has no
-`alexandria.io/gateway-access` label, it holds exactly the declared
-`ResourceQuota` and `LimitRange`, ServiceAccount `mouseion` turns token
-automount off and names no image pull Secret, the `default-deny` `CiliumNetworkPolicy` denies all ingress and
-egress, and no Argo CD Application in any namespace uses the `mouseion` project. It submits three
-Pods as server-side dry runs: a privileged Pod and a container asking for 5 CPUs
-must be refused (HTTP 403 or 422), and a `restricted` Pod that names no resources
-must be admitted with its `securityContext` unchanged and the `LimitRange`
-defaults applied. `SubjectAccessReview`
-requests for the ServiceAccount must refuse every reviewed read and change in
-the namespace and cluster-wide, and no `RoleBinding` or `ClusterRoleBinding` may
-name it, its namespace's ServiceAccount group or every ServiceAccount (the
-API server's own `system:service-account-issuer-discovery` binding excepted).
-`mouseion-bindings` uses the read-only credential. It compares what the
-`CiliumNetworkPolicy` objects in `mouseion` allow, whatever their names, with
-this list and fails on anything extra or missing: the Gateway to web on 8080;
-web to NLP on 50051; web to `192.168.0.15:5432` and `192.168.0.16:443`; web and
-NLP to kube-dns on 53, with the DNS rule that name-based egress needs; web to
-`raw.githubusercontent.com` and `zenodo.org`, and NLP to
-`raw.githubusercontent.com`, `huggingface.co`, `cas-server.xethub.hf.co` and
-`us.aws.cdn.hf.co`, on 443. It also fails on any `NetworkPolicy` in the
+which store nothing. Application `argocd/mouseion-boundary` must exist in
+project `platform` with path `components/mouseion-boundary` of the platform
+repository, and the Namespace, `ResourceQuota`, `LimitRange`, ServiceAccount and
+`default-deny` policy must each carry its `argocd.argoproj.io/tracking-id`. The
+gate reads the `mouseion` Namespace and passes only when its tenancy, identity
+and `admitted` lifecycle labels and its `restricted` `v1.36` Pod Security labels
+are as declared, it has no `alexandria.io/gateway-access` label, it holds exactly
+the declared `ResourceQuota` and `LimitRange`, ServiceAccount `mouseion` turns
+token automount off and names no image pull Secret, the `default-deny`
+`CiliumNetworkPolicy` denies all ingress and egress, and no Argo CD Application
+in any namespace uses the `mouseion` project. It submits three Pods as
+server-side dry runs: Pod Security must refuse a privileged Pod, the
+`LimitRange` per-container CPU maximum must refuse a container asking for 5
+CPUs, and a `restricted` Pod that names no resources must be admitted with its
+`securityContext` unchanged and the `LimitRange` defaults applied. A refusal by
+another check (quota or validation, for example) fails the gate, and a 403 that
+no admission check explains is an evaluation error. Reports name the check, never
+quote it. `SubjectAccessReview` requests for the ServiceAccount must refuse every
+reviewed read and change in the namespace and cluster-wide; a review that
+refuses with an `evaluationError` is an evaluation error. No `RoleBinding` or
+`ClusterRoleBinding` may name it or its namespace's ServiceAccount group, nor
+`system:serviceaccounts` or `system:authenticated`, except the API server's own
+`ClusterRoleBinding`s `system:basic-user`, `system:discovery`,
+`system:public-info-viewer` and `system:service-account-issuer-discovery`, and
+those only while their `ClusterRole`s grant no more than the self-subject reviews
+and the health, version, API discovery and issuer discovery URLs.
+`mouseion-bindings` uses the admin context because it lists cluster-wide
+policies. `mouseion` must hold exactly these `CiliumNetworkPolicy` objects, each
+allowing exactly this: `default-deny`, which denies all;
+`allow-gateway-to-web`, the Gateway to web on 8080; `allow-web-egress-to-nlp`
+and `allow-nlp-ingress-from-web`, web to NLP on 50051;
+`allow-web-egress-to-data-services`, web to `192.168.0.15:5432` and
+`192.168.0.16:443`; `allow-web-egress-to-classical-hosts`, web to
+`raw.githubusercontent.com` and `zenodo.org` on 443;
+`allow-nlp-egress-to-model-hosts`, NLP to `raw.githubusercontent.com`,
+`huggingface.co`, `cas-server.xethub.hf.co` and `us.aws.cdn.hf.co` on 443; and
+`allow-web-dns-egress` and `allow-nlp-dns-egress`, that component to kube-dns on
+53 with DNS rules that are exactly a `matchName` for each of its hosts above and
+`matchPattern: "**.cluster.local"` for Service names and search paths. It fails
+on any `CiliumClusterwideNetworkPolicy` and on any `NetworkPolicy` in the
 namespace. ConfigMap `alexandria-ca` must hold, under `ca.crt`, only the
 certificate authority in `ansible/files/postgresql-ca.crt`. From the control
 machine it then makes a TLS handshake that trusts only that authority and checks
-the name, with `postgres.infra.justinhayes.me:5432` (after PostgreSQL's
-`SSLRequest`) and `s3.infra.justinhayes.me:443`; it sends no request on either.
-A failed verification or a refusal of TLS fails the gate, and a connection
-error is an evaluation error. It does not show that a Pod can connect: the
-firewalls of `db01` and `obj01` still refuse the Nodes.
+the name, with `postgres.infra.justinhayes.me:5432` and
+`s3.infra.justinhayes.me:443`. The control machine must therefore be a client
+that `db01` and `obj01` admit, and must map both names to them. No SQL or S3
+request is sent; PostgreSQL does receive the `SSLRequest` that starts TLS. A
+failed verification or a refusal of TLS fails the gate, and a connection error or
+a CA that cannot be loaded is an evaluation error. It does not show that a Pod
+can connect: the firewalls of `db01` and `obj01` still refuse the Nodes.
 `mouseion-inputs` uses the read-only credential. ExternalSecrets
 `mouseion-database` and `mouseion-object-store` in `mouseion` must report
 `Ready` and a refresh within the last two hours; the gate reads their status,
 never a Secret. Claims `mouseion-stanza` (10Gi) and `mouseion-huggingface`
-(5Gi) must exist with class `local-path` and access mode `ReadWriteOnce`. A
-claim stays `Pending` until a Pod uses it, so its phase is not judged.
+(5Gi) must exist with class `local-path` and access mode `ReadWriteOnce`, and
+neither may be `Lost` or being deleted. A claim stays `Pending` until a Pod uses
+it, so `Pending` passes.
 `mouseion-release` uses the admin context because it creates Pods
 ([ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md)). Before it
 creates any, it fails when an Argo CD Application uses the `mouseion` project,
@@ -555,7 +575,8 @@ are valid. Every entry must name
 an existing gate and an issue URL. An allowlisted failure prints its ticket and
 still withholds the verdict; a passing gate that is still allowlisted is itself
 a failure in the console, report and exit status, so un-allowlist gates when
-their tickets land.
+their tickets land. `MouseionOnboardingReady` also applies `PlatformReady`'s
+entries to the gates it holds from that verdict.
 
 With `--report <directory>` the command writes a sanitized Markdown report
 named `<UTC compact timestamp>-<verdict or gates>.md` containing the date,

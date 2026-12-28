@@ -124,7 +124,7 @@
           },
           {
             "metadata": {
-              "name": "allow-web-egress-to-hosts",
+              "name": "allow-web-egress-to-data-services",
               "namespace": "mouseion"
             },
             "spec": {
@@ -205,7 +205,13 @@
                       "rules": {
                         "dns": [
                           {
-                            "matchPattern": "*"
+                            "matchName": "raw.githubusercontent.com"
+                          },
+                          {
+                            "matchName": "zenodo.org"
+                          },
+                          {
+                            "matchPattern": "**.cluster.local"
                           }
                         ]
                       }
@@ -252,7 +258,19 @@
                       "rules": {
                         "dns": [
                           {
-                            "matchPattern": "*"
+                            "matchName": "raw.githubusercontent.com"
+                          },
+                          {
+                            "matchName": "huggingface.co"
+                          },
+                          {
+                            "matchName": "cas-server.xethub.hf.co"
+                          },
+                          {
+                            "matchName": "us.aws.cdn.hf.co"
+                          },
+                          {
+                            "matchPattern": "**.cluster.local"
                           }
                         ]
                       }
@@ -264,7 +282,7 @@
           },
           {
             "metadata": {
-              "name": "allow-web-egress-to-internet",
+              "name": "allow-web-egress-to-classical-hosts",
               "namespace": "mouseion"
             },
             "spec": {
@@ -300,7 +318,7 @@
           },
           {
             "metadata": {
-              "name": "allow-nlp-egress-to-internet",
+              "name": "allow-nlp-egress-to-model-hosts",
               "namespace": "mouseion"
             },
             "spec": {
@@ -359,6 +377,12 @@
         "data": {
           "ca.crt": "-----BEGIN CERTIFICATE-----\nMIIBqzCCAVGgAwIBAgIULUmqecSHMO6UTPX6FDZhlFpMcHAwCgYIKoZIzj0EAwIw\nIzEhMB8GA1UEAwwYYWxleGFuZHJpYSBQb3N0Z3JlU1FMIENBMB4XDTI2MTIyMzE0\nNTk0NVoXDTM2MTIyMDE0NTk0NVowIzEhMB8GA1UEAwwYYWxleGFuZHJpYSBQb3N0\nZ3JlU1FMIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPpYrMfd54DrInn8A\nMqOh/Rkt7wRmQLS7kWectPqDUJUMM+w9DRzvfAVwNoNl/094t9XQzmC9Iv1pCCq7\nu+LToaNjMGEwHwYDVR0jBBgwFoAU0xhKZox03xibzqg8qL/GFrNp2TAwDwYDVR0T\nAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFNMYSmaMdN8Ym86o\nPKi/xhazadkwMAoGCCqGSM49BAMCA0gAMEUCIENCimgX4PAKdTg1I3wNCzlq3PKJ\nqx8+AKsVZ4HFHq50AiEAiEyhKPWWjVGehDNj2+9a8j2zGY+NQSlunjv6bbXNBUc=\n-----END CERTIFICATE-----\n"
         }
+      }
+    },
+    "GET /apis/cilium.io/v2/ciliumclusterwidenetworkpolicies": {
+      "status": 200,
+      "body": {
+        "items": []
       }
     }
   },
