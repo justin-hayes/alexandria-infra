@@ -159,7 +159,7 @@ provisioners never own one class.
 5. In this repository, revert the commit that added `--disable=local-storage`.
    If `storage` has left `docs/validation/readiness-allowlist.json`, put it back
    with an open issue, because that gate looks for the Argo CD package. Merge,
-   then run the playbook as above, with `--limit k3s_cluster,localhost --forks=1`.
+   then run the playbook as above, but with `--limit k3s_cluster,localhost --forks=1`.
 6. Confirm that `local-path` is back, as the only default:
 
    ```bash
@@ -193,7 +193,7 @@ copy back. `kubectl top` does not work in between; nothing else uses metrics.
 4. In this repository, revert the commit that added `--disable=metrics-server`.
    If `metrics` has left `docs/validation/readiness-allowlist.json`, put it back
    with an open issue, because that gate looks for the Argo CD package. Merge,
-   then run the playbook as above, with `--limit k3s_cluster,localhost --forks=1`.
+   then run the playbook as above, but with `--limit k3s_cluster,localhost --forks=1`.
 5. Confirm that the bundled copy is back:
 
    ```bash
@@ -240,8 +240,8 @@ rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
 - Never roll back by editing live resources without a matching source change;
   Bootstrap changes are source-first and change one pin at a time unless the
   transition is inseparable (`BOOT-08`).
-- Never run `site.yml` without `--limit localhost`; `db01` and
-  `obj01` are out of scope.
+- Never run `site.yml` without `--limit localhost`, except where a step above
+  names another limit; `db01` and `obj01` are out of scope.
 - Never leave the built-in Argo CD administrator on; turn it on only as in
   [break-glass access](break-glass-argocd-port-forward.md), and off again.
 - Never pass the Vault passphrase on a command line, print a secret, or leave a

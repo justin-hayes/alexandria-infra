@@ -57,6 +57,7 @@ RUNBOOK_REQUIREMENTS = {
         "BOOT-08",
         "LIFE-05",
         "LIFE-06",
+        "LIFE-09",
         "LIFE-11",
     ),
     "break-glass-argocd-port-forward.md": ("ACCESS-06", "LIFE-11"),

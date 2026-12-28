@@ -421,8 +421,8 @@ python3 scripts/verify_platform.py --verdict MouseionOnboardingReady --report do
 date -u +%FT%TZ | tee ~/.cache/scratch/switch-to-talos/finish
 ```
 
-All three are `granted`; `MouseionOnboardingReady` gets its gates from the
-remaining tickets of `alexandria-platform`, and is withheld until they have
+All three are `granted`, except that `MouseionOnboardingReady` is withheld until
+its gates, which come from the remaining tickets of `alexandria-platform`, have
 landed. The reports name the pinned Talos and Kubernetes versions, so record
 what the three Nodes run:
 

@@ -49,7 +49,11 @@ tofu apply
 
 > **TLS note:** the bpg provider verifies the PVE TLS cert by default. For the homelab's self-signed cert, set `PROXMOX_VE_INSECURE=true` (skips verification) or point the provider at the PVE CA via `PROXMOX_VE_CA_FILE` if you prefer to trust rather than disable verification. This is intentionally an env var, not committed config.
 
-The cluster portion produces three VMs cloned from template `9000 debian-13-cloud` on `local-lvm`:
+The configuration also declares the three Talos VMs that are the cluster's Nodes,
+and `tofu apply` creates and starts them (see
+[Install the cluster](#2-install-the-cluster)). The three k3s VMs below, cloned
+from template `9000 debian-13-cloud` on `local-lvm`, are declared too and stay
+stopped:
 
 | name   | role   | ipv4           | cores | ram  | disk |
 |--------|--------|----------------|-------|------|------|
