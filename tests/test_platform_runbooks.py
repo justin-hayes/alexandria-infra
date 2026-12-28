@@ -24,6 +24,7 @@ REQUIRED_RUNBOOKS = (
     "private-dns-split.md",
     "tailnet-routing.md",
     "readonly-credential.md",
+    "switch-to-talos.md",
     "update-talos-nodes.md",
 )
 EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md", "argocd-oauth-app.md")
@@ -91,6 +92,7 @@ RUNBOOK_REQUIREMENTS = {
         "LIFE-11",
     ),
     "readonly-credential.md": ("ACCESS-07", "ACCESS-08", "LIFE-11"),
+    "switch-to-talos.md": ("LIFE-04", "LIFE-05", "LIFE-08", "LIFE-11"),
     "update-talos-nodes.md": ("LIFE-02", "LIFE-05", "LIFE-10", "LIFE-11"),
 }
 EXPECTED_REFERENCES = {
@@ -627,6 +629,78 @@ class PlatformRunbookTests(unittest.TestCase):
             upgraded_nodes(patch),
             ["192.168.0.11", "192.168.0.12", "192.168.0.10"],
         )
+
+
+class SwitchRunbookTests(unittest.TestCase):
+    NODES = ("node01", "node02", "node03")
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.text = (DOCS / "switch-to-talos.md").read_text(encoding="utf-8")
+        commands = cls.text.split("## Commands")[1].split("## Expected results")[0]
+        cls.switch = commands.split("\n### 3.")[1]
+        cls.back = cls.text.split("## Rollback or rebuild")[1].split(
+            "## Retained evidence"
+        )[0]
+
+    def assert_order(self, text: str, *parts: str) -> None:
+        positions = []
+        for part in parts:
+            self.assertIn(part, text)
+            positions.append(text.index(part))
+        self.assertEqual(positions, sorted(positions), parts)
+
+    def test_switch_order(self) -> None:
+        self.assert_order(
+            self.switch,
+            "running_nodes=none",
+            "ansible 192.168.0.15 -i inventory.yml",
+            "playbooks/site.yml --limit localhost",
+            "scripts/issue-readonly-credential.sh",
+            "--verdict BootstrapReady --report",
+            "--verdict PlatformReady --report",
+            "--verdict MouseionOnboardingReady --report",
+        )
+
+    def test_going_back_selects_none_before_k3s(self) -> None:
+        self.assert_order(
+            self.back,
+            "running_nodes=none",
+            "running_nodes=k3s",
+            "git revert",
+            "--limit k3s_cluster,localhost",
+            "scripts/issue-readonly-credential.sh",
+            "--verdict BootstrapReady",
+        )
+
+    def test_every_opentofu_step_limits_its_plan(self) -> None:
+        sets = [
+            {
+                f'module.{module}["{node}"].proxmox_virtual_environment_vm.vm'
+                for node in self.NODES
+            }
+            for module in ("vm", "talos_vm")
+        ]
+        # Even parts are prose, odd parts are fenced blocks.
+        parts = self.text.split("```")
+        plans = 0
+        for block, prose in zip(parts[1::2], parts[2::2]):
+            self.assertFalse(
+                "tofu plan" in block and "tofu apply" in block,
+                "a plan must be reviewed before it is applied",
+            )
+            for line in block.splitlines():
+                if line.strip().startswith("tofu apply"):
+                    self.assertIn(".plan", line)
+            if "tofu plan" not in block:
+                continue
+            plans += 1
+            flat = re.sub(r"\s+", " ", prose)
+            self.assertIn("may contain only", flat, block)
+            self.assertIn("Stop otherwise", flat, block)
+            allowed = set(re.findall(r"`(module\.[^`]+)`", flat))
+            self.assertIn(allowed, [set(), *sets], block)
+        self.assertGreaterEqual(plans, 5)
 
 
 if __name__ == "__main__":
