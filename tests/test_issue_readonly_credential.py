@@ -3,6 +3,7 @@ from __future__ import annotations
 import base64
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -94,10 +95,10 @@ class IssueReadonlyCredentialTests(unittest.TestCase):
         return result.stdout.decode("utf-8")
 
     def run_script(
-        self, *args: object, **environment: str
+        self, *args: object, script: Path = SCRIPT, **environment: str
     ) -> subprocess.CompletedProcess[str]:
         return subprocess.run(
-            [str(SCRIPT), *(str(arg) for arg in args)],
+            [str(script), *(str(arg) for arg in args)],
             cwd=ROOT,
             env={**self.environment, **environment},
             capture_output=True,
@@ -219,6 +220,61 @@ class IssueReadonlyCredentialTests(unittest.TestCase):
         self.assertEqual(admin.read_text(), content)
         self.assertEqual(other.read_text(), content)
         self.assertEqual(self.calls(), [])
+
+    def script_beside(self, **variables: str) -> Path:
+        """A copy of the script in a repository holding only these variables."""
+        root = self.work / "repository"
+        (root / "scripts").mkdir(parents=True, exist_ok=True)
+        (root / "ansible/group_vars/all").mkdir(parents=True, exist_ok=True)
+        (root / "ansible/group_vars/all/vars.yml").write_text(
+            yaml.safe_dump(variables), encoding="utf-8"
+        )
+        return Path(shutil.copy(SCRIPT, root / "scripts" / SCRIPT.name))
+
+    def test_uses_the_context_of_the_current_platform(self) -> None:
+        script = self.script_beside(
+            cluster_platform="talos",
+            kube_context_k3s="k3s-ansible",
+            kube_context_talos="alexandria-talos",
+        )
+        result = self.run_script(script=script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for call in self.calls():
+            self.assertEqual(call[2:4], ["--context", "alexandria-talos"])
+
+    def test_reads_quoted_values_as_yaml_does(self) -> None:
+        script = self.script_beside()
+        variables = script.parents[1] / "ansible/group_vars/all/vars.yml"
+        variables.write_text(
+            'cluster_platform: "talos"\n' "kube_context_talos: 'alexandria-talos'\n",
+            encoding="utf-8",
+        )
+        result = self.run_script(script=script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls()[0][2:4], ["--context", "alexandria-talos"])
+
+    def test_stops_when_the_platform_or_its_context_is_missing_or_unknown(
+        self,
+    ) -> None:
+        contexts = {
+            "kube_context_k3s": "k3s-ansible",
+            "kube_context_talos": "alexandria-talos",
+        }
+        for variables, message in (
+            ({**contexts, "cluster_platform": "k8s"}, "not 'k8s'"),
+            (contexts, "cluster_platform is missing"),
+            ({"cluster_platform": "k3s"}, "kube_context_k3s is missing"),
+            (
+                {"cluster_platform": "talos", "kube_context_k3s": "k3s-ansible"},
+                "kube_context_talos is missing",
+            ),
+        ):
+            with self.subTest(variables=variables):
+                result = self.run_script(script=self.script_beside(**variables))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assertEqual(self.calls(), [])
+                self.assertFalse(self.out.exists())
 
     def test_rejects_a_certificate_that_does_not_last_30_days(self) -> None:
         for days, message in (

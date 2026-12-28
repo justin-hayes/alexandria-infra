@@ -15,11 +15,13 @@ from playbook_test_support import keep_ansible_collections
 
 ROOT = Path(__file__).parents[1]
 SITE = ROOT / "ansible/playbooks/site.yml"
+K3S = ROOT / "ansible/playbooks/k3s.yml"
+VARS = ROOT / "ansible/group_vars/all/vars.yml"
 
 
 def k3s_role_includes() -> dict[str, dict]:
     includes: dict[str, dict] = {}
-    for play in yaml.safe_load(SITE.read_text(encoding="utf-8")) or []:
+    for play in yaml.safe_load(K3S.read_text(encoding="utf-8")) or []:
         if not isinstance(play, dict):
             continue
         for section in ("pre_tasks", "tasks", "post_tasks"):
@@ -47,6 +49,7 @@ class SitePlaybookTests(unittest.TestCase):
         self.assertEqual(
             imports,
             [
+                "k3s.yml",
                 "bootstrap-network.yml",
                 "bootstrap-credentials.yml",
                 "bootstrap-argocd.yml",
@@ -84,17 +87,17 @@ class SitePlaybookTests(unittest.TestCase):
         self.assertIn("argocd_root_complete_path", argocd_text)
         includes = k3s_role_includes()
         for role in ("prereq", "k3s_server", "k3s_agent"):
-            self.assertIn(role, includes, f"site.yml must include k3s role {role}")
+            self.assertIn(role, includes, f"k3s.yml must include k3s role {role}")
             apply = includes[role].get("apply")
             self.assertIsInstance(
                 apply,
                 dict,
-                f"site.yml must apply no_log to the {role} role",
+                f"k3s.yml must apply no_log to the {role} role",
             )
             self.assertIs(
                 apply.get("no_log"),
                 True,
-                f"site.yml must set apply.no_log true on the {role} role",
+                f"k3s.yml must set apply.no_log true on the {role} role",
             )
 
     def test_k3s_collection_leaves_the_node_firewall_alone(self) -> None:
@@ -143,6 +146,113 @@ class SitePlaybookTests(unittest.TestCase):
         self.assertNotIn("tags", first, "--tags node-firewall must skip the check")
 
 
+def run_playbook(
+    work: Path, arguments: list[str], **extra_environment: str
+) -> subprocess.CompletedProcess[str]:
+    """Run ansible-playbook with `work` as HOME and no configuration of the caller's."""
+    ansible_playbook = shutil.which("ansible-playbook") or str(
+        Path(sys.executable).with_name("ansible-playbook")
+    )
+    environment = os.environ.copy()
+    for name in (
+        "ANSIBLE_VAULT_PASSWORD_FILE",
+        "ANSIBLE_CONFIG",
+        "ANSIBLE_INVENTORY",
+    ):
+        environment.pop(name, None)
+    keep_ansible_collections(environment)
+    environment.update(
+        {
+            "HOME": str(work),
+            "ANSIBLE_NOCOLOR": "1",
+            "ANSIBLE_LOCAL_TEMP": str(work / "ansible-local"),
+            "ANSIBLE_REMOTE_TEMP": str(work / "ansible-remote"),
+            **extra_environment,
+        }
+    )
+    return subprocess.run(
+        [ansible_playbook, *arguments],
+        cwd=work,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+class K3sImportTests(unittest.TestCase):
+    """Run site.yml's import of k3s.yml against a Node that cannot answer."""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        # Stands in for ssh: records every attempt to contact the Node and fails.
+        self.contacts = self.work / "contacts"
+        self.ssh = self.work / "ssh"
+        self.ssh.write_text(
+            f"#!/bin/sh\necho \"$@\" >> '{self.contacts}'\nexit 255\n",
+            encoding="utf-8",
+        )
+        self.ssh.chmod(0o755)
+
+    def run_import(self, platform: str) -> subprocess.CompletedProcess[str]:
+        entry = next(
+            item
+            for item in yaml.safe_load(SITE.read_text(encoding="utf-8"))
+            if item.get("ansible.builtin.import_playbook") == K3S.name
+        )
+        playbook = self.work / "import.yml"
+        playbook.write_text(
+            yaml.safe_dump(
+                [{**entry, "ansible.builtin.import_playbook": str(K3S)}]
+            ),
+            encoding="utf-8",
+        )
+        inventory = self.work / "inventory.yml"
+        node = {
+            # A documentation address (RFC 5737), never a real Node.
+            "ansible_host": "192.0.2.1",
+            "ansible_connection": "ssh",
+            "ansible_ssh_executable": str(self.ssh),
+        }
+        children = {
+            "server": {"hosts": {"unanswering": node}},
+            "agent": {"hosts": {}},
+        }
+        inventory.write_text(
+            yaml.safe_dump({"k3s_cluster": {"children": children}}),
+            encoding="utf-8",
+        )
+        return run_playbook(
+            self.work,
+            [
+                "-i",
+                str(inventory),
+                str(playbook),
+                "-e",
+                f"@{VARS}",
+                "-e",
+                f"cluster_platform={platform}",
+            ],
+        )
+
+    def test_talos_never_contacts_a_k3s_node(self) -> None:
+        result = self.run_import("talos")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertRegex(
+            result.stdout,
+            r"unanswering\s+: ok=0\s+changed=0\s+unreachable=0\s+failed=0\s",
+        )
+        self.assertFalse(self.contacts.exists(), output)
+
+    def test_k3s_contacts_the_node(self) -> None:
+        result = self.run_import("k3s")
+        self.assertRegex(result.stdout, r"unanswering\s+: .*unreachable=1\s")
+        self.assertTrue(self.contacts.exists(), result.stdout + result.stderr)
+
+
 class ControlMachineCheckTests(unittest.TestCase):
     """Run the first play of site.yml with stub tools, then a stand-in Node play."""
 
@@ -178,7 +288,7 @@ class ControlMachineCheckTests(unittest.TestCase):
             encoding="utf-8",
         )
 
-    def run_check(self) -> subprocess.CompletedProcess[str]:
+    def run_check(self, *extra_vars: str) -> subprocess.CompletedProcess[str]:
         plays = [
             yaml.safe_load(SITE.read_text(encoding="utf-8"))[0],
             {
@@ -190,38 +300,18 @@ class ControlMachineCheckTests(unittest.TestCase):
         ]
         playbook = self.work / "site.yml"
         playbook.write_text(yaml.safe_dump(plays, sort_keys=False), encoding="utf-8")
-        ansible_playbook = shutil.which("ansible-playbook") or str(
-            Path(sys.executable).with_name("ansible-playbook")
-        )
-        environment = os.environ.copy()
-        for name in (
-            "ANSIBLE_VAULT_PASSWORD_FILE",
-            "ANSIBLE_CONFIG",
-            "ANSIBLE_INVENTORY",
-        ):
-            environment.pop(name, None)
-        keep_ansible_collections(environment)
-        environment.update(
-            {
-                "HOME": str(self.work),
-                "PATH": str(self.bin),
-                "PYTHONPATH": str(self.packages),
-                "ANSIBLE_NOCOLOR": "1",
-                "ANSIBLE_LOCAL_TEMP": str(self.work / "ansible-local"),
-                "ANSIBLE_REMOTE_TEMP": str(self.work / "ansible-remote"),
-            }
-        )
-        return subprocess.run(
-            [ansible_playbook, "-i", "node,", str(playbook)],
-            cwd=self.work,
-            env=environment,
-            capture_output=True,
-            text=True,
-            check=False,
+        arguments = ["-i", "node,", str(playbook)]
+        for assignment in extra_vars or ("cluster_platform=k3s",):
+            arguments += ["-e", assignment]
+        return run_playbook(
+            self.work,
+            arguments,
+            PATH=str(self.bin),
+            PYTHONPATH=str(self.packages),
         )
 
-    def assert_stops(self, *messages: str) -> None:
-        result = self.run_check()
+    def assert_stops(self, *messages: str, extra_vars: tuple[str, ...] = ()) -> None:
+        result = self.run_check(*extra_vars)
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, output)
         for message in messages:
@@ -234,6 +324,24 @@ class ControlMachineCheckTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertIn(self.NODE_REACHED, output)
         self.assertRegex(result.stdout, r"localhost\s+: ok=\d+\s+changed=0\s")
+
+    def test_unknown_platform_stops_the_run_and_names_it(self) -> None:
+        self.assert_stops(
+            'cluster_platform must be k3s or talos, not "k8s"',
+            extra_vars=("cluster_platform=k8s",),
+        )
+
+    def test_undefined_platform_stops_the_run(self) -> None:
+        self.assert_stops(
+            'cluster_platform must be k3s or talos, not "undefined"',
+            extra_vars=("unrelated=1",),
+        )
+
+    def test_talos_stops_the_run_until_its_playbook_exists(self) -> None:
+        self.assert_stops(
+            "The Talos playbook does not exist yet",
+            extra_vars=("cluster_platform=talos",),
+        )
 
     def test_missing_kubectl_stops_the_run(self) -> None:
         (self.bin / "kubectl").unlink()
