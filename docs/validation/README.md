@@ -456,8 +456,9 @@ repositories only, and permit exactly `contents:read` and `metadata:read`. HTTP
 401, 403 or 404 fails the gate; a network or server error is an evaluation
 error.
 `MouseionOnboardingReady` holds every `PlatformReady` gate,
-`mouseion-boundary` and `mouseion-bindings`. `mouseion-boundary` uses the admin context for access
-reviews and dry runs, which store nothing. It reads the `mouseion` Namespace and
+`mouseion-boundary`, `mouseion-bindings` and `mouseion-inputs`.
+`mouseion-boundary` uses the admin context for access reviews and dry runs,
+which store nothing. It reads the `mouseion` Namespace and
 passes only when its tenancy, identity and `admitted` lifecycle labels and its
 `restricted` `v1.36` Pod Security labels are as declared, it has no
 `alexandria.io/gateway-access` label, it holds exactly the declared
@@ -488,6 +489,12 @@ the name, with `postgres.infra.justinhayes.me:5432` (after PostgreSQL's
 A failed verification or a refusal of TLS fails the gate, and a connection
 error is an evaluation error. It does not show that a Pod can connect: the
 firewalls of `db01` and `obj01` still refuse the Nodes.
+`mouseion-inputs` uses the read-only credential. ExternalSecrets
+`mouseion-database` and `mouseion-object-store` in `mouseion` must report
+`Ready` and a refresh within the last two hours; the gate reads their status,
+never a Secret. Claims `mouseion-stanza` (10Gi) and `mouseion-huggingface`
+(5Gi) must exist with class `local-path` and access mode `ReadWriteOnce`. A
+claim stays `Pending` until a Pod uses it, so its phase is not judged.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a

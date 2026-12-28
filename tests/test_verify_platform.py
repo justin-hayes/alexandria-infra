@@ -85,6 +85,13 @@ MOUSEION_DRY_RUN_KEY = (
     "POST /api/v1/namespaces/mouseion/pods?dryRun=All&fieldManager=alexandria-readiness-"
 )
 MOUSEION_BINDINGS_FIXTURE = FIXTURE_DIR / "mouseion-bindings-answers.json"
+MOUSEION_INPUTS_FIXTURE = FIXTURE_DIR / "mouseion-inputs-answers.json"
+MOUSEION_DATABASE_SECRET_KEY = (
+    "GET /apis/external-secrets.io/v1/namespaces/mouseion/externalsecrets/mouseion-database"
+)
+MOUSEION_STANZA_CLAIM_KEY = (
+    "GET /api/v1/namespaces/mouseion/persistentvolumeclaims/mouseion-stanza"
+)
 MOUSEION_POLICIES_KEY = (
     "GET /apis/cilium.io/v2/namespaces/mouseion/ciliumnetworkpolicies"
 )
@@ -4463,6 +4470,7 @@ class VerifyPlatformTests(unittest.TestCase):
         for key, answer in bindings["requests"].items():
             answers["requests"].setdefault(key, answer)
         answers["probe"]["http"]["tls"] = bindings["probe"]["http"]["tls"]
+        answers["requests"].update(load_json(MOUSEION_INPUTS_FIXTURE)["requests"])
         return answers
 
     runs = itertools.count()
@@ -4483,7 +4491,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(
             gates,
             self.verify.VERDICT_GATES["PlatformReady"]
-            + ("mouseion-boundary", "mouseion-bindings"),
+            + ("mouseion-boundary", "mouseion-bindings", "mouseion-inputs"),
         )
         code, output, _ = self.run_mouseion_ready(self.build_mouseion_ready_answers())
         self.assertEqual(code, 0, output)
@@ -4497,6 +4505,96 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("FAIL mouseion-boundary", output)
         self.assertIn("MouseionOnboardingReady: withheld", output)
+
+    def run_mouseion_inputs(self, answers, now=None):
+        return self.run_command(
+            ["--gate", "mouseion-inputs"],
+            answers=answers,
+            now=now or datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+        )
+
+    def test_mouseion_inputs_passes_with_pending_claims(self) -> None:
+        code, output, _ = self.run_mouseion_inputs(
+            load_json(MOUSEION_INPUTS_FIXTURE)
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS mouseion-inputs", output)
+        self.assertNotIn("mouseion-inputs", self.verify.ADMIN_GATES)
+
+    def test_mouseion_inputs_fails_on_a_wrong_secret_or_claim(self) -> None:
+        def secret(answers):
+            return answers["requests"][MOUSEION_DATABASE_SECRET_KEY]["body"]
+
+        def claim(answers):
+            return answers["requests"][MOUSEION_STANZA_CLAIM_KEY]["body"]["spec"]
+
+        cases = (
+            (
+                "mouseion-database is not Ready",
+                lambda a: secret(a)["status"]["conditions"][0].update(status="False"),
+            ),
+            (
+                "mouseion-database has no valid refreshTime",
+                lambda a: secret(a)["status"].pop("refreshTime"),
+            ),
+            (
+                "mouseion-database last synced more than 2 hours ago",
+                lambda a: secret(a)["status"].update(
+                    refreshTime="2026-12-25T10:00:00Z"
+                ),
+            ),
+            (
+                "mouseion-database refreshTime is in the future",
+                lambda a: secret(a)["status"].update(
+                    refreshTime="2026-12-25T13:00:00Z"
+                ),
+            ),
+            (
+                "ExternalSecret mouseion/mouseion-database missing",
+                lambda a: a["requests"].update(
+                    {MOUSEION_DATABASE_SECRET_KEY: {"status": 404, "body": {}}}
+                ),
+            ),
+            (
+                "mouseion-stanza does not request 10Gi",
+                lambda a: claim(a)["resources"]["requests"].update(storage="5Gi"),
+            ),
+            (
+                "mouseion-stanza is not of class local-path",
+                lambda a: claim(a).update(storageClassName="standard"),
+            ),
+            (
+                "mouseion-stanza is not ReadWriteOnce only",
+                lambda a: claim(a).update(accessModes=["ReadWriteMany"]),
+            ),
+            (
+                "PersistentVolumeClaim mouseion/mouseion-stanza missing",
+                lambda a: a["requests"].update(
+                    {MOUSEION_STANZA_CLAIM_KEY: {"status": 404, "body": {}}}
+                ),
+            ),
+        )
+        for expected, mutate in cases:
+            with self.subTest(expected=expected):
+                answers = load_json(MOUSEION_INPUTS_FIXTURE)
+                mutate(answers)
+                code, output, _ = self.run_mouseion_inputs(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL mouseion-inputs", output)
+                self.assertIn(expected, output)
+
+    def test_mouseion_inputs_error_answer_exits_two(self) -> None:
+        for key, status in (
+            (MOUSEION_DATABASE_SECRET_KEY, 403),
+            (MOUSEION_STANZA_CLAIM_KEY, 403),
+            (MOUSEION_STANZA_CLAIM_KEY, 500),
+        ):
+            with self.subTest(key=key, status=status):
+                answers = load_json(MOUSEION_INPUTS_FIXTURE)
+                answers["requests"][key] = {"status": status, "body": {}}
+                code, output, _ = self.run_mouseion_inputs(answers)
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR mouseion-inputs", output)
 
     def run_mouseion_bindings(self, answers):
         return self.run_command(["--gate", "mouseion-bindings"], answers=answers)
