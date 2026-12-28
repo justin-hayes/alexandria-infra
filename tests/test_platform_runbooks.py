@@ -25,6 +25,7 @@ REQUIRED_RUNBOOKS = (
     "tailnet-routing.md",
     "readonly-credential.md",
     "switch-to-talos.md",
+    "update-talos-nodes.md",
 )
 EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md", "argocd-oauth-app.md")
 REQUIRED_SECTIONS = (
@@ -92,6 +93,7 @@ RUNBOOK_REQUIREMENTS = {
     ),
     "readonly-credential.md": ("ACCESS-07", "ACCESS-08", "LIFE-11"),
     "switch-to-talos.md": ("LIFE-04", "LIFE-05", "LIFE-08", "LIFE-11"),
+    "update-talos-nodes.md": ("LIFE-02", "LIFE-05", "LIFE-10", "LIFE-11"),
 }
 EXPECTED_REFERENCES = {
     "scripts/recovery_bundle.py",
@@ -606,6 +608,27 @@ class PlatformRunbookTests(unittest.TestCase):
                 f"docs/platform/{name} must state that reading any private repository "
                 "outside the installation returns 404 without recording its name",
             )
+
+    def test_talos_update_takes_one_node_at_a_time_and_workers_first(self) -> None:
+        update = self.runbook_texts["update-talos-nodes.md"]
+
+        def upgraded_nodes(text: str) -> list[str]:
+            code = "".join(re.findall(r"```bash\n(.*?)```", text, re.DOTALL))
+            targets = []
+            for line in code.replace("\\\n", " ").splitlines():
+                if re.search(r"\btalosctl\b.*\supgrade\s", line):
+                    nodes = re.findall(r"(?:--nodes|\s-n)[ =]+(\S+)", line)
+                    self.assertEqual(len(nodes), 1, line)
+                    self.assertRegex(nodes[0], r"^(?:\d+\.){3}\d+$", line)
+                    targets.append(nodes[0])
+            return targets
+
+        upgraded_nodes(update)
+        patch = update.split("### Talos patch")[1].split("\n### ")[0]
+        self.assertEqual(
+            upgraded_nodes(patch),
+            ["192.168.0.11", "192.168.0.12", "192.168.0.10"],
+        )
 
 
 class SwitchRunbookTests(unittest.TestCase):

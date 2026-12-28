@@ -188,6 +188,24 @@ class TalosConfigTests(unittest.TestCase):
             ["192.168.0.10"],
         )
 
+    def test_deleted_talosconfig_is_made_again_for_the_same_cluster(self) -> None:
+        output = self.generate()
+        path = output / "talosconfig"
+        original = yaml.safe_load(path.read_text(encoding="utf-8"))
+        path.unlink()
+
+        result = self.run_script(output)
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+        renewed = yaml.safe_load(path.read_text(encoding="utf-8"))
+        before, after = (
+            document["contexts"]["alexandria"] for document in (original, renewed)
+        )
+        self.assertEqual(after["ca"], before["ca"])
+        self.assertEqual(after["endpoints"], before["endpoints"])
+        self.assertNotEqual(after["crt"], before["crt"])
+
     def test_documents_match_settings_table(self) -> None:
         output = self.generate()
         for filename, hostname in zip(NODE_FILES, NODE_NAMES):
