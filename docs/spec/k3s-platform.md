@@ -443,7 +443,8 @@ live in [`docs/garage/`](../garage/README.md).
   exact Gateway API CRDs; healthy CoreDNS, Cilium agents/operator, kube-proxy
   replacement, cross-Node connectivity, and Hubble Relay; available Argo CD
   CRDs/controllers; exact repository access; successful staged root handoff;
-  and zero Ansible/Argo ownership overlap.
+  zero Ansible/Argo ownership overlap; and Node ports that, probed from the
+  trusted control machine, answer only where the platform allows (`NET-02`).
 - **READY-02:** `PlatformReady` requires every gate that the readiness command
   holds for it to pass (ADR 0008 §4). Those gates cover healthy Bitwarden stores
   and canaries; only the Gateway `/32` advertised; healthy private DNS, split DNS,
