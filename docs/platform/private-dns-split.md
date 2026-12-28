@@ -34,7 +34,7 @@ commit an API access token, state contents, or tfvars contents.
   `tofu/external/terraform.tfvars` (sanitized evidence placeholder:
   `100.64.0.207` at `private-dns.example.ts.net`); the live address is never
   committed.
-- Admin kubeconfig context `k3s-ansible` on the control machine.
+- Admin kubeconfig context `alexandria-talos` on the control machine.
 - The recovery share and bundle passphrase, as in
   [docs/platform/recovery-bundle.md](recovery-bundle.md), to create a new
   recovery bundle after the apply (`LIFE-08`).
@@ -57,7 +57,7 @@ commit an API access token, state contents, or tfvars contents.
   file on the trusted control machine, ignores comments, and requires exactly
   one IPv4 `private_dns_address = "..."` assignment.
 - The live Service address read from
-  `kubectl --context k3s-ansible -n platform-dns get service private-dns`
+  `kubectl --context alexandria-talos -n platform-dns get service private-dns`
   (`status.loadBalancer.ingress[*].ip`). It must be one IPv4 address equal to
   the configured value in `tofu/external/terraform.tfvars` before any apply.
 - The control machine's normal system resolver answers, which
@@ -104,7 +104,7 @@ commit an API access token, state contents, or tfvars contents.
    ```bash
    set -euo pipefail
    install -d -m 0700 ~/.cache/scratch/private-dns-split
-   kubectl --context k3s-ansible -n platform-dns \
+   kubectl --context alexandria-talos -n platform-dns \
      get service private-dns -o json \
      > ~/.cache/scratch/private-dns-split/service-before.json
    python3 - <<'PY'

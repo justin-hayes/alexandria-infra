@@ -33,7 +33,7 @@ objective is verified restoration within eight hours and no more than 15
 minutes of lost files (`OBJ-02`).
 
 Mouseion on dev01 is the first app: one `mouseion` bucket limited to 15 GiB,
-with no expiry rule and the default backup retention. The k3s Nodes are not
+with no expiry rule and the default backup retention. The Nodes are not
 admitted clients yet.
 
 ## Ownership

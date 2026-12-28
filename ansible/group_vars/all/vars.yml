@@ -3,7 +3,7 @@
 kubeconfig_path: "~/.kube/config"
 # The platform the Nodes run, k3s or talos. The site playbook, the readiness
 # command and the read-only credential script follow it.
-cluster_platform: k3s
+cluster_platform: talos
 kube_context_k3s: k3s-ansible
 kube_context_talos: alexandria-talos
 kube_context: "{{ {'k3s': kube_context_k3s, 'talos': kube_context_talos}[cluster_platform] }}"

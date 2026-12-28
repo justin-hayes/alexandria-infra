@@ -12,7 +12,7 @@ Run everything from the trusted control machine.
 
 - A checkout of `alexandria-infra` and access to the
   `alexandria-platform` repository.
-- The admin kubeconfig at `~/.kube/config` with context `k3s-ansible`, plus
+- The admin kubeconfig at `~/.kube/config` with context `alexandria-talos`, plus
   `kubectl`, `python3`, and `ansible-playbook` with the collections pinned in
   `ansible/requirements.yml`. `site.yml` also needs the tools and Python
   packages in the
@@ -57,21 +57,21 @@ context so that they also work on a rebuilt cluster where the
 
 ```bash
 date -u +%FT%TZ
-python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos
 python3 scripts/verify_platform.py \
   --gate cilium-healthy \
   --gate argocd-healthy \
   --gate legacy-datapath-absent \
   --gate ownership-disjoint \
-  --context k3s-ansible
+  --context alexandria-talos
 ```
 
 If a gate result is unclear, inspect only with read-only queries:
 
 ```bash
-kubectl --context k3s-ansible get nodes
-kubectl --context k3s-ansible -n kube-system get daemonset,deployment
-kubectl --context k3s-ansible -n argocd get applications
+kubectl --context alexandria-talos get nodes
+kubectl --context alexandria-talos -n kube-system get daemonset,deployment
+kubectl --context alexandria-talos -n argocd get applications
 ```
 
 Choose the action from these observations:
@@ -190,8 +190,8 @@ Rerun the local and end-to-end gates after the rollback:
 
 ```bash
 python3 scripts/validate_repository.py all
-python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
-python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible \
+python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos
+python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos \
   --report docs/evidence/platform/
 ```
 

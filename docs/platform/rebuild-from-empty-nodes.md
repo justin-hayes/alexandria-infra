@@ -35,7 +35,7 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   Ansible Vault passphrase outside the repository. Never put either passphrase
   on a command line or in a log.
 - The operator's admin kubeconfig at `~/.kube/config` with context
-  `k3s-ansible`; k3s-ansible writes this context during installation.
+  `alexandria-talos`; the site playbook writes this context.
 - `api.github.com` reachable from the control machine. The `repository-scope`
   gate sends one read-only `GET` there; during a GitHub outage it is an
   evaluation error (exit 2) and no verdict is granted.
@@ -53,7 +53,7 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   `tofu/external/`, the manifest, and `recovery/non-secret-inputs.json`.
 - `ansible/inventory.yml` and `ansible/group_vars/all/vars.yml`: the pinned
   substrate values (K3s `v1.36.8+k3s1`, Cilium `1.20.6`, Gateway API `v1.6.3`,
-  Argo CD chart `10.20.14` and `v3.6.7`, context `k3s-ansible`).
+  Argo CD chart `10.20.14` and `v3.6.7`, context `alexandria-talos`).
 - `scripts/recovery_bundle.py`, `scripts/verify_platform.py`,
   `scripts/validate_repository.py`, and the Bootstrap playbooks
   `ansible/playbooks/reset.yml`, `ansible/playbooks/site.yml`,
@@ -80,8 +80,8 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    or PV outside `kube-system`:
 
    ```bash
-   kubectl --context k3s-ansible get ingress,pvc,pv -A
-   kubectl --context k3s-ansible get pods -A
+   kubectl --context alexandria-talos get ingress,pvc,pv -A
+   kubectl --context alexandria-talos get pods -A
    ```
 
 3. Verify the newest bundle on the share and restore it into a new empty,
@@ -182,10 +182,10 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
 
    ```bash
    python3 scripts/validate_repository.py all
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible --report docs/evidence/platform/
-   kubectl --context k3s-ansible get nodes
-   kubectl --context k3s-ansible -n argocd get applications
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos --report docs/evidence/platform/
+   kubectl --context alexandria-talos get nodes
+   kubectl --context alexandria-talos -n argocd get applications
    ```
 
 8. After the handoff, issue the read-only credential. It replaces the file left
@@ -207,9 +207,9 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
    not print or commit the tfvars contents:
 
    ```bash
-   kubectl --context k3s-ansible -n argocd get application root
-   kubectl --context k3s-ansible -n argocd get applications
-   kubectl --context k3s-ansible -n platform-dns get service private-dns \
+   kubectl --context alexandria-talos -n argocd get application root
+   kubectl --context alexandria-talos -n argocd get applications
+   kubectl --context alexandria-talos -n platform-dns get service private-dns \
      -o jsonpath='{range .status.loadBalancer.ingress[*]}{.ip}{"\n"}{end}'
    ```
 
@@ -246,9 +246,9 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
 
     ```bash
     argocd admin settings rbac can 1644362 sync applications '*/*' \
-      --namespace argocd --context k3s-ansible
+      --namespace argocd --context alexandria-talos
     argocd admin settings rbac can 1 get applications '*/*' \
-      --namespace argocd --context k3s-ansible
+      --namespace argocd --context alexandria-talos
     ```
 
     The first answers `Yes`. The second answers `No` and exits 1. A warning
@@ -287,7 +287,7 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   persistent state.
 - `kubectl get nodes` shows exactly `node01`, `node02`, and `node03`, all
   Ready on `v1.36.8+k3s1`.
-- `verify_platform.py --verdict BootstrapReady --context k3s-ansible` exits 0
+- `verify_platform.py --verdict BootstrapReady --context alexandria-talos` exits 0
   with `BootstrapReady: granted` and an empty allowlist; the report is written
   under `docs/evidence/platform/`.
 - The complete-catalog root Application and reconciled platform Applications

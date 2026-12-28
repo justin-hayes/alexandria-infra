@@ -260,7 +260,8 @@ OAuth credentials and tokens are never printed or written to reports.
 `--kubeconfig` and `--context` must not be empty.
 
 `--platform k3s|talos` selects the platform to check; the default is
-`cluster_platform` in `group_vars`, and any other committed value exits `2`.
+`cluster_platform` in `group_vars`, which is `talos`, and any other committed
+value exits `2`.
 Every verdict and gate can be requested on both, with the same credentials, the
 same readiness allowlist and the same observed platform pins. The option also
 selects the admin context, `kube_context_k3s` or `kube_context_talos`;
@@ -291,7 +292,7 @@ fails the gate, which then names it too. UDP `8472` is not probed.
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
 python3 scripts/verify_platform.py --gate cilium-healthy
-python3 scripts/verify_platform.py --platform talos --gate nodes-ready --gate cilium-healthy
+python3 scripts/verify_platform.py --platform k3s --gate nodes-ready --gate cilium-healthy
 ```
 
 Use exactly one of `--verdict BootstrapReady|PlatformReady|MouseionOnboardingReady`

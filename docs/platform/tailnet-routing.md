@@ -39,7 +39,7 @@ only and are never interpreted as tailnet user identity (`NET-08`).
   `tailscale.operator-oauth.client_id` and
   `tailscale.operator-oauth.client_secret`, for the readiness gate's read-only
   Tailscale API query.
-- `kubectl` with the admin context `k3s-ansible`, `curl`, `jq`, and `ip` on
+- `kubectl` with the admin context `alexandria-talos`, `curl`, `jq`, and `ip` on
   the control machine.
 - Owner or Admin access to the [Tailscale admin console](https://console.tailscale.com/admin)
   and a short-lived Tailscale API access token, supplied only as
@@ -111,12 +111,12 @@ only and are never interpreted as tailnet user identity (`NET-08`).
 
    ```bash
    cd /home/justin/Code/alexandria-infra
-   kubectl --context k3s-ansible -n argocd get application tailnet-route
-   kubectl --context k3s-ansible get connector gateway-route \
+   kubectl --context alexandria-talos -n argocd get application tailnet-route
+   kubectl --context alexandria-talos get connector gateway-route \
      -o jsonpath='{.spec}{"\n"}{.status.conditions}{"\n"}'
-   kubectl --context k3s-ansible get proxyclass gateway-route \
+   kubectl --context alexandria-talos get proxyclass gateway-route \
      -o jsonpath='{.spec.statefulSet.pod.affinity}{"\n"}'
-   kubectl --context k3s-ansible -n tailscale get pods \
+   kubectl --context alexandria-talos -n tailscale get pods \
      -l tailscale.com/parent-resource=gateway-route -o wide
    ```
 
@@ -182,17 +182,17 @@ only and are never interpreted as tailnet user identity (`NET-08`).
 
    ```bash
    set -euo pipefail
-   kubectl --context k3s-ansible -n tailscale scale statefulset gateway-route --replicas=1
-   kubectl --context k3s-ansible -n tailscale wait --for=delete pod/gateway-route-1 --timeout=180s
-   if kubectl --context k3s-ansible -n tailscale get pod gateway-route-1 >/dev/null 2>&1; then
+   kubectl --context alexandria-talos -n tailscale scale statefulset gateway-route --replicas=1
+   kubectl --context alexandria-talos -n tailscale wait --for=delete pod/gateway-route-1 --timeout=180s
+   if kubectl --context alexandria-talos -n tailscale get pod gateway-route-1 >/dev/null 2>&1; then
      echo "gateway-route-1 is still present"
      exit 1
    fi
-   kubectl --context k3s-ansible -n tailscale get pods \
+   kubectl --context alexandria-talos -n tailscale get pods \
      -l tailscale.com/parent-resource=gateway-route
    python3 scripts/verify_platform.py --gate gateway-route
-   kubectl --context k3s-ansible -n tailscale scale statefulset gateway-route --replicas=2
-   kubectl --context k3s-ansible -n tailscale wait \
+   kubectl --context alexandria-talos -n tailscale scale statefulset gateway-route --replicas=2
+   kubectl --context alexandria-talos -n tailscale wait \
      --for=condition=Ready pod \
      -l tailscale.com/parent-resource=gateway-route --timeout=300s
    python3 scripts/verify_platform.py --gate gateway-route
@@ -207,13 +207,13 @@ only and are never interpreted as tailnet user identity (`NET-08`).
    ```bash
    set -euo pipefail
    for pod in gateway-route-0 gateway-route-1; do
-     kubectl --context k3s-ansible -n tailscale delete pod "$pod" --wait=true
-     if kubectl --context k3s-ansible -n tailscale get pod "$pod" >/dev/null 2>&1; then
+     kubectl --context alexandria-talos -n tailscale delete pod "$pod" --wait=true
+     if kubectl --context alexandria-talos -n tailscale get pod "$pod" >/dev/null 2>&1; then
        echo "STOP: replacement for $pod exists before the gate; repeat this iteration"
        exit 1
      fi
      python3 scripts/verify_platform.py --gate gateway-route
-     kubectl --context k3s-ansible -n tailscale wait \
+     kubectl --context alexandria-talos -n tailscale wait \
        --for=condition=Ready pod \
        -l tailscale.com/parent-resource=gateway-route --timeout=300s
      python3 scripts/verify_platform.py --gate gateway-route
@@ -235,12 +235,12 @@ only and are never interpreted as tailnet user identity (`NET-08`).
 ### Troubleshooting
 
 - The Connector does not report `ConnectorReady: True`: run
-  `kubectl --context k3s-ansible describe connector gateway-route` and
-  `kubectl --context k3s-ansible -n tailscale logs deploy/operator --tail=200`.
+  `kubectl --context alexandria-talos describe connector gateway-route` and
+  `kubectl --context alexandria-talos -n tailscale logs deploy/operator --tail=200`.
   Check that its `ProxyClass` is present and Ready and that the operator has
   the `tag:alexandria-platform` tag owner permission.
 - Devices appear with no advertised route or the wrong tag: inspect
-  `kubectl --context k3s-ansible get connector gateway-route -o yaml` against
+  `kubectl --context alexandria-talos get connector gateway-route -o yaml` against
   `components/tailnet-route/connector.yaml`. Connector device tags are immutable
   once created; remove and reapply the Connector through Git rather than editing
   the device in the admin console. Confirm the `Connector` advertises only

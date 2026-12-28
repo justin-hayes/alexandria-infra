@@ -873,7 +873,7 @@ class PlatformRunbookTests(unittest.TestCase):
             "playbooks/site.yml",
             "--limit k3s_cluster,localhost",
             "--forks=1",
-            "verify_platform.py --verdict BootstrapReady --context k3s-ansible",
+            "verify_platform.py --verdict BootstrapReady --context alexandria-talos",
             "BootstrapReady",
         ):
             self.assertIn(expected, rebuild)
@@ -961,11 +961,11 @@ class PlatformRunbookTests(unittest.TestCase):
     def test_break_glass_runbook_uses_port_forward_and_removes_local_logins(self) -> None:
         break_glass = self.runbook_texts["break-glass-argocd-port-forward.md"]
         self.assertIn(
-            "kubectl --context k3s-ansible -n argocd port-forward svc/argocd-server 8080:80",
+            "kubectl --context alexandria-talos -n argocd port-forward svc/argocd-server 8080:80",
             break_glass,
         )
         self.assertIn(
-            "verify_platform.py --verdict BootstrapReady --context k3s-ansible",
+            "verify_platform.py --verdict BootstrapReady --context alexandria-talos",
             break_glass,
         )
         self.assertIn("temporary local login", break_glass)

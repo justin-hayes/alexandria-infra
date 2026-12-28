@@ -30,7 +30,7 @@ files. Never print or record a key, token, passphrase, or Secret value.
   Synology snapshot requirement for `LIFE-08` checked and recorded as required
   in [docs/platform/recovery-bundle.md](recovery-bundle.md), and its recovery
   bundle passphrase, for the post-mutation bundle step.
-- The admin kubeconfig at `~/.kube/config` with context `k3s-ansible`, plus
+- The admin kubeconfig at `~/.kube/config` with context `alexandria-talos`, plus
   `kubectl` and `python3`.
 - The [read-only credential](readonly-credential.md), issued and unexpired: the
   readiness commands here run without `--context`.
@@ -170,7 +170,7 @@ repository root before the next verification command.
    names and status, never their data:
 
    ```bash
-   kubectl --context k3s-ansible -n external-secrets get secret \
+   kubectl --context alexandria-talos -n external-secrets get secret \
      bitwarden-platform-token bitwarden-mouseion-token
    ```
 
