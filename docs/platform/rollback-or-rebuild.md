@@ -12,11 +12,14 @@ Run everything from the trusted control machine.
 
 - A checkout of `alexandria-infra` and access to the
   `alexandria-platform` repository.
-- The admin kubeconfig at `~/.kube/config` with context `k3s-ansible`, plus
+- The admin kubeconfig at `~/.kube/config` with context `alexandria-talos`, plus
   `kubectl`, `python3`, and `ansible-playbook` with the collections pinned in
   `ansible/requirements.yml`. `site.yml` also needs the tools and Python
   packages in the
   [rebuild prerequisites](rebuild-from-empty-nodes.md#prerequisites).
+- `talosctl` and `~/.config/alexandria/talos/talosconfig`, to inspect a Node.
+  If the file is gone, make it again as in
+  [break-glass access](break-glass-argocd-port-forward.md#make-talosconfig-again).
 - The Ansible Vault passphrase in a protected file or prompt when a Bootstrap
   playbook will run; never on a command line or in logs.
 - The Synology recovery share at `/srv/alexandria-recovery`, with the Synology
@@ -57,21 +60,34 @@ context so that they also work on a rebuilt cluster where the
 
 ```bash
 date -u +%FT%TZ
-python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
+python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos
 python3 scripts/verify_platform.py \
   --gate cilium-healthy \
   --gate argocd-healthy \
   --gate legacy-datapath-absent \
   --gate ownership-disjoint \
-  --context k3s-ansible
+  --context alexandria-talos
 ```
 
 If a gate result is unclear, inspect only with read-only queries:
 
 ```bash
-kubectl --context k3s-ansible get nodes
-kubectl --context k3s-ansible -n kube-system get daemonset,deployment
-kubectl --context k3s-ansible -n argocd get applications
+kubectl --context alexandria-talos get nodes
+kubectl --context alexandria-talos -n kube-system get daemonset,deployment
+kubectl --context alexandria-talos -n argocd get applications
+```
+
+A Node has no SSH. Inspect it with `talosctl`, which also changes nothing.
+`health` asks the Master `192.168.0.10` about the whole cluster; give the other
+commands the address of the Node in question, here `node02`:
+
+```bash
+TALOSCONFIG_FILE="$HOME/.config/alexandria/talos/talosconfig"
+NODE=192.168.0.11
+talosctl --talosconfig "$TALOSCONFIG_FILE" --nodes 192.168.0.10 health
+talosctl --talosconfig "$TALOSCONFIG_FILE" --nodes "$NODE" services
+talosctl --talosconfig "$TALOSCONFIG_FILE" --nodes "$NODE" logs kubelet --tail 100
+talosctl --talosconfig "$TALOSCONFIG_FILE" --nodes "$NODE" dmesg
 ```
 
 Choose the action from these observations:
@@ -98,16 +114,37 @@ declaration from the canonical trusted checkout:
 ```bash
 cd ansible
 ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml \
-  --limit k3s_cluster,localhost --forks=1
+  --limit localhost
 cd ..
 ```
 
-`--limit k3s_cluster,localhost` avoids changes to the Standalone VMs. If the
+`--limit localhost` avoids changes to the Standalone VMs; the playbook reaches
+the Nodes through the Talos API. If the
 failed change was made live rather than in source, treat it as an emergency
 change and follow [return to Git](return-to-git.md); never keep the live value
 as the new declaration without a reviewed source change.
 
+### Check the result
+
+Rerun the local and end-to-end gates after the rollback:
+
+```bash
+python3 scripts/validate_repository.py all
+python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos
+python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos \
+  --report docs/evidence/platform/
+```
+
+If the hard gate persists after one source-level corrective attempt or 60
+minutes of diagnosis, restore the previous declaration and rerun both gates.
+If the prior declaration still cannot reproduce the previous verdict, stop
+rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
+
 ### Give local storage back to k3s
+
+This is #255's own rollback, on k3s. It is not part of going back from Talos,
+which is [Going back](switch-to-talos.md#going-back). It needs a checkout whose
+`cluster_platform` is `k3s` in `ansible/group_vars/all/vars.yml`; stop otherwise.
 
 Argo CD supplies the `local-path` StorageClass, and k3s runs with
 `--disable=local-storage` (`BOOT-03`, `WORKLOAD-07`, ADR 0010 §6). Going back
@@ -142,7 +179,7 @@ provisioners never own one class.
 5. In this repository, revert the commit that added `--disable=local-storage`.
    If `storage` has left `docs/validation/readiness-allowlist.json`, put it back
    with an open issue, because that gate looks for the Argo CD package. Merge,
-   then run the playbook as above.
+   then run the playbook as above, but with `--limit k3s_cluster,localhost --forks=1`.
 6. Confirm that `local-path` is back, as the only default:
 
    ```bash
@@ -150,7 +187,19 @@ provisioners never own one class.
    kubectl --context k3s-ansible -n kube-system get deployment local-path-provisioner
    ```
 
+7. Run the local and end-to-end gates:
+
+   ```bash
+   python3 scripts/validate_repository.py all
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible \
+     --report docs/evidence/platform/
+   ```
+
 ### Give Metrics Server back to k3s
+
+This is #255's own rollback, on k3s. It is not part of going back from Talos,
+which is [Going back](switch-to-talos.md#going-back). It needs a checkout whose
+`cluster_platform` is `k3s` in `ansible/group_vars/all/vars.yml`; stop otherwise.
 
 Argo CD supplies Metrics Server, and k3s runs with `--disable=metrics-server`
 (`BOOT-03`, ADR 0010 §6). Both copies use the same `APIService` and
@@ -176,7 +225,7 @@ copy back. `kubectl top` does not work in between; nothing else uses metrics.
 4. In this repository, revert the commit that added `--disable=metrics-server`.
    If `metrics` has left `docs/validation/readiness-allowlist.json`, put it back
    with an open issue, because that gate looks for the Argo CD package. Merge,
-   then run the playbook as above.
+   then run the playbook as above, but with `--limit k3s_cluster,localhost --forks=1`.
 5. Confirm that the bundled copy is back:
 
    ```bash
@@ -184,21 +233,13 @@ copy back. `kubectl top` does not work in between; nothing else uses metrics.
    kubectl --context k3s-ansible top nodes
    ```
 
-### Check the result
+6. Run the local and end-to-end gates:
 
-Rerun the local and end-to-end gates after the rollback:
-
-```bash
-python3 scripts/validate_repository.py all
-python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible
-python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible \
-  --report docs/evidence/platform/
-```
-
-If the hard gate persists after one source-level corrective attempt or 60
-minutes of diagnosis, restore the previous declaration and rerun both gates.
-If the prior declaration still cannot reproduce the previous verdict, stop
-rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
+   ```bash
+   python3 scripts/validate_repository.py all
+   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible \
+     --report docs/evidence/platform/
+   ```
 
 ## Expected results
 
@@ -223,8 +264,8 @@ rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
 - Never roll back by editing live resources without a matching source change;
   Bootstrap changes are source-first and change one pin at a time unless the
   transition is inseparable (`BOOT-08`).
-- Never run `site.yml` without `--limit k3s_cluster,localhost`; `db01` and
-  `obj01` are out of scope.
+- Never run `site.yml` without `--limit localhost`, except where a step above
+  names another limit; `db01` and `obj01` are out of scope.
 - Never leave the built-in Argo CD administrator on; turn it on only as in
   [break-glass access](break-glass-argocd-port-forward.md), and off again.
 - Never pass the Vault passphrase on a command line, print a secret, or leave a
@@ -247,8 +288,9 @@ rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
   is recorded and restore the newest verified bundle as described there; never
   delete the newest good bundle or pass its passphrase on a command line.
 - If a forbidden legacy datapath resource is present, treat the network state
-  as ambiguous and rebuild with `playbooks/reset.yml` followed by
-  `playbooks/site.yml`.
+  as ambiguous and follow
+  [rebuild from empty Nodes](rebuild-from-empty-nodes.md), which replaces the
+  three Talos VMs.
 
 ## Retained evidence
 

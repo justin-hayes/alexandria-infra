@@ -111,8 +111,8 @@ Rotate every 180 days, and also immediately after any exposure or scope change (
 4. Once sign-in is on, wait for the `ExternalSecret` that creates `argocd/argocd-dex-github` to refresh. Then restart Dex, so that it cannot still hold the old secret, and sign in to `https://argocd.apps.justinhayes.me` in a private browser window:
 
    ```bash
-   kubectl --context k3s-ansible -n argocd rollout restart deployment/argocd-dex-server
-   kubectl --context k3s-ansible -n argocd rollout status deployment/argocd-dex-server
+   kubectl --context alexandria-talos -n argocd rollout restart deployment/argocd-dex-server
+   kubectl --context alexandria-talos -n argocd rollout status deployment/argocd-dex-server
    ```
 
 5. Only after steps 3 and 4 succeed, delete the old client secret on the App's page. Then repeat them, to prove that nothing depends on the deleted secret.

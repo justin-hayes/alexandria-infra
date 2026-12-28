@@ -1,6 +1,6 @@
 {
   "bootstrap": [
-    "k3s",
+    "talos",
     "gateway-api-crds",
     "cilium",
     "argo-cd"

@@ -438,7 +438,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("PASS api-reachable", output)
 
     def test_passing_bootstrap_verdict_exits_zero(self) -> None:
-        code, output, _ = self.run_command(["--verdict", "BootstrapReady"])
+        code, output, _ = self.run_command(["--platform", "k3s", "--verdict", "BootstrapReady"])
         self.assertEqual(code, 0, output)
         self.assertIn("BootstrapReady: granted", output)
         for gate in self.verify.BOOTSTRAP_GATES:
@@ -659,7 +659,7 @@ class VerifyPlatformTests(unittest.TestCase):
         allowlist = {"BootstrapReady": {"coredns-healthy": ISSUE_URL}}
         report_dir = self.tmp / "reports"
         code, output, _ = self.run_command(
-            ["--verdict", "BootstrapReady"],
+            ["--platform", "k3s", "--verdict", "BootstrapReady"],
             answers=answers,
             allowlist=allowlist,
             report=report_dir,
@@ -678,7 +678,7 @@ class VerifyPlatformTests(unittest.TestCase):
         allowlist = {"BootstrapReady": {"api-reachable": ISSUE_URL}}
         report_dir = self.tmp / "stale-reports"
         code, output, _ = self.run_command(
-            ["--verdict", "BootstrapReady"],
+            ["--platform", "k3s", "--verdict", "BootstrapReady"],
             allowlist=allowlist,
             report=report_dir,
         )
@@ -726,7 +726,7 @@ class VerifyPlatformTests(unittest.TestCase):
         report_dir = self.tmp / "reports"
         fixed_now = datetime(2026, 12, 25, 12, 34, 56, tzinfo=timezone.utc)
         code, output, _ = self.run_command(
-            ["--verdict", "BootstrapReady"],
+            ["--platform", "k3s", "--verdict", "BootstrapReady"],
             answers=passing_answers(fixed_now),
             report=report_dir,
             now=fixed_now,
@@ -4457,14 +4457,14 @@ class VerifyPlatformTests(unittest.TestCase):
             loaded,
             [
                 (str(readonly), "alexandria-readonly"),
-                ("~/.kube/config", "k3s-ansible"),
+                ("~/.kube/config", "alexandria-talos"),
             ],
         )
         self.assertEqual(
             {name for name, path in used if "/cert-manager/" in path},
             {"alexandria-readonly"},
         )
-        self.assertIn("PASS readonly-role: [admin context k3s-ansible] ", output)
+        self.assertIn("PASS readonly-role: [admin context alexandria-talos] ", output)
         self.assertNotIn("PASS certificates-internal: [", output)
 
     def root_with_variables(self, **variables: str) -> Path:
@@ -4598,7 +4598,7 @@ class VerifyPlatformTests(unittest.TestCase):
                     self.verify.RecordedCluster, "_recorded", recording
                 ):
                     code, output, _ = self.run_command(
-                        ["--gate", gate],
+                        ["--platform", "k3s", "--gate", gate],
                         answers=answers,
                         root=self.repository_root_with_split_dns_tfvars(f"{verdict}-{gate}"),
                         now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
@@ -4636,7 +4636,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ("PlatformReady", self.build_platform_ready_answers()),
             ("MouseionOnboardingReady", self.build_mouseion_ready_answers()),
         ):
-            arguments = []
+            arguments = ["--platform", "k3s"]
             for gate in self.verify.VERDICT_GATES[verdict]:
                 if gate not in self.verify.ADMIN_GATES | {"readonly-credential"}:
                     arguments.extend(["--gate", gate])

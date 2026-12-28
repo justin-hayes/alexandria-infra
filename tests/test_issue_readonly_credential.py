@@ -171,7 +171,7 @@ class IssueReadonlyCredentialTests(unittest.TestCase):
             "--kubeconfig",
             str(self.home / ".kube/config"),
             "--context",
-            "k3s-ansible",
+            "alexandria-talos",
         ]
         for call in self.calls():
             self.assertEqual(call[:4], admin)

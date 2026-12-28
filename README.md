@@ -3,8 +3,8 @@
 ## Introduction
 
 Alexandria is a homelab on one Proxmox server and a Synology NAS. It runs a
-three-Node k3s cluster, a shared PostgreSQL Database VM (`db01`), a Garage
-Object store VM (`obj01`), and Mouseion. The infrastructure is defined in code
+three-Node Kubernetes cluster on Talos Linux, a shared PostgreSQL Database VM
+(`db01`), a Garage Object store VM (`obj01`), and Mouseion. The infrastructure is defined in code
 with OpenTofu and Ansible so the Bootstrap substrate and Standalone VMs can be
 rebuilt from Git and backups.
 
@@ -13,12 +13,12 @@ rebuilt from Git and backups.
 ```mermaid
 flowchart TB
   subgraph Proxmox["Proxmox server"]
-    subgraph Cluster["k3s cluster: one Master and two Workers"]
+    subgraph Cluster["Talos cluster: one Master and two Workers"]
       node01["node01 (Master)"]
       node02["node02 (Worker)"]
       node03["node03 (Worker)"]
       ArgoCD["Argo CD"]
-      Bootstrap["Bootstrap substrate: K3s, Cilium, Gateway API, Argo CD"]
+      Bootstrap["Bootstrap substrate: Talos, Kubernetes, Cilium, Gateway API, Argo CD"]
       Reconciled["Reconciled platform"]
     end
     db01["db01: Database VM, PostgreSQL 19"]
@@ -63,8 +63,10 @@ Reconciled platform that Argo CD reconciles.
 
 Working now:
 
-- The three-Node cluster runs the Bootstrap substrate: K3s, Cilium, Gateway API
-  CRDs, and Argo CD, proven at `BootstrapReady`.
+- The three-Node cluster's Bootstrap substrate is Talos Linux, Kubernetes,
+  Cilium, Gateway API CRDs, and Argo CD. `BootstrapReady` was proven on the k3s
+  cluster before it; on Talos it is not proven until the switch's dated report is
+  committed under `docs/evidence/platform/`.
 - The Database VM `db01` runs PostgreSQL 19 with encrypted pgBackRest backups
   to the Synology NAS; its recovery drill passed.
 - The Object store VM `obj01` runs Garage with encrypted restic snapshots to
@@ -88,9 +90,10 @@ In progress:
 
 ## Finding your way around
 
-- `tofu/` — OpenTofu (bpg/proxmox): three Nodes and Standalone VMs `db01` and
-  `obj01`, cloned from Template `9000` with Cloud-init static IPs and sizing.
-- `ansible/` — Ansible: Standalone VM baseline, Bootstrap substrate (K3s,
+- `tofu/` — OpenTofu (bpg/proxmox): three Nodes from the pinned Talos image,
+  and Standalone VMs `db01` and `obj01`, cloned from Template `9000` with
+  Cloud-init static IPs and sizing.
+- `ansible/` — Ansible: Standalone VM baseline, Bootstrap substrate (Talos,
   Gateway API CRDs, Cilium/Hubble, Argo CD), and the `db01` and `obj01`
   playbooks.
 - `scripts/` — readiness command, Bitwarden authority wizard, recovery bundle,
@@ -98,7 +101,7 @@ In progress:
   result check, and validation runner.
 - `tests/` — credential-free policy, procedure, and playbook tests.
 - `docs/adr/` — accepted decision records.
-- `docs/spec/` — infrastructure build runbook and the k3s platform
+- `docs/spec/` — infrastructure build runbook and the platform
   implementation specification.
 - `docs/platform/` — rebuild, recovery-bundle, credential, and Argo CD operator
   runbooks.

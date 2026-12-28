@@ -1,10 +1,10 @@
-# K3s platform implementation specification
+# Platform implementation specification
 
 Status: decision-complete implementation handoff
 
 ## Destination
 
-Evolve the existing three-Node k3s cluster into a recoverable Bootstrap substrate
+Evolve the existing three-Node cluster into a recoverable Bootstrap substrate
 and a Git-reconciled platform based on Cilium/Hubble, Argo CD, Gateway API,
 cert-manager, External Secrets, and Tailscale. The resulting platform must reach
 `MouseionOnboardingReady` without deploying Mouseion or PostgreSQL.
@@ -61,8 +61,8 @@ to the stable requirement IDs defined here.
 
 | Repository or authority | Owns | Must not own |
 | --- | --- | --- |
-| `alexandria-infra` | OpenTofu infrastructure, Node and Standalone VM configuration, K3s, Gateway API CRDs, Cilium/Hubble, Argo CD controllers and configuration (including `argocd-cm`, `argocd-cmd-params-cm`, and `argocd-rbac-cm`), the root Application, pre-ESO credentials, recovery bundle, the readiness command (the live verifier for all three verdicts), PostgreSQL procedures | Reconciled platform resources or Mouseion application releases |
-| `alexandria-platform` | Projects, platform child Applications, Argo CD's route, cert-manager, ESO, Tailscale Operator resources, private DNS, Gateway and routes, the local storage provisioner and its `local-path` StorageClass, Metrics Server and its `APIService`, Workload boundaries | K3s, Cilium/Hubble, Gateway API CRDs, Argo CD controllers or configuration, root Application, pre-ESO credentials |
+| `alexandria-infra` | OpenTofu infrastructure, Talos machine configuration and Standalone VM configuration, Kubernetes on Talos, Gateway API CRDs, Cilium/Hubble, Argo CD controllers and configuration (including `argocd-cm`, `argocd-cmd-params-cm`, and `argocd-rbac-cm`), the root Application, pre-ESO credentials, recovery bundle, the readiness command (the live verifier for all three verdicts), PostgreSQL procedures | Reconciled platform resources or Mouseion application releases |
+| `alexandria-platform` | Projects, platform child Applications, Argo CD's route, cert-manager, ESO, Tailscale Operator resources, private DNS, Gateway and routes, the local storage provisioner and its `local-path` StorageClass, Metrics Server and its `APIService`, Workload boundaries | Talos, Kubernetes, Cilium/Hubble, Gateway API CRDs, Argo CD controllers or configuration, root Application, pre-ESO credentials |
 | `mouseion` | Application source, two runtime images, versioned OCI Helm chart, separately versioned dictionary index image, release metadata, runtime health behavior | Homelab-specific values, namespace guardrails, platform credentials, PostgreSQL deployment |
 | Bitwarden Secrets Manager | Runtime platform and Mouseion secret values | Bootstrap-only credentials or a second recovery export |
 | Synology | Encrypted infrastructure recovery bundles, the PostgreSQL backup repository, and the object storage backup repository | Live PostgreSQL data or a second runtime-secret authority |
@@ -71,21 +71,23 @@ to the stable requirement IDs defined here.
 
 ### Bootstrap substrate
 
-- **BOOT-01:** Ansible exclusively owns Node prerequisites, host networking,
-  K3s installation and membership, the K3s join token, Gateway API CRDs,
-  Cilium/Hubble, Argo CD namespaces/CRDs/controllers, all Argo CD configuration
+- **BOOT-01:** Ansible exclusively owns the Talos machine configuration,
+  including host networking and the Node firewall, applied through the Talos API
+  from `talosctl` patch files, the Kubernetes installation and Node membership
+  that it brings, the Talos secrets, Gateway API CRDs, Cilium/Hubble, Argo CD namespaces/CRDs/controllers, all Argo CD configuration
   including `argocd-cm`, `argocd-cmd-params-cm`, and `argocd-rbac-cm`, one root
   `Application`, and every credential required before ESO is healthy
   ([ADR 0008](../adr/0008-cilium-gateway-and-readiness-command.md) §3).
 - **BOOT-02:** Bootstrap is operator-invoked from the trusted control machine,
   reconciles complete pinned state on every run, and leaves Argo-owned resources
   untouched.
-- **BOOT-03:** K3s is pinned to `v1.36.8+k3s1`, uses IPv4 Pod CIDR
-  `10.42.0.0/16` and Service CIDR `10.43.0.0/16`, and disables Flannel, the
-  bundled network-policy controller, kube-proxy, Traefik, ServiceLB, the
-  bundled local storage provisioner, and the bundled Metrics Server while
-  retaining CoreDNS. Argo CD supplies local storage (`WORKLOAD-07`) and Metrics
-  Server instead (ADR 0010 §6).
+- **BOOT-03:** Talos and its Kubernetes version are pinned by `talos_version`
+  and `kubernetes_version` in `ansible/group_vars/all/vars.yml`. The cluster
+  uses IPv4 Pod CIDR `10.42.0.0/16` and Service CIDR `10.43.0.0/16`, and
+  disables Flannel, kube-proxy, and the forwarding of cluster DNS to the host
+  while retaining CoreDNS. Talos bundles no local storage provisioner or Metrics
+  Server: Argo CD supplies local storage (`WORKLOAD-07`) and Metrics Server
+  (ADR 0010 §6).
 - **BOOT-04:** Ansible installs standard Gateway API `v1.6.3` CRDs for
   `GatewayClass`, `Gateway`, `HTTPRoute`, `GRPCRoute`, `TLSRoute`,
   `BackendTLSPolicy`, and `ReferenceGrant`; it installs no experimental CRDs,
@@ -111,7 +113,7 @@ to the stable requirement IDs defined here.
   north-south datapath owner, with kube-proxy replacement and L7 proxying
   enabled. `socketLB.hostNamespaceOnly` is true, which keeps socket load
   balancing out of Pods (ADR 0008 §2).
-- **NET-02:** Cilium uses IPv4 cluster-pool IPAM and VXLAN encapsulation. UDP
+- **NET-02:** Cilium uses IPv4 `kubernetes` IPAM and VXLAN encapsulation. UDP
   8472 is permitted only among Nodes, and Pod routes are not advertised to the
   LAN.
 - **NET-03:** One Cilium agent and one standalone Envoy run per Node; one
@@ -397,8 +399,8 @@ live in [`docs/garage/`](../garage/README.md).
 
 ### Lifecycle and recovery
 
-- **LIFE-01:** Installation order is external prerequisites; K3s and Gateway
-  API CRDs; Cilium/Hubble; Argo CD and staged root handoff; certificate
+- **LIFE-01:** Installation order is external prerequisites; Talos machine
+  configuration, etcd and Kubernetes; Gateway API CRDs; Cilium/Hubble; Argo CD and staged root handoff; certificate
   foundation; ESO/stores/canaries; public wildcard certificate; Tailscale
   Operator; private DNS/Connector; split DNS; Gateway exposure; access; Workload
   boundaries.
@@ -427,9 +429,9 @@ live in [`docs/garage/`](../garage/README.md).
   ten transaction versions and twelve monthly versions under Synology
   snapshots.
 - **LIFE-09:** Initial commissioning and annual exercises rebuild the actual
-  three-Node cluster from clean Nodes and a clean checkout to `PlatformReady`
-  within four hours, assuming declared external authorities and the Template
-  are available.
+  three-Node cluster from empty Talos VMs, created from the pinned Talos image,
+  and a clean checkout to `PlatformReady` within four hours, assuming declared
+  external authorities and the Talos image are available.
 - **LIFE-10:** Security and patch updates are reviewed monthly. Known-exploited
   or critical fixes apply within seven days; other supported security and patch
   releases within 30 days. Nothing auto-merges or auto-upgrades.
@@ -445,6 +447,7 @@ live in [`docs/garage/`](../garage/README.md).
   CRDs/controllers; exact repository access; successful staged root handoff;
   zero Ansible/Argo ownership overlap; and Node ports that, probed from the
   trusted control machine, answer only where the platform allows (`NET-02`).
+  Its report names the Talos and Kubernetes versions.
 - **READY-02:** `PlatformReady` requires every gate that the readiness command
   holds for it to pass (ADR 0008 §4). Those gates cover healthy Bitwarden stores
   and canaries; only the Gateway `/32` advertised; healthy private DNS, split DNS,

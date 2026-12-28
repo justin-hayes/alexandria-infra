@@ -461,6 +461,7 @@ class StandaloneVMBaselineTests(_DockerCommandTestCase):
                 return harness.run_playbook(
                     "ansible/playbooks/site.yml",
                     groups={"k3s_cluster": [node, peer]},
+                    extra_vars={"cluster_platform": "k3s"},
                     limit=node,
                     extra_env={"ANSIBLE_RUN_TAGS": "node-firewall"},
                 )
