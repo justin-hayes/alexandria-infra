@@ -229,7 +229,7 @@ on the trusted control machine with the
 (`~/.kube/alexandria-readonly.config`). The gates `repository-scope`,
 `ownership-disjoint`, `tailscale-operator`, `gateway-route`, `readonly-role` and
 `argocd-local-access`
-need more, so they use the admin context named by `kube_context` in
+need more, so they use the admin context that `cluster_platform` selects in
 `group_vars` from `~/.kube/config`, and mark their output
 `[admin context <name>]`. With `--kubeconfig` or `--context`, every gate uses
 that instead, except `readonly-credential`, which always uses the read-only

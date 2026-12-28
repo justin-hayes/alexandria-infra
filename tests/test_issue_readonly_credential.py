@@ -242,6 +242,17 @@ class IssueReadonlyCredentialTests(unittest.TestCase):
         for call in self.calls():
             self.assertEqual(call[2:4], ["--context", "alexandria-talos"])
 
+    def test_reads_quoted_values_as_yaml_does(self) -> None:
+        script = self.script_beside()
+        variables = script.parents[1] / "ansible/group_vars/all/vars.yml"
+        variables.write_text(
+            'cluster_platform: "talos"\n' "kube_context_talos: 'alexandria-talos'\n",
+            encoding="utf-8",
+        )
+        result = self.run_script(script=script)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.calls()[0][2:4], ["--context", "alexandria-talos"])
+
     def test_stops_when_the_platform_or_its_context_is_missing_or_unknown(
         self,
     ) -> None:

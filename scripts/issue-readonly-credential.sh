@@ -58,7 +58,7 @@ EOF
 # The value of one plain top-level variable in group_vars.
 group_variable() {
   local value
-  value=$(sed -n "s/^$1:[[:space:]]*\([^[:space:]#]*\).*$/\1/p" \
+  value=$(sed -n "s/^$1:[[:space:]]*[\"']\{0,1\}\([^[:space:]#\"']*\).*$/\1/p" \
     "$ROOT_DIR/ansible/group_vars/all/vars.yml") \
     || die "cannot read $1 from group_vars"
   [[ -n "$value" ]] || die "$1 is missing from group_vars"
