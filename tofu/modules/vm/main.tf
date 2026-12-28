@@ -1,6 +1,8 @@
 resource "proxmox_virtual_environment_vm" "vm" {
   name      = var.vm_name
   node_name = var.proxmox_node
+  started   = var.started
+  on_boot   = var.on_boot
 
   clone {
     vm_id = var.template_id
@@ -65,6 +67,17 @@ resource "proxmox_virtual_environment_vm" "vm" {
 
 output "vm_name" {
   value = var.vm_name
+}
+
+# Planned settings, for tofu test, which cannot read a module's resources.
+output "planned" {
+  value = {
+    name        = proxmox_virtual_environment_vm.vm.name
+    started     = proxmox_virtual_environment_vm.vm.started
+    on_boot     = proxmox_virtual_environment_vm.vm.on_boot
+    clone_vm_id = one(proxmox_virtual_environment_vm.vm.clone[*].vm_id)
+    disks       = [for d in proxmox_virtual_environment_vm.vm.disk : [d.interface, d.size]]
+  }
 }
 
 moved {

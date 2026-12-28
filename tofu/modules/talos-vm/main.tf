@@ -2,6 +2,7 @@ resource "proxmox_virtual_environment_vm" "vm" {
   name      = var.name
   node_name = var.proxmox_node
   started   = var.started
+  on_boot   = var.on_boot
 
   bios    = "ovmf"
   machine = "q35"
@@ -72,9 +73,12 @@ resource "proxmox_virtual_environment_vm" "vm" {
 #
 # Ingress is accepted only from `var.firewall_allowed_sources`; other hosts on
 # the LAN are dropped before Talos machine configuration loads and opens the
-# Talos API. Outbound stays accepted (Proxmox's default output policy) so image
-# pulls, DNS, cluster traffic and Pod egress work; the Talos machine firewall
-# restricts the Node's own listening ports.
+# Talos API. The allowed sources must include the Pod range: Cilium sends
+# traffic from a Pod to another Node's own address outside the tunnel, so
+# without it Hubble Relay and Metrics Server could be cut off. Outbound stays
+# accepted (Proxmox's default output policy) so image pulls, DNS, cluster
+# traffic and Pod egress work; the Talos machine firewall restricts the Node's
+# own listening ports.
 resource "proxmox_virtual_environment_firewall_options" "vm" {
   depends_on = [proxmox_virtual_environment_vm.vm]
 
