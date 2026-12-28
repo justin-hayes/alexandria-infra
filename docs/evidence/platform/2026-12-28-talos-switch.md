@@ -79,10 +79,10 @@ the stale entry. It passes `verify`, but must not be restored.
 | Access policy | the operator may sync, another account may not read |
 | Final OpenTofu plan | no changes |
 | Recovery bundle `alexandria-recovery-20261228T145456Z`, made afterwards | `verify` passed, 10 files |
-| Mouseion, `db01` and `obj01`, every 15 seconds from 12:41 to 14:54 | answered all 533 checks |
+| Mouseion, `db01` and `obj01`, every 15 seconds from 12:41 to 15:08 | answered all 586 checks |
 | Wildcard certificates in seven days | at least 3 issued, at most 5; the limit is 5 |
-| GitHub sign-in, browser and command line | PENDING |
-| Mouseion from a phone, and the health checks of `db01` and `obj01` | PENDING |
+| GitHub sign-in, browser and command line | passed |
+| Mouseion from a phone, and the health checks of `db01` and `obj01` | opens; green |
 
 The availability checks ran from the control machine: HTTP for Mouseion, and an
 open port for `db01` and `obj01`.
