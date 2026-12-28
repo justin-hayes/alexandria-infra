@@ -361,7 +361,7 @@ to the stable requirement IDs defined here.
   most 50. A separate read-only login serves copies of Mouseion's data.
 - **DATA-08:** Bitwarden is authoritative for database passwords. Ansible fetches
   them transiently to reconcile roles. ESO delivers Mouseion's password to the
-  cluster from the same value. It also delivers Mouseion's LLM key from Bitwarden
+  cluster from the same value
   ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §2). dev01 holds a
   consumed copy in Compose's `.env` only until Compose there is retired
   (ADR 0013 §5).
