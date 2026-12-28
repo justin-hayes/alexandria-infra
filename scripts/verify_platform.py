@@ -42,7 +42,12 @@ INVENTORY_RELATIVE = Path("ansible/inventory.yml")
 ARGOCD_PLAYBOOK_RELATIVE = Path("ansible/playbooks/bootstrap-argocd.yml")
 POSTGRESQL_CA_RELATIVE = Path("ansible/files/postgresql-ca.crt")
 
-VERDICTS = ("BootstrapReady", "PlatformReady", "MouseionOnboardingReady")
+VERDICTS = (
+    "BootstrapReady",
+    "PlatformReady",
+    "MouseionOnboardingReady",
+    "MouseionReady",
+)
 BOOTSTRAP_GATES = (
     "api-reachable",
     "nodes-ready",
@@ -88,11 +93,20 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
         "mouseion-inputs",
         "mouseion-release",
     ),
+    "MouseionReady": PLATFORM_GATES
+    + (
+        "mouseion-bindings",
+        "mouseion-inputs",
+        "mouseion-active",
+        "mouseion-deployed",
+        "mouseion-serving",
+    ),
 }
 # A verdict also applies the allowlist entries of the verdicts it includes
 # (ADR 0008 §4).
 PREREQUISITE_VERDICTS: dict[str, tuple[str, ...]] = {
     "MouseionOnboardingReady": ("PlatformReady",),
+    "MouseionReady": ("PlatformReady",),
 }
 PLATFORM_K3S = "k3s"
 PLATFORM_TALOS = "talos"
@@ -159,6 +173,7 @@ ADMIN_GATES = frozenset(
         "readonly-role",
         "argocd-local-access",
         "mouseion-boundary",
+        "mouseion-active",
         "mouseion-bindings",
         "mouseion-release",
     }
@@ -414,7 +429,13 @@ READONLY_LOG_PODS_PATH = (
     "/api/v1/namespaces/kube-system/pods?labelSelector=k8s-app%3Dkube-dns"
 )
 MOUSEION_NAMESPACE = "mouseion"
+MOUSEION_APPLICATION = "mouseion"
 MOUSEION_SERVICE_ACCOUNT = "mouseion"
+MOUSEION_HOST = "mouseion.apps.justinhayes.me"
+MOUSEION_LOGIN_PATH = "/login"
+MOUSEION_HTTPS_PORT = 443
+MOUSEION_NAME_LABEL = "app.kubernetes.io/name"
+MOUSEION_COMPONENT_LABEL = "app.kubernetes.io/component"
 MOUSEION_USER = (
     f"system:serviceaccount:{MOUSEION_NAMESPACE}:{MOUSEION_SERVICE_ACCOUNT}"
 )
@@ -437,6 +458,7 @@ MOUSEION_LABELS = {
 }
 MOUSEION_BOUNDARY_APPLICATION = "mouseion-boundary"
 MOUSEION_GATEWAY_LABEL = "alexandria.io/gateway-access"
+MOUSEION_LIFECYCLE_LABEL = "alexandria.io/lifecycle"
 MOUSEION_QUOTA = {
     "pods": "30",
     "services": "10",
@@ -614,6 +636,7 @@ MOUSEION_RELEASE_URL = (
 )
 MOUSEION_IMAGES = ("web", "nlp", "dictionary")
 MOUSEION_IMAGE_REPOSITORY = "ghcr.io/justin-hayes/mouseion"
+MOUSEION_PODS_PATH = f"{_MOUSEION_PATH}/pods"
 IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 RELEASE_VERSION = re.compile(r"[0-9][A-Za-z0-9.+-]{0,63}")
 NODE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
@@ -1039,6 +1062,10 @@ DIAL_PROTOCOL_FAILURE_MARKERS = (
 
 class ClusterUnreachable(Exception):
     """The API answer could not be obtained or parsed (exit 2)."""
+
+
+class ConnectionFailed(ClusterUnreachable):
+    """An HTTPS probe could not reach or read its peer (exit 2 unless a gate fails it)."""
 
 
 class GateFailed(Exception):
@@ -1657,7 +1684,7 @@ class HttpProbeClient:
                         f"certificate verification failed for {hostname}: {detail}"
                     ) from error
                 except OSError as error:
-                    raise ClusterUnreachable(
+                    raise ConnectionFailed(
                         f"HTTPS connection to {hostname} via {address}:{port} failed: {type(error).__name__}"
                     ) from error
                 with tls:
@@ -1679,13 +1706,13 @@ class HttpProbeClient:
                                 break
                             response.extend(chunk)
                     except OSError as error:
-                        raise ClusterUnreachable(
+                        raise ConnectionFailed(
                             f"HTTPS response from {hostname} via {address}:{port} failed: {type(error).__name__}"
                         ) from error
         except (TlsCertificateError, ClusterUnreachable):
             raise
         except OSError as error:
-            raise ClusterUnreachable(
+            raise ConnectionFailed(
                 f"HTTPS connection to {address}:{port} failed: {type(error).__name__}"
             ) from error
         raw_response = bytes(response)
@@ -1864,7 +1891,7 @@ class RecordedHttpProbeClient:
         if error == "certificate":
             raise TlsCertificateError("recorded certificate verification failed")
         if error is not None:
-            raise ClusterUnreachable("recorded HTTPS probe failed")
+            raise ConnectionFailed("recorded HTTPS probe failed")
         status = entry.get("status")
         if not isinstance(status, int) or isinstance(status, bool):
             raise ClusterUnreachable("recorded HTTPS status is malformed")
@@ -4247,23 +4274,46 @@ def _mouseion_application_problems(context: Evaluation) -> list[str]:
     return [f"Applications use the {MOUSEION_NAMESPACE} project: " + _summarize(using)]
 
 
-def gate_mouseion_boundary(context: Evaluation) -> tuple[bool, str]:
+def _mouseion_boundary_problems(
+    context: Evaluation,
+    *,
+    lifecycle: str,
+    gateway_access: str | None,
+    forbid_mouseion_project: bool,
+) -> list[str]:
     namespace = _get_json(context, _MOUSEION_PATH, "Namespace mouseion")
     if namespace is None:
-        return False, f"Namespace {MOUSEION_NAMESPACE} not found"
+        return [f"Namespace {MOUSEION_NAMESPACE} not found"]
     labels = _labels(namespace)
+    expected = {
+        **MOUSEION_LABELS,
+        MOUSEION_LIFECYCLE_LABEL: lifecycle,
+    }
+    if gateway_access is not None:
+        expected[MOUSEION_GATEWAY_LABEL] = gateway_access
     problems: list[str] = []
-    wrong = [key for key, value in MOUSEION_LABELS.items() if labels.get(key) != value]
+    wrong = [key for key, value in expected.items() if labels.get(key) != value]
     if wrong:
         problems.append("Namespace labels wrong or missing: " + _summarize(wrong))
-    if MOUSEION_GATEWAY_LABEL in labels:
+    if gateway_access is None and MOUSEION_GATEWAY_LABEL in labels:
         problems.append(f"Namespace carries {MOUSEION_GATEWAY_LABEL}")
     problems.extend(_mouseion_boundary_application_problems(context))
     problems.extend(_untracked(namespace, "", "Namespace"))
-    problems.extend(_mouseion_application_problems(context))
+    if forbid_mouseion_project:
+        problems.extend(_mouseion_application_problems(context))
     problems.extend(_mouseion_object_problems(context))
     problems.extend(_mouseion_dry_run_problems(context))
     problems.extend(_mouseion_permission_problems(context))
+    return problems
+
+
+def gate_mouseion_boundary(context: Evaluation) -> tuple[bool, str]:
+    problems = _mouseion_boundary_problems(
+        context,
+        lifecycle="admitted",
+        gateway_access=None,
+        forbid_mouseion_project=True,
+    )
     if problems:
         return False, "; ".join(problems)
     return (
@@ -4276,6 +4326,27 @@ def gate_mouseion_boundary(context: Evaluation) -> tuple[bool, str]:
         f"{len(MOUSEION_REFUSED)} reviewed actions and no binding beyond the "
         "default self-service grants reaches it; no Application uses the "
         "mouseion project",
+    )
+
+
+def gate_mouseion_active(context: Evaluation) -> tuple[bool, str]:
+    problems = _mouseion_boundary_problems(
+        context,
+        lifecycle="active",
+        gateway_access="true",
+        forbid_mouseion_project=False,
+    )
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        "Application mouseion-boundary owns Namespace mouseion, active with "
+        "Gateway access, with the declared labels, quota, container limits, "
+        "tokenless ServiceAccount and default deny; dry runs were refused by Pod "
+        "Security (privileged) and the LimitRange CPU maximum (5 CPUs) and "
+        f"applied the defaults; {MOUSEION_USER} is refused all "
+        f"{len(MOUSEION_REFUSED)} reviewed actions and no binding beyond the "
+        "default self-service grants reaches it",
     )
 
 
@@ -4616,6 +4687,140 @@ def _mouseion_release(context: Evaluation) -> Release:
         for key, digest in digests.items()
     )
     return Release(digests, f"alexandria-platform {revision}; {pins}")
+
+
+def _pinned_image(name: str, digest: str) -> str:
+    return f"{MOUSEION_IMAGE_REPOSITORY}/{name}@{digest}"
+
+
+def _mouseion_deployed_pod_problems(
+    pod: dict[str, Any], component: str, release: Release
+) -> list[str]:
+    name = _name(pod)
+    spec = _spec(pod)
+    expected = _pinned_image(component, release.digests[component])
+    problems: list[str] = []
+    containers = _objects(spec.get("containers"), f"Pod {name} containers")
+    init_containers = _objects(
+        spec.get("initContainers"), f"Pod {name} initContainers"
+    )
+    if not containers:
+        problems.append(f"{component} Pod {name} has no containers")
+    for field, entries in (("container", containers), ("initContainer", init_containers)):
+        for entry in entries:
+            container = entry.get("name")
+            label = container if isinstance(container, str) and container else field
+            image = entry.get("image")
+            if not isinstance(image, str) or not image:
+                problems.append(
+                    f"{component} Pod {name} {field} {label} has no image"
+                )
+            elif image != expected:
+                problems.append(
+                    f"{component} Pod {name} {field} {label} does not run the "
+                    f"pinned {component} image"
+                )
+    if component == "web":
+        dictionary = _pinned_image("dictionary", release.digests["dictionary"])
+        references: list[str] = []
+        for volume in _objects(spec.get("volumes"), f"Pod {name} volumes"):
+            if "image" not in volume:
+                continue
+            image = volume.get("image")
+            if not isinstance(image, dict):
+                raise ClusterUnreachable(f"malformed Pod {name} volume image")
+            reference = image.get("reference")
+            if not isinstance(reference, str) or not reference:
+                problems.append(
+                    f"web Pod {name} has an image volume without a reference"
+                )
+            else:
+                references.append(reference)
+        if not references:
+            problems.append(f"web Pod {name} has no image volume")
+        elif any(reference != dictionary for reference in references):
+            problems.append(
+                f"web Pod {name} image volume does not use the pinned dictionary image"
+            )
+    return problems
+
+
+def gate_mouseion_deployed(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    name = MOUSEION_APPLICATION
+    application = _get_json(
+        context,
+        f"/apis/argoproj.io/v1alpha1/namespaces/argocd/applications/{name}",
+        f"Application {name}",
+    )
+    if application is None:
+        problems.append(f"Application argocd/{name} not found")
+    else:
+        if _spec(application).get("project") != MOUSEION_NAMESPACE:
+            problems.append(
+                f"Application {name} is not of project {MOUSEION_NAMESPACE}"
+            )
+        sync = _status(application).get("sync")
+        sync_status = sync.get("status") if isinstance(sync, dict) else None
+        if sync_status != "Synced":
+            problems.append(f"Application {name} is not Synced")
+        health = _status(application).get("health")
+        health_status = health.get("status") if isinstance(health, dict) else None
+        if health_status != "Healthy":
+            problems.append(f"Application {name} is not Healthy")
+    for claim_name in MOUSEION_CLAIMS:
+        label = f"PersistentVolumeClaim {MOUSEION_NAMESPACE}/{claim_name}"
+        claim = _get_json(
+            context,
+            f"{_MOUSEION_PATH}/persistentvolumeclaims/{claim_name}",
+            label,
+        )
+        if claim is None:
+            problems.append(f"{label} missing")
+        elif _status(claim).get("phase") != "Bound":
+            problems.append(f"{label} is not Bound")
+    try:
+        pods = _list_items(context, MOUSEION_PODS_PATH, "mouseion Pods")
+    except GateFailed as error:
+        problems.append(str(error))
+        pods = []
+    running: dict[str, list[dict[str, Any]]] = {}
+    for component in ("web", "nlp"):
+        running[component] = [
+            pod
+            for pod in pods
+            if _labels(pod).get(MOUSEION_NAME_LABEL) == MOUSEION_NAMESPACE
+            and _labels(pod).get(MOUSEION_COMPONENT_LABEL) == component
+            and _status(pod).get("phase") == "Running"
+        ]
+        if not running[component]:
+            problems.append(
+                f"no Running {component} Pod in {MOUSEION_NAMESPACE}"
+            )
+    try:
+        release = _mouseion_release(context)
+    except GateFailed as error:
+        problems.append(str(error))
+        release = None
+    else:
+        context.mouseion_release = release.summary
+    if release is not None:
+        for component in ("web", "nlp"):
+            for pod in running[component]:
+                problems.extend(
+                    _mouseion_deployed_pod_problems(pod, component, release)
+                )
+    if problems:
+        return False, "; ".join(problems)
+    assert release is not None
+    return (
+        True,
+        f"Application {MOUSEION_APPLICATION} in project {MOUSEION_NAMESPACE} is "
+        "Synced and Healthy; claims "
+        + " and ".join(MOUSEION_CLAIMS)
+        + " are Bound; Running web and NLP Pods run the pinned images from "
+        f"{release.summary} and the web Pod mounts the pinned dictionary image",
+    )
 
 
 def _admitted_problem(pod: dict[str, Any], sent: dict[str, Any], uid: str) -> str | None:
@@ -6025,21 +6230,69 @@ def _single_smoke_pod(
     return {"name": name, "node": node, "ip": ip}
 
 
-def _smoke_resolver_problem(context: Evaluation) -> str | None:
-    addresses, problem = _resolver_addresses(context, SMOKE_HOST)
+def _gateway_host_resolver_problem(context: Evaluation, host: str) -> str | None:
+    addresses, problem = _resolver_addresses(context, host)
     if addresses is None:
         return problem
     if addresses != {GATEWAY_ADDRESS}:
         if not addresses:
             return (
-                f"system resolver {SMOKE_HOST} A returned no addresses "
+                f"system resolver {host} A returned no addresses "
                 f"instead of {GATEWAY_ADDRESS}"
             )
         return (
-            f"system resolver {SMOKE_HOST} A did not return exactly "
+            f"system resolver {host} A did not return exactly "
             f"{GATEWAY_ADDRESS}"
         )
     return None
+
+
+def _smoke_resolver_problem(context: Evaluation) -> str | None:
+    return _gateway_host_resolver_problem(context, SMOKE_HOST)
+
+
+def gate_mouseion_serving(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    resolver_problem = _gateway_host_resolver_problem(context, MOUSEION_HOST)
+    if resolver_problem is not None:
+        problems.append(resolver_problem)
+    try:
+        response = context.https_get(
+            GATEWAY_ADDRESS,
+            MOUSEION_HTTPS_PORT,
+            MOUSEION_HOST,
+            MOUSEION_LOGIN_PATH,
+        )
+    except TlsCertificateError as error:
+        problems.append(
+            f"HTTPS {MOUSEION_HOST} via {GATEWAY_ADDRESS}:{MOUSEION_HTTPS_PORT} "
+            f"certificate verification failed: {error}"
+        )
+    except ConnectionFailed as error:
+        problems.append(
+            f"HTTPS {MOUSEION_HOST} via {GATEWAY_ADDRESS}:{MOUSEION_HTTPS_PORT} "
+            f"connection failed: {error}"
+        )
+    else:
+        if not isinstance(response, dict):
+            raise ClusterUnreachable("malformed HTTPS probe response")
+        status = response.get("status")
+        if not isinstance(status, int) or isinstance(status, bool):
+            raise ClusterUnreachable("malformed HTTPS probe response")
+        if status != 200:
+            problems.append(
+                f"HTTPS {MOUSEION_HOST} via {GATEWAY_ADDRESS}:{MOUSEION_HTTPS_PORT}"
+                f"{MOUSEION_LOGIN_PATH} returned HTTP {status}, expected 200"
+            )
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"system resolver {MOUSEION_HOST} returned {GATEWAY_ADDRESS}; HTTPS "
+        f"{MOUSEION_HOST}{MOUSEION_LOGIN_PATH} via "
+        f"{GATEWAY_ADDRESS}:{MOUSEION_HTTPS_PORT} returned 200 with a verified "
+        "certificate",
+    )
 
 
 def _smoke_dial_path(host: str, port: int, protocol: str | None = None) -> str:
@@ -6826,6 +7079,9 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "mouseion-bindings": gate_mouseion_bindings,
     "mouseion-inputs": gate_mouseion_inputs,
     "mouseion-release": gate_mouseion_release,
+    "mouseion-active": gate_mouseion_active,
+    "mouseion-deployed": gate_mouseion_deployed,
+    "mouseion-serving": gate_mouseion_serving,
 }
 
 
