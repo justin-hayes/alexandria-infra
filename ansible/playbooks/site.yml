@@ -49,12 +49,12 @@
           - item.rc == 0
           - item.stdout is search(item.item.output | default(''))
         fail_msg: >-
+          {% set lines = (item.stdout or item.stderr or item.msg).splitlines() %}
           The control machine needs {{ item.item.need }}. See the prerequisites
           in docs/platform/rebuild-from-empty-nodes.md.
           "{{ item.item.argv | join(' ') }}" gave:
-          {{ (item.stdout or item.stderr or item.msg).splitlines()
-          | select('search', item.item.shows | default(''))
-          | list | last | default('no output') }}
+          {{ (lines | select('search', item.item.shows | default('')) | list
+          or lines) | last | default('no output') }}
         quiet: true
       when: item is not skipped
       loop: "{{ control_machine.results }}"

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -75,9 +76,15 @@ class SitePlaybookTests(unittest.TestCase):
     def test_talos_path_has_no_play_outside_the_control_machine(self) -> None:
         for name in site_imports("talos"):
             text = (PLAYBOOKS / name).read_text(encoding="utf-8")
-            self.assertNotIn("delegate_to", text, name)
             for play in yaml.safe_load(text):
                 self.assertEqual(play["hosts"], "localhost", name)
+            included = re.findall(r"(?:include|import)_tasks:\s*(\S+)", text)
+            for source in (name, *included):
+                for target in re.findall(
+                    r"delegate_to:\s*(.+)",
+                    (PLAYBOOKS / source).read_text(encoding="utf-8"),
+                ):
+                    self.assertEqual(target, "localhost", source)
 
     def test_k3s_path_never_names_the_talos_api(self) -> None:
         for name in site_imports("k3s"):
@@ -504,6 +511,7 @@ class ControlMachineCheckTests(unittest.TestCase):
     def test_missing_talosctl_stops_a_talos_run(self) -> None:
         self.assert_stops(
             "The control machine needs talosctl 1.15.0",
+            "Error executing command",
             extra_vars=("cluster_platform=talos",),
         )
 
