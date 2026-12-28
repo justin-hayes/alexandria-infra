@@ -421,11 +421,52 @@ class SwitchStepTests(BlockRunner):
                     [f"applied: {plan}"] if allowed else [],
                 )
                 planned.append(name)
+        # The rehearsal plans a change of both sets and has its own test.
         self.assertEqual(
-            sorted(planned),
+            sorted([*planned, "rehearsal"]),
             sorted(re.findall(r"^plan_changes ([\w-]+)", self.text, re.MULTILINE)),
         )
         self.assertEqual(self.text.count("tofu plan "), 1, "only plan_changes plans")
+
+    def test_the_switch_plan_is_rehearsed_and_can_never_be_applied(self) -> None:
+        step = self.steps["1"]
+        block = one_block(step, "plan_changes rehearsal")
+        before = one_block(step, "plan_changes before")
+        self.assertLess(self.text.index(before), self.text.index(block))
+        self.assertLess(
+            self.text.index(block), self.text.index("gh pr merge switch/talos-current")
+        )
+
+        scratch = self.home / ".cache/scratch/switch-to-talos"
+        scratch.mkdir(parents=True, mode=0o700)
+        helper = one_block(self.text, "plan_changes() {")
+        result = self.run_blocks(helper, "cd tofu", block)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        log = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(
+            [x for x in log if x.startswith("plan ")],
+            [f"plan -var running_nodes=talos -out={scratch}/rehearsal.plan"],
+        )
+        self.assertFalse((scratch / "rehearsal.plan").exists())
+        for line in self.text.splitlines():
+            if "tofu apply" in line:
+                self.assertNotIn("rehearsal", line)
+
+        prose = re.sub(r"\s+", " ", step.split(block)[1].split("```")[1])
+        self.assertEqual(
+            set(re.findall(r"`(module\.[^`]+)`", prose)),
+            node_addresses("vm") | node_addresses("talos_vm"),
+        )
+        for sentence in (
+            "exactly six lines, each an `update` without `STOP`",
+            "`on_boot=false started=false`",
+            "`on_boot=true started=true`",
+            "After any `STOP`, do not go on",
+            "nothing has changed yet",
+        ):
+            self.assertIn(sentence, prose)
+        intro = re.sub(r"\s+", " ", step.split(block)[0].split("```")[-2])
+        self.assertIn("changes both sets at once and is never applied", intro)
 
     def test_the_addresses_are_checked_silent_before_the_next_vms_start(self) -> None:
         self.stub("sudo", '#!/usr/bin/env bash\nexec "$@"\n')

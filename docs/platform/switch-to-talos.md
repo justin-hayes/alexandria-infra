@@ -210,6 +210,29 @@ cd ..
 This plan may contain only `no-op` entries, so it prints `no changes`. Stop
 otherwise.
 
+Rehearse the plan of the switch, so that a `STOP` caused by how the Proxmox
+provider reports its values shows up before the clock starts. This plan changes
+both sets at once and is never applied, so the block deletes its file at once:
+
+```bash
+cd tofu
+plan_changes rehearsal -var running_nodes=talos
+rm -f "$HOME/.cache/scratch/switch-to-talos/rehearsal.plan"
+cd ..
+```
+
+It prints exactly six lines, each an `update` without `STOP`. These three have
+`on_boot=false started=false`:
+`module.vm["node01"].proxmox_virtual_environment_vm.vm`,
+`module.vm["node02"].proxmox_virtual_environment_vm.vm`,
+`module.vm["node03"].proxmox_virtual_environment_vm.vm`. These three have
+`on_boot=true started=true`:
+`module.talos_vm["node01"].proxmox_virtual_environment_vm.vm`,
+`module.talos_vm["node02"].proxmox_virtual_environment_vm.vm`,
+`module.talos_vm["node03"].proxmox_virtual_environment_vm.vm`. After any `STOP`,
+do not go on: the attributes it names must be understood first, and nothing has
+changed yet.
+
 Each new cluster requests the public wildcard certificate
 `*.apps.justinhayes.me` again, and Let's Encrypt issues at most five identical
 certificates in a week. Count those of the last seven days in the certificate
