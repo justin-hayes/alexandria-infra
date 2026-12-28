@@ -1,0 +1,268 @@
+---
+# Three VMs that run the Talos image become a Kubernetes cluster without a
+# network. The Node list and the versions are in group_vars/all/vars.yml.
+- name: Configure the Talos Nodes
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    talos_config_dir: "{{ lookup('env', 'HOME') }}/.config/alexandria/talos"
+    talosconfig_path: "{{ talos_config_dir }}/talosconfig"
+    admin_kubeconfig: "{{ kubeconfig_path | expanduser }}"
+    talos_control_plane_address: >-
+      {{ talos_nodes | selectattr('role', 'equalto', 'controlplane')
+      | map(attribute='address') | first }}
+    talos_maintenance_apply_retries: 30
+    talos_maintenance_apply_delay: 5
+    talos_bootstrap_retries: 60
+    talos_bootstrap_delay: 5
+    talos_etcd_members_retries: 60
+    talos_etcd_members_delay: 5
+
+  pre_tasks:
+    - name: Require the Talos platform
+      ansible.builtin.assert:
+        that: cluster_platform | default('') == 'talos'
+        fail_msg: >-
+          This playbook runs only while cluster_platform is talos, not
+          "{{ cluster_platform | default('undefined') }}".
+        quiet: true
+
+    - name: Initialize missing Talos secret variable facts
+      ansible.builtin.set_fact:
+        missing_talos_secret_vars: []
+      no_log: true
+
+    - name: Find missing Talos secret variables
+      ansible.builtin.set_fact:
+        missing_talos_secret_vars: >-
+          {{ missing_talos_secret_vars + ['vault_talos_secrets'] }}
+      when: >-
+        'vault_talos_secrets' not in vars or
+        vars['vault_talos_secrets'] is none or
+        (vars['vault_talos_secrets'] | string | trim | length) == 0
+      no_log: true
+
+    - name: Require the Talos secret variable
+      ansible.builtin.fail:
+        msg: >-
+          Missing required Ansible Vault variable(s):
+          {{ missing_talos_secret_vars | unique | join(', ') }}
+      when: missing_talos_secret_vars | length > 0
+
+  tasks:
+    - name: Create the Talos configuration directory
+      ansible.builtin.file:
+        path: "{{ talos_config_dir }}"
+        state: directory
+        mode: "0700"
+
+    - name: Generate the Talos machine configuration from the Vault secrets
+      ansible.builtin.command:
+        argv:
+          - "{{ ansible_playbook_python }}"
+          - scripts/talos_config.py
+          - --output
+          - "{{ talos_config_dir }}"
+        chdir: "{{ playbook_dir }}/../.."
+        stdin: "{{ vault_talos_secrets }}"
+        stdin_add_newline: false
+      register: talos_config_result
+      changed_when: "'wrote ' in talos_config_result.stdout"
+      no_log: true
+
+    - name: Ask the Talos API of each Node
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --talosconfig
+          - "{{ talosconfig_path }}"
+          - --nodes
+          - "{{ item.address }}"
+          - version
+      loop: "{{ talos_nodes }}"
+      loop_control:
+        label: "{{ item.name }}"
+      register: talos_api_query
+      changed_when: false
+      failed_when: false
+
+    # apply-config reports success the same way whether or not anything differs,
+    # so a dry run decides. Its diff holds secrets.
+    - name: Compare the machine configuration of each configured Node
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --talosconfig
+          - "{{ talosconfig_path }}"
+          - --nodes
+          - "{{ item.item.address }}"
+          - apply-config
+          - --dry-run
+          - --file
+          - "{{ talos_config_dir }}/{{ item.item.name }}.yaml"
+      loop: "{{ talos_api_query.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: item.rc == 0
+      register: talos_dry_run
+      changed_when: false
+      no_log: true
+
+    - name: Apply the machine configuration over the authenticated Talos API
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --talosconfig
+          - "{{ talosconfig_path }}"
+          - --nodes
+          - "{{ item.item.item.address }}"
+          - apply-config
+          - --file
+          - "{{ talos_config_dir }}/{{ item.item.item.name }}.yaml"
+      loop: "{{ talos_dry_run.results }}"
+      loop_control:
+        label: "{{ item.item.item.name }}"
+      when:
+        - item is not skipped
+        # talosctl prints the dry run to standard error.
+        - item.stderr is not search('Config diff:\s+No changes\.\s*$')
+      no_log: true
+
+    - name: Apply the machine configuration through the insecure maintenance API
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --nodes
+          - "{{ item.item.address }}"
+          - apply-config
+          - --insecure
+          - --file
+          - "{{ talos_config_dir }}/{{ item.item.name }}.yaml"
+      loop: "{{ talos_api_query.results }}"
+      loop_control:
+        label: "{{ item.item.name }}"
+      when: item.rc != 0
+      register: talos_insecure_apply
+      until: talos_insecure_apply.rc == 0
+      retries: "{{ talos_maintenance_apply_retries }}"
+      delay: "{{ talos_maintenance_apply_delay }}"
+      no_log: true
+
+    - name: Read the etcd members
+      ansible.builtin.command:
+        argv:
+          - timeout
+          - "15"
+          - talosctl
+          - --talosconfig
+          - "{{ talosconfig_path }}"
+          - --nodes
+          - "{{ talos_control_plane_address }}"
+          - etcd
+          - members
+      register: talos_etcd_members
+      until: talos_etcd_members.rc == 0
+      retries: "{{ talos_etcd_members_retries }}"
+      delay: "{{ talos_etcd_members_delay }}"
+      changed_when: false
+
+    - name: Bootstrap etcd on the control plane once
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --talosconfig
+          - "{{ talosconfig_path }}"
+          - --nodes
+          - "{{ talos_control_plane_address }}"
+          - bootstrap
+      register: talos_bootstrap
+      until: talos_bootstrap.rc == 0
+      retries: "{{ talos_bootstrap_retries }}"
+      delay: "{{ talos_bootstrap_delay }}"
+      when:
+        - talos_etcd_members.rc == 0
+        - talos_control_plane_address not in talos_etcd_members.stdout
+
+    # talosctl turns --merge off for a missing file and then ignores
+    # --force-context-name, so the file must exist before the merge.
+    - name: Look for the admin kubeconfig
+      ansible.builtin.stat:
+        path: "{{ admin_kubeconfig }}"
+      register: admin_kubeconfig_file
+
+    - name: Look for the directory of the admin kubeconfig
+      ansible.builtin.stat:
+        path: "{{ admin_kubeconfig | dirname }}"
+      register: admin_kubeconfig_dir
+
+    - name: Create the private directory of the admin kubeconfig
+      ansible.builtin.file:
+        path: "{{ admin_kubeconfig | dirname }}"
+        state: directory
+        mode: "0700"
+      when: not admin_kubeconfig_dir.stat.exists
+
+    - name: Create an empty admin kubeconfig
+      ansible.builtin.copy:
+        dest: "{{ admin_kubeconfig }}"
+        content: |
+          apiVersion: v1
+          kind: Config
+          clusters: []
+          contexts: []
+          users: []
+        mode: "0600"
+        force: false
+      when: not admin_kubeconfig_file.stat.exists
+
+    - name: Look for the Talos context
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --kubeconfig
+          - "{{ admin_kubeconfig }}"
+          - config
+          - get-contexts
+          - "{{ kube_context }}"
+          - -o
+          - name
+      register: talos_context
+      changed_when: false
+      failed_when: false
+
+    - name: Ask the Kubernetes API with the Talos context
+      ansible.builtin.command:
+        argv:
+          - kubectl
+          - --kubeconfig
+          - "{{ admin_kubeconfig }}"
+          - --context
+          - "{{ kube_context }}"
+          - --request-timeout=15s
+          - get
+          - --raw
+          - /readyz
+      when: talos_context.rc == 0
+      register: talos_readyz
+      changed_when: false
+      failed_when: false
+
+    # The merge also makes the new context current. Every repository command
+    # names its context.
+    - name: Add the Talos context to the admin kubeconfig
+      ansible.builtin.command:
+        argv:
+          - talosctl
+          - --talosconfig
+          - "{{ talosconfig_path }}"
+          - --nodes
+          - "{{ talos_control_plane_address }}"
+          - kubeconfig
+          - "{{ admin_kubeconfig }}"
+          - --merge
+          - --force
+          - --force-context-name
+          - "{{ kube_context }}"
+      when: talos_context.rc != 0 or talos_readyz.rc != 0
+      no_log: true
