@@ -492,7 +492,7 @@ MOUSEION_DEFAULT_DENY = {"endpointSelector": {}, "ingress": [{}], "egress": [{}]
 # The connections Mouseion's cluster contract (mouseion ADR 0210 §3) and its
 # host aliases need. Everything else in the namespace stays denied.
 MOUSEION_EGRESS_HOSTS = {
-    "web": ("raw.githubusercontent.com", "zenodo.org"),
+    "web": ("raw.githubusercontent.com", "zenodo.org", "api.openai.com"),
     "nlp": (
         "raw.githubusercontent.com",
         "huggingface.co",
@@ -621,7 +621,11 @@ MOUSEION_POLICIES: dict[str, frozenset[Connection]] = {
 MOUSEION_CONNECTIONS = frozenset().union(*MOUSEION_POLICIES.values())
 # The Secrets the platform syncs for Mouseion (never read), and its cache claims
 # with their sizes.
-MOUSEION_EXTERNAL_SECRETS = ("mouseion-database", "mouseion-object-store")
+MOUSEION_EXTERNAL_SECRETS = (
+    "mouseion-database",
+    "mouseion-object-store",
+    "mouseion-llm",
+)
 MOUSEION_CLAIMS = {"mouseion-stanza": "10Gi", "mouseion-huggingface": "5Gi"}
 # A dry run pulls nothing; the image only has to be a valid pinned reference.
 MOUSEION_PROBE_IMAGE = (

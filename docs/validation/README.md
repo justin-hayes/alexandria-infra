@@ -530,7 +530,7 @@ allowing exactly this: `default-deny`, which denies all;
 and `allow-nlp-ingress-from-web`, web to NLP on 50051;
 `allow-web-egress-to-data-services`, web to `192.168.0.15:5432` and
 `192.168.0.16:443`; `allow-web-egress-to-classical-hosts`, web to
-`raw.githubusercontent.com` and `zenodo.org` on 443;
+`raw.githubusercontent.com`, `zenodo.org` and `api.openai.com` on 443;
 `allow-nlp-egress-to-model-hosts`, NLP to `raw.githubusercontent.com`,
 `huggingface.co`, `cas-server.xethub.hf.co` and `us.aws.cdn.hf.co` on 443; and
 `allow-web-dns-egress` and `allow-nlp-dns-egress`, that component to kube-dns on
@@ -548,12 +548,12 @@ failed verification or a refusal of TLS fails the gate, and a connection error o
 a CA that cannot be loaded is an evaluation error. It does not show that a Pod
 can connect: the firewalls of `db01` and `obj01` still refuse the Nodes.
 `mouseion-inputs` uses the read-only credential. ExternalSecrets
-`mouseion-database` and `mouseion-object-store` in `mouseion` must report
-`Ready` and a refresh within the last two hours; the gate reads their status,
-never a Secret. Claims `mouseion-stanza` (10Gi) and `mouseion-huggingface`
-(5Gi) must exist with class `local-path` and access mode `ReadWriteOnce`, and
-neither may be `Lost` or being deleted. A claim stays `Pending` until a Pod uses
-it, so `Pending` passes.
+`mouseion-database`, `mouseion-object-store` and `mouseion-llm` in `mouseion`
+must report `Ready` and a refresh within the last two hours; the gate reads
+their status, never a Secret. Claims `mouseion-stanza` (10Gi) and
+`mouseion-huggingface` (5Gi) must exist with class `local-path` and access mode
+`ReadWriteOnce`, and neither may be `Lost` or being deleted. A claim stays
+`Pending` until a Pod uses it, so `Pending` passes.
 `mouseion-release` uses the admin context because it creates Pods
 ([ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md)). Before it
 creates any, it fails when an Argo CD Application uses the `mouseion` project,

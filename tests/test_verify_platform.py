@@ -90,6 +90,9 @@ MOUSEION_INPUTS_FIXTURE = FIXTURE_DIR / "mouseion-inputs-answers.json"
 MOUSEION_DATABASE_SECRET_KEY = (
     "GET /apis/external-secrets.io/v1/namespaces/mouseion/externalsecrets/mouseion-database"
 )
+MOUSEION_LLM_SECRET_KEY = (
+    "GET /apis/external-secrets.io/v1/namespaces/mouseion/externalsecrets/mouseion-llm"
+)
 MOUSEION_STANZA_CLAIM_KEY = (
     "GET /api/v1/namespaces/mouseion/persistentvolumeclaims/mouseion-stanza"
 )
@@ -4939,6 +4942,12 @@ class VerifyPlatformTests(unittest.TestCase):
                 ),
             ),
             (
+                "ExternalSecret mouseion/mouseion-llm missing",
+                lambda a: a["requests"].update(
+                    {MOUSEION_LLM_SECRET_KEY: {"status": 404, "body": {}}}
+                ),
+            ),
+            (
                 "mouseion-stanza does not request 10Gi",
                 lambda a: claim(a)["resources"]["requests"].update(storage="5Gi"),
             ),
@@ -5888,7 +5897,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 lambda a: spec(a, "allow-web-egress-to-classical-hosts")["egress"][0][
                     "toFQDNs"
                 ].pop(),
-                "missing: web egress to name zenodo.org on 443/TCP",
+                "missing: web egress to name api.openai.com on 443/TCP",
             ),
             (
                 lambda a: spec(a, "allow-web-dns-egress")["egress"][0]["toPorts"][

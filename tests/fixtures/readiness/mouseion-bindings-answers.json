@@ -211,6 +211,9 @@
                             "matchName": "zenodo.org"
                           },
                           {
+                            "matchName": "api.openai.com"
+                          },
+                          {
                             "matchPattern": "**.cluster.local"
                           }
                         ]
@@ -300,6 +303,9 @@
                     },
                     {
                       "matchName": "zenodo.org"
+                    },
+                    {
+                      "matchName": "api.openai.com"
                     }
                   ],
                   "toPorts": [
