@@ -9,10 +9,12 @@ import io
 import itertools
 import json
 import socket
+import ssl
 import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -21,8 +23,10 @@ from unittest import mock
 
 import jinja2
 import yaml
+from cryptography import x509
 from cryptography.hazmat.primitives import hashes, serialization
-from cryptography.hazmat.primitives.asymmetric import padding, rsa
+from cryptography.hazmat.primitives.asymmetric import ec, padding, rsa
+from cryptography.x509.oid import NameOID
 
 
 ROOT = Path(__file__).parents[1]
@@ -80,6 +84,16 @@ MOUSEION_BOUNDARY_FIXTURE = FIXTURE_DIR / "mouseion-boundary-answers.json"
 MOUSEION_DRY_RUN_KEY = (
     "POST /api/v1/namespaces/mouseion/pods?dryRun=All&fieldManager=alexandria-readiness-"
 )
+MOUSEION_BINDINGS_FIXTURE = FIXTURE_DIR / "mouseion-bindings-answers.json"
+MOUSEION_POLICIES_KEY = (
+    "GET /apis/cilium.io/v2/namespaces/mouseion/ciliumnetworkpolicies"
+)
+MOUSEION_NETWORK_POLICIES_KEY = (
+    "GET /apis/networking.k8s.io/v1/namespaces/mouseion/networkpolicies"
+)
+MOUSEION_CA_KEY = "GET /api/v1/namespaces/mouseion/configmaps/alexandria-ca"
+POSTGRES_TLS_KEY = "postgres.infra.justinhayes.me:5432"
+S3_TLS_KEY = "s3.infra.justinhayes.me:443"
 READONLY_CREDENTIAL_FIXTURE = FIXTURE_DIR / "readonly-credential-answers.json"
 METRICS_FIXTURE = FIXTURE_DIR / "metrics-answers.json"
 METRICS_APISERVICE_PATH = (
@@ -167,6 +181,75 @@ def rsa_private_key() -> str:
 
 
 GITHUB_APP_PRIVATE_KEY = rsa_private_key()
+
+
+def issue_certificate(hostname: str) -> tuple[str, str]:
+    """Return a new CA certificate and a chain file for a leaf it signed."""
+    now = datetime.now(timezone.utc)
+    ca_key = ec.generate_private_key(ec.SECP256R1())
+    leaf_key = ec.generate_private_key(ec.SECP256R1())
+    ca_name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "test CA")])
+
+    def certificate(subject, key, extension):
+        return (
+            x509.CertificateBuilder()
+            .subject_name(subject)
+            .issuer_name(ca_name)
+            .public_key(key.public_key())
+            .serial_number(x509.random_serial_number())
+            .not_valid_before(now - timedelta(days=1))
+            .not_valid_after(now + timedelta(days=1))
+            .add_extension(extension, critical=False)
+            .sign(ca_key, hashes.SHA256())
+            .public_bytes(serialization.Encoding.PEM)
+            .decode("ascii")
+        )
+
+    authority = certificate(ca_name, ca_key, x509.BasicConstraints(True, None))
+    leaf = certificate(
+        x509.Name([]),
+        leaf_key,
+        x509.SubjectAlternativeName([x509.DNSName(hostname)]),
+    )
+    key_pem = leaf_key.private_bytes(
+        serialization.Encoding.PEM,
+        serialization.PrivateFormat.PKCS8,
+        serialization.NoEncryption(),
+    ).decode("ascii")
+    return authority, leaf + key_pem
+
+
+@contextlib.contextmanager
+def tls_server(chain: str, *, postgres: bool, answer: bytes = b"S"):
+    """Serve one TLS connection on loopback, after SSLRequest when postgres."""
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "chain"
+        path.write_text(chain, encoding="ascii")
+        context.load_cert_chain(path)
+    received: list[bytes] = []
+    with socket.create_server(("127.0.0.1", 0)) as listener:
+        listener.settimeout(5)
+
+        def serve() -> None:
+            with contextlib.suppress(OSError):
+                connection, _ = listener.accept()
+                with connection:
+                    connection.settimeout(5)
+                    if postgres:
+                        received.append(connection.recv(8))
+                        connection.sendall(answer)
+                        if answer != b"S":
+                            return
+                    with context.wrap_socket(connection, server_side=True) as tls:
+                        tls.recv(1)
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            yield listener.getsockname()[1], received
+        finally:
+            thread.join()
 
 
 def grpc_web_body(message: bytes, trailers: bytes) -> str:
@@ -2674,7 +2757,13 @@ class VerifyPlatformTests(unittest.TestCase):
                 for name in vars(self.verify.HttpProbeClient)
                 if not name.startswith("_")
             },
-            {"https_get", "argocd_settings_grpc_web", "negotiated_alpn", "tcp_connect"},
+            {
+                "https_get",
+                "argocd_settings_grpc_web",
+                "negotiated_alpn",
+                "tcp_connect",
+                "verify_tls",
+            },
         )
 
     def test_https_probe_reports_the_alpn_protocol_and_sends_nothing(self) -> None:
@@ -4370,6 +4459,10 @@ class VerifyPlatformTests(unittest.TestCase):
             answers["access_reviews"],
             boundary["access_reviews"],
         ]
+        bindings = load_json(MOUSEION_BINDINGS_FIXTURE)
+        for key, answer in bindings["requests"].items():
+            answers["requests"].setdefault(key, answer)
+        answers["probe"]["http"]["tls"] = bindings["probe"]["http"]["tls"]
         return answers
 
     runs = itertools.count()
@@ -4389,7 +4482,8 @@ class VerifyPlatformTests(unittest.TestCase):
         gates = self.verify.VERDICT_GATES["MouseionOnboardingReady"]
         self.assertEqual(
             gates,
-            self.verify.VERDICT_GATES["PlatformReady"] + ("mouseion-boundary",),
+            self.verify.VERDICT_GATES["PlatformReady"]
+            + ("mouseion-boundary", "mouseion-bindings"),
         )
         code, output, _ = self.run_mouseion_ready(self.build_mouseion_ready_answers())
         self.assertEqual(code, 0, output)
@@ -4403,6 +4497,190 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 1, output)
         self.assertIn("FAIL mouseion-boundary", output)
         self.assertIn("MouseionOnboardingReady: withheld", output)
+
+    def run_mouseion_bindings(self, answers):
+        return self.run_command(["--gate", "mouseion-bindings"], answers=answers)
+
+    def test_mouseion_bindings_passes(self) -> None:
+        code, output, _ = self.run_mouseion_bindings(
+            load_json(MOUSEION_BINDINGS_FIXTURE)
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS mouseion-bindings", output)
+
+    def test_mouseion_bindings_reads_policies_however_they_are_written(self) -> None:
+        answers = load_json(MOUSEION_BINDINGS_FIXTURE)
+        items = answers["requests"][MOUSEION_POLICIES_KEY]["body"]["items"]
+        policies = {item["metadata"]["name"]: item for item in items}
+        hosts = policies["allow-web-egress-to-hosts"]["spec"]
+        for rule in hosts["egress"]:
+            rule["toCIDRSet"] = [{"cidr": cidr} for cidr in rule.pop("toCIDR")]
+        nlp = policies["allow-nlp-ingress-from-web"]
+        peer = nlp["spec"]["ingress"][0]["fromEndpoints"][0]["matchLabels"]
+        peer["k8s:io.kubernetes.pod.namespace"] = "mouseion"
+        nlp["specs"] = [nlp.pop("spec")]
+        nlp["metadata"]["name"] = "renamed"
+        code, output, _ = self.run_mouseion_bindings(answers)
+        self.assertEqual(code, 0, output)
+
+    def test_mouseion_bindings_fails_when_the_allowed_set_differs(self) -> None:
+        def spec(answers, name):
+            items = answers["requests"][MOUSEION_POLICIES_KEY]["body"]["items"]
+            return next(i for i in items if i["metadata"]["name"] == name)["spec"]
+
+        def add(rule):
+            def change(answers):
+                spec(answers, "allow-web-egress-to-hosts")["egress"].append(rule)
+
+            return change
+
+        def port(number):
+            return [{"ports": [{"port": number, "protocol": "TCP"}]}]
+
+        def remove(answers):
+            items = answers["requests"][MOUSEION_POLICIES_KEY]["body"]["items"]
+            items[:] = [
+                i for i in items if i["metadata"]["name"] != "allow-gateway-to-web"
+            ]
+
+        cases = (
+            (
+                add({"toCIDR": ["192.168.0.15/32"], "toPorts": port("22")}),
+                "extra: web egress to 192.168.0.15/32 on 22/TCP",
+            ),
+            (add({"toEntities": ["world"], "toPorts": port("443")}), "entity world"),
+            (add({"toCIDR": ["0.0.0.0/0"]}), "0.0.0.0/0 on all ports"),
+            (
+                add({"toFQDNs": [{"matchPattern": "*.hf.co"}], "toPorts": port("443")}),
+                "*.hf.co",
+            ),
+            (remove, "missing: web ingress from entity ingress on 8080/TCP"),
+            (
+                lambda a: spec(a, "allow-web-egress-to-internet")["egress"][0][
+                    "toFQDNs"
+                ].pop(),
+                "missing: web egress to name zenodo.org on 443/TCP",
+            ),
+            (
+                lambda a: spec(a, "allow-web-dns-egress")["egress"][0]["toPorts"][
+                    0
+                ].pop("rules"),
+                "missing: web egress to",
+            ),
+            (
+                lambda a: spec(a, "allow-nlp-dns-egress").update(endpointSelector={}),
+                "extra: {} egress to",
+            ),
+            (
+                lambda a: spec(a, "allow-gateway-to-web").update(
+                    egressDeny=[{"toEntities": ["all"]}]
+                ),
+                "allow-gateway-to-web uses egressDeny",
+            ),
+            (
+                lambda a: spec(a, "allow-gateway-to-web")["ingress"][0].update(
+                    fromCIDR=["10.0.0.0/8"]
+                ),
+                "mixes peer kinds",
+            ),
+            (
+                lambda a: a["requests"][MOUSEION_NETWORK_POLICIES_KEY]["body"].update(
+                    items=[{"metadata": {"name": "open"}}]
+                ),
+                "NetworkPolicy open",
+            ),
+        )
+        for change, expected in cases:
+            with self.subTest(expected=expected):
+                answers = load_json(MOUSEION_BINDINGS_FIXTURE)
+                change(answers)
+                code, output, _ = self.run_mouseion_bindings(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL mouseion-bindings", output)
+                self.assertIn(expected, output)
+
+    def test_mouseion_bindings_fails_when_the_ca_or_a_certificate_is_wrong(
+        self,
+    ) -> None:
+        def ca(value):
+            return lambda a: a["requests"][MOUSEION_CA_KEY]["body"].update(data=value)
+
+        def tls(key, error):
+            return lambda a: a["probe"]["http"]["tls"].update({key: {"error": error}})
+
+        repository_ca = (ROOT / "ansible/files/postgresql-ca.crt").read_text()
+        cases = (
+            (
+                lambda a: a["requests"].update(
+                    {MOUSEION_CA_KEY: {"status": 404, "body": {}}}
+                ),
+                "ConfigMap mouseion/alexandria-ca not found",
+            ),
+            (ca({}), "does not hold the repository CA"),
+            (ca({"ca.crt": READONLY_CERTIFICATE}), "does not hold the repository CA"),
+            (
+                ca({"ca.crt": repository_ca + READONLY_CERTIFICATE}),
+                "does not hold the repository CA",
+            ),
+            (tls(POSTGRES_TLS_KEY, "certificate"), "postgres.infra.justinhayes.me"),
+            (tls(S3_TLS_KEY, "certificate"), "s3.infra.justinhayes.me"),
+        )
+        for change, expected in cases:
+            with self.subTest(expected=expected):
+                answers = load_json(MOUSEION_BINDINGS_FIXTURE)
+                change(answers)
+                code, output, _ = self.run_mouseion_bindings(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL mouseion-bindings", output)
+                self.assertIn(expected, output)
+
+    def test_mouseion_bindings_error_answer_exits_two(self) -> None:
+        cases = (
+            lambda a: a["requests"][MOUSEION_POLICIES_KEY].update(status=403),
+            lambda a: a["requests"][MOUSEION_CA_KEY].update(status=500),
+            lambda a: a["requests"].pop(MOUSEION_NETWORK_POLICIES_KEY),
+            lambda a: a["requests"][MOUSEION_POLICIES_KEY]["body"]["items"][1][
+                "spec"
+            ].update(ingress="all"),
+            lambda a: a["probe"]["http"]["tls"].update(
+                {S3_TLS_KEY: {"error": "probe"}}
+            ),
+        )
+        for index, change in enumerate(cases):
+            with self.subTest(index=index):
+                answers = load_json(MOUSEION_BINDINGS_FIXTURE)
+                change(answers)
+                code, output, _ = self.run_mouseion_bindings(answers)
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR mouseion-bindings", output)
+
+    def test_tls_probe_trusts_only_the_given_ca_and_checks_the_name(self) -> None:
+        ca_pem, chain = issue_certificate("localhost")
+        other_ca, _ = issue_certificate("localhost")
+        probe = self.verify.HttpProbeClient(timeout=5.0)
+        for postgres in (False, True):
+            with self.subTest(postgres=postgres):
+                with tls_server(chain, postgres=postgres) as (port, received):
+                    probe.verify_tls("localhost", port, ca_pem, postgres)
+                if postgres:
+                    self.assertEqual(received, [bytes.fromhex("0000000804d2162f")])
+                for hostname, trusted in (
+                    ("localhost", other_ca),
+                    ("127.0.0.1", ca_pem),
+                ):
+                    with tls_server(chain, postgres=postgres) as (port, _):
+                        with self.assertRaises(self.verify.TlsCertificateError):
+                            probe.verify_tls(hostname, port, trusted, postgres)
+
+    def test_tls_probe_fails_a_postgresql_server_without_tls(self) -> None:
+        ca_pem, chain = issue_certificate("localhost")
+        probe = self.verify.HttpProbeClient(timeout=5.0)
+        with tls_server(chain, postgres=True, answer=b"N") as (port, _):
+            with self.assertRaises(self.verify.TlsCertificateError):
+                probe.verify_tls("localhost", port, ca_pem, True)
+        with tls_server(chain, postgres=True, answer=b"") as (port, _):
+            with self.assertRaises(self.verify.ClusterUnreachable):
+                probe.verify_tls("localhost", port, ca_pem, True)
 
     def run_mouseion_boundary(self, answers):
         return self.run_command(["--gate", "mouseion-boundary"], answers=answers)
