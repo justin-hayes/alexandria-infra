@@ -53,34 +53,524 @@
         ]
       }
     },
-    "POST /api/v1/namespaces/mouseion/pods?fieldManager=alexandria-readiness-release": {
-      "status": 201,
-      "body": {}
-    },
+    "POST /api/v1/namespaces/mouseion/pods?fieldManager=alexandria-readiness-release": [
+      {
+        "status": 201,
+        "body": {
+          "apiVersion": "v1",
+          "kind": "Pod",
+          "metadata": {
+            "name": "$pod1",
+            "namespace": "mouseion",
+            "labels": {
+              "alexandria.io/probe": "$run"
+            },
+            "uid": "00000000-0000-4000-8000-000000000001"
+          },
+          "spec": {
+            "nodeName": "node01",
+            "serviceAccountName": "mouseion",
+            "automountServiceAccountToken": false,
+            "restartPolicy": "Never",
+            "securityContext": {
+              "runAsNonRoot": true,
+              "runAsUser": 65535,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "containers": [
+              {
+                "name": "probe",
+                "image": "docker.io/rancher/mirrored-pause@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4",
+                "command": [
+                  "/pause"
+                ],
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "readOnlyRootFilesystem": true,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  }
+                },
+                "volumeMounts": [
+                  {
+                    "name": "web",
+                    "mountPath": "/pull/web",
+                    "readOnly": true
+                  },
+                  {
+                    "name": "nlp",
+                    "mountPath": "/pull/nlp",
+                    "readOnly": true
+                  },
+                  {
+                    "name": "dictionary",
+                    "mountPath": "/pull/dictionary",
+                    "readOnly": true
+                  }
+                ]
+              }
+            ],
+            "volumes": [
+              {
+                "name": "web",
+                "image": {
+                  "reference": "ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                  "pullPolicy": "Always"
+                }
+              },
+              {
+                "name": "nlp",
+                "image": {
+                  "reference": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                  "pullPolicy": "Always"
+                }
+              },
+              {
+                "name": "dictionary",
+                "image": {
+                  "reference": "ghcr.io/justin-hayes/mouseion/dictionary@sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f",
+                  "pullPolicy": "Always"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "status": 201,
+        "body": {
+          "apiVersion": "v1",
+          "kind": "Pod",
+          "metadata": {
+            "name": "$pod2",
+            "namespace": "mouseion",
+            "labels": {
+              "alexandria.io/probe": "$run"
+            },
+            "uid": "00000000-0000-4000-8000-000000000002"
+          },
+          "spec": {
+            "nodeName": "node02",
+            "serviceAccountName": "mouseion",
+            "automountServiceAccountToken": false,
+            "restartPolicy": "Never",
+            "securityContext": {
+              "runAsNonRoot": true,
+              "runAsUser": 65535,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "containers": [
+              {
+                "name": "probe",
+                "image": "docker.io/rancher/mirrored-pause@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4",
+                "command": [
+                  "/pause"
+                ],
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "readOnlyRootFilesystem": true,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  }
+                },
+                "volumeMounts": [
+                  {
+                    "name": "web",
+                    "mountPath": "/pull/web",
+                    "readOnly": true
+                  },
+                  {
+                    "name": "nlp",
+                    "mountPath": "/pull/nlp",
+                    "readOnly": true
+                  },
+                  {
+                    "name": "dictionary",
+                    "mountPath": "/pull/dictionary",
+                    "readOnly": true
+                  }
+                ]
+              }
+            ],
+            "volumes": [
+              {
+                "name": "web",
+                "image": {
+                  "reference": "ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                  "pullPolicy": "Always"
+                }
+              },
+              {
+                "name": "nlp",
+                "image": {
+                  "reference": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                  "pullPolicy": "Always"
+                }
+              },
+              {
+                "name": "dictionary",
+                "image": {
+                  "reference": "ghcr.io/justin-hayes/mouseion/dictionary@sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f",
+                  "pullPolicy": "Always"
+                }
+              }
+            ]
+          }
+        }
+      },
+      {
+        "status": 201,
+        "body": {
+          "apiVersion": "v1",
+          "kind": "Pod",
+          "metadata": {
+            "name": "$pod3",
+            "namespace": "mouseion",
+            "labels": {
+              "alexandria.io/probe": "$run"
+            },
+            "uid": "00000000-0000-4000-8000-000000000003"
+          },
+          "spec": {
+            "nodeName": "node03",
+            "serviceAccountName": "mouseion",
+            "automountServiceAccountToken": false,
+            "restartPolicy": "Never",
+            "securityContext": {
+              "runAsNonRoot": true,
+              "runAsUser": 65535,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "containers": [
+              {
+                "name": "probe",
+                "image": "docker.io/rancher/mirrored-pause@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4",
+                "command": [
+                  "/pause"
+                ],
+                "securityContext": {
+                  "allowPrivilegeEscalation": false,
+                  "readOnlyRootFilesystem": true,
+                  "capabilities": {
+                    "drop": [
+                      "ALL"
+                    ]
+                  }
+                },
+                "volumeMounts": [
+                  {
+                    "name": "web",
+                    "mountPath": "/pull/web",
+                    "readOnly": true
+                  },
+                  {
+                    "name": "nlp",
+                    "mountPath": "/pull/nlp",
+                    "readOnly": true
+                  },
+                  {
+                    "name": "dictionary",
+                    "mountPath": "/pull/dictionary",
+                    "readOnly": true
+                  }
+                ]
+              }
+            ],
+            "volumes": [
+              {
+                "name": "web",
+                "image": {
+                  "reference": "ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                  "pullPolicy": "Always"
+                }
+              },
+              {
+                "name": "nlp",
+                "image": {
+                  "reference": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                  "pullPolicy": "Always"
+                }
+              },
+              {
+                "name": "dictionary",
+                "image": {
+                  "reference": "ghcr.io/justin-hayes/mouseion/dictionary@sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f",
+                  "pullPolicy": "Always"
+                }
+              }
+            ]
+          }
+        }
+      }
+    ],
     "GET /api/v1/namespaces/mouseion/pods?labelSelector=alexandria.io%2Fprobe%3Dalexandria-readiness-absent": [
       {
         "status": 200,
         "body": {
           "items": [
             {
+              "apiVersion": "v1",
+              "kind": "Pod",
+              "metadata": {
+                "name": "$pod1",
+                "namespace": "mouseion",
+                "labels": {
+                  "alexandria.io/probe": "$run"
+                },
+                "uid": "00000000-0000-4000-8000-000000000001"
+              },
               "spec": {
-                "nodeName": "node01"
+                "nodeName": "node01",
+                "serviceAccountName": "mouseion",
+                "automountServiceAccountToken": false,
+                "restartPolicy": "Never",
+                "securityContext": {
+                  "runAsNonRoot": true,
+                  "runAsUser": 65535,
+                  "seccompProfile": {
+                    "type": "RuntimeDefault"
+                  }
+                },
+                "containers": [
+                  {
+                    "name": "probe",
+                    "image": "docker.io/rancher/mirrored-pause@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4",
+                    "command": [
+                      "/pause"
+                    ],
+                    "securityContext": {
+                      "allowPrivilegeEscalation": false,
+                      "readOnlyRootFilesystem": true,
+                      "capabilities": {
+                        "drop": [
+                          "ALL"
+                        ]
+                      }
+                    },
+                    "volumeMounts": [
+                      {
+                        "name": "web",
+                        "mountPath": "/pull/web",
+                        "readOnly": true
+                      },
+                      {
+                        "name": "nlp",
+                        "mountPath": "/pull/nlp",
+                        "readOnly": true
+                      },
+                      {
+                        "name": "dictionary",
+                        "mountPath": "/pull/dictionary",
+                        "readOnly": true
+                      }
+                    ]
+                  }
+                ],
+                "volumes": [
+                  {
+                    "name": "web",
+                    "image": {
+                      "reference": "ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                      "pullPolicy": "Always"
+                    }
+                  },
+                  {
+                    "name": "nlp",
+                    "image": {
+                      "reference": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                      "pullPolicy": "Always"
+                    }
+                  },
+                  {
+                    "name": "dictionary",
+                    "image": {
+                      "reference": "ghcr.io/justin-hayes/mouseion/dictionary@sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f",
+                      "pullPolicy": "Always"
+                    }
+                  }
+                ]
               },
               "status": {
                 "phase": "Running"
               }
             },
             {
+              "apiVersion": "v1",
+              "kind": "Pod",
+              "metadata": {
+                "name": "$pod2",
+                "namespace": "mouseion",
+                "labels": {
+                  "alexandria.io/probe": "$run"
+                },
+                "uid": "00000000-0000-4000-8000-000000000002"
+              },
               "spec": {
-                "nodeName": "node02"
+                "nodeName": "node02",
+                "serviceAccountName": "mouseion",
+                "automountServiceAccountToken": false,
+                "restartPolicy": "Never",
+                "securityContext": {
+                  "runAsNonRoot": true,
+                  "runAsUser": 65535,
+                  "seccompProfile": {
+                    "type": "RuntimeDefault"
+                  }
+                },
+                "containers": [
+                  {
+                    "name": "probe",
+                    "image": "docker.io/rancher/mirrored-pause@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4",
+                    "command": [
+                      "/pause"
+                    ],
+                    "securityContext": {
+                      "allowPrivilegeEscalation": false,
+                      "readOnlyRootFilesystem": true,
+                      "capabilities": {
+                        "drop": [
+                          "ALL"
+                        ]
+                      }
+                    },
+                    "volumeMounts": [
+                      {
+                        "name": "web",
+                        "mountPath": "/pull/web",
+                        "readOnly": true
+                      },
+                      {
+                        "name": "nlp",
+                        "mountPath": "/pull/nlp",
+                        "readOnly": true
+                      },
+                      {
+                        "name": "dictionary",
+                        "mountPath": "/pull/dictionary",
+                        "readOnly": true
+                      }
+                    ]
+                  }
+                ],
+                "volumes": [
+                  {
+                    "name": "web",
+                    "image": {
+                      "reference": "ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                      "pullPolicy": "Always"
+                    }
+                  },
+                  {
+                    "name": "nlp",
+                    "image": {
+                      "reference": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                      "pullPolicy": "Always"
+                    }
+                  },
+                  {
+                    "name": "dictionary",
+                    "image": {
+                      "reference": "ghcr.io/justin-hayes/mouseion/dictionary@sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f",
+                      "pullPolicy": "Always"
+                    }
+                  }
+                ]
               },
               "status": {
                 "phase": "Running"
               }
             },
             {
+              "apiVersion": "v1",
+              "kind": "Pod",
+              "metadata": {
+                "name": "$pod3",
+                "namespace": "mouseion",
+                "labels": {
+                  "alexandria.io/probe": "$run"
+                },
+                "uid": "00000000-0000-4000-8000-000000000003"
+              },
               "spec": {
-                "nodeName": "node03"
+                "nodeName": "node03",
+                "serviceAccountName": "mouseion",
+                "automountServiceAccountToken": false,
+                "restartPolicy": "Never",
+                "securityContext": {
+                  "runAsNonRoot": true,
+                  "runAsUser": 65535,
+                  "seccompProfile": {
+                    "type": "RuntimeDefault"
+                  }
+                },
+                "containers": [
+                  {
+                    "name": "probe",
+                    "image": "docker.io/rancher/mirrored-pause@sha256:f548e0e8e3dc1896ca956272154dde3314e8cc4fde0a57577ee9fa1c63f5baf4",
+                    "command": [
+                      "/pause"
+                    ],
+                    "securityContext": {
+                      "allowPrivilegeEscalation": false,
+                      "readOnlyRootFilesystem": true,
+                      "capabilities": {
+                        "drop": [
+                          "ALL"
+                        ]
+                      }
+                    },
+                    "volumeMounts": [
+                      {
+                        "name": "web",
+                        "mountPath": "/pull/web",
+                        "readOnly": true
+                      },
+                      {
+                        "name": "nlp",
+                        "mountPath": "/pull/nlp",
+                        "readOnly": true
+                      },
+                      {
+                        "name": "dictionary",
+                        "mountPath": "/pull/dictionary",
+                        "readOnly": true
+                      }
+                    ]
+                  }
+                ],
+                "volumes": [
+                  {
+                    "name": "web",
+                    "image": {
+                      "reference": "ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                      "pullPolicy": "Always"
+                    }
+                  },
+                  {
+                    "name": "nlp",
+                    "image": {
+                      "reference": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                      "pullPolicy": "Always"
+                    }
+                  },
+                  {
+                    "name": "dictionary",
+                    "image": {
+                      "reference": "ghcr.io/justin-hayes/mouseion/dictionary@sha256:0e80d9c7d2a07834f3121dbadd3ba275e7261938bab36723aca3925167dfc21f",
+                      "pullPolicy": "Always"
+                    }
+                  }
+                ]
               },
               "status": {
                 "phase": "Running"
@@ -88,16 +578,36 @@
             }
           ]
         }
-      },
-      {
-        "status": 200,
-        "body": {
-          "items": []
-        }
       }
     ],
+    "GET /apis/apps/v1/namespaces/mouseion/deployments": {
+      "status": 200,
+      "body": {
+        "items": []
+      }
+    },
+    "GET /api/v1/namespaces/mouseion/serviceaccounts/mouseion": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "mouseion",
+          "namespace": "mouseion"
+        },
+        "automountServiceAccountToken": false
+      }
+    },
     "DELETE /api/v1/namespaces/mouseion/pods/alexandria-readiness-absent": {
       "status": 200,
+      "body": {
+        "metadata": {
+          "labels": {
+            "alexandria.io/probe": "$run"
+          }
+        }
+      }
+    },
+    "GET /api/v1/namespaces/mouseion/pods/alexandria-readiness-absent": {
+      "status": 404,
       "body": {}
     }
   },

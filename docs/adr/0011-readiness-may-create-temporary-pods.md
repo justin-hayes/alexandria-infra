@@ -16,15 +16,25 @@ A gate may create temporary probe **Pods** only when what it must prove cannot b
 observed read-only. Today that is one gate, `mouseion-release`. Such a gate:
 
 - uses the admin context;
-- gives each Pod a new `alexandria-readiness-absent-<hex>` name, so that it
-  cannot collide with anything;
+- gives each Pod a new random `alexandria-readiness-absent-<hex>` name. A name
+  does not prove ownership: a Pod is its own only when the answer to creating it
+  gave that name and a UID, and a creation that answers "already exists" fails
+  the gate without deleting anything;
 - runs the Pod with a `restricted` security context, no pull secret, and no
-  Secret access;
-- deletes its Pods on every outcome and confirms that they are gone; a removal it
-  cannot confirm fails the gate.
+  Secret access, and credits it only while the cluster's copy still matches what
+  was submitted;
+- deletes each Pod it created on every outcome, by name with a UID precondition,
+  and confirms by name that it is gone; a failed or unconfirmed removal fails the
+  gate. The shared `alexandria.io/probe` label of a run only finds its Pods.
+
+`mouseion-release` proves that each Node can pull the exact image digests with
+`pullPolicy: Always` for a Pod that names no pull secret, under a ServiceAccount
+that names none. It does not clear a Node's image cache or inspect its
+containerd configuration.
 
 The command's Kubernetes adapter creates only the Pod it generates and deletes
-only Pods with such a name. Everything else ADR 0008 §4 says still holds.
+only a Pod with such a name under a UID precondition. Everything else ADR 0008
+§4 says still holds.
 
 ## Consequences
 

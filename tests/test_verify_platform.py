@@ -101,12 +101,17 @@ MOUSEION_PULL_LIST_KEY = (
     f"GET {MOUSEION_PODS}?labelSelector="
     "alexandria.io%2Fprobe%3Dalexandria-readiness-absent"
 )
+MOUSEION_POD_KEY = f"{MOUSEION_PODS}/alexandria-readiness-absent"
+MOUSEION_PULL_DELETE_KEY = f"DELETE {MOUSEION_POD_KEY}"
+MOUSEION_PULL_GET_KEY = f"GET {MOUSEION_POD_KEY}"
+ROOT_KEY = "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root"
 MOUSEION_POLICIES_KEY = (
     "GET /apis/cilium.io/v2/namespaces/mouseion/ciliumnetworkpolicies"
 )
 MOUSEION_NETWORK_POLICIES_KEY = (
     "GET /apis/networking.k8s.io/v1/namespaces/mouseion/networkpolicies"
 )
+MOUSEION_CLUSTERWIDE_KEY = "GET /apis/cilium.io/v2/ciliumclusterwidenetworkpolicies"
 MOUSEION_CA_KEY = "GET /api/v1/namespaces/mouseion/configmaps/alexandria-ca"
 POSTGRES_TLS_KEY = "postgres.infra.justinhayes.me:5432"
 S3_TLS_KEY = "s3.infra.justinhayes.me:443"
@@ -4425,10 +4430,17 @@ class VerifyPlatformTests(unittest.TestCase):
         # readonly-role reads none: it is admin because it reviews access.
         # mouseion-boundary reads none either: it is admin because it reviews
         # access and sends server-side dry runs. mouseion-release is admin
-        # because it creates and deletes probe Pods.
+        # because it creates and deletes probe Pods, and mouseion-bindings
+        # because it lists cluster-wide Cilium policies.
         self.assertEqual(
             admin,
-            self.verify.ADMIN_GATES - {"readonly-role", "mouseion-boundary", "mouseion-release"},
+            self.verify.ADMIN_GATES
+            - {
+                "readonly-role",
+                "mouseion-boundary",
+                "mouseion-bindings",
+                "mouseion-release",
+            },
         )
 
     def test_readonly_role_covers_every_read_of_the_non_admin_gates(self) -> None:
@@ -4529,6 +4541,29 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("FAIL mouseion-boundary", output)
         self.assertIn("MouseionOnboardingReady: withheld", output)
 
+    def test_a_platform_allowlist_entry_withholds_both_verdicts(self) -> None:
+        allowlist = {
+            "PlatformReady": {
+                "store-mouseion": "https://github.com/justin-hayes/x/issues/1"
+            }
+        }
+        for verdict in ("PlatformReady", "MouseionOnboardingReady"):
+            with self.subTest(verdict):
+                code, output, _ = self.run_command(
+                    ["--verdict", verdict],
+                    answers=self.build_mouseion_ready_answers(),
+                    allowlist=allowlist,
+                    root=self.repository_root_with_split_dns_tfvars(
+                        f"mouseion-{next(self.runs)}"
+                    ),
+                    now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn(
+                    "FAIL store-mouseion: passing gate is still allowlisted", output
+                )
+                self.assertIn(f"{verdict}: withheld (stale allowlist)", output)
+
     def run_mouseion_inputs(self, answers, now=None):
         return self.run_command(
             ["--gate", "mouseion-inputs"],
@@ -4606,6 +4641,23 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertIn("FAIL mouseion-inputs", output)
                 self.assertIn(expected, output)
 
+    def test_mouseion_inputs_refuses_a_lost_or_deleted_claim(self) -> None:
+        for field, value, message in (
+            ("status", {"phase": "Lost"}, "mouseion-stanza is Lost"),
+            (
+                "metadata",
+                {"deletionTimestamp": "2026-12-25T12:00:00Z"},
+                "mouseion-stanza is being deleted",
+            ),
+        ):
+            with self.subTest(message):
+                answers = load_json(MOUSEION_INPUTS_FIXTURE)
+                claim = answers["requests"][MOUSEION_STANZA_CLAIM_KEY]["body"]
+                claim.setdefault(field, {}).update(value)
+                code, output, _ = self.run_mouseion_inputs(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn(message, output)
+
     def test_mouseion_inputs_error_answer_exits_two(self) -> None:
         for key, status in (
             (MOUSEION_DATABASE_SECRET_KEY, 403),
@@ -4647,18 +4699,22 @@ class VerifyPlatformTests(unittest.TestCase):
         return code, output, calls
 
     def pull_answers(self, *nodes):
-        """The fixture with these list items, then none after deletion."""
+        """The fixture with these changes to the listed Pods."""
         answers = load_json(MOUSEION_RELEASE_FIXTURE)
         items = answers["requests"][MOUSEION_PULL_LIST_KEY][0]["body"]["items"]
         for index, change in nodes:
-            items[index].update(change)
+            for key, value in change.items():
+                items[index][key].update(value)
         return answers
 
     def assert_pull_probes_removed(self, calls) -> None:
         created = [b["metadata"]["name"] for m, _, b in calls if m == "POST"]
-        deleted = [p.rsplit("/", 1)[1] for m, p, _ in calls if m == "DELETE"]
+        deleted = {p.rsplit("/", 1)[1]: b for m, p, b in calls if m == "DELETE"}
         self.assertLessEqual(set(created), set(deleted))
-        self.assertEqual(calls[-1][0], "GET")
+        for body in deleted.values():
+            self.assertRegex(body["preconditions"]["uid"], r"^[0-9a-f-]{36}$")
+        confirmed = {p.rsplit("/", 1)[1] for m, p, _ in calls if m == "GET"}
+        self.assertLessEqual(set(created), confirmed)
 
     def test_mouseion_release_pulls_every_image_on_every_node(self) -> None:
         code, output, calls = self.run_mouseion_release(
@@ -4675,6 +4731,8 @@ class VerifyPlatformTests(unittest.TestCase):
             [pod["spec"]["nodeName"] for pod in pods], ["node01", "node02", "node03"]
         )
         self.assertEqual(len({pod["metadata"]["name"] for pod in pods}), 3)
+        uids = [b["preconditions"]["uid"] for m, _, b in calls if m == "DELETE"]
+        self.assertEqual(len(set(uids)), 3)
         for pod in pods:
             name = pod["metadata"]["name"]
             self.assertRegex(name, r"^alexandria-readiness-absent-[0-9a-f]{12}$")
@@ -4718,16 +4776,7 @@ class VerifyPlatformTests(unittest.TestCase):
                     f"^ghcr.io/justin-hayes/mouseion/{image}@sha256:[0-9a-f]{{64}}$",
                 )
 
-    def test_mouseion_release_waits_for_a_pending_pod(self) -> None:
-        answers = load_json(MOUSEION_RELEASE_FIXTURE)
-        listed = answers["requests"][MOUSEION_PULL_LIST_KEY]
-        pending = json.loads(json.dumps(listed[0]))
-        pending["body"]["items"][1]["status"] = {"phase": "Pending"}
-        listed.insert(0, pending)
-        code, output, _ = self.run_mouseion_release(answers)
-        self.assertEqual(code, 0, output)
-
-    def test_mouseion_release_accepts_a_pull_that_succeeds_on_retry(self) -> None:
+    def test_mouseion_release_retries_until_every_pod_runs(self) -> None:
         answers = load_json(MOUSEION_RELEASE_FIXTURE)
         listed = answers["requests"][MOUSEION_PULL_LIST_KEY]
         first = json.loads(json.dumps(listed[0]))
@@ -4742,17 +4791,21 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
 
     def test_mouseion_release_fails_when_a_node_cannot_pull(self) -> None:
-        waiting = lambda reason: {
-            "status": {
-                "phase": "Pending",
-                "containerStatuses": [{"state": {"waiting": {"reason": reason}}}],
+        def waiting(reason):
+            return {
+                "status": {
+                    "phase": "Pending",
+                    "containerStatuses": [{"state": {"waiting": {"reason": reason}}}],
+                }
             }
-        }
+
+        deadline = {"MOUSEION_PULL_SECONDS": 0}
         for answers, message, limits in (
+            # The other Nodes run; this one is retried until the deadline.
             (
                 self.pull_answers((1, waiting("ImagePullBackOff"))),
-                "Node node02: ImagePullBackOff",
-                {},
+                "Node node02: ImagePullBackOff, not Running in time",
+                deadline,
             ),
             (
                 self.pull_answers((2, {"status": {"phase": "Failed"}})),
@@ -4760,54 +4813,168 @@ class VerifyPlatformTests(unittest.TestCase):
                 {},
             ),
             (
-                self.pull_answers((0, waiting("ContainerCreating"))),
-                "Node node01: not Running in time",
-                {"MOUSEION_PULL_SECONDS": 0},
+                self.pull_answers((0, waiting("InvalidImageName"))),
+                "Node node01: InvalidImageName",
+                {},
             ),
             (
-                self.pull_answers(
-                    (0, {"spec": {"nodeName": "node01", "imagePullSecrets": [{}]}})
-                ),
-                "Node node01: Pod was given an image pull Secret",
-                {},
+                self.pull_answers((0, waiting("ContainerCreating"))),
+                "Node node01: not Running in time",
+                deadline,
             ),
         ):
             with self.subTest(message=message):
                 code, output, calls = self.run_mouseion_release(answers, **limits)
                 self.assertEqual(code, 1, output)
                 self.assertIn(message, output)
+                self.assertNotIn("Node node0" + ("2" if "node01" in message else "1"), output)
                 self.assert_pull_probes_removed(calls)
 
-    def test_mouseion_release_fails_when_a_pod_is_refused(self) -> None:
+    def test_mouseion_release_fails_when_a_pod_is_not_the_probe(self) -> None:
+        def volume(pod):
+            pod["spec"]["volumes"][1]["image"]["reference"] = "ghcr.io/other/nlp:latest"
+
+        changes = {
+            "volumes": volume,
+            "nodeName": lambda pod: pod["spec"].update(nodeName="node01"),
+            "serviceAccountName": lambda pod: pod["spec"].update(
+                serviceAccountName="other"
+            ),
+            "securityContext": lambda pod: pod["spec"].update(securityContext={}),
+            "containers": lambda pod: pod["spec"]["containers"].append({}),
+            "volumeMounts": lambda pod: pod["spec"]["containers"][0][
+                "volumeMounts"
+            ][0].update(readOnly=False),
+            "image pull Secret": lambda pod: pod["spec"].update(
+                imagePullSecrets=[{"name": "registry"}]
+            ),
+            "identity": lambda pod: pod["metadata"].update(
+                uid="ffffffff-ffff-4fff-8fff-ffffffffffff"
+            ),
+            "probe label": lambda pod: pod["metadata"].update(labels={}),
+        }
+        for message, change in changes.items():
+            for source in ("created", "listed"):
+                with self.subTest(message=message, source=source):
+                    answers = load_json(MOUSEION_RELEASE_FIXTURE)
+                    requests = answers["requests"]
+                    if source == "created":
+                        # A changed UID in the answer is the identity.
+                        if message == "identity":
+                            continue
+                        pod = requests[MOUSEION_PULL_CREATE_KEY][1]["body"]
+                    else:
+                        pod = requests[MOUSEION_PULL_LIST_KEY][0]["body"]["items"][1]
+                    change(pod)
+                    code, output, calls = self.run_mouseion_release(answers)
+                    self.assertEqual(code, 1, output)
+                    self.assertIn("Node node02: Pod", output)
+                    self.assertIn(message, output)
+                    self.assert_pull_probes_removed(calls)
+
+    def test_mouseion_release_never_deletes_a_pod_it_did_not_create(self) -> None:
         answers = load_json(MOUSEION_RELEASE_FIXTURE)
-        answers["requests"][MOUSEION_PULL_CREATE_KEY]["status"] = 403
+        answers["requests"][MOUSEION_PULL_CREATE_KEY][1] = {"status": 409, "body": {}}
         code, output, calls = self.run_mouseion_release(answers)
         self.assertEqual(code, 1, output)
-        self.assertIn("Node node01: Pod refused (HTTP 403)", output)
-        self.assert_pull_probes_removed(calls)
+        self.assertIn("Node node02: Pod name already exists (HTTP 409)", output)
+        first, second = [b["metadata"]["name"] for m, _, b in calls if m == "POST"]
+        self.assertEqual(
+            [p for m, p, _ in calls if m == "DELETE"], [f"{MOUSEION_PODS}/{first}"]
+        )
+        self.assertNotIn(second, output)
 
-    def test_mouseion_release_fails_when_a_pod_remains(self) -> None:
-        answers = load_json(MOUSEION_RELEASE_FIXTURE)
-        del answers["requests"][MOUSEION_PULL_LIST_KEY][1]
-        unconfirmed = load_json(MOUSEION_RELEASE_FIXTURE)
-        unconfirmed["requests"][MOUSEION_PULL_LIST_KEY][1]["status"] = 500
-        for case in (answers, unconfirmed):
-            code, output, _ = self.run_mouseion_release(
-                case, MOUSEION_REMOVAL_SECONDS=0
-            )
-            self.assertEqual(code, 1, output)
-            self.assertIn("probe Pods may remain", output)
+    def test_mouseion_release_classifies_a_refused_pod(self) -> None:
+        for status, message, cause in (
+            (403, "pods is forbidden: violates PodSecurity", "Pod Security"),
+            (403, "exceeded quota: mouseion", "ResourceQuota"),
+            (
+                403,
+                "maximum cpu usage per Container is 4",
+                "LimitRange container CPU maximum",
+            ),
+            (403, "maximum memory usage per Container is 8Gi", "LimitRange"),
+            (422, "Pod is invalid", "validation"),
+        ):
+            with self.subTest(cause=cause):
+                answers = load_json(MOUSEION_RELEASE_FIXTURE)
+                answers["requests"][MOUSEION_PULL_CREATE_KEY][1] = {
+                    "status": status,
+                    "body": {"message": message + " private detail"},
+                }
+                code, output, calls = self.run_mouseion_release(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"Node node02: Pod refused by {cause} (HTTP", output)
+                self.assertNotIn("private detail", output)
+                self.assertEqual(
+                    [m for m, _, _ in calls if m != "GET"], ["POST", "POST", "DELETE"]
+                )
 
-    def test_mouseion_release_fails_when_an_application_uses_the_project(
-        self,
-    ) -> None:
-        answers = load_json(MOUSEION_RELEASE_FIXTURE)
-        items = answers["requests"]["GET /apis/argoproj.io/v1alpha1/applications"]
-        items["body"]["items"][0]["spec"]["project"] = "mouseion"
-        code, output, calls = self.run_mouseion_release(answers)
-        self.assertEqual(code, 1, output)
-        self.assertIn("Applications use the mouseion project", output)
-        self.assertEqual(calls, [])
+    def test_mouseion_release_fails_when_removal_is_not_clean(self) -> None:
+        def answer(key, value):
+            answers = load_json(MOUSEION_RELEASE_FIXTURE)
+            answers["requests"][key] = value
+            return answers
+
+        remains = answer(MOUSEION_PULL_GET_KEY, {"status": 200, "body": {}})
+        refused = answer(MOUSEION_PULL_DELETE_KEY, {"status": 409, "body": {}})
+        relabelled = answer(
+            MOUSEION_PULL_DELETE_KEY, {"status": 200, "body": {"metadata": {}}}
+        )
+        # A Pod whose label went is not listed any more.
+        unlisted = answer(MOUSEION_PULL_DELETE_KEY, relabelled["requests"][MOUSEION_PULL_DELETE_KEY])
+        del unlisted["requests"][MOUSEION_PULL_LIST_KEY][0]["body"]["items"][1]
+        for answers, message, limits in (
+            (remains, "probe Pods may remain", {"MOUSEION_REMOVAL_SECONDS": 0}),
+            (refused, "returned HTTP 409", {}),
+            (relabelled, "lost its label", {}),
+            (unlisted, "lost its label", {"MOUSEION_PULL_SECONDS": 0}),
+        ):
+            with self.subTest(message=message):
+                code, output, _ = self.run_mouseion_release(answers, **limits)
+                self.assertEqual(code, 1, output)
+                self.assertIn(message, output)
+
+    def test_mouseion_release_fails_while_anything_is_deployed(self) -> None:
+        def application(a):
+            a["requests"]["GET /apis/argoproj.io/v1alpha1/applications"]["body"][
+                "items"
+            ][0]["spec"]["project"] = "mouseion"
+
+        deployments = "GET /apis/apps/v1/namespaces/mouseion/deployments"
+        account = "GET /api/v1/namespaces/mouseion/serviceaccounts/mouseion"
+        for change, message in (
+            (application, "Applications use the mouseion project"),
+            (
+                lambda a: a["requests"][deployments]["body"].update(
+                    items=[{"metadata": {"name": "web"}}]
+                ),
+                "Deployments exist in mouseion: web",
+            ),
+            (
+                lambda a: a["requests"][account]["body"].update(
+                    imagePullSecrets=[{"name": "registry"}]
+                ),
+                "names an image pull Secret",
+            ),
+            (
+                lambda a: a["requests"].update({account: {"status": 404, "body": {}}}),
+                "ServiceAccount mouseion not found",
+            ),
+            (
+                lambda a: a["requests"][ROOT_KEY]["body"]["status"]["sync"].update(
+                    status="OutOfSync"
+                ),
+                "root Application is not Synced",
+            ),
+        ):
+            with self.subTest(message=message):
+                answers = load_json(MOUSEION_RELEASE_FIXTURE)
+                change(answers)
+                code, output, calls = self.run_mouseion_release(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn(message, output)
+                self.assertEqual([m for m, _, _ in calls if m != "GET"], [])
 
     def test_mouseion_release_creates_no_pod_without_valid_digests(self) -> None:
         def answer(change):
@@ -4822,6 +4989,10 @@ class VerifyPlatformTests(unittest.TestCase):
                 "no sha256 digest for web",
             ),
             (answer(lambda e: e.update(body="- chart")), "no sha256 digest for chart"),
+            (
+                answer(lambda e: e.update(body=e["body"].replace("2.1.0", "latest"))),
+                "no version for chart",
+            ),
             (answer(lambda e: e.update(body="{")), "is not YAML"),
             (answer(lambda e: e.update(status=404)), "is not in alexandria-platform"),
         ):
@@ -4840,16 +5011,28 @@ class VerifyPlatformTests(unittest.TestCase):
         def status(key, code):
             return lambda a: a["requests"][key].update(status=code)
 
+        def created(entry):
+            return lambda a: a["requests"][MOUSEION_PULL_CREATE_KEY].__setitem__(
+                1, entry
+            )
+
+        forbidden = {
+            "status": 403,
+            "body": {"message": 'User "admin" cannot create resource "pods"'},
+        }
         for answers in (
             answer(status("GET /api/v1/nodes", 403)),
-            answer(
-                status(
-                    "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/root",
-                    500,
-                )
-            ),
+            answer(status(ROOT_KEY, 500)),
             answer(lambda a: a["probe"].pop("release")),
-            answer(status(MOUSEION_PULL_CREATE_KEY, 500)),
+            answer(lambda a: [e.pop("status") for e in a["probe"]["release"].values()]),
+            answer(
+                lambda a: [e.update(status="200") for e in a["probe"]["release"].values()]
+            ),
+            answer(created(forbidden)),
+            answer(created({"status": 401, "body": {}})),
+            answer(created({"status": 403, "body": {}})),
+            answer(created({"status": 500, "body": {}})),
+            answer(created({"status": 201, "body": {}})),
             answer(
                 lambda a: a["requests"][MOUSEION_PULL_LIST_KEY][0].update(status=401)
             ),
@@ -4857,8 +5040,30 @@ class VerifyPlatformTests(unittest.TestCase):
             code, output, calls = self.run_mouseion_release(answers)
             self.assertEqual(code, 2, output)
             self.assertIn("ERROR mouseion-release", output)
-            if calls:
-                self.assert_pull_probes_removed(calls)
+            created_names = [b["metadata"]["name"] for m, _, b in calls if m == "POST"]
+            deleted = [p.rsplit("/", 1)[1] for m, p, _ in calls if m == "DELETE"]
+            self.assertLessEqual(set(deleted), set(created_names))
+            if created_names:
+                self.assertEqual(calls[-1][0], "GET")
+
+    def test_mouseion_release_report_names_the_release_probed(self) -> None:
+        with mock.patch.object(self.verify, "MOUSEION_POLL_SECONDS", 0):
+            code, output, _ = self.run_command(
+                ["--gate", "mouseion-release"],
+                answers=load_json(MOUSEION_RELEASE_FIXTURE),
+                report=self.tmp / "report",
+            )
+        self.assertEqual(code, 0, output)
+        [report] = (self.tmp / "report").iterdir()
+        text = report.read_text(encoding="utf-8")
+        for expected in (
+            "- Mouseion release probed: alexandria-platform "
+            "93ea104cd3d0822211ce684bd0d913f62076842b; chart 2.1.0 sha256:bc3ed4",
+            "web sha256:e42e3c",
+            "nlp sha256:0382d1",
+            "dictionary 14-2026-10-30 sha256:0e80d9",
+        ):
+            self.assertIn(expected, text)
 
     def test_adapter_sends_only_the_generated_pull_probe(self) -> None:
         name = self.verify.new_absent_name()
@@ -4867,8 +5072,11 @@ class VerifyPlatformTests(unittest.TestCase):
             name, name, "node01", digests
         )
         self.verify.check_kubernetes_request(method, path, body)
+        options = self.verify.mouseion_pull_delete(
+            "00000000-0000-4000-8000-000000000001"
+        )
         self.verify.check_kubernetes_request(
-            "DELETE", f"{MOUSEION_PODS}/{name}", None
+            "DELETE", f"{MOUSEION_PODS}/{name}", options
         )
 
         def changed(change):
@@ -4889,15 +5097,28 @@ class VerifyPlatformTests(unittest.TestCase):
             changed(lambda b: b.pop("spec")),
             (method, MOUSEION_PODS, body),
             (method, path.replace("mouseion/", "default/"), body),
-            ("DELETE", f"{MOUSEION_PODS}/mouseion-web", None),
-            ("DELETE", f"{MOUSEION_PODS}/{name}?gracePeriodSeconds=0", None),
-            ("DELETE", f"/api/v1/namespaces/default/pods/{name}", None),
-            ("DELETE", MOUSEION_PODS, None),
-            ("PATCH", f"{MOUSEION_PODS}/{name}", None),
+            ("DELETE", f"{MOUSEION_PODS}/{name}", None),
+            ("DELETE", f"{MOUSEION_PODS}/{name}", {**options, "gracePeriodSeconds": 0}),
+            (
+                "DELETE",
+                f"{MOUSEION_PODS}/{name}",
+                self.verify.mouseion_pull_delete("any"),
+            ),
+            ("DELETE", f"{MOUSEION_PODS}/mouseion-web", options),
+            ("DELETE", f"{MOUSEION_PODS}/{name}?gracePeriodSeconds=0", options),
+            ("DELETE", f"/api/v1/namespaces/default/pods/{name}", options),
+            ("DELETE", MOUSEION_PODS, options),
+            ("PATCH", f"{MOUSEION_PODS}/{name}", options),
         ):
             with self.subTest(request=request[:2]):
                 with self.assertRaises(ValueError):
                     self.verify.check_kubernetes_request(*request)
+
+    def test_adapter_keeps_a_refusal_status_for_classification(self) -> None:
+        status = self.verify._refusal_status('{"message": "exceeded quota"}')
+        self.assertEqual(status, {"message": "exceeded quota"})
+        for body in (None, "not JSON", "[]"):
+            self.assertEqual(self.verify._refusal_status(body), {})
 
     def test_release_file_is_fetched_without_a_credential(self) -> None:
         requests = []
@@ -4927,14 +5148,15 @@ class VerifyPlatformTests(unittest.TestCase):
         answers = load_json(MOUSEION_BINDINGS_FIXTURE)
         items = answers["requests"][MOUSEION_POLICIES_KEY]["body"]["items"]
         policies = {item["metadata"]["name"]: item for item in items}
-        hosts = policies["allow-web-egress-to-hosts"]["spec"]
+        hosts = policies["allow-web-egress-to-data-services"]["spec"]
         for rule in hosts["egress"]:
             rule["toCIDRSet"] = [{"cidr": cidr} for cidr in rule.pop("toCIDR")]
         nlp = policies["allow-nlp-ingress-from-web"]
         peer = nlp["spec"]["ingress"][0]["fromEndpoints"][0]["matchLabels"]
         peer["k8s:io.kubernetes.pod.namespace"] = "mouseion"
         nlp["specs"] = [nlp.pop("spec")]
-        nlp["metadata"]["name"] = "renamed"
+        rules = policies["allow-nlp-dns-egress"]["spec"]["egress"][0]["toPorts"][0]
+        rules["rules"]["dns"].reverse()
         code, output, _ = self.run_mouseion_bindings(answers)
         self.assertEqual(code, 0, output)
 
@@ -4945,12 +5167,30 @@ class VerifyPlatformTests(unittest.TestCase):
 
         def add(rule):
             def change(answers):
-                spec(answers, "allow-web-egress-to-hosts")["egress"].append(rule)
+                spec(answers, "allow-web-egress-to-data-services")["egress"].append(rule)
 
             return change
 
         def port(number):
             return [{"ports": [{"port": number, "protocol": "TCP"}]}]
+
+        def dns(change):
+            def apply(answers):
+                port = spec(answers, "allow-web-dns-egress")["egress"][0]["toPorts"][0]
+                change(port["rules"]["dns"])
+
+            return apply
+
+        def rename(answers):
+            items = answers["requests"][MOUSEION_POLICIES_KEY]["body"]["items"]
+            for item in items:
+                if item["metadata"]["name"] == "allow-web-egress-to-nlp":
+                    item["metadata"]["name"] = "renamed"
+
+        def swap(answers):
+            first = spec(answers, "allow-web-egress-to-classical-hosts")["egress"]
+            second = spec(answers, "allow-web-egress-to-data-services")["egress"]
+            second.append(first.pop())
 
         def remove(answers):
             items = answers["requests"][MOUSEION_POLICIES_KEY]["body"]["items"]
@@ -4959,6 +5199,35 @@ class VerifyPlatformTests(unittest.TestCase):
             ]
 
         cases = (
+            (rename, "missing policies: allow-web-egress-to-nlp"),
+            (rename, "unexpected policies: renamed"),
+            (swap, "policies not as declared: allow-web-egress-to-classical-hosts"),
+            (
+                lambda a: spec(a, "default-deny").update(
+                    endpointSelector={"matchLabels": {"a": "b"}}
+                ),
+                "policies not as declared: default-deny",
+            ),
+            (
+                lambda a: a["requests"][MOUSEION_CLUSTERWIDE_KEY]["body"].update(
+                    items=[{"metadata": {"name": "open"}}]
+                ),
+                "unexpected CiliumClusterwideNetworkPolicy open",
+            ),
+            (
+                dns(lambda r: r.__setitem__(slice(None), [{"matchPattern": "*"}])),
+                "53/UDP with rules",
+            ),
+            (dns(lambda r: r.pop()), "53/UDP with rules"),
+            (
+                dns(lambda r: r[-1].update(matchPattern="*.cluster.local")),
+                "53/UDP with rules",
+            ),
+            (dns(lambda r: r.pop(0)), "53/UDP with rules"),
+            (
+                dns(lambda r: r.append({"matchName": "private-detail.example"})),
+                "53/UDP with rules",
+            ),
             (
                 add({"toCIDR": ["192.168.0.15/32"], "toPorts": port("22")}),
                 "extra: web egress to 192.168.0.15/32 on 22/TCP",
@@ -4967,11 +5236,11 @@ class VerifyPlatformTests(unittest.TestCase):
             (add({"toCIDR": ["0.0.0.0/0"]}), "0.0.0.0/0 on all ports"),
             (
                 add({"toFQDNs": [{"matchPattern": "*.hf.co"}], "toPorts": port("443")}),
-                "*.hf.co",
+                "toFQDNs with matchPattern",
             ),
             (remove, "missing: web ingress from entity ingress on 8080/TCP"),
             (
-                lambda a: spec(a, "allow-web-egress-to-internet")["egress"][0][
+                lambda a: spec(a, "allow-web-egress-to-classical-hosts")["egress"][0][
                     "toFQDNs"
                 ].pop(),
                 "missing: web egress to name zenodo.org on 443/TCP",
@@ -4999,6 +5268,12 @@ class VerifyPlatformTests(unittest.TestCase):
                 "mixes peer kinds",
             ),
             (
+                lambda a: spec(a, "allow-gateway-to-web")["ingress"][0]["toPorts"][
+                    0
+                ].update(rules={"http": [{"path": "/private-detail"}]}),
+                "8080/TCP with rules",
+            ),
+            (
                 lambda a: a["requests"][MOUSEION_NETWORK_POLICIES_KEY]["body"].update(
                     items=[{"metadata": {"name": "open"}}]
                 ),
@@ -5013,6 +5288,9 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn("FAIL mouseion-bindings", output)
                 self.assertIn(expected, output)
+                # Reports name unexpected fields, never their values.
+                self.assertNotIn("private-detail", output)
+                self.assertNotIn("*.hf.co", output)
 
     def test_mouseion_bindings_fails_when_the_ca_or_a_certificate_is_wrong(
         self,
@@ -5054,6 +5332,7 @@ class VerifyPlatformTests(unittest.TestCase):
         cases = (
             lambda a: a["requests"][MOUSEION_POLICIES_KEY].update(status=403),
             lambda a: a["requests"][MOUSEION_CA_KEY].update(status=500),
+            lambda a: a["requests"][MOUSEION_CLUSTERWIDE_KEY].update(status=403),
             lambda a: a["requests"].pop(MOUSEION_NETWORK_POLICIES_KEY),
             lambda a: a["requests"][MOUSEION_POLICIES_KEY]["body"]["items"][1][
                 "spec"
@@ -5087,6 +5366,13 @@ class VerifyPlatformTests(unittest.TestCase):
                     with tls_server(chain, postgres=postgres) as (port, _):
                         with self.assertRaises(self.verify.TlsCertificateError):
                             probe.verify_tls(hostname, port, trusted, postgres)
+
+    def test_tls_probe_cannot_evaluate_an_unloadable_ca(self) -> None:
+        probe = self.verify.HttpProbeClient(timeout=5.0)
+        for ca_pem in ("", "not a certificate"):
+            with self.subTest(ca_pem=ca_pem):
+                with self.assertRaises(self.verify.ClusterUnreachable):
+                    probe.verify_tls("localhost", 1, ca_pem)
 
     def test_tls_probe_fails_a_postgresql_server_without_tls(self) -> None:
         ca_pem, chain = issue_certificate("localhost")
@@ -5135,6 +5421,37 @@ class VerifyPlatformTests(unittest.TestCase):
             return lambda answers: body(answers, bindings + kind)["items"].append(
                 {"metadata": metadata, "subjects": [subject]}
             )
+
+        application = (
+            "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/"
+            "mouseion-boundary"
+        )
+        clusterrole = "GET /apis/rbac.authorization.k8s.io/v1/clusterroles/"
+        everyone = {"kind": "Group", "name": "system:authenticated"}
+
+        def app(change):
+            return lambda answers: change(body(answers, application)["spec"])
+
+        def untrack(key, item=False):
+            def change(answers):
+                obj = body(answers, key)
+                if item:
+                    obj = obj["items"][0]
+                obj["metadata"]["annotations"] = {
+                    "argocd.argoproj.io/tracking-id": "other:/Kind:mouseion/x"
+                }
+
+            return change
+
+        def widen(name, rule):
+            return lambda answers: body(answers, clusterrole + name)["rules"].append(
+                rule
+            )
+
+        def refusal(suffix, status, message):
+            return lambda answers: answers["requests"][
+                MOUSEION_DRY_RUN_KEY + suffix
+            ].update(status=status, body={"message": message})
 
         def status(suffix, value):
             return lambda answers: answers["requests"][
@@ -5273,7 +5590,92 @@ class VerifyPlatformTests(unittest.TestCase):
             "privileged admitted": (status("privileged", 201), "privileged Pod"),
             "five CPUs admitted": (status("five-cpu", 201), "5-CPU"),
             "privileged unexplained": (status("privileged", 404), "HTTP 404"),
-            "compliant refused": (status("defaults", 403), "compliant"),
+            "compliant refused": (
+                refusal("defaults", 403, "exceeded quota: mouseion"),
+                "compliant Pod by ResourceQuota",
+            ),
+            "privileged refused by quota": (
+                refusal("privileged", 403, "exceeded quota: mouseion"),
+                "refused by ResourceQuota, not Pod Security",
+            ),
+            "privileged refused by validation": (
+                status("privileged", 422),
+                "refused by validation, not Pod Security",
+            ),
+            "five CPUs refused by quota": (
+                refusal("five-cpu", 403, "exceeded quota: mouseion"),
+                "refused by ResourceQuota",
+            ),
+            "five CPUs refused for memory": (
+                refusal("five-cpu", 403, "maximum memory usage per Container is 8Gi"),
+                "refused by LimitRange,",
+            ),
+            "application missing": (
+                lambda a: a["requests"].update(
+                    {application: {"status": 404, "body": {}}}
+                ),
+                "Application argocd/mouseion-boundary not found",
+            ),
+            "application project": (
+                app(lambda spec: spec.update(project="mouseion")),
+                "is not of project platform",
+            ),
+            "application path": (
+                app(lambda spec: spec["source"].update(path="components/other")),
+                "is not of project platform",
+            ),
+            "application repository": (
+                app(lambda spec: spec["source"].update(repoURL="https://example.com/r")),
+                "is not of project platform",
+            ),
+            "namespace not owned": (
+                untrack(base),
+                "Namespace mouseion is not tracked",
+            ),
+            "quota not owned": (
+                untrack(quota, item=True),
+                "ResourceQuota mouseion is not tracked",
+            ),
+            "limits not owned": (
+                untrack(ranges, item=True),
+                "LimitRange mouseion is not tracked",
+            ),
+            "account not owned": (
+                untrack(f"{base}/serviceaccounts/mouseion"),
+                "ServiceAccount mouseion is not tracked",
+            ),
+            "deny not owned": (
+                untrack(deny),
+                "CiliumNetworkPolicy default-deny is not tracked",
+            ),
+            "authenticated role binding": (
+                bind("rolebindings", everyone, "mouseion"),
+                "RoleBinding mouseion/extra",
+            ),
+            "authenticated cluster role binding": (
+                bind("clusterrolebindings", everyone),
+                "ClusterRoleBinding extra",
+            ),
+            "default binding grants more": (
+                widen(
+                    "system:basic-user",
+                    {"apiGroups": [""], "resources": ["pods"], "verbs": ["list"]},
+                ),
+                "ClusterRoleBinding system:basic-user",
+            ),
+            "default binding reads more URLs": (
+                widen(
+                    "system:discovery",
+                    {"nonResourceURLs": ["/metrics"], "verbs": ["get"]},
+                ),
+                "ClusterRoleBinding system:discovery",
+            ),
+            "default binding with another role": (
+                lambda a: body(a, bindings + "clusterrolebindings")["items"][0][
+                    "roleRef"
+                ].update(name="cluster-admin"),
+                "ClusterRoleBinding system:basic-user",
+            ),
             "no default request": (
                 lambda a: defaults(a)["requests"].update(cpu="200m"),
                 "defaults",
@@ -5343,6 +5745,8 @@ class VerifyPlatformTests(unittest.TestCase):
             (namespace + "/resourcequotas", 403),
             (MOUSEION_DRY_RUN_KEY + "privileged", 500),
             (MOUSEION_DRY_RUN_KEY + "five-cpu", 401),
+            (MOUSEION_DRY_RUN_KEY + "privileged", 403),
+            (MOUSEION_DRY_RUN_KEY + "defaults", 403),
         ):
             with self.subTest(key=key, status=status):
                 answers = load_json(MOUSEION_BOUNDARY_FIXTURE)
@@ -5350,6 +5754,15 @@ class VerifyPlatformTests(unittest.TestCase):
                 code, output, _ = self.run_mouseion_boundary(answers)
                 self.assertEqual(code, 2, output)
                 self.assertIn("ERROR mouseion-boundary", output)
+
+    def test_mouseion_boundary_does_not_take_an_evaluation_error_as_a_refusal(
+        self,
+    ) -> None:
+        answers = load_json(MOUSEION_BOUNDARY_FIXTURE)
+        answers["access_reviews"]["evaluation_errors"] = ["list /nodes"]
+        code, output, _ = self.run_mouseion_boundary(answers)
+        self.assertEqual(code, 2, output)
+        self.assertIn("evaluation error", output)
 
     def test_mouseion_boundary_dry_runs_change_only_what_they_test(self) -> None:
         name = self.verify.new_absent_name()
