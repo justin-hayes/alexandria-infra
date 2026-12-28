@@ -14,7 +14,8 @@ is `/home/justin/Code/alexandria-infra`; every command block starts there.
 
 ## Prerequisites
 
-- The committed `cluster_platform` is `talos`, the three Nodes are Ready, and
+- The committed `cluster_platform` and the `running_nodes` default in
+  `tofu/variables.tf` are `talos`, the three Nodes are Ready, and
   `BootstrapReady` is granted before you start.
 - The tools and Python packages of
   [rebuild from empty Nodes](rebuild-from-empty-nodes.md#prerequisites), and
@@ -261,7 +262,7 @@ and update the trusted checkout.
   again, one at a time, which installs the previous image.
 - **Kubernetes:** run step 2 of the [Kubernetes patch](#kubernetes-patch) again,
   which upgrades to the previous version. The hard stop on the site playbook
-  applies until it has finished.
+  applies until it has finished. If the upgrade path is refused, rebuild.
 
 Then run [after either update](#after-either-update) and restore the previous
 verdicts.
@@ -281,7 +282,8 @@ tofu show node-rebuild-plan
 
 Apply only if the plan changes nothing but that Node's
 `module.talos_vm["node02"]` resources and, after a pin change,
-`proxmox_download_file.talos_image`. Then run the site playbook, which
+`proxmox_download_file.talos_image`. A plan that starts or stops any other VM
+means the `running_nodes` default is not `talos`: stop. Then run the site playbook, which
 configures the empty VM:
 
 ```bash
