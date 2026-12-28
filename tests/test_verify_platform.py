@@ -7423,6 +7423,150 @@ class VerifyPlatformTests(unittest.TestCase):
             self.assertIn(f"- Component pin {name}: ", report_text)
         self.assertNotIn("- Component pin K3s:", report_text)
 
+    def test_mouseion_gates_judge_both_platforms_alike(self) -> None:
+        def answer(key, status, body=None):
+            return lambda a: a["requests"].update(
+                {key: {"status": status, "body": body or {}}}
+            )
+
+        def second_pod(status, body=None):
+            return lambda a: a["requests"][MOUSEION_PULL_CREATE_KEY].__setitem__(
+                1, {"status": status, "body": body or {}}
+            )
+
+        namespace = "GET /api/v1/namespaces/mouseion"
+        cases = (
+            (
+                "mouseion-boundary",
+                MOUSEION_BOUNDARY_FIXTURE,
+                # Talos refuses a privileged Pod by default, so a Namespace
+                # without its labels must still fail.
+                lambda a: a["requests"][namespace]["body"]["metadata"].update(
+                    labels={}
+                ),
+                "Namespace labels wrong or missing",
+                answer(namespace, 500),
+            ),
+            (
+                "mouseion-bindings",
+                MOUSEION_BINDINGS_FIXTURE,
+                answer(MOUSEION_CA_KEY, 404),
+                "ConfigMap mouseion/alexandria-ca not found",
+                answer(MOUSEION_CLUSTERWIDE_KEY, 403),
+            ),
+            (
+                "mouseion-inputs",
+                MOUSEION_INPUTS_FIXTURE,
+                answer(MOUSEION_STANZA_CLAIM_KEY, 404),
+                "PersistentVolumeClaim mouseion/mouseion-stanza missing",
+                answer(MOUSEION_STANZA_CLAIM_KEY, 500),
+            ),
+            (
+                "mouseion-release",
+                MOUSEION_RELEASE_FIXTURE,
+                second_pod(403, {"message": "pods is forbidden: violates PodSecurity"}),
+                "Node node02: Pod refused by Pod Security",
+                second_pod(500),
+            ),
+        )
+        for platform, (gate, fixture, wrong, message, unreadable) in itertools.product(
+            ("k3s", "talos"), cases
+        ):
+            for change, expected_code, expected in (
+                (lambda a: None, 0, f"PASS {gate}"),
+                (wrong, 1, message),
+                (unreadable, 2, f"ERROR {gate}"),
+            ):
+                with self.subTest(platform=platform, gate=gate, code=expected_code):
+                    answers = load_json(fixture)
+                    change(answers)
+                    with mock.patch.object(self.verify, "MOUSEION_POLL_SECONDS", 0):
+                        code, output, _ = self.run_command(
+                            ["--platform", platform, "--gate", gate],
+                            answers=answers,
+                            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+                        )
+                    self.assertEqual(code, expected_code, output)
+                    self.assertIn(expected, output)
+
+    def test_mouseion_release_needs_every_node_of_the_platform(self) -> None:
+        for platform in ("k3s", "talos"):
+            with self.subTest(platform=platform):
+                answers = load_json(MOUSEION_RELEASE_FIXTURE)
+                requests = answers["requests"]
+                requests["GET /api/v1/nodes"]["body"]["items"].pop()
+                # Creating a Pod would now be an evaluation error.
+                del requests[MOUSEION_PULL_CREATE_KEY]
+                code, output, _ = self.run_command(
+                    ["--platform", platform, "--gate", "mouseion-release"],
+                    answers=answers,
+                )
+                self.assertEqual(code, 1, output)
+                self.assertIn("expected 3 named Nodes", output)
+
+    def test_mouseion_gates_take_the_credential_of_the_platform(self) -> None:
+        readonly = self.readonly_kubeconfig()
+        for platform, context in (("k3s", "k3s-ansible"), ("talos", "alexandria-talos")):
+            for gate, expected in (
+                ("mouseion-boundary", ("~/.kube/config", context)),
+                ("mouseion-bindings", ("~/.kube/config", context)),
+                ("mouseion-release", ("~/.kube/config", context)),
+                ("mouseion-inputs", (str(readonly), "alexandria-readonly")),
+            ):
+                with self.subTest(platform=platform, gate=gate):
+                    _, output, loaded, _ = self.run_with_kubeconfigs(
+                        ["--platform", platform, "--gate", gate], readonly=readonly
+                    )
+                    self.assertEqual(loaded, [expected], output)
+
+    def test_mouseion_verdict_and_report_on_both_platforms(self) -> None:
+        def withhold(answers):
+            answers["requests"][MOUSEION_DATABASE_SECRET_KEY] = {
+                "status": 404,
+                "body": {},
+            }
+
+        def unreadable(answers):
+            answers["requests"][MOUSEION_DATABASE_SECRET_KEY] = {
+                "status": 500,
+                "body": {},
+            }
+
+        for platform, pins, other in (
+            ("k3s", ("K3s",), "Talos"),
+            ("talos", ("Talos", "Kubernetes"), "K3s"),
+        ):
+            for change, expected_code, result in (
+                (lambda a: None, 0, "granted"),
+                (withhold, 1, "withheld"),
+                (unreadable, 2, "withheld"),
+            ):
+                with self.subTest(platform=platform, code=expected_code):
+                    answers = self.build_mouseion_ready_answers()
+                    change(answers)
+                    name = f"mouseion-{platform}-{expected_code}"
+                    with mock.patch.object(self.verify, "MOUSEION_POLL_SECONDS", 0):
+                        code, output, _ = self.run_command(
+                            [
+                                "--platform",
+                                platform,
+                                "--verdict",
+                                "MouseionOnboardingReady",
+                            ],
+                            answers=answers,
+                            report=self.tmp / f"report-{name}",
+                            root=self.repository_root_with_split_dns_tfvars(name),
+                            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+                        )
+                    self.assertEqual(code, expected_code, output)
+                    self.assertIn(f"MouseionOnboardingReady: {result}", output)
+                    [report] = (self.tmp / f"report-{name}").iterdir()
+                    text = report.read_text(encoding="utf-8")
+                    self.assertIn("- Mouseion release probed: ", text)
+                    for pin in pins:
+                        self.assertIn(f"- Component pin {pin}: ", text)
+                    self.assertNotIn(f"- Component pin {other}: ", text)
+
     def run_node_firewall(self, platform, answers):
         return self.run_command(
             ["--platform", platform, "--gate", "node-firewall"], answers=answers

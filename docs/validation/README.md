@@ -556,6 +556,10 @@ its `alexandria.io/probe` label, or a removal not confirmed within about two
 minutes fails the gate, naming the Pod. Both time bounds are approximate: they
 are checked between API calls, each with its own request timeout.
 
+The gate works the same on both platforms. The probe Pods meet the `restricted`
+Pod Security profile, so the Namespace's own labels admit them, and so would the
+`baseline` profile that Talos enforces by default on a Namespace without labels.
+
 The gate proves that each Node can pull the three exact digests with
 `pullPolicy: Always` for a Pod with no pull secret. It does not clear a Node's
 image cache or inspect its containerd configuration, so it is not by itself
@@ -564,7 +568,8 @@ after reconciliation under `docs/evidence/platform/` also records that the
 platform repository's anonymous chart and image checks passed, that
 `repository-scope` passed, that a read-only check from the trusted control
 machine found no container registry credentials configured on the Nodes (for
-example, no `auth` in `/etc/rancher/k3s/registries.yaml`), and the result of
+example, no `auth` in `/etc/rancher/k3s/registries.yaml` on k3s, and no `auths`
+in the `RegistryConfigs` resource on Talos), and the result of
 an anonymous OCI manifest request, with its anonymous token, for each of the
 three digests.
 

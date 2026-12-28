@@ -26,8 +26,12 @@ is `/home/justin/Code/alexandria-infra`; every command block starts there.
 - The [read-only credential](readonly-credential.md), which the readiness command
   uses, and `api.github.com` reachable from the control machine.
 - For `PlatformReady`, the git-ignored `tofu/external/terraform.tfvars`.
-- `MouseionOnboardingReady` gets its gates from the remaining tickets of
-  `alexandria-platform` (#63 already waits for them).
+- `MouseionOnboardingReady` creates one temporary Pod per Node in `mouseion`. The
+  Pods count against the namespace's quota and pull Mouseion's images on every
+  Node, so this verdict can take many minutes. Let it finish: a run that is
+  killed can leave its Pods, and their share of the quota, behind.
+  [ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md#consequences)
+  names the label that finds them.
 
 ## Authoritative inputs
 

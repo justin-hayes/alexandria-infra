@@ -33,9 +33,12 @@ is healthy. Mouseion and the Standalone VMs `db01` (`192.168.0.15`) and `obj01`
   [read-only credential](readonly-credential.md), issued and unexpired.
 - `api.github.com` reachable from the control machine, for the
   `repository-scope` gate of `BootstrapReady`.
-- `MouseionOnboardingReady` gets its gates from the remaining tickets of
-  `alexandria-platform` (#63 already waits for them). Until they have landed, it
-  is withheld and the switch cannot start.
+- `MouseionOnboardingReady` creates one temporary Pod per Node in `mouseion`. The
+  Pods count against the namespace's quota and pull Mouseion's images on every
+  Node, so this verdict can take many minutes. Let it finish: a run that is
+  killed can leave its Pods, and their share of the quota, behind.
+  [ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md#consequences)
+  names the label that finds them.
 - Time: a free half day, early enough that going back is still possible.
 
 ## Authoritative inputs
@@ -67,7 +70,8 @@ How each command gets its kubeconfig context:
 
 ### 1. Preconditions
 
-Nothing changes in this step. If a check fails, do not go on.
+Nothing changes in this step, apart from the temporary Pods of
+`MouseionOnboardingReady`. If a check fails, do not go on.
 
 Start from a clean, current `main`, which still names k3s:
 
@@ -89,8 +93,8 @@ python3 scripts/verify_platform.py --verdict PlatformReady
 python3 scripts/verify_platform.py --verdict MouseionOnboardingReady
 ```
 
-Each ends with `granted`. `withheld`, also for "no gates are defined for this
-verdict yet", or an exit status other than 0 stops the switch.
+Each ends with `granted`. `withheld` or an exit status other than 0 stops the
+switch.
 
 The Talos Nodes run `kubernetes_version`, so k3s must run the same Kubernetes
 version now:

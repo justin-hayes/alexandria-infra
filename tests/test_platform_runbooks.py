@@ -1183,16 +1183,20 @@ class PlatformRunbookTests(unittest.TestCase):
                 "outside the installation returns 404 without recording its name",
             )
 
-    def test_mouseion_verdict_names_what_gives_it_gates(self) -> None:
+    def test_mouseion_verdict_names_its_temporary_pods(self) -> None:
         for name in ("switch-to-talos.md", "update-talos-nodes.md"):
             prerequisites = self.runbook_texts[name].split("## Prerequisites")[1]
             flat = re.sub(r"\s+", " ", prerequisites.split("\n## ")[0])
-            self.assertIn(
-                "`MouseionOnboardingReady` gets its gates from the remaining tickets "
-                "of `alexandria-platform`",
-                flat,
-                name,
-            )
+            for expected in (
+                "`MouseionOnboardingReady` creates one temporary Pod per Node",
+                "count against the namespace's quota and pull Mouseion's images",
+                "a run that is killed can leave its Pods, and their share of the "
+                "quota, behind. [ADR 0011]"
+                "(../adr/0011-readiness-may-create-temporary-pods.md#consequences)",
+            ):
+                self.assertIn(expected, flat, name)
+            self.assertNotIn("gets its gates from", self.runbook_texts[name])
+            self.assertNotIn("no gates are defined", self.runbook_texts[name])
 
     def test_going_back_after_an_update_restores_every_node_before_the_verdict(
         self,
