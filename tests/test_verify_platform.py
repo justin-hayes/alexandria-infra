@@ -5887,7 +5887,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertIn("PASS node-firewall", output)
                 self.assertIn(expected, output)
 
-    def test_node_firewall_probes_with_three_second_timeout_and_not_udp(
+    def test_node_firewall_probes_each_tcp_port_with_three_second_timeout(
         self,
     ) -> None:
         for platform, table in NODE_FIREWALL_TABLE.items():
@@ -5934,8 +5934,12 @@ class VerifyPlatformTests(unittest.TestCase):
 
     def test_node_firewall_silent_required_port_fails(self) -> None:
         # A Node with one required port cannot lose it without looking off, so
-        # only the control plane has a case.
-        for platform, port in (("k3s", 22), ("k3s", 6443), ("talos", 6443)):
+        # only the control plane has cases.
+        for platform, port in (
+            (platform, port)
+            for platform, table in NODE_FIREWALL_TABLE.items()
+            for port in table["192.168.0.10"][0]
+        ):
             for outcome in ("refused", "timeout"):
                 with self.subTest(platform=platform, port=port, outcome=outcome):
                     answers = node_firewall_answers(platform)
