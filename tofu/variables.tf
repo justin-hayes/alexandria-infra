@@ -59,6 +59,17 @@ variable "dns_servers" {
   default = ["1.1.1.1", "8.8.8.8"]
 }
 
+variable "running_nodes" {
+  description = "Which set of Node VMs runs: k3s, none or talos. A set that is not selected is stopped and does not start when the host boots."
+  type        = string
+  default     = "k3s"
+
+  validation {
+    condition     = contains(["k3s", "none", "talos"], var.running_nodes)
+    error_message = "running_nodes must be k3s, none or talos."
+  }
+}
+
 # Nodes: name -> last octet of IP. node01 is the k3s master.
 variable "nodes" {
   type = map(object({
