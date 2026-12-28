@@ -267,17 +267,22 @@ expect 3 Nodes. `k3s` expects Cilium `cluster-pool` IPAM and reports the K3s
 pin. `talos` expects Cilium `kubernetes` IPAM and reports the Talos and
 Kubernetes pins (`talos_version` and `kubernetes_version`) instead of K3s.
 
-The `node-firewall` gate joins no verdict yet and runs only when requested by
-name, on either platform. Its table still holds the addresses of the two Nodes
-used to prove Talos, so it does not yet describe either platform. It opens TCP connections from the trusted control
-machine with a three-second timeout and sends no bytes, requiring
-`192.168.0.17` to answer `6443` and `50000` and `192.168.0.18` to answer
-`50000`, while neither may answer `2379`, `4240`, `10250`, or `50001` (and
-`192.168.0.18` must not answer `6443`). Refused and timed-out connections both
-count as no answer; a Node that answers none of its required ports is an
-evaluation error naming the Node, and otherwise every answering forbidden port
-or silent required port is a failure naming each wrong Node and port. UDP
-`8472` is not probed.
+The `node-firewall` gate is part of `BootstrapReady` on both platforms. It
+probes from the trusted control machine, so run it there: the answer it gets is
+the one that machine is allowed, and another host may get a different one. It
+opens TCP connections with a three-second timeout and sends no bytes:
+
+| Platform | Node | Must answer | Must not answer |
+| --- | --- | --- | --- |
+| `k3s` | `192.168.0.10` | `22`, `6443` | `2379`, `4240`, `4244`, `5001`, `10250` |
+| `k3s` | `192.168.0.11`, `.12` | `22` | `2379`, `4240`, `4244`, `5001`, `6443`, `10250` |
+| `talos` | `192.168.0.10` | `6443`, `50000` | `2379`, `4240`, `4244`, `10250`, `50001` |
+| `talos` | `192.168.0.11`, `.12` | `50000` | `2379`, `4240`, `4244`, `6443`, `10250`, `50001` |
+
+Refused and timed-out connections both count as no answer. A Node that answers
+none of its required ports is an evaluation error naming the Node, and otherwise
+every answering forbidden port or silent required port is a failure naming each
+wrong Node and port. UDP `8472` is not probed.
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
@@ -290,7 +295,8 @@ or one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 `api-reachable`, `nodes-ready`, `gateway-crds`, `coredns-healthy`,
 `cilium-healthy`, `kube-proxy-replaced`, `hubble-relay`,
 `legacy-datapath-absent`, `cross-node-connectivity`, `argocd-healthy`,
-`repository-scope`, `root-handoff`, and `ownership-disjoint`. `PlatformReady`
+`repository-scope`, `root-handoff`, `ownership-disjoint`, and
+`node-firewall`. `PlatformReady`
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, `readonly-role`,
