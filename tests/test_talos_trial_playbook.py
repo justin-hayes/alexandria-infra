@@ -313,8 +313,7 @@ NETWORK_STUB = """---
             'lb_ipam_pool_start': lb_ipam_pool_start,
             'lb_ipam_pool_stop': lb_ipam_pool_stop,
             'extra_cilium_values': extra_cilium_values,
-            'cilium_test_namespace_labels': cilium_test_namespace_labels,
-            'trial_checks_enabled': trial_checks_enabled
+            'cilium_test_namespace_labels': cilium_test_namespace_labels
           } | to_json }}
 """
 
@@ -592,7 +591,20 @@ class TalosTrialPlaybookTests(unittest.TestCase):
             network_vars.get("cilium_test_namespace_labels"),
             EXPECTED_CILIUM_TEST_LABELS,
         )
-        self.assertIs(network_vars.get("trial_checks_enabled"), True)
+        self.assertEqual(
+            set(network_vars),
+            {
+                "kubeconfig_path",
+                "kube_context",
+                "kube_api_endpoint",
+                "expected_nodes",
+                "ipam_mode",
+                "lb_ipam_pool_start",
+                "lb_ipam_pool_stop",
+                "extra_cilium_values",
+                "cilium_test_namespace_labels",
+            },
+        )
         self.assertIn(
             ".config/alexandria/talos-trial/kubeconfig",
             network_vars.get("kubeconfig_path", ""),
@@ -727,7 +739,6 @@ class TalosTrialPlaybookTests(unittest.TestCase):
                 "lb_ipam_pool_stop": "192.168.0.248",
                 "extra_cilium_values": EXPECTED_EXTRA_CILIUM_VALUES,
                 "cilium_test_namespace_labels": EXPECTED_CILIUM_TEST_LABELS,
-                "trial_checks_enabled": True,
             },
         )
 
