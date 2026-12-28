@@ -1,6 +1,8 @@
 # Talos trial report
 
-Sanitized report for spec #237 (`docs/platform/talos-trial.md`). It records the
+Sanitized report for spec #237
+([`docs/platform/talos-trial.md`](https://github.com/justin-hayes/alexandria-infra/blob/1e096ad20cd6a221572513b096f81b68688516cb/docs/platform/talos-trial.md)).
+It records the
 rebuild from the recovery bundle for #250 and the five conditions in ADR 0010
 §3. It contains no secrets, Vault values, passphrases, tokens, kubeconfig or
 `talosconfig` contents, generated machine configuration, or raw logs.
