@@ -13,6 +13,8 @@ import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import yaml
+
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -73,6 +75,7 @@ CHECK_SUCCESS_FILE = "/var/lib/alexandria/object-store-check-success"
 # runs on 2026-12-26 with one test at a time. Running four at a time makes each
 # test slower, but only their relative length matters.
 TEST_SECONDS = {
+    "ObjectStoreClientConfigurationTests.test_mouseion_admits_dev01_and_nodes": 1,
     "ObjectStorePlaybookTests.test_expiry_rule_follows_changes_and_removal": 185,
     "ObjectStorePlaybookTests.test_expiry_rule_is_added_and_a_hand_set_rule_removed": 185,
     "ObjectStorePlaybookTests.test_key_rotation": 160,
@@ -448,6 +451,39 @@ class _ObjectStorePlaybookTestSupport(PlaybookTestSupport):
             verbosity=verbosity,
             extra_env=env or None,
         )
+
+
+class ObjectStoreClientConfigurationTests(unittest.TestCase):
+    """Check the real group variables without Docker."""
+
+    def test_mouseion_admits_dev01_and_nodes(self) -> None:
+        node_variables = yaml.safe_load(
+            (ROOT / "ansible/group_vars/all/vars.yml").read_text(encoding="utf-8")
+        )
+        object_store = yaml.safe_load(
+            (ROOT / "ansible/group_vars/object_store.yml").read_text(
+                encoding="utf-8"
+            )
+        )
+        nodes = {
+            node["name"]: str(node["address"])
+            for node in node_variables["talos_nodes"]
+        }
+        self.assertEqual(
+            sorted(nodes),
+            ["node01", "node02", "node03"],
+            "talos_nodes must list the three Nodes",
+        )
+        apps = {app["name"]: app for app in object_store["object_store_apps"]}
+        self.assertIn("mouseion", apps)
+        entries = apps["mouseion"]["clients"]
+        clients = {client["name"]: str(client["address"]) for client in entries}
+        self.assertEqual(
+            len(entries),
+            len(clients),
+            "each client entry must have a unique name",
+        )
+        self.assertEqual(clients, {"dev01": "192.168.0.100", **nodes})
 
 
 class ObjectStorePlaybookTests(_ObjectStorePlaybookTestSupport, unittest.TestCase):
