@@ -113,7 +113,14 @@
               "containers": [
                 {
                   "name": "web",
-                  "image": "ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707"
+                  "image": "ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                  "volumeMounts": [
+                    {
+                      "name": "dictionary",
+                      "mountPath": "/opt/mouseion/dictionary",
+                      "readOnly": true
+                    }
+                  ]
                 }
               ],
               "volumes": [
@@ -137,7 +144,21 @@
               ]
             },
             "status": {
-              "phase": "Running"
+              "phase": "Running",
+              "containerStatuses": [
+                {
+                  "name": "web",
+                  "image": "ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                  "imageID": "docker-pullable://ghcr.io/justin-hayes/mouseion/web@sha256:e42e3c84eaf77805736e32350f6a421cbe70aef10d9c75e79bba9436da357707",
+                  "state": {
+                    "running": {
+                      "startedAt": "2026-12-25T12:00:00Z"
+                    }
+                  },
+                  "ready": true,
+                  "restartCount": 0
+                }
+              ]
             }
           },
           {
@@ -184,7 +205,36 @@
               ]
             },
             "status": {
-              "phase": "Running"
+              "phase": "Running",
+              "initContainerStatuses": [
+                {
+                  "name": "provision",
+                  "image": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                  "imageID": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                  "state": {
+                    "terminated": {
+                      "exitCode": 0,
+                      "reason": "Completed"
+                    }
+                  },
+                  "ready": true,
+                  "restartCount": 0
+                }
+              ],
+              "containerStatuses": [
+                {
+                  "name": "nlp",
+                  "image": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                  "imageID": "ghcr.io/justin-hayes/mouseion/nlp@sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952",
+                  "state": {
+                    "running": {
+                      "startedAt": "2026-12-25T12:00:05Z"
+                    }
+                  },
+                  "ready": true,
+                  "restartCount": 0
+                }
+              ]
             }
           }
         ]

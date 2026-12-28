@@ -5470,6 +5470,8 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn("PASS mouseion-deployed", output)
         self.assertIn("Synced and Healthy", output)
+        self.assertIn("observed digests", output)
+        self.assertIn("pinned dictionary image read-only", output)
         self.assertNotIn("mouseion-deployed", self.verify.ADMIN_GATES)
 
     def test_mouseion_deployed_fails_on_application_or_claims(self) -> None:
@@ -5545,6 +5547,15 @@ class VerifyPlatformTests(unittest.TestCase):
                 if volume["name"] == "dictionary"
             )
 
+        def web_mount(answers):
+            return next(
+                mount
+                for mount in pod(answers, "web")["spec"]["containers"][0][
+                    "volumeMounts"
+                ]
+                if mount["name"] == "dictionary"
+            )
+
         wrong = "ghcr.io/justin-hayes/mouseion/web@sha256:" + "a" * 64
         wrong_nlp = "ghcr.io/justin-hayes/mouseion/nlp@sha256:" + "b" * 64
         wrong_dictionary = (
@@ -5586,6 +5597,19 @@ class VerifyPlatformTests(unittest.TestCase):
                 "does not use the pinned dictionary image",
             ),
             (
+                "second unpinned image volume",
+                lambda a: pod(a, "web")["spec"]["volumes"].append(
+                    {
+                        "name": "extra",
+                        "image": {
+                            "reference": wrong_dictionary,
+                            "pullPolicy": "IfNotPresent",
+                        },
+                    }
+                ),
+                "image volume does not use the pinned dictionary image",
+            ),
+            (
                 "dictionary volume missing",
                 lambda a: pod(a, "web")["spec"].update(
                     volumes=[
@@ -5600,6 +5624,31 @@ class VerifyPlatformTests(unittest.TestCase):
                 "dictionary reference missing",
                 lambda a: web_volume(a)["image"].pop("reference"),
                 "image volume without a reference",
+            ),
+            (
+                "dictionary volume name missing",
+                lambda a: web_volume(a).pop("name"),
+                "image volume without a name",
+            ),
+            (
+                "dictionary unmounted",
+                lambda a: pod(a, "web")["spec"]["containers"][0].pop("volumeMounts"),
+                "does not mount dictionary volume dictionary",
+            ),
+            (
+                "dictionary mounted read-write",
+                lambda a: web_mount(a).update(readOnly=False),
+                "mounts dictionary volume dictionary read-write",
+            ),
+            (
+                "dictionary mountPath missing",
+                lambda a: web_mount(a).pop("mountPath"),
+                "mounts dictionary volume dictionary without a mountPath",
+            ),
+            (
+                "dictionary mountPath empty",
+                lambda a: web_mount(a).update(mountPath=""),
+                "mounts dictionary volume dictionary without a mountPath",
             ),
             (
                 "web pod missing",
@@ -5627,6 +5676,118 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn("FAIL mouseion-deployed", output)
                 self.assertIn(message, output)
+
+    def test_mouseion_deployed_checks_observed_container_statuses(self) -> None:
+        def pod(answers, component):
+            return next(
+                pod
+                for pod in answers["requests"][MOUSEION_PODS_KEY]["body"]["items"]
+                if pod["metadata"]["labels"]["app.kubernetes.io/component"] == component
+            )
+
+        def status(answers, component, key, index=0):
+            return pod(answers, component)["status"][key][index]
+
+        wrong_web = "ghcr.io/justin-hayes/mouseion/web@sha256:" + "d" * 64
+        wrong_nlp = "ghcr.io/justin-hayes/mouseion/nlp@sha256:" + "e" * 64
+        digest_mismatch = "observed imageID does not match the pinned digest"
+        cases = (
+            (
+                "web observed imageID wrong",
+                lambda a: status(a, "web", "containerStatuses").update(
+                    imageID=wrong_web
+                ),
+                digest_mismatch,
+            ),
+            (
+                "nlp observed imageID wrong",
+                lambda a: status(a, "nlp", "containerStatuses").update(
+                    imageID=wrong_nlp
+                ),
+                digest_mismatch,
+            ),
+            (
+                "nlp init observed imageID wrong",
+                lambda a: status(a, "nlp", "initContainerStatuses").update(
+                    imageID=wrong_nlp
+                ),
+                digest_mismatch,
+            ),
+            (
+                "web observed imageID missing",
+                lambda a: status(a, "web", "containerStatuses").pop("imageID"),
+                "container web has no observed imageID",
+            ),
+            (
+                "web containerStatus missing",
+                lambda a: pod(a, "web")["status"].pop("containerStatuses"),
+                "container web has no containerStatuses entry",
+            ),
+            (
+                "nlp containerStatus missing",
+                lambda a: pod(a, "nlp")["status"].update(containerStatuses=[]),
+                "container nlp has no containerStatuses entry",
+            ),
+            (
+                "nlp initContainerStatus missing",
+                lambda a: pod(a, "nlp")["status"].pop("initContainerStatuses"),
+                "initContainer provision has no initContainerStatuses entry",
+            ),
+            (
+                "web container waiting",
+                lambda a: status(a, "web", "containerStatuses").update(
+                    state={"waiting": {"reason": "CrashLoopBackOff"}}
+                ),
+                "container web is not running",
+            ),
+            (
+                "web container terminated",
+                lambda a: status(a, "web", "containerStatuses").update(
+                    state={"terminated": {"exitCode": 0}}
+                ),
+                "container web is not running",
+            ),
+            (
+                "nlp init container failed",
+                lambda a: status(a, "nlp", "initContainerStatuses").update(
+                    state={"terminated": {"exitCode": 1, "reason": "Error"}}
+                ),
+                "initContainer provision has not completed successfully",
+            ),
+            (
+                "nlp init container waiting",
+                lambda a: status(a, "nlp", "initContainerStatuses").update(
+                    state={"waiting": {"reason": "CrashLoopBackOff"}}
+                ),
+                "initContainer provision has not completed successfully",
+            ),
+            (
+                "nlp init container exited without code",
+                lambda a: status(a, "nlp", "initContainerStatuses").update(
+                    state={"terminated": {"reason": "Error"}}
+                ),
+                "initContainer provision has not completed successfully",
+            ),
+        )
+        for name, change, message in cases:
+            with self.subTest(name):
+                answers = load_json(MOUSEION_DEPLOYED_FIXTURE)
+                change(answers)
+                code, output, _ = self.run_mouseion_deployed(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL mouseion-deployed", output)
+                self.assertIn(message, output)
+
+        # An init container still running and a bare digest imageID both pass.
+        answers = load_json(MOUSEION_DEPLOYED_FIXTURE)
+        init_status = status(answers, "nlp", "initContainerStatuses")
+        init_status["state"] = {"running": {}}
+        init_status["imageID"] = (
+            "sha256:0382d16617adef9c0bb5118a48d1997923ee39d0e5b94b403e1b69c34d261952"
+        )
+        code, output, _ = self.run_mouseion_deployed(answers)
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS mouseion-deployed", output)
 
     def test_mouseion_deployed_fails_on_pin_read_and_errors_exit_two(self) -> None:
         answers = load_json(MOUSEION_DEPLOYED_FIXTURE)
