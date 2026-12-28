@@ -32,9 +32,10 @@ local data disk, with encrypted snapshots in a repository on Synology. The
 objective is verified restoration within eight hours and no more than 15
 minutes of lost files (`OBJ-02`).
 
-Mouseion on dev01 is the first app: one `mouseion` bucket limited to 15 GiB,
-with no expiry rule and the default backup retention. The Nodes are not
-admitted clients yet.
+Mouseion is the first app: one `mouseion` bucket limited to 15 GiB, with no
+expiry rule and the default backup retention. Its clients are dev01 and the
+three Nodes, by exact address (ADR 0013 §1); dev01 stays a client until
+Compose on it is retired.
 
 ## Ownership
 
@@ -51,8 +52,14 @@ Each authority owns exactly one surface. Overlap is a hard validation failure.
 
 ## Topology
 
+Clients of the `mouseion` bucket by exact address. Pod traffic leaves the
+cluster with the Node's address, so the Nodes are the clients (ADR 0013 §1).
+
 ```text
 dev01 192.168.0.100 (Mouseion web)
+node01 192.168.0.10 (Node)
+node02 192.168.0.11 (Node)
+node03 192.168.0.12 (Node)
    |  https://s3.infra.justinhayes.me:443, verified TLS
    v
 obj01 192.168.0.16
