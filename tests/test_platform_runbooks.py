@@ -8,6 +8,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -174,6 +175,10 @@ def one_block(text: str, marker: str) -> str:
     if len(found) != 1:
         raise AssertionError(f"expected one block with {marker!r}, found {len(found)}")
     return found[0]
+
+
+def flat_text(text: str) -> str:
+    return re.sub(r"\s+", " ", text)
 
 
 def node_addresses(module: str) -> set[str]:
@@ -1163,7 +1168,11 @@ class PlatformRunbookTests(unittest.TestCase):
             )
 
     def test_mouseion_verdict_names_its_temporary_pods(self) -> None:
-        for name in ("switch-to-talos.md", "update-talos-nodes.md"):
+        for name in (
+            "switch-to-talos.md",
+            "update-talos-nodes.md",
+            "rebuild-from-empty-nodes.md",
+        ):
             prerequisites = self.runbook_texts[name].split("## Prerequisites")[1]
             flat = re.sub(r"\s+", " ", prerequisites.split("\n## ")[0])
             for expected in (
@@ -1175,6 +1184,7 @@ class PlatformRunbookTests(unittest.TestCase):
             ):
                 self.assertIn(expected, flat, name)
             self.assertNotIn("gets its gates from", self.runbook_texts[name])
+            self.assertNotIn("until its gates", flat_text(self.runbook_texts[name]))
             self.assertNotIn("no gates are defined", self.runbook_texts[name])
 
     def test_going_back_after_an_update_restores_every_node_before_the_verdict(
@@ -2046,12 +2056,25 @@ class TalosEverydayRunbookTests(BlockRunner):
         self.assertIn("STOP", result.stdout)
         self.assertNotIn("no Node VM exists", result.stdout)
 
-        (self.repo / "tofu/terraform.tfvars.example").touch()
         self.run_blocks(one_block(text, "tofu apply"), stdin="throwaway-token\n")
         self.assertEqual(
             self.log.read_text(encoding="utf-8").splitlines(),
             ["init", "apply -var running_nodes=none"],
         )
+
+    def test_a_lost_host_keeps_the_new_state_and_joins_the_rebuild(self) -> None:
+        text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
+        rebuild = self.read("rebuild-from-empty-nodes.md")
+        order = ("qm list", "recovery_bundle.py restore", "tofu apply",
+                 "recovery_bundle.py create")
+        positions = [text.index(part) for part in order]
+        self.assertEqual(positions, sorted(positions), order)
+        flat = flat_text(text)
+        self.assertIn("lists the lost host's VMs", flat)
+        self.assertIn("from step 1, in the same checkout, and skip step 3", flat)
+        step = flat_text(rebuild.split("\n### 3.")[1].split("\n### ")[0])
+        self.assertIn("After a lost host", step)
+        self.assertIn("skip this step", step)
 
     def test_the_build_spec_names_the_pinned_tools(self) -> None:
         text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
@@ -2063,6 +2086,111 @@ class TalosEverydayRunbookTests(BlockRunner):
             [pin] = set(re.findall(rf"{package}==[0-9.]+", workflow))
             self.assertIn(pin, text)
         self.assertNotIn("terraform (", text)
+
+
+class LostHostTests(BlockRunner):
+    """The build spec's blocks with the real recovery bundle and a throwaway
+    state: only Proxmox and OpenTofu are stubbed."""
+
+    EXTERNAL_TFVARS = (
+        'desec_token_id = "throwaway"\n'
+        'tailnet_operator_login = "operator@example.com"\n'
+        'tailnet_hosts = {\n  dev01 = "100.64.0.10"\n}\n'
+        "tailnet_shared_access = []\n"
+        'private_dns_address = "100.64.0.20"\n'
+    )
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
+        self.share = self.repo.parent / "share"
+        self.share.mkdir()
+        # A clean checkout: tracked files only.
+        for name in ("scripts", "docs"):
+            (self.repo / name).symlink_to(ROOT / name)
+        self.stub(
+            "python3",
+            f'#!/usr/bin/env bash\nexec {sys.executable} "$@"'
+            " --passphrase-fd 3 3<<<throwaway\n",
+        )
+        self.stub(
+            "tofu",
+            "#!/usr/bin/env bash\n"
+            'echo "$* in ${PWD##*/}" >> "$STUB_LOG"\n'
+            'if [ "$1" = apply ]; then\n'
+            "  echo new-host > terraform.tfstate\n"
+            '  [ -z "${FAIL_APPLY:-}" ]\n'
+            "fi\n",
+        )
+        old = self.repo.parent / "old"
+        self.files = {
+            "ansible/group_vars/all/vault.yml": "vault\n",
+            "ansible/group_vars/all/bitwarden-vault.yml": "bitwarden\n",
+            "tofu/terraform.tfvars": 'node = "throwaway"\n',
+            "tofu/terraform.tfstate": "lost-host\n",
+            "tofu/terraform.tfstate.backup": "lost-host-backup\n",
+            "tofu/external/terraform.tfstate": "external\n",
+            "tofu/external/terraform.tfvars": self.EXTERNAL_TFVARS,
+        }
+        for relative, content in self.files.items():
+            path = old / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(content, encoding="utf-8")
+        (old / "docs").symlink_to(ROOT / "docs")
+        self.bundle("create", "--source-root", str(old))
+
+    def bundle(self, *arguments: str) -> None:
+        subprocess.run(
+            [sys.executable, str(ROOT / "scripts/recovery_bundle.py"), *arguments,
+             "--passphrase-fd", "0"],
+            input="throwaway\n",
+            env={**os.environ, "RECOVERY_BUNDLE_DIR": str(self.share)},
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=300,
+        )
+
+    def block(self, marker: str) -> str:
+        return one_block(self.text, marker).replace(
+            "/srv/alexandria-recovery", str(self.share)
+        )
+
+    def newest(self) -> dict[str, str]:
+        target = Path(tempfile.mkdtemp(dir=self.repo.parent))
+        self.bundle("restore", "--to", str(target))
+        return {
+            name: (target / name).read_text(encoding="utf-8")
+            for name in self.files
+            if (target / name).exists()
+        }
+
+    def test_the_bundle_made_after_the_apply_holds_only_the_new_state(self) -> None:
+        for name, env in (("applied", {}), ("applied in part", {"FAIL_APPLY": "1"})):
+            with self.subTest(name):
+                shutil.rmtree(self.repo / "tofu", ignore_errors=True)
+                shutil.rmtree(self.repo / "ansible", ignore_errors=True)
+                (self.repo / "tofu").mkdir()
+                old = set(self.share.iterdir())
+                result = self.run_blocks(
+                    self.block("recovery_bundle.py restore"),
+                    'echo "STATE: $(ls tofu/*.tfstate* 2>/dev/null)"',
+                    self.block("tofu apply"),
+                    self.block("recovery_bundle.py create"),
+                    stdin="throwaway-token\n",
+                    # Bundle names have one-second resolution.
+                    **env,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("STATE: \n", result.stdout)
+                self.assertEqual(
+                    list(self.home.glob(".cache/scratch/alexandria-restore.*")), []
+                )
+                self.assertTrue(set(self.share.iterdir()) >= old)
+                expected = dict(self.files, **{"tofu/terraform.tfstate": "new-host\n"})
+                del expected["tofu/terraform.tfstate.backup"]
+                self.assertEqual(self.newest(), expected)
+                time.sleep(1)
 
 
 class TalosconfigAgainTests(BlockRunner):

@@ -51,6 +51,12 @@ checkout. The canonical trusted checkout is
   [read-only credential](readonly-credential.md), which step 8 issues for the
   new cluster.
 - For step 9, the operator with their GitHub account and a web browser.
+- `MouseionOnboardingReady` creates one temporary Pod per Node in `mouseion`. The
+  Pods count against the namespace's quota and pull Mouseion's images on every
+  Node, so this verdict can take many minutes. Let it finish: a run that is
+  killed can leave its Pods, and their share of the quota, behind.
+  [ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md#consequences)
+  names the label that finds them.
 
 ## Authoritative inputs
 
@@ -113,6 +119,9 @@ data.
 A retry after step 5 has applied anything continues in the same checkout, and
 skips this step. If that checkout is gone, restore the newest bundle, never an
 older one: only its state knows the new VMs.
+
+After a lost host, the [build spec](../spec/build-spec.md) has already restored
+the files and saved the new VMs' state in a new bundle: skip this step then too.
 
 Verify the newest bundle on the share and restore it into the checkout:
 
@@ -550,9 +559,7 @@ python3 scripts/verify_platform.py --verdict MouseionOnboardingReady --report do
 date -u +%FT%TZ | tee ~/.cache/scratch/switch-to-talos/finish
 ```
 
-All three are `granted`, except that `MouseionOnboardingReady` is withheld until
-its gates, which come from the remaining tickets of `alexandria-platform`, have
-landed. The reports name the pinned Talos and Kubernetes versions, so record
+All three are `granted`. The reports name the pinned Talos and Kubernetes versions, so record
 what the three Nodes run:
 
 ```bash
@@ -615,8 +622,8 @@ python3 scripts/recovery_bundle.py verify
   operator's ID and refuses user ID `1`.
 - The storage restart check passes.
 - `BootstrapReady` is granted with an empty allowlist, and `PlatformReady` is
-  granted within four hours of `start` (`LIFE-09`). Their reports are written
-  under `docs/evidence/platform/`.
+  granted within four hours of `start` (`LIFE-09`). `MouseionOnboardingReady` is
+  granted too. The reports are written under `docs/evidence/platform/`.
 - The new recovery bundle verifies.
 - No Vault passphrase, bundle passphrase, secret value, private key, token,
   live private address in tracked Git, or decrypted bundle content appears in
@@ -634,7 +641,8 @@ python3 scripts/recovery_bundle.py verify
   secrets that do not give a valid configuration; or a missing requirement in
   `docs/bitwarden/runtime-authority.md`.
 - Never run OpenTofu before restoring the newest verified bundle and installing
-  its OpenTofu state and variables. Never restore an older bundle after an apply,
+  its OpenTofu state and variables; on an empty host, follow the
+  [build spec](../spec/build-spec.md). Never restore an older bundle after an apply,
   and never plan while Proxmox lists a Node VM that the state does not know.
 - Never apply a plan that its check refused or with an address or action that its
   step does not list, above all one that changes `db01` or `obj01`. Never start a

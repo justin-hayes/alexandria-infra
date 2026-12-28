@@ -52,11 +52,38 @@ fi
 ```
 
 Go on only after `no Node VM exists`. Otherwise stop, and use the switch or the
-rebuild runbook. Then, on the control machine:
+rebuild runbook.
+
+An empty host has lost its VMs. On the control machine, work in one terminal in a
+clean clone, with the recovery share mounted as in
+[recovery bundle](../platform/recovery-bundle.md). Restore the Vault and
+variable files and the state of `tofu/external/` from the newest bundle. Leave
+the state of `tofu/` out: it lists the lost host's VMs. Do not install it or
+apply with it; it stays in the older bundles.
+
+```bash
+export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
+mkdir -p "$HOME/.cache/scratch"
+RESTORE_DIR="$(mktemp -d "$HOME/.cache/scratch/alexandria-restore.XXXXXX")"
+python3 scripts/recovery_bundle.py restore --to "$RESTORE_DIR"
+install -d -m 0700 ansible/group_vars/all tofu tofu/external
+install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/vault.yml" \
+  ansible/group_vars/all/vault.yml
+install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/bitwarden-vault.yml" \
+  ansible/group_vars/all/bitwarden-vault.yml
+find "$RESTORE_DIR/tofu" -maxdepth 1 -type f -name '*.tfvars' \
+  -exec install -m 0600 {} tofu/ \;
+find "$RESTORE_DIR/tofu/external" -maxdepth 1 -type f \
+  \( -name '*.tfstate' -o -name '*.tfstate.backup' -o -name '*.tfvars' \) \
+  -exec install -m 0600 {} tofu/external/ \;
+rm -rf "$RESTORE_DIR"
+```
+
+If the new host differs, correct the endpoint, node name and SSH key in
+`tofu/terraform.tfvars`. Then:
 
 ```bash
 cd tofu
-cp terraform.tfvars.example terraform.tfvars   # fill endpoint, node, ssh key
 export PROXMOX_VE_ENDPOINT=...
 # PVE serves a self-signed cert; skip TLS verification for it (homelab):
 export PROXMOX_VE_INSECURE=true
@@ -67,6 +94,19 @@ cd ..
 ```
 
 > **TLS note:** the bpg provider verifies the PVE TLS cert by default. For the homelab's self-signed cert, set `PROXMOX_VE_INSECURE=true` (skips verification) or point the provider at the PVE CA via `PROXMOX_VE_CA_FILE` if you prefer to trust rather than disable verification. This is intentionally an env var, not committed config.
+
+Make and verify a new bundle at once (`LIFE-08`), also when the apply failed
+part way: only this state knows the new VMs.
+
+```bash
+export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
+python3 scripts/recovery_bundle.py create --source-root "$(pwd)" &&
+  python3 scripts/recovery_bundle.py verify
+```
+
+After a failed apply, compare the Node VMs with the state as in step 5 of
+[rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md), then repeat
+the apply and the bundle in the same checkout.
 
 `running_nodes=none` creates every Node VM stopped, so that no Node runs before
 its firewall is set. The configuration declares the three Talos VMs that are the
@@ -86,7 +126,14 @@ Cloud-init seeds hostname, user `justin`, SSH key, static IP, DNS. Serial device
 The cluster runs Talos Linux on its own three VMs, at the same addresses as the
 k3s VMs above, which stay stopped. How they are created from the pinned Talos
 image, configured, and verified is in
-[rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md).
+[rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md). Follow it
+from step 1, in the same checkout, and skip step 3. Its step 5 replaces the new,
+empty Talos VMs.
+
+`db01` and `obj01` are new and empty too. Restore their data with the
+[PostgreSQL](../postgresql/backup-and-recovery.md) and
+[object storage](../garage/backup-and-recovery.md) runbooks;
+`MouseionOnboardingReady` needs both.
 
 For any declared Standalone VM, `site.yml` applies the Standalone VM baseline:
 LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and
