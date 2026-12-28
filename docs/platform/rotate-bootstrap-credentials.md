@@ -53,6 +53,11 @@ files. Never print or record a key, token, passphrase, or Secret value.
   `argocd_repository_app_installation_id`.
 - `ansible/group_vars/all/vault.yml`: `vault_argocd_repository_app_private_key`
   (Ansible Vault). `ansible/vault.yml.example` holds only the placeholder.
+- `vault_talos_secrets`, also in `ansible/group_vars/all/vault.yml`: the Talos
+  secrets of the cluster. They are not rotated here. Replacing it means
+  rebuilding the cluster with
+  [rebuild from empty Nodes](rebuild-from-empty-nodes.md), after a new recovery
+  bundle, from which the rebuild restores the Vault.
 - `ansible/group_vars/all/bitwarden-vault.yml` (Ansible Vault):
   `vault_bitwarden_platform_machine_account_token` and
   `vault_bitwarden_mouseion_machine_account_token`.

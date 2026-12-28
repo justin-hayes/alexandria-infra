@@ -273,8 +273,7 @@ and update the trusted checkout.
 - **Kubernetes:** run step 2 of the [Kubernetes patch](#kubernetes-patch) again,
   which upgrades to the previous version. The hard stop on the site playbook
   applies until it has finished. If the upgrade path is refused, rebuild with
-  [rebuild from empty Nodes](rebuild-from-empty-nodes.md), which #281 turns into
-  the Talos procedure.
+  [rebuild from empty Nodes](rebuild-from-empty-nodes.md#commands).
 
 Then run [after either update](#after-either-update) and restore the previous
 verdicts.

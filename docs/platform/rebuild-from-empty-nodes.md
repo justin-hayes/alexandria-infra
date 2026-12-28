@@ -1,65 +1,78 @@
 # Rebuild from empty Nodes
 
-This runbook rebuilds the three-Node cluster from empty Nodes and the newest
-verified recovery bundle to `BootstrapReady`. It covers `BOOT-07`, `BOOT-08`,
-`LIFE-05`, `LIFE-06`, and `LIFE-11`, and reflects ADR 0008 §1 through §4:
-Cilium is the only edge, socket load balancing stays out of Pods, Ansible owns
-all Argo CD configuration, and one readiness command decides readiness.
+This runbook rebuilds the three-Node Talos cluster from empty Nodes, a clean
+checkout and the newest verified recovery bundle to `PlatformReady`. It covers
+`BOOT-07`, `BOOT-08`, `LIFE-05`, `LIFE-06`, `LIFE-09`, and `LIFE-11`, and
+reflects ADR 0008 §1 through §4: Cilium is the only edge, socket load balancing
+stays out of Pods, Ansible owns all Argo CD configuration, and one readiness
+command decides readiness.
 
-Run everything from the trusted control machine unless a step names a Node.
-The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
+Empty Nodes are three new Talos VMs: OpenTofu replaces the old ones with VMs
+created from the pinned Talos image. Everything they held is lost, every
+`local-path` volume included. The Standalone VMs `db01` (`192.168.0.15`) and
+`obj01` (`192.168.0.16`) keep running and are never changed.
+
+Run everything from the trusted control machine, from the root of the clean
+checkout. The canonical trusted checkout is
+`/home/justin/Code/alexandria-infra`.
 
 ## Prerequisites
 
-- Three empty Nodes `node01` (`192.168.0.10`, Master), `node02`
-  (`192.168.0.11`, Worker), and `node03` (`192.168.0.12`, Worker) reachable by
-  SSH as configured in `ansible/inventory.yml`. If a cluster Node VM was
-  removed, do not run OpenTofu yet: restore and verify the recovery bundle and
-  install its OpenTofu state and variables first (steps 3 and 4), then use only
-  a saved plan that changes the three cluster Nodes and nothing on the
-  Standalone VMs `db01` or `obj01` (step 5).
+- The trusted control machine (`192.168.0.100`) and a shell on the Proxmox host
+  that does not go through the cluster. Use **one terminal** for the whole
+  runbook: later steps use variables and functions set earlier. If it closes,
+  repeat the Proxmox blocks of step 5.
 - `python3`, `kubectl`, `helm` 3.x (not 4), `ansible-playbook`, and the Ansible
   collections from `ansible/requirements.yml` on the trusted control machine.
 - The Python packages `kubernetes==32.0.1`, `ansible-core==2.19.2`, and
   `netaddr==1.3.0`, all in the Python that runs `ansible-playbook`. The first
   play of `site.yml` checks for the tools, `kubernetes`, and `netaddr`, and
   stops before it changes a Node.
-- If a cluster Node VM is missing, the `tofu` CLI and the Proxmox API token
-  environment variables from `docs/spec/build-spec.md`, used only in step 5
-  after the recovered OpenTofu state and variables are installed.
+- `talosctl` at the `talos_version` in `ansible/group_vars/all/vars.yml`,
+  OpenTofu 1.13.13, `jq`, `gpg`, `tailscale` and `argocd`.
+- The Proxmox API endpoint and token, for the `tofu` commands. The token's
+  permissions are in the [build spec](../spec/build-spec.md). The Proxmox
+  datacenter firewall is enabled.
 - The Synology NFS export `192.168.0.189:/volume1/alexandria-recovery`
   mounted at `/srv/alexandria-recovery` (from `docs/platform/recovery-bundle.md`),
   with the share's Synology snapshot requirement for `LIFE-08` checked and
   recorded as required in that runbook, and writable only for this rebuild.
 - A clean checkout of this repository, the recovery bundle passphrase, and the
   Ansible Vault passphrase outside the repository. Never put either passphrase
-  on a command line or in a log.
+  or the Proxmox token on a command line or in a log.
+- A Tailscale API access token and a deSEC administration token, in case split
+  DNS or the device list must change (step 8).
 - The operator's admin kubeconfig at `~/.kube/config` with context
   `alexandria-talos`; the site playbook writes this context.
 - `api.github.com` reachable from the control machine. The `repository-scope`
   gate sends one read-only `GET` there; during a GitHub outage it is an
   evaluation error (exit 2) and no verdict is granted.
-- From step 9 on, the readiness command runs without `--context` and uses the
-  [read-only credential](readonly-credential.md), which step 8 issues.
-- For step 10, the operator with their GitHub account, a web browser and the
-  `argocd` CLI.
+- The readiness command runs without `--context` and uses the
+  [read-only credential](readonly-credential.md), which step 8 issues for the
+  new cluster.
+- For step 9, the operator with their GitHub account and a web browser.
 
 ## Authoritative inputs
 
 - The newest verified bundle in `RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery`.
   Its contents are defined in
   [docs/platform/recovery-bundle.md](recovery-bundle.md): both Ansible Vault
-  files, every OpenTofu state and variable file from both `tofu/` and
-  `tofu/external/`, the manifest, and `recovery/non-secret-inputs.json`.
+  files, which hold the Talos secrets in `vault_talos_secrets`, every OpenTofu
+  state and variable file from both `tofu/` and `tofu/external/`, the manifest,
+  and `recovery/non-secret-inputs.json`.
+- `tofu/main.tf`: the Talos VMs are `module.talos_vm[...]`, and the pinned Talos
+  image is `proxmox_download_file.talos_image`. The `running_nodes` default in
+  `tofu/variables.tf` is `talos`.
 - `ansible/inventory.yml` and `ansible/group_vars/all/vars.yml`: the pinned
-  substrate values (the Talos and Kubernetes pins, Cilium `1.20.6`, Gateway API `v1.6.3`,
-  Argo CD chart `10.20.14` and `v3.6.7`, context `alexandria-talos`).
-- `scripts/recovery_bundle.py`, `scripts/verify_platform.py`,
+  substrate values (the Talos and Kubernetes pins, Cilium `1.20.6`, Gateway API
+  `v1.6.3`, Argo CD chart `10.20.14` and `v3.6.7`, context `alexandria-talos`).
+- `scripts/recovery_bundle.py`, `scripts/talos_config.py`,
+  `scripts/issue-readonly-credential.sh`, `scripts/verify_platform.py`,
   `scripts/validate_repository.py`, and the Bootstrap playbooks
-  `ansible/playbooks/reset.yml`, `ansible/playbooks/site.yml`,
-  `ansible/playbooks/bootstrap-network.yml`,
-  `ansible/playbooks/bootstrap-argocd.yml`, and
-  `ansible/playbooks/bootstrap-credentials.yml` at the checkout's merged
+  `ansible/playbooks/site.yml`, `ansible/playbooks/bootstrap-network.yml`,
+  `ansible/playbooks/bootstrap-argocd.yml`,
+  `ansible/playbooks/bootstrap-credentials.yml`, and
+  `ansible/playbooks/storage-restart-check.yml` at the checkout's merged
   revision.
 - `docs/validation/readiness-allowlist.json`, whose `BootstrapReady` section
   must be empty, and `docs/validation/ownership.json`.
@@ -67,207 +80,384 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
 
 ## Commands
 
-1. Confirm the Synology share is mounted from the declared export. Stop if the
-   output does not show `192.168.0.189:/volume1/alexandria-recovery` at
-   `/srv/alexandria-recovery`:
+From step 3 on, most blocks are those of the
+[switch to Talos](switch-to-talos.md), so their scratch directory is
+`~/.cache/scratch/switch-to-talos`.
 
-   ```bash
-   findmnt -T /srv/alexandria-recovery -o TARGET,SOURCE,FSTYPE
-   export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
-   ```
+### 1. Start the clock and check the share
 
-2. If a cluster still answers, confirm it holds no application, Ingress, PVC,
-   or PV outside `kube-system`:
+The output of `findmnt` must show `192.168.0.189:/volume1/alexandria-recovery`
+at `/srv/alexandria-recovery`. Stop if it does not:
 
-   ```bash
-   kubectl --context alexandria-talos get ingress,pvc,pv -A
-   kubectl --context alexandria-talos get pods -A
-   ```
+```bash
+install -d -m 0700 ~/.cache/scratch/switch-to-talos
+date -u +%FT%TZ | tee ~/.cache/scratch/switch-to-talos/start
+findmnt -T /srv/alexandria-recovery -o TARGET,SOURCE,FSTYPE
+export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
+```
 
-3. Verify the newest bundle on the share and restore it into a new empty,
-   mode `0700` directory:
+### 2. Check what the rebuild destroys
 
-   ```bash
-   python3 scripts/recovery_bundle.py verify
-   RESTORE_DIR="$(mktemp -d "${HOME}/.cache/scratch/alexandria-restore.XXXXXX")"
-   chmod 700 "$RESTORE_DIR"
-   python3 scripts/recovery_bundle.py restore --to "$RESTORE_DIR"
-   ```
+If the cluster still answers, list its volumes and claims:
 
-4. From the repository root of the clean checkout, install the restored trusted
-   files into their git-ignored locations without printing them, then remove the
-   temporary restore directory:
+```bash
+kubectl --context alexandria-talos get pv,pvc -A
+```
 
-   ```bash
-   install -d -m 0700 ansible/group_vars/all tofu tofu/external
-   install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/vault.yml" \
-     ansible/group_vars/all/vault.yml
-   install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/bitwarden-vault.yml" \
-     ansible/group_vars/all/bitwarden-vault.yml
-   find "$RESTORE_DIR/tofu" -maxdepth 1 -type f \
-     \( -name '*.tfstate' -o -name '*.tfstate.backup' -o -name '*.tfvars' \) \
-     -exec install -m 0600 {} tofu/ \;
-   find "$RESTORE_DIR/tofu/external" -maxdepth 1 -type f \
-     \( -name '*.tfstate' -o -name '*.tfstate.backup' -o -name '*.tfvars' \) \
-     -exec install -m 0600 {} tofu/external/ \;
-   rm -rf "$RESTORE_DIR"
-   git check-ignore ansible/group_vars/all/vault.yml \
-     ansible/group_vars/all/bitwarden-vault.yml tofu/terraform.tfstate \
-     tofu/terraform.tfvars tofu/external/terraform.tfstate \
-     tofu/external/terraform.tfvars
-   git status --short
-   ```
+Stop if a claim holds data that cannot be downloaded again: step 5 destroys it.
+If the cluster does not answer, go on only if you know that no claim held such
+data.
 
-   `git status --short` must be clean apart from your known checkout changes;
-   the restored vault, state, and variable files stay untracked and git-ignored.
+### 3. Restore the bundle
 
-5. Only if a cluster Node VM (`node01`, `node02`, or `node03`) is missing and
-   must be recreated, run OpenTofu now, after the recovered OpenTofu state and
-   variables are installed. From the repository root, initialize with the
-   homelab Proxmox endpoint, token, and TLS settings (never record the token
-   value) and create a saved plan:
+Verify the newest bundle on the share and restore it into the checkout:
 
-   ```bash
-   cd tofu
-   export PROXMOX_VE_ENDPOINT=... PROXMOX_VE_API_TOKEN=...
-   export PROXMOX_VE_INSECURE=true
-   tofu init
-   tofu plan -out=recovery-node-plan
-   tofu show -json recovery-node-plan | jq -r '
-     .resource_changes[]?
-     | select(.change.actions != ["no-op"])
-     | "\(.change.actions | join(",")) \(.address)"'
-   ```
+```bash
+python3 scripts/recovery_bundle.py verify
+RESTORE_DIR="$(mktemp -d "${HOME}/.cache/scratch/alexandria-restore.XXXXXX")"
+python3 scripts/recovery_bundle.py restore --to "$RESTORE_DIR"
+install -d -m 0700 ansible/group_vars/all tofu tofu/external
+install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/vault.yml" \
+  ansible/group_vars/all/vault.yml
+install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/bitwarden-vault.yml" \
+  ansible/group_vars/all/bitwarden-vault.yml
+find "$RESTORE_DIR/tofu" -maxdepth 1 -type f \
+  \( -name '*.tfstate' -o -name '*.tfstate.backup' -o -name '*.tfvars' \) \
+  -exec install -m 0600 {} tofu/ \;
+find "$RESTORE_DIR/tofu/external" -maxdepth 1 -type f \
+  \( -name '*.tfstate' -o -name '*.tfstate.backup' -o -name '*.tfvars' \) \
+  -exec install -m 0600 {} tofu/external/ \;
+rm -rf "$RESTORE_DIR"
+git status --short
+```
 
-   Every non-no-op address in the output must start with one of the three
-   cluster Node addresses `module.vm["node01"]`, `module.vm["node02"]`, or
-   `module.vm["node03"]`. Stop without applying if the plan shows any change to
-   `module.standalone_vm["db01"]`, `module.standalone_vm["obj01"]`, or any
-   resource outside the three cluster Nodes. Only after confirming the plan
-   excludes the Standalone VMs, apply the saved plan and return to the
-   repository root:
+`git status --short` prints nothing: the restored files are ignored by Git.
 
-   ```bash
-   tofu apply recovery-node-plan
-   rm -f recovery-node-plan
-   cd ..
-   ```
+### 4. Check the restored Talos secrets
 
-   The plan must not attempt to recreate existing infrastructure; use only the
-   recovered state installed in step 4.
+Before any VM is replaced, check that the restored secrets give a valid
+configuration. The block prints no secret and removes what it generates:
 
-6. From `ansible/`, run the destructive reset once and the full pinned site
-   playbook twice with the same limit, then return to the repository root. The
-   limit keeps changes off the Standalone VMs `db01` and `obj01`:
+```bash
+(
+  umask 077
+  set -o pipefail
+  check="$(mktemp -d "$HOME/.cache/scratch/switch-to-talos/check.XXXXXX")" || exit
+  trap 'rm -rf "$check"' EXIT
+  ansible-vault view --ask-vault-pass ansible/group_vars/all/vault.yml |
+    python3 -c 'import sys, yaml
+try:
+    sys.stdout.write(yaml.safe_load(sys.stdin)["vault_talos_secrets"])
+except Exception:
+    sys.exit("vault_talos_secrets is missing or unreadable")' |
+    python3 scripts/talos_config.py --output "$check/config" >/dev/null &&
+    for node in node01 node02 node03; do
+      talosctl validate --mode cloud --config "$check/config/$node.yaml" \
+        >/dev/null 2>&1 || exit 1
+    done
+) && echo "Talos secrets: valid" ||
+  echo "STOP: the Talos secrets do not give a valid configuration"
+```
 
-   ```bash
-   cd ansible
-   ansible-playbook -i inventory.yml playbooks/reset.yml
-   ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit k3s_cluster,localhost --forks=1
-   ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit k3s_cluster,localhost --forks=1
-   cd ..
-   ```
+It prints `Talos secrets: valid`. After `STOP`, change nothing: restore an
+earlier bundle that passes this check.
 
-   `site.yml` imports `bootstrap-network.yml` (Gateway API CRDs and Cilium),
-   then `bootstrap-credentials.yml` (the `external-secrets` Namespace and the
-   two Bitwarden token Secrets), then `bootstrap-argocd.yml` (pinned Argo CD,
-   repository Secret, and staged root handoff). The token Secrets must exist
-   before Argo CD advances the root to the complete catalog, because the ESO
-   stores and canaries that must become Healthy depend on them.
+### 5. Replace the three Talos VMs
 
-7. From the repository root, run the credential-free and end-to-end gates. The
-   rebuilt cluster has no
-   [read-only credential](readonly-credential.md) yet, so name the admin context
-   until step 8 has issued it:
+Give OpenTofu its Proxmox settings:
 
-   ```bash
-   python3 scripts/validate_repository.py all
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context alexandria-talos --report docs/evidence/platform/
-   kubectl --context alexandria-talos get nodes
-   kubectl --context alexandria-talos -n argocd get applications
-   ```
+```bash
+export PROXMOX_VE_ENDPOINT=...
+export PROXMOX_VE_INSECURE=true
+```
 
-8. After the handoff, issue the read-only credential. It replaces the file left
-   from the old cluster, and the readiness command uses it from here on without
-   `--context`:
+Read the token with a hidden prompt, so that it stays out of the shell history.
+Paste this line alone:
 
-   ```bash
-   scripts/issue-readonly-credential.sh
-   ```
+```bash
+read -rsp 'Proxmox API token: ' PROXMOX_VE_API_TOKEN && export PROXMOX_VE_API_TOKEN; echo
+```
 
-9. Continue on the same clean checkout to `PlatformReady`. Wait for the root
-   Application and its reconciled platform Applications to be Synced and
-   Healthy at the complete catalog, then verify the rebuilt private DNS
-   Service address and the external git-ignored inputs. The private DNS Service
-   address is not committed; it must agree with `private_dns_address` in
-   git-ignored `tofu/external/terraform.tfvars`. Also verify `tailnet_hosts`
-   matches the current tailnet devices and that `desec_token_id`,
-   `tailnet_operator_login`, and `tailnet_shared_access` are present there. Do
-   not print or commit the tfvars contents:
+Define `plan_changes`. It removes the old plan of that name, plans again into
+owner-only scratch storage, and lists what the plan would change:
 
-   ```bash
-   kubectl --context alexandria-talos -n argocd get application root
-   kubectl --context alexandria-talos -n argocd get applications
-   kubectl --context alexandria-talos -n platform-dns get service private-dns \
-     -o jsonpath='{range .status.loadBalancer.ingress[*]}{.ip}{"\n"}{end}'
-   ```
+```bash
+plan_changes() {
+  (
+    set -o pipefail
+    plan="$HOME/.cache/scratch/switch-to-talos/$1.plan"
+    shift
+    rm -f "$plan" &&
+      tofu plan "$@" -out="$plan" &&
+      tofu show -json "$plan" | jq -er '
+        def unknown($u; $p): $u == true or
+          ($p != [] and ($u | type) != "boolean" and unknown($u[$p[0]]; $p[1:]));
+        if .format_version == null then error("not a plan") else . end
+        | [ .resource_changes[]?
+            | select(.change.actions != ["no-op"])
+            | .change as $c
+            | [ [$c.before, $c.after | paths(type != "object" and type != "array")]
+                | unique[] | . as $p
+                | select(unknown($c.after_unknown; $p) | not)
+                | select(($c.before | getpath($p)) != ($c.after | getpath($p)))
+              ] as $changed
+            | [ $c.after_unknown // {} | to_entries[]
+                | select(any(.value | ..; . == true)) | .key ] as $computed
+            | (if $c.actions == ["update"]
+                  and $changed - [["started"], ["on_boot"]] == []
+               then "" else "STOP " end)
+              + "\($c.actions | join(",")) \(.address) changes:"
+              + ([ $changed[]
+                   | " " + (map(tostring) | join("."))
+                     + (if . == ["started"] or . == ["on_boot"]
+                        then "=\($c.after[.[0]])" else "" end)
+                 ] | add // " none")
+              + " computed: \($computed | join(" "))"
+          ]
+        | if . == [] then "no changes" else .[] end'
+  ) || { echo "STOP: no plan to review"; false; }
+}
+```
 
-   If the Service has no single IPv4 Tailscale address, or its address differs
-   from `private_dns_address`, stop before applying split DNS. Once the
-   Service has one stable IPv4 address, update git-ignored
-   `tofu/external/terraform.tfvars` on the trusted control machine (never a
-   tracked file) with `private_dns_address` and any changed `tailnet_hosts`
-   device addresses, repeating the pre-apply comparison and reviewed plan from
-   [docs/platform/private-dns-split.md](private-dns-split.md). Apply split DNS
-   only after that comparison matches and the plan shows only
-   `tailscale_dns_split_nameservers.apps`:
+Then plan the replacement of the three VMs:
 
-   ```bash
-   python3 scripts/verify_platform.py --gate split-dns
-   python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/
-   ```
+```bash
+cd tofu
+tofu init
+plan_changes rebuild \
+  -replace='module.talos_vm["node01"].proxmox_virtual_environment_vm.vm' \
+  -replace='module.talos_vm["node02"].proxmox_virtual_environment_vm.vm' \
+  -replace='module.talos_vm["node03"].proxmox_virtual_environment_vm.vm'
+```
 
-   If split DNS is already applied for the rebuilt Service address, verify the
-   Tailscale mapping and the `split-dns` gate; if the mapping is absent or
-   points at an old address, reapply it through `tofu -chdir=tofu/external`
-   with `TAILSCALE_API_KEY` and `DESEC_API_TOKEN` supplied only as environment
-   credentials as documented in
-   [docs/platform/private-dns-split.md](private-dns-split.md). Never edit split
-   DNS directly in the Tailscale admin console.
+A replacement is more than a start or a stop, so here every line starts with
+`STOP`: check each one yourself. This plan may contain only these addresses:
+`module.talos_vm["node01"].proxmox_virtual_environment_vm.vm`,
+`module.talos_vm["node02"].proxmox_virtual_environment_vm.vm`,
+`module.talos_vm["node03"].proxmox_virtual_environment_vm.vm`, each as
+`delete,create`, or `create` for a VM that is already gone; their firewall
+resources
+`module.talos_vm["node01"].proxmox_virtual_environment_firewall_options.vm`,
+`module.talos_vm["node02"].proxmox_virtual_environment_firewall_options.vm`,
+`module.talos_vm["node03"].proxmox_virtual_environment_firewall_options.vm`,
+`module.talos_vm["node01"].proxmox_virtual_environment_firewall_rules.allowed_sources`,
+`module.talos_vm["node02"].proxmox_virtual_environment_firewall_rules.allowed_sources`,
+`module.talos_vm["node03"].proxmox_virtual_environment_firewall_rules.allowed_sources`;
+and `proxmox_download_file.talos_image`, if the pin changed or the image is
+gone. Stop otherwise, and above all on any `module.vm[...]`,
+`module.standalone_vm["db01"]` or `module.standalone_vm["obj01"]`. The new VMs
+are built from the committed declaration, so make sure that you expect whatever
+`changes:` names.
 
-10. Before relying on GitHub sign-in, the operator proves it on the rebuilt
-    cluster. The `argocd-sso` gate cannot sign in to GitHub. Sign in at
-    `https://argocd.apps.justinhayes.me` in a private browser window, then with
-    the CLI as in
-    [Sign in from the command line](argocd-oauth-app.md#sign-in-from-the-command-line).
-    Then evaluate the live policy for the operator's numeric ID and for another
-    user's, here `1`:
+```bash
+tofu apply "$HOME/.cache/scratch/switch-to-talos/rebuild.plan"
+cd ..
+```
 
-    ```bash
-    argocd admin settings rbac can 1644362 sync applications '*/*' \
-      --namespace argocd --context alexandria-talos
-    argocd admin settings rbac can 1 get applications '*/*' \
-      --namespace argocd --context alexandria-talos
-    ```
+### 6. Probe the firewall from db01
 
-    The first answers `Yes`. The second answers `No` and exits 1. A warning
-    that `role:admin` is not in the policy is expected, because that role is
-    built in.
+Do this **before any configuration is applied**. First wait until the control
+machine, which the Proxmox firewall admits, reaches the Talos API of all three.
+A probe of a Node that has not booted proves nothing:
 
-11. If rebuild diagnosis changed the Ansible Vault or OpenTofu state as an
-   accepted change, or step 9 changed git-ignored `tofu/external/terraform.tfvars`,
-   create and verify a new bundle from the same checkout used for this rebuild
-   (the canonical trusted checkout below; substitute its path with the checkout
-   root if you used another clean checkout) as in
-   [docs/platform/recovery-bundle.md](recovery-bundle.md):
+```bash
+for address in 192.168.0.10 192.168.0.11 192.168.0.12; do
+  timeout 300 bash -c "until timeout 3 bash -c '</dev/tcp/$address/50000' 2>/dev/null; do sleep 5; done" \
+    && echo "$address answers" || echo "STOP: $address does not answer"
+done
+```
 
-   ```bash
-   export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
-   cd /home/justin/Code/alexandria-infra
-   python3 scripts/recovery_bundle.py create --source-root "$(pwd)"
-   python3 scripts/recovery_bundle.py verify
-   ```
+All three print `answers`. Then probe the same port from `db01`, which the
+firewall must refuse. Each command asks for the Vault passphrase:
+
+```bash
+cd ansible
+ansible 192.168.0.15 -i inventory.yml --ask-vault-pass -m ansible.builtin.wait_for -a 'host=192.168.0.10 port=50000 timeout=30 state=started'
+ansible 192.168.0.15 -i inventory.yml --ask-vault-pass -m ansible.builtin.wait_for -a 'host=192.168.0.11 port=50000 timeout=30 state=started'
+ansible 192.168.0.15 -i inventory.yml --ask-vault-pass -m ansible.builtin.wait_for -a 'host=192.168.0.12 port=50000 timeout=30 state=started'
+cd ..
+```
+
+All three must **fail** with `Timeout when waiting for` and the address. Any
+other error, such as `db01` being unreachable, proves nothing: correct it and
+probe again.
+
+**If one answers, stop: the Proxmox firewall does not work.** Never configure a
+Node that the LAN can reach. Stop the Talos VMs at once:
+
+```bash
+cd tofu
+tofu init
+plan_changes none -var running_nodes=none
+```
+
+This plan may contain only the three Talos VMs, each as `update` and each only
+to stop it:
+
+```bash
+tofu apply "$HOME/.cache/scratch/switch-to-talos/none.plan"
+cd ..
+```
+
+### 7. Configure the Nodes
+
+Run the site playbook twice. `--limit localhost` keeps it off every other
+machine; it reaches the Nodes through the Talos API:
+
+```bash
+cd ansible
+ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit localhost
+ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit localhost
+cd ..
+```
+
+Both end with `failed=0`. It writes the machine configuration and `talosconfig`
+under `~/.config/alexandria/talos/`, starts etcd, and adds the context
+`alexandria-talos` to `~/.kube/config` unless that context already works. In the
+second run nothing changes on the Nodes.
+
+`site.yml` imports `bootstrap-network.yml` (Gateway API CRDs and Cilium), then
+`bootstrap-credentials.yml` (the `external-secrets` Namespace and the two
+Bitwarden token Secrets), then `bootstrap-argocd.yml` (pinned Argo CD,
+repository Secret, and staged root handoff). The token Secrets must exist before
+Argo CD advances the root to the complete catalog, because the ESO stores and
+canaries that must become Healthy depend on them.
+
+`kubectl logs` and `kubectl top` fail until Argo CD has synced the approver of
+the kubelet certificates. That is expected.
+
+### 8. Catalog, credential, and addresses
+
+Wait until every Application is Synced and Healthy. The list grows while Argo CD
+works through the catalog, so repeat until the last command shows no other
+state:
+
+```bash
+kubectl --context alexandria-talos -n argocd wait applications --all \
+  --for=jsonpath='{.status.health.status}'=Healthy --timeout=20m
+kubectl --context alexandria-talos -n argocd wait applications --all \
+  --for=jsonpath='{.status.sync.status}'=Synced --timeout=20m
+kubectl --context alexandria-talos -n argocd get applications
+kubectl --context alexandria-talos top nodes
+```
+
+`top nodes` lists `node01`, `node02` and `node03`. Then issue the read-only
+credential for the new cluster. It replaces the file left from the old one:
+
+```bash
+scripts/issue-readonly-credential.sh
+python3 scripts/verify_platform.py --gate readonly-credential
+```
+
+Compare the addresses with what is configured. The private DNS Service address
+is not committed; it must agree with `private_dns_address` in git-ignored
+`tofu/external/terraform.tfvars`. Do not print or commit the rest of that file,
+which also holds `desec_token_id`, `tailnet_operator_login`, and
+`tailnet_shared_access`:
+
+```bash
+grep private_dns_address tofu/external/terraform.tfvars
+kubectl --context alexandria-talos -n platform-dns get service private-dns \
+  -o jsonpath='{.status.loadBalancer.ingress[0].ip}{"\n"}'
+sed -n '/tailnet_hosts/,/}/p' tofu/external/terraform.tfvars
+tailscale status
+python3 scripts/verify_platform.py --gate split-dns
+```
+
+If the Service has no single IPv4 Tailscale address, stop before applying split
+DNS.
+
+- If the live private DNS address differs, follow
+  [Rebuilt cluster or new private DNS address](private-dns-split.md#rebuilt-cluster-or-new-private-dns-address)
+  in [docs/platform/private-dns-split.md](private-dns-split.md). Apply split DNS
+  only after its comparison matches and the plan shows only
+  `tailscale_dns_split_nameservers.apps`, with `TAILSCALE_API_KEY` and
+  `DESEC_API_TOKEN` supplied only as environment credentials. Never edit split
+  DNS directly in the Tailscale admin console.
+- If a device in `tailnet_hosts` has another address in `tailscale status`,
+  correct it in `tofu/external/terraform.tfvars` and run steps 1 to 5 of
+  [the tailnet policy](tailnet-policy.md). The plan may change only
+  `tailscale_acl.tailnet`.
+
+### 9. Prove GitHub sign-in
+
+Before relying on GitHub sign-in, the operator proves it on the rebuilt cluster.
+The `argocd-sso` gate cannot sign in to GitHub. Sign in at
+`https://argocd.apps.justinhayes.me` in a private browser window, then with the
+CLI as in
+[Sign in from the command line](argocd-oauth-app.md#sign-in-from-the-command-line).
+Then evaluate the live policy for the operator's numeric ID and for another
+user's, here `1`:
+
+```bash
+argocd admin settings rbac can 1644362 sync applications '*/*' \
+  --namespace argocd --context alexandria-talos
+argocd admin settings rbac can 1 get applications '*/*' \
+  --namespace argocd --context alexandria-talos
+```
+
+The first answers `Yes`. The second answers `No` and exits 1. A warning that
+`role:admin` is not in the policy is expected, because that role is built in.
+
+### 10. Storage restart check
+
+This restarts `node02` and proves that its `local-path` volumes keep their data:
+
+```bash
+cd ansible
+ansible-playbook -i inventory.yml --ask-vault-pass playbooks/storage-restart-check.yml -e confirm_restart=node02
+cd ..
+```
+
+It ends with `failed=0`, after comparing both checksums and removing its
+namespace and volumes.
+
+### 11. Verdicts, finish time, and a new bundle
+
+```bash
+python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
+python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/
+python3 scripts/verify_platform.py --verdict MouseionOnboardingReady --report docs/evidence/platform/
+date -u +%FT%TZ | tee ~/.cache/scratch/switch-to-talos/finish
+```
+
+All three are `granted`; `MouseionOnboardingReady` gets its gates from the
+remaining tickets of `alexandria-platform`, and is withheld until they have
+landed. The reports name the pinned Talos and Kubernetes versions, so record
+what the three Nodes run:
+
+```bash
+TALOS_PIN="$(sed -n 's/^talos_version: //p' ansible/group_vars/all/vars.yml)"
+KUBERNETES_PIN="$(sed -n 's/^kubernetes_version: //p' ansible/group_vars/all/vars.yml)"
+kubectl --context alexandria-talos get nodes \
+  -o jsonpath='{range .items[*]}{.metadata.name} {.status.nodeInfo.osImage} {.status.nodeInfo.kubeletVersion}{"\n"}{end}' |
+  tee ~/.cache/scratch/switch-to-talos/versions |
+  awk -v os="(v$TALOS_PIN)" -v kubelet="v$KUBERNETES_PIN" '
+    { print } $2 != "Talos" || $3 != os || $4 != kubelet { other = 1 }
+    END { if (NR != 3 || other) print "STOP: the Nodes do not run " os " and " kubelet }'
+```
+
+No line says `STOP`. Otherwise the reports do not match what ran: the rebuild
+has not passed.
+
+Confirm that OpenTofu has nothing left to do:
+
+```bash
+cd tofu
+plan_changes after
+cd ..
+```
+
+This plan may contain only `no-op` entries, so it prints `no changes`. Stop
+otherwise. The replacement changed the OpenTofu state, so make and verify a new
+recovery bundle (`LIFE-08`). If you used another clean checkout than the
+canonical one, substitute its path:
+
+```bash
+export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
+python3 scripts/recovery_bundle.py create --source-root /home/justin/Code/alexandria-infra
+python3 scripts/recovery_bundle.py verify
+```
 
 ## Expected results
 
@@ -276,33 +466,28 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   `LIFE-08` retention covering ten transaction and twelve monthly versions.
 - `recovery_bundle.py verify` exits 0 and reports the newest bundle path and
   file count; `restore` exits 0 and the temporary directory is removed.
-- `git check-ignore` matches all restored vault and OpenTofu files; nothing
-  secret is committed.
-- If OpenTofu ran, the saved plan listed only cluster Node addresses under
-  `module.vm["node01"]`, `module.vm["node02"]`, and `module.vm["node03"]`, with
-  no change to `module.standalone_vm["db01"]` or `module.standalone_vm["obj01"]`.
-- `reset.yml` exits 0 with `failed=0`, removes the previous cluster state, and
-  reboots all three Nodes. The first `site.yml` run installs the pinned
-  substrate; the second run exits 0 with `failed=0` and leaves the same
-  persistent state.
-- `kubectl get nodes` shows exactly `node01`, `node02`, and `node03`, all
-  Ready on the pinned `kubernetes_version`.
-- `verify_platform.py --verdict BootstrapReady --context alexandria-talos` exits 0
-  with `BootstrapReady: granted` and an empty allowlist; the report is written
-  under `docs/evidence/platform/`.
-- The complete-catalog root Application and reconciled platform Applications
-  are Synced and Healthy at `clusters/homelab` on `main`; the rebuilt
-  `platform-dns/private-dns` Service has one IPv4 address matching git-ignored
-  `private_dns_address` in `tofu/external/terraform.tfvars`, and `tailnet_hosts`
-  matches current tailnet devices. Split DNS maps `apps.justinhayes.me` to that
-  address and `verify_platform.py --gate split-dns` exits
-  0.
-- `verify_platform.py --verdict PlatformReady --report
-  docs/evidence/platform/` exits 0 with `PlatformReady: granted`; all
-  PlatformReady gates pass and the report is written under
-  `docs/evidence/platform/`.
+  `git status --short` shows no restored file, and the Talos secrets are
+  `valid`.
+- The applied plan listed only the Talos VMs, their firewall resources and, at
+  most, the Talos image, with no change to `module.standalone_vm["db01"]` or
+  `module.standalone_vm["obj01"]`.
+- The `db01` probes of port 50000 time out on all three Nodes.
+- The first `site.yml` run installs the pinned substrate; the second run exits 0
+  with `failed=0` and changes nothing on the Nodes.
+- `kubectl get nodes` shows exactly `node01`, `node02`, and `node03`, all Ready
+  on the pinned Talos and Kubernetes versions.
+- The root Application and reconciled platform Applications are Synced and
+  Healthy at `clusters/homelab` on `main`; the `platform-dns/private-dns`
+  Service has one IPv4 address matching `private_dns_address`, `tailnet_hosts`
+  matches current tailnet devices, and split DNS maps `apps.justinhayes.me` to
+  that address.
 - The operator's browser and CLI sign-in work, and the policy allows the
   operator's ID and refuses user ID `1`.
+- The storage restart check passes.
+- `BootstrapReady` is granted with an empty allowlist, and `PlatformReady` is
+  granted within four hours of `start` (`LIFE-09`). Their reports are written
+  under `docs/evidence/platform/`.
+- The new recovery bundle verifies.
 - No Vault passphrase, bundle passphrase, secret value, private key, token,
   live private address in tracked Git, or decrypted bundle content appears in
   output or is left in a temporary directory.
@@ -314,37 +499,34 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
   bundle that fails `verify`, a wrong passphrase, a damaged or tampered bundle, a
   failed restore, or an existing restore target path. Stop; never delete or
   overwrite the newest good bundle.
-- Any application, Ingress, PVC, or PV outside `kube-system` on a cluster that
-  still answers; a missing Ansible Vault or OpenTofu state file in either
-  `tofu/` or `tofu/external/`; or a missing requirement in
+- A claim that holds data that cannot be downloaded again; a missing Ansible
+  Vault or OpenTofu state file in either `tofu/` or `tofu/external/`; Talos
+  secrets that do not give a valid configuration; or a missing requirement in
   `docs/bitwarden/runtime-authority.md`.
+- Never run OpenTofu before restoring the newest verified bundle and installing
+  its OpenTofu state and variables. Never apply a plan with an address or action
+  that its step does not list, above all one that changes `db01` or `obj01`.
+- A `db01` probe that answers. Never configure a Node that the LAN can reach.
+- Never run `playbooks/site.yml` without `--limit localhost`, and never start a
+  k3s VM beside the Talos VMs: two machines would claim one address.
 - Any forbidden legacy datapath resource after the rebuild: Traefik, ServiceLB,
-  Flannel, or kube-proxy. This is ambiguous datapath state (`BOOT-07`); reset
-  and rebuild again rather than editing the live datapath.
-- A failed network or Argo CD hard gate that remains after one source-level
-  corrective attempt or 60 minutes of diagnosis (`LIFE-05`); restore the prior
-  declaration and follow
-  [rollback or rebuild](rollback-or-rebuild.md) rather than improvising.
-- The rebuilt `platform-dns/private-dns` Service is missing, has no single IPv4
-  Tailscale address, or its address differs from git-ignored
-  `private_dns_address` in `tofu/external/terraform.tfvars`, or the required
-  tfvars inputs (`desec_token_id`, `tailnet_hosts`, `tailnet_operator_login`,
-  `tailnet_shared_access`, `private_dns_address`) are missing or invalid. Stop
-  before applying split DNS; correct the git-ignored inputs and repeat the
-  pre-apply comparison and reviewed plan in
-  [docs/platform/private-dns-split.md](private-dns-split.md).
-- A failed sign-in in step 10, or a policy answer other than `Yes` for the
+  Flannel, or kube-proxy. This is ambiguous datapath state (`BOOT-07`); replace
+  the VMs again rather than editing the live datapath.
+- A failed gate, playbook or check that remains after one source-level
+  corrective attempt or 60 minutes of diagnosis, whichever comes first
+  (`LIFE-05`); restore the prior declaration and follow
+  [rollback or rebuild](rollback-or-rebuild.md) rather than improvising. Never
+  repair a Node by hand.
+- The rebuilt `platform-dns/private-dns` Service is missing or has no single
+  IPv4 Tailscale address, or the required tfvars inputs (`desec_token_id`,
+  `tailnet_hosts`, `tailnet_operator_login`, `tailnet_shared_access`,
+  `private_dns_address`) are missing or invalid. Stop before applying split DNS.
+- A failed sign-in in step 9, or a policy answer other than `Yes` for the
   operator and `No` for user ID `1`. Do not rely on GitHub sign-in; see
   [argocd-oauth-app.md](argocd-oauth-app.md).
 - A `split-dns` gate failure after apply, or any plan outside
   `tailscale_dns_split_nameservers.apps`. Stop and follow
   [docs/platform/private-dns-split.md](private-dns-split.md).
-- Never run OpenTofu before restoring the newest verified bundle and installing
-  its OpenTofu state and variables; never apply a plan that changes `db01`,
-  `obj01`, or any resource outside the three cluster Nodes. Stop on any such
-  plan.
-- Never run `playbooks/site.yml` without `--limit k3s_cluster,localhost`; never
-  run `playbooks/reset.yml` when `db01` or `obj01` would be targeted.
 - Never leave `$RESTORE_DIR` or decrypted bundle files behind, never print
   restored contents, never commit the recovered vault or OpenTofu files, and
   never pass a passphrase on a command line or in an environment variable.
@@ -358,13 +540,12 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
 - If `verify` or `restore` fails, keep the newest good bundle and follow
   [docs/platform/recovery-bundle.md](recovery-bundle.md); restore the previous
   verified bundle before diagnosing.
-- If `reset.yml` or `site.yml` fails before the network or Argo CD stage,
-  correct the reported input and rerun from the failing step; if the failure is
-  after a hard gate, restore the prior declaration and choose rollback or a
-  clean rebuild as in [rollback or rebuild](rollback-or-rebuild.md).
+- If `site.yml` fails before the network or Argo CD stage, correct the reported
+  input at the source and run it again; if the failure is after a hard gate,
+  restore the prior declaration and choose rollback or a clean rebuild as in
+  [rollback or rebuild](rollback-or-rebuild.md).
 - If the recreated network is ambiguous or a legacy datapath resource appears,
-  run `playbooks/reset.yml` and this runbook again from empty Nodes (`BOOT-07`,
-  `LIFE-06`).
+  run this runbook again, which replaces the VMs (`BOOT-07`, `LIFE-06`).
 - If Argo CD access is needed while Git, DNS, or sign-in is down, use
   [break-glass access](break-glass-argocd-port-forward.md), then
   [return to Git](return-to-git.md). Do not leave a temporary local login.
@@ -374,15 +555,21 @@ The canonical trusted checkout is `/home/justin/Code/alexandria-infra`.
 
 ## Retained evidence
 
-Record under `docs/evidence/platform/` the UTC start and end times, the
+Record under `docs/evidence/platform/` the UTC start and finish times, the
 Synology snapshot check result (`LIFE-08`), the repository revision and
-component pins, the bundle path and `verify` result, any OpenTofu plan address
-list and apply result, the `reset.yml` and both `site.yml` run summaries, the
-`git check-ignore` and `git status` results, the sanitized private DNS address
-comparison and split-DNS reapply/verification result, the operator's browser and
-CLI sign-in results, both policy answers, and the
-`verify_platform.py` report path with the final `BootstrapReady` and
-`PlatformReady` verdicts. Record any failure and the rollback or rebuild
-action. Never record bundle contents, passphrases, Vault values, OpenTofu
-state, secret values, tokens, private keys, live private addresses in tracked
-Git, kubeconfig contents, or raw Secret data.
+component pins, the observed versions of the Nodes (`versions`), the bundle path
+and `verify` result, the OpenTofu plan lines and apply result, the result of the
+`db01` probes, both `site.yml` run summaries, the sanitized private DNS address
+comparison and split-DNS verification result, the operator's browser and CLI
+sign-in results, both policy answers, the storage restart check, the new bundle
+`verify` result, and the `verify_platform.py` report paths with every verdict.
+Record any failure and the rollback or rebuild action. Never record bundle
+contents, passphrases, Vault values, OpenTofu state, secret values, tokens,
+private keys, live private addresses in tracked Git, kubeconfig or `talosconfig`
+contents, or raw Secret data.
+
+After the evidence is committed, remove the private working files:
+
+```bash
+rm -rf ~/.cache/scratch/switch-to-talos
+```

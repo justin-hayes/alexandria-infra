@@ -92,7 +92,7 @@ been issued or being unexpired.
      ```bash
      cd ansible
      ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml \
-       --limit k3s_cluster,localhost --forks=1
+       --limit localhost
      cd ..
      ```
 
@@ -192,7 +192,7 @@ been issued or being unexpired.
 - Never leave a live-only change, a temporary local login or the built-in
   administrator in place, and never record an admin password, token, private
   key, or Secret data.
-- Never run `playbooks/site.yml` without `--limit k3s_cluster,localhost`; do not
+- Never run `playbooks/site.yml` without `--limit localhost`; do not
   touch the Standalone VMs `db01` or `obj01`.
 - Never commit Vault files, OpenTofu state, private keys, or tokens; keep the
   trusted files in the canonical git-ignored locations.

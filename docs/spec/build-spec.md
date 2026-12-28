@@ -1,6 +1,6 @@
 # Build spec
 
-Runbook from an empty checkout to a working 3-node k3s cluster. **Validated** — executed end-to-end against the homelab (PVE 9.2.10, template `9000 debian-13-cloud`, Debian 13).
+Runbook from an empty checkout to the homelab's VMs (PVE 9.2.10, template `9000 debian-13-cloud`, Debian 13). The cluster itself is installed by [rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md).
 
 ## 0. Prereqs on the control machine
 
@@ -59,54 +59,19 @@ The cluster portion produces three VMs cloned from template `9000 debian-13-clou
 
 Cloud-init seeds hostname, user `justin`, SSH key, static IP, DNS. Serial device + qemu-guest-agent already present.
 
-## 2. Install k3s (ansible)
+## 2. Install the cluster
 
-```
-cd ansible
-ansible-galaxy collection install -r requirements.yml
-ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --forks=1
-```
+The cluster runs Talos Linux on its own three VMs, at the same addresses as the
+k3s VMs above, which stay stopped. How they are created from the pinned Talos
+image, configured, and verified is in
+[rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md).
 
-For any declared Standalone VM, the playbook applies the Standalone VM baseline first: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and unattended security updates.
-
-Master installs first (`k3s_server`), workers join (`k3s_agent`) over TCP 6443. The final localhost play installs the selected Gateway API CRDs and Cilium/Hubble, then verifies the datapath and the restricted LB-IPAM pool. kubeconfig is written to `~/.kube/config` (context `k3s-ansible`, server `https://192.168.0.10:6443`).
-
-## 3. Verify
-
-```
-kubectl get nodes   # expect 3 Ready; node01 + node02 + node03
-kubectl get pods -A # kube-system Running
-```
-
-The site playbook also verifies three Ready Nodes, CoreDNS, Cilium, the Cilium
-operator, Hubble Relay, the exact seven standard Gateway API CRDs, absence of
-kube-proxy/Flannel/Traefik/ServiceLB resources, Node-only UDP 8472 ingress, and that an unlabelled
-LoadBalancer Service remains without an allocated address. A shared Gateway
-Service must be named `cilium-gateway-shared`, carry the generated
-`io.cilium.gateway/owning-gateway: shared` identity, and live in
-`platform-gateway` to consume the pool. The pinned Cilium connectivity checks
-also prove cross-Node routing and service translation before they are removed.
+For any declared Standalone VM, `site.yml` applies the Standalone VM baseline:
+LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and
+unattended security updates.
 
 ## Teardown / rollback
 
 - VMs: `tofu destroy`
-- Cluster rebuild: `ansible-playbook -i inventory.yml playbooks/reset.yml` then
-  `ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --forks=1`
-  (workers are removed before the server, residual CNI/Cilium state is deleted,
-  Nodes reboot to clear kernel datapath state, and the full pinned datapath is
-  recreated). A forbidden legacy resource is a hard stop: reset and rebuild
-  rather than repairing the live datapath in place.
-
-## Pinned parameters (decided)
-
-- k3s version: `v1.36.8+k3s1`; k3s-ansible collection pinned to `1.2.2` in `requirements.yml`.
-- Cluster token: **auto-generated** by the first server, propagated by k3s-ansible, recoverable at `/var/lib/rancher/k3s/server/token` on the master.
-- Networking: static IPs via cloud-init; api_endpoint = raw master IP `192.168.0.10`; router config stays out of this repo.
-- Sizing: 4 cores / 8 GB RAM / 32 GB disk, identical on all three nodes.
-- Gateway API: standard CRDs `v1.6.3`, only `GatewayClass`, `Gateway`, `HTTPRoute`,
-  `GRPCRoute`, `BackendTLSPolicy`, `ReferenceGrant`, and `TLSRoute`.
-- Cilium: `1.20.6`, kube-proxy replacement, VXLAN, cluster-pool IPAM, one
-  standalone Envoy per Node, one operator, and one Hubble Relay.
-- LB-IPAM: `192.168.0.240` through `192.168.0.247`, selected only by the
-  `platform-gateway` namespace and generated `shared` Gateway identity; BGP and
-  L2 announcements are disabled.
+- Cluster rebuild:
+  [rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md).

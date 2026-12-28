@@ -26,6 +26,11 @@ this repository on `main`.
 - The admin kubeconfig at `~/.kube/config` with context `alexandria-talos` (the
   Ansible-held admin kubeconfig remains break-glass authority, `ACCESS-08`).
   Never share or copy it into the repository or evidence.
+- `talosconfig`, the other break-glass credential: it controls the Nodes
+  themselves through the Talos API, which has no SSH beside it. The site
+  playbook keeps it at `~/.config/alexandria/talos/talosconfig`, mode `0600`.
+  Never share or copy it either. If it is gone,
+  [make it again](#make-talosconfig-again).
 - `kubectl` and `curl`. For the second path also `helm`, `ansible-playbook`, the
   Ansible Vault passphrase, a web browser or the `argocd` CLI, and a free port
   `8080` on the control machine.
@@ -221,6 +226,29 @@ kubectl --context alexandria-talos -n argocd wait httproute/argocd-server \
   --timeout=5m
 ```
 
+### Make talosconfig again
+
+`talosconfig` is generated from `vault_talos_secrets` in Ansible Vault, so it
+can be made again without the cluster. This needs `talosctl` at the
+`talos_version` in `ansible/group_vars/all/vars.yml`. An existing file for the
+same cluster is kept, so delete a damaged or expired one first. The command also
+writes the machine configuration of each Node beside it; both hold secrets. It
+asks for the Vault passphrase and prints no secret:
+
+```bash
+(
+  umask 077
+  set -o pipefail
+  ansible-vault view --ask-vault-pass ansible/group_vars/all/vault.yml |
+    python3 -c 'import sys, yaml
+try:
+    sys.stdout.write(yaml.safe_load(sys.stdin)["vault_talos_secrets"])
+except Exception:
+    sys.exit("vault_talos_secrets is missing or unreadable")' |
+    python3 scripts/talos_config.py --output "$HOME/.config/alexandria/talos"
+) || echo "STOP: talosconfig was not made"
+```
+
 ## Expected results
 
 - The `kubectl` path changes nothing.
@@ -290,4 +318,4 @@ HTTP status, `<title>Argo CD</title>` match and `/api/version` result, that
 `argocd-initial-admin-secret` and any temporary local login are gone, and the
 results of `verify_platform.py --verdict BootstrapReady --context alexandria-talos`
 and `--gate argocd-local-access`. Never record the password, any token or
-session, kubeconfig contents, or raw Secret data.
+session, kubeconfig or `talosconfig` contents, or raw Secret data.
