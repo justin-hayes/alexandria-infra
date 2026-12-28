@@ -1,0 +1,401 @@
+{
+  "requests": {
+    "GET /apis/cilium.io/v2/namespaces/mouseion/ciliumnetworkpolicies": {
+      "status": 200,
+      "body": {
+        "items": [
+          {
+            "metadata": {
+              "name": "default-deny",
+              "namespace": "mouseion"
+            },
+            "spec": {
+              "endpointSelector": {},
+              "ingress": [
+                {}
+              ],
+              "egress": [
+                {}
+              ]
+            }
+          },
+          {
+            "metadata": {
+              "name": "allow-gateway-to-web",
+              "namespace": "mouseion"
+            },
+            "spec": {
+              "endpointSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "mouseion",
+                  "app.kubernetes.io/component": "web"
+                }
+              },
+              "ingress": [
+                {
+                  "fromEntities": [
+                    "ingress"
+                  ],
+                  "toPorts": [
+                    {
+                      "ports": [
+                        {
+                          "port": "8080",
+                          "protocol": "TCP"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "metadata": {
+              "name": "allow-web-egress-to-nlp",
+              "namespace": "mouseion"
+            },
+            "spec": {
+              "endpointSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "mouseion",
+                  "app.kubernetes.io/component": "web"
+                }
+              },
+              "egress": [
+                {
+                  "toEndpoints": [
+                    {
+                      "matchLabels": {
+                        "app.kubernetes.io/name": "mouseion",
+                        "app.kubernetes.io/component": "nlp"
+                      }
+                    }
+                  ],
+                  "toPorts": [
+                    {
+                      "ports": [
+                        {
+                          "port": "50051",
+                          "protocol": "TCP"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "metadata": {
+              "name": "allow-nlp-ingress-from-web",
+              "namespace": "mouseion"
+            },
+            "spec": {
+              "endpointSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "mouseion",
+                  "app.kubernetes.io/component": "nlp"
+                }
+              },
+              "ingress": [
+                {
+                  "fromEndpoints": [
+                    {
+                      "matchLabels": {
+                        "app.kubernetes.io/name": "mouseion",
+                        "app.kubernetes.io/component": "web"
+                      }
+                    }
+                  ],
+                  "toPorts": [
+                    {
+                      "ports": [
+                        {
+                          "port": "50051",
+                          "protocol": "TCP"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "metadata": {
+              "name": "allow-web-egress-to-data-services",
+              "namespace": "mouseion"
+            },
+            "spec": {
+              "endpointSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "mouseion",
+                  "app.kubernetes.io/component": "web"
+                }
+              },
+              "egress": [
+                {
+                  "toCIDR": [
+                    "192.168.0.15/32"
+                  ],
+                  "toPorts": [
+                    {
+                      "ports": [
+                        {
+                          "port": "5432",
+                          "protocol": "TCP"
+                        }
+                      ]
+                    }
+                  ]
+                },
+                {
+                  "toCIDR": [
+                    "192.168.0.16/32"
+                  ],
+                  "toPorts": [
+                    {
+                      "ports": [
+                        {
+                          "port": "443",
+                          "protocol": "TCP"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "metadata": {
+              "name": "allow-web-dns-egress",
+              "namespace": "mouseion"
+            },
+            "spec": {
+              "endpointSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "mouseion",
+                  "app.kubernetes.io/component": "web"
+                }
+              },
+              "egress": [
+                {
+                  "toEndpoints": [
+                    {
+                      "matchLabels": {
+                        "k8s:io.kubernetes.pod.namespace": "kube-system",
+                        "k8s-app": "kube-dns"
+                      }
+                    }
+                  ],
+                  "toPorts": [
+                    {
+                      "ports": [
+                        {
+                          "port": "53",
+                          "protocol": "UDP"
+                        },
+                        {
+                          "port": "53",
+                          "protocol": "TCP"
+                        }
+                      ],
+                      "rules": {
+                        "dns": [
+                          {
+                            "matchName": "raw.githubusercontent.com"
+                          },
+                          {
+                            "matchName": "zenodo.org"
+                          },
+                          {
+                            "matchPattern": "**.cluster.local"
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "metadata": {
+              "name": "allow-nlp-dns-egress",
+              "namespace": "mouseion"
+            },
+            "spec": {
+              "endpointSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "mouseion",
+                  "app.kubernetes.io/component": "nlp"
+                }
+              },
+              "egress": [
+                {
+                  "toEndpoints": [
+                    {
+                      "matchLabels": {
+                        "k8s:io.kubernetes.pod.namespace": "kube-system",
+                        "k8s-app": "kube-dns"
+                      }
+                    }
+                  ],
+                  "toPorts": [
+                    {
+                      "ports": [
+                        {
+                          "port": "53",
+                          "protocol": "UDP"
+                        },
+                        {
+                          "port": "53",
+                          "protocol": "TCP"
+                        }
+                      ],
+                      "rules": {
+                        "dns": [
+                          {
+                            "matchName": "raw.githubusercontent.com"
+                          },
+                          {
+                            "matchName": "huggingface.co"
+                          },
+                          {
+                            "matchName": "cas-server.xethub.hf.co"
+                          },
+                          {
+                            "matchName": "us.aws.cdn.hf.co"
+                          },
+                          {
+                            "matchPattern": "**.cluster.local"
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "metadata": {
+              "name": "allow-web-egress-to-classical-hosts",
+              "namespace": "mouseion"
+            },
+            "spec": {
+              "endpointSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "mouseion",
+                  "app.kubernetes.io/component": "web"
+                }
+              },
+              "egress": [
+                {
+                  "toFQDNs": [
+                    {
+                      "matchName": "raw.githubusercontent.com"
+                    },
+                    {
+                      "matchName": "zenodo.org"
+                    }
+                  ],
+                  "toPorts": [
+                    {
+                      "ports": [
+                        {
+                          "port": "443",
+                          "protocol": "TCP"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          },
+          {
+            "metadata": {
+              "name": "allow-nlp-egress-to-model-hosts",
+              "namespace": "mouseion"
+            },
+            "spec": {
+              "endpointSelector": {
+                "matchLabels": {
+                  "app.kubernetes.io/name": "mouseion",
+                  "app.kubernetes.io/component": "nlp"
+                }
+              },
+              "egress": [
+                {
+                  "toFQDNs": [
+                    {
+                      "matchName": "raw.githubusercontent.com"
+                    },
+                    {
+                      "matchName": "huggingface.co"
+                    },
+                    {
+                      "matchName": "cas-server.xethub.hf.co"
+                    },
+                    {
+                      "matchName": "us.aws.cdn.hf.co"
+                    }
+                  ],
+                  "toPorts": [
+                    {
+                      "ports": [
+                        {
+                          "port": "443",
+                          "protocol": "TCP"
+                        }
+                      ]
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "GET /apis/networking.k8s.io/v1/namespaces/mouseion/networkpolicies": {
+      "status": 200,
+      "body": {
+        "items": []
+      }
+    },
+    "GET /api/v1/namespaces/mouseion/configmaps/alexandria-ca": {
+      "status": 200,
+      "body": {
+        "metadata": {
+          "name": "alexandria-ca",
+          "namespace": "mouseion"
+        },
+        "data": {
+          "ca.crt": "-----BEGIN CERTIFICATE-----\nMIIBqzCCAVGgAwIBAgIULUmqecSHMO6UTPX6FDZhlFpMcHAwCgYIKoZIzj0EAwIw\nIzEhMB8GA1UEAwwYYWxleGFuZHJpYSBQb3N0Z3JlU1FMIENBMB4XDTI2MTIyMzE0\nNTk0NVoXDTM2MTIyMDE0NTk0NVowIzEhMB8GA1UEAwwYYWxleGFuZHJpYSBQb3N0\nZ3JlU1FMIENBMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEPpYrMfd54DrInn8A\nMqOh/Rkt7wRmQLS7kWectPqDUJUMM+w9DRzvfAVwNoNl/094t9XQzmC9Iv1pCCq7\nu+LToaNjMGEwHwYDVR0jBBgwFoAU0xhKZox03xibzqg8qL/GFrNp2TAwDwYDVR0T\nAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMCAQYwHQYDVR0OBBYEFNMYSmaMdN8Ym86o\nPKi/xhazadkwMAoGCCqGSM49BAMCA0gAMEUCIENCimgX4PAKdTg1I3wNCzlq3PKJ\nqx8+AKsVZ4HFHq50AiEAiEyhKPWWjVGehDNj2+9a8j2zGY+NQSlunjv6bbXNBUc=\n-----END CERTIFICATE-----\n"
+        }
+      }
+    },
+    "GET /apis/cilium.io/v2/ciliumclusterwidenetworkpolicies": {
+      "status": 200,
+      "body": {
+        "items": []
+      }
+    }
+  },
+  "probe": {
+    "http": {
+      "tls": {
+        "postgres.infra.justinhayes.me:5432": {
+          "verified": true
+        },
+        "s3.infra.justinhayes.me:443": {
+          "verified": true
+        }
+      }
+    }
+  }
+}
