@@ -52,3 +52,9 @@ The filtering itself is untested, because the VMs must stay off until #63.
 | Pod to the kubelet port of every Node | answers | answers | answers |
 | `BootstrapReady` | not run | granted | not run |
 | `PlatformReady` | granted (11:10) | granted | granted |
+
+## Recovery bundle
+
+Made after the apply with `scripts/recovery_bundle.py create`, on the mounted
+recovery share: `alexandria-recovery-20261228T115015Z.tar.gz.gpg`. `verify`
+passed with 10 files. The monthly copy for 2026-12 already existed and was kept.
