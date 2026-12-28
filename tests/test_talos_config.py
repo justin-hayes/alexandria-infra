@@ -235,7 +235,7 @@ class TalosConfigTests(unittest.TestCase):
 
             volume = by_kind(docs, "VolumeConfig")[0]
             self.assertEqual(volume["name"], "EPHEMERAL")
-            self.assertEqual(volume["provisioning"]["maxSize"], "44GiB")
+            self.assertEqual(volume["provisioning"]["maxSize"], "43GiB")
 
             user_volume = by_kind(docs, "UserVolumeConfig")[0]
             self.assertEqual(user_volume["name"], "local-path-provisioner")
@@ -244,6 +244,18 @@ class TalosConfigTests(unittest.TestCase):
             )
             self.assertEqual(user_volume["provisioning"]["minSize"], "16GiB")
             self.assertEqual(user_volume["provisioning"]["maxSize"], "16GiB")
+            # Talos 1.15.0 starts EPHEMERAL at this byte of the disk, after its
+            # own partitions, and local-path follows it (seen live, #63).
+            ephemeral_start = 4303355904
+            gib = 1024**3
+            sizes = [
+                int(entry["provisioning"]["maxSize"].removesuffix("GiB")) * gib
+                for entry in (volume, user_volume)
+            ]
+            # The backup GPT and alignment take the last MiB.
+            self.assertLessEqual(
+                ephemeral_start + sum(sizes) + 1024**2, 64 * gib, filename
+            )
 
             default_action = by_kind(docs, "NetworkDefaultActionConfig")[0]
             self.assertEqual(default_action["ingress"], "block")

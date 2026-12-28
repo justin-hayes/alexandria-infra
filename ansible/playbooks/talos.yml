@@ -16,8 +16,8 @@
     talos_maintenance_apply_delay: 5
     talos_bootstrap_retries: 60
     talos_bootstrap_delay: 5
-    talos_etcd_members_retries: 60
-    talos_etcd_members_delay: 5
+    talos_etcd_data_retries: 60
+    talos_etcd_data_delay: 5
 
   pre_tasks:
     - name: Require the Talos platform
@@ -149,7 +149,9 @@
       delay: "{{ talos_maintenance_apply_delay }}"
       no_log: true
 
-    - name: Read the etcd members
+    # Before the bootstrap, Talos 1.15 waits in "joining" and `etcd members`
+    # hangs, so an empty data directory shows that etcd was never bootstrapped.
+    - name: Read the etcd data directory
       ansible.builtin.command:
         argv:
           - timeout
@@ -159,12 +161,12 @@
           - "{{ talosconfig_path }}"
           - --nodes
           - "{{ talos_control_plane_address }}"
-          - etcd
-          - members
-      register: talos_etcd_members
-      until: talos_etcd_members.rc == 0
-      retries: "{{ talos_etcd_members_retries }}"
-      delay: "{{ talos_etcd_members_delay }}"
+          - list
+          - /var/lib/etcd
+      register: talos_etcd_data
+      until: talos_etcd_data.rc == 0
+      retries: "{{ talos_etcd_data_retries }}"
+      delay: "{{ talos_etcd_data_delay }}"
       changed_when: false
 
     - name: Bootstrap etcd on the control plane once
@@ -181,8 +183,8 @@
       retries: "{{ talos_bootstrap_retries }}"
       delay: "{{ talos_bootstrap_delay }}"
       when:
-        - talos_etcd_members.rc == 0
-        - talos_control_plane_address not in talos_etcd_members.stdout
+        - talos_etcd_data.rc == 0
+        - talos_etcd_data.stdout_lines | difference(['.']) | length == 0
 
     # talosctl turns --merge off for a missing file and then ignores
     # --force-context-name, so the file must exist before the merge.

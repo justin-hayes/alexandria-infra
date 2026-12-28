@@ -57,14 +57,14 @@ log_path = state_dir / "calls.jsonl"
 def load_state():
     if state_path.exists():
         state = json.loads(state_path.read_text(encoding="utf-8"))
-        state.setdefault("etcd_members_failed", 0)
+        state.setdefault("etcd_data_failed", 0)
         return state
     return {
         "configured": [],
         "applied": {},
         "bootstrapped": False,
         "failed_once": [],
-        "etcd_members_failed": 0,
+        "etcd_data_failed": 0,
     }
 
 
@@ -225,18 +225,23 @@ if "apply-config" in args:
     print("Applied configuration" if previous != digest else "No changes to apply")
     raise SystemExit(0)
 
-if "etcd" in args and "members" in args:
-    fail_setting = os.environ.get("TALOSCTL_STUB_FAIL_ETCD_MEMBERS", "")
+# On Talos 1.15 this call hangs until etcd is bootstrapped.
+if "etcd" in args and "members" in args and not state["bootstrapped"]:
+    fail(entry, 124)
+
+if "list" in args and "/var/lib/etcd" in args:
+    fail_setting = os.environ.get("TALOSCTL_STUB_FAIL_ETCD_DATA", "")
     always_fail = fail_setting == "always"
     fail_times = int(fail_setting) if fail_setting.isdigit() else 0
-    if always_fail or state.get("etcd_members_failed", 0) < fail_times:
-        state["etcd_members_failed"] = state.get("etcd_members_failed", 0) + 1
+    if always_fail or state.get("etcd_data_failed", 0) < fail_times:
+        state["etcd_data_failed"] = state.get("etcd_data_failed", 0) + 1
         save_state(state)
         fail(entry)
     entry["returncode"] = 0
     log(entry)
+    print(".")
     if state["bootstrapped"]:
-        print("192.168.0.10")
+        print("member")
     raise SystemExit(0)
 
 if "bootstrap" in args:
@@ -342,8 +347,8 @@ def command_kind(argv: list[str]) -> str:
         return "dry-run"
     if "apply-config" in argv:
         return "apply-config"
-    if "etcd" in argv and "members" in argv:
-        return "etcd-members"
+    if "list" in argv and "/var/lib/etcd" in argv:
+        return "etcd-data"
     if "bootstrap" in argv:
         return "bootstrap"
     if "kubeconfig" in argv:
@@ -399,8 +404,8 @@ class TalosPlaybookTests(unittest.TestCase):
         apply_retries: int = 0,
         fail_bootstrap_once: bool = False,
         bootstrap_retries: int = 0,
-        fail_etcd_members: str | None = None,
-        etcd_members_retries: int = 0,
+        fail_etcd_data: str | None = None,
+        etcd_data_retries: int = 0,
     ) -> subprocess.CompletedProcess[str]:
         environment = os.environ.copy()
         for name in (
@@ -429,8 +434,8 @@ class TalosPlaybookTests(unittest.TestCase):
             environment["TALOSCTL_STUB_FAIL_APPLY_ONCE_NODE"] = fail_apply_once
         if fail_bootstrap_once:
             environment["TALOSCTL_STUB_FAIL_BOOTSTRAP_ONCE"] = "1"
-        if fail_etcd_members:
-            environment["TALOSCTL_STUB_FAIL_ETCD_MEMBERS"] = fail_etcd_members
+        if fail_etcd_data:
+            environment["TALOSCTL_STUB_FAIL_ETCD_DATA"] = fail_etcd_data
         command = [
             find_ansible_playbook(),
             "-i",
@@ -456,9 +461,9 @@ class TalosPlaybookTests(unittest.TestCase):
                 "-e",
                 "talos_bootstrap_delay=0",
                 "-e",
-                f"talos_etcd_members_retries={etcd_members_retries}",
+                f"talos_etcd_data_retries={etcd_data_retries}",
                 "-e",
-                "talos_etcd_members_delay=0",
+                "talos_etcd_data_delay=0",
             ]
         )
         for key, value in (extra or {}).items():
@@ -546,7 +551,7 @@ class TalosPlaybookTests(unittest.TestCase):
         self.assertEqual([node_value(c["argv"]) for c in bootstrap], [CONTROL_PLANE])
         calls = self.calls()
         self.assertLess(
-            calls.index(self.calls_of("etcd-members")[0]), calls.index(bootstrap[0])
+            calls.index(self.calls_of("etcd-data")[0]), calls.index(bootstrap[0])
         )
 
     def test_missing_kubeconfig_is_created_private_with_the_context(self) -> None:
@@ -667,7 +672,7 @@ class TalosPlaybookTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("diff-with-a-secret", result.stdout + result.stderr)
         calls = self.calls()[call_count:]
-        for kind in ("apply-config", "etcd-members", "bootstrap"):
+        for kind in ("apply-config", "etcd-data", "bootstrap"):
             self.assertEqual(self.calls_of(kind, calls), [], kind)
 
     def test_initialized_node_with_transient_etcd_query_failure_does_not_bootstrap(
@@ -677,12 +682,12 @@ class TalosPlaybookTests(unittest.TestCase):
         self.assertEqual(first.returncode, 0, first.stdout + first.stderr)
         call_count = len(self.calls())
 
-        second = self.run_playbook(fail_etcd_members="1", etcd_members_retries=3)
+        second = self.run_playbook(fail_etcd_data="1", etcd_data_retries=3)
         output = second.stdout + second.stderr
         self.assertEqual(second.returncode, 0, output)
         second_calls = self.calls()[call_count:]
         etcd_calls = [
-            call for call in second_calls if command_kind(call["argv"]) == "etcd-members"
+            call for call in second_calls if command_kind(call["argv"]) == "etcd-data"
         ]
         self.assertEqual([call["returncode"] for call in etcd_calls], [1, 0])
         bootstrap_calls = [
@@ -692,14 +697,14 @@ class TalosPlaybookTests(unittest.TestCase):
 
     def test_persistently_failed_etcd_query_stops_without_bootstrap(self) -> None:
         result = self.run_playbook(
-            fail_etcd_members="always",
-            etcd_members_retries=2,
+            fail_etcd_data="always",
+            etcd_data_retries=2,
         )
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, output)
         calls = self.calls()
         etcd_calls = [
-            call for call in calls if command_kind(call["argv"]) == "etcd-members"
+            call for call in calls if command_kind(call["argv"]) == "etcd-data"
         ]
         self.assertGreaterEqual(len(etcd_calls), 2)
         self.assertTrue(all(call["returncode"] != 0 for call in etcd_calls))
@@ -728,7 +733,7 @@ class TalosPlaybookTests(unittest.TestCase):
             [],
         )
         self.assertEqual(
-            [call for call in calls if command_kind(call["argv"]) == "etcd-members"],
+            [call for call in calls if command_kind(call["argv"]) == "etcd-data"],
             [],
         )
         failed_applies = [
