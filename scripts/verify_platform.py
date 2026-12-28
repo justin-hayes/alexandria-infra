@@ -4284,7 +4284,7 @@ def _pull_probe_pods(context: Evaluation, path: str) -> list[dict[str, Any]]:
 
 
 def _pull_outcome(pod: dict[str, Any]) -> str | None:
-    """"" once pulled, a problem once failed, None while still pulling."""
+    """Empty once pulled, a problem if failed, None while still pulling."""
     if _spec(pod).get("imagePullSecrets"):
         return "Pod was given an image pull Secret"
     phase = _status(pod).get("phase")
@@ -4314,18 +4314,18 @@ def _run_pull_probes(
         if status not in (200, 201):
             return [f"Node {node}: Pod refused (HTTP {status})"]
     deadline = time.monotonic() + MOUSEION_PULL_SECONDS
-    outcomes: dict[str, str] = {}
+    outcomes: dict[str, str | None] = {}
     while True:
         for pod in _pull_probe_pods(context, list_path):
             node = _spec(pod).get("nodeName")
-            outcome = _pull_outcome(pod)
-            if node in pods and outcome is not None:
-                outcomes.setdefault(node, outcome)
-        if len(outcomes) == len(pods) or time.monotonic() >= deadline:
+            # The latest answer counts: the kubelet retries a failed pull.
+            if node in pods:
+                outcomes[node] = _pull_outcome(pod)
+        if all(outcomes.get(node) is not None for node in pods) or time.monotonic() >= deadline:
             break
         time.sleep(MOUSEION_POLL_SECONDS)
     return [
-        f"Node {node}: {outcomes.get(node, 'not Running in time')}"
+        f"Node {node}: {outcomes.get(node) or 'not Running in time'}"
         for node in pods
         if outcomes.get(node) != ""
     ]
@@ -4383,17 +4383,16 @@ def _mouseion_pull_problems(
 
 def gate_mouseion_release(context: Evaluation) -> tuple[bool, str]:
     problems = _mouseion_application_problems(context)
+    # A gate that has already failed creates no Pod (ADR 0011).
+    if problems:
+        return False, "; ".join(problems)
     nodes = [_name(node) for node in _list_items(context, "/api/v1/nodes", "Nodes")]
     if len(nodes) < context.expected_nodes or not all(
         NODE_NAME.fullmatch(node) for node in nodes
     ):
-        problems.append(f"expected {context.expected_nodes} named Nodes")
-        return False, "; ".join(problems)
-    try:
-        digests = _mouseion_release_digests(context)
-    except GateFailed as error:
-        return False, "; ".join(problems + [str(error)])
-    problems = _mouseion_pull_problems(context, digests, nodes) + problems
+        return False, f"expected {context.expected_nodes} named Nodes"
+    digests = _mouseion_release_digests(context)
+    problems = _mouseion_pull_problems(context, digests, nodes)
     if problems:
         return False, "; ".join(problems)
     return (

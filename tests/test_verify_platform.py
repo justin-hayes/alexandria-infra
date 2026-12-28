@@ -4727,6 +4727,20 @@ class VerifyPlatformTests(unittest.TestCase):
         code, output, _ = self.run_mouseion_release(answers)
         self.assertEqual(code, 0, output)
 
+    def test_mouseion_release_accepts_a_pull_that_succeeds_on_retry(self) -> None:
+        answers = load_json(MOUSEION_RELEASE_FIXTURE)
+        listed = answers["requests"][MOUSEION_PULL_LIST_KEY]
+        first = json.loads(json.dumps(listed[0]))
+        waiting = {"waiting": {"reason": "ErrImagePull"}}
+        first["body"]["items"][0]["status"] = {
+            "phase": "Pending",
+            "containerStatuses": [{"state": waiting}],
+        }
+        first["body"]["items"][1]["status"] = {"phase": "Pending"}
+        listed.insert(0, first)
+        code, output, _ = self.run_mouseion_release(answers)
+        self.assertEqual(code, 0, output)
+
     def test_mouseion_release_fails_when_a_node_cannot_pull(self) -> None:
         waiting = lambda reason: {
             "status": {
@@ -4790,9 +4804,10 @@ class VerifyPlatformTests(unittest.TestCase):
         answers = load_json(MOUSEION_RELEASE_FIXTURE)
         items = answers["requests"]["GET /apis/argoproj.io/v1alpha1/applications"]
         items["body"]["items"][0]["spec"]["project"] = "mouseion"
-        code, output, _ = self.run_mouseion_release(answers)
+        code, output, calls = self.run_mouseion_release(answers)
         self.assertEqual(code, 1, output)
         self.assertIn("Applications use the mouseion project", output)
+        self.assertEqual(calls, [])
 
     def test_mouseion_release_creates_no_pod_without_valid_digests(self) -> None:
         def answer(change):
