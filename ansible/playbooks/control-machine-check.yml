@@ -28,8 +28,6 @@
           output: '^v3\.'
         - need: the Python package kubernetes
           argv: ["{{ ansible_playbook_python }}", -c, import kubernetes]
-        - need: the Python package netaddr
-          argv: ["{{ ansible_playbook_python }}", -c, import netaddr]
         - need: argocd
           argv: [argocd, version, --client]
         - need: tofu

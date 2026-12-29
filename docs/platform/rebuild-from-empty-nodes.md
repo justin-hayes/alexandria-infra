@@ -25,13 +25,12 @@ checkout. The canonical trusted checkout is
   that set variables and define functions.
 - `python3`, `kubectl`, `helm` 3.x (not 4), `ansible-playbook`, and the Ansible
   collections from `ansible/requirements.yml` on the trusted control machine.
-- The Python packages `kubernetes==32.0.1`, `ansible-core==2.19.2`, and
-  `netaddr==1.3.0`, all in the Python that runs `ansible-playbook`. The
-  control-machine check that step 1 runs and `site.yml` includes first checks
-  for `kubectl`, Helm 3.x, the Python packages `kubernetes` and `netaddr`,
-  `talosctl` at the pinned version, `argocd`, the presence of `tofu`, `jq`,
-  `gpg`, and `tailscale`, and the required Ansible collections, and stops before
-  it changes a Node.
+- The Python packages `kubernetes==32.0.1` and `ansible-core==2.19.2`, in the
+  Python that runs `ansible-playbook`. The control-machine check that step 1
+  runs and `site.yml` includes first checks for `kubectl`, Helm 3.x, the Python
+  package `kubernetes`, `talosctl` at the pinned version, `argocd`, the presence
+  of `tofu`, `jq`, `gpg`, and `tailscale`, and the required Ansible
+  collections, and stops before it changes a Node.
 - `talosctl` at the `talos_version` in `ansible/group_vars/all/vars.yml`,
   OpenTofu 1.13.13, `jq`, `gpg`, `tailscale` and `argocd`.
 - The Proxmox API endpoint and token, for the `tofu` commands. The token's

@@ -303,8 +303,7 @@ class ControlMachineCheckTests(unittest.TestCase):
         self.write_tool("tailscale", "1.76.0")
         self.write_tool("ansible-galaxy", collections_json(*ALL_COLLECTIONS))
         self.write_talosctl("v1.15.0")
-        for package in ("kubernetes", "netaddr"):
-            (self.packages / f"{package}.py").write_text("", encoding="utf-8")
+        (self.packages / "kubernetes.py").write_text("", encoding="utf-8")
 
     def write_collections(self, *names: str) -> None:
         self.write_tool("ansible-galaxy", collections_json(*names))
@@ -406,13 +405,6 @@ class ControlMachineCheckTests(unittest.TestCase):
         self.assert_stops(
             "The control machine needs the Python package kubernetes",
             "No module named 'kubernetes'",
-        )
-
-    def test_missing_netaddr_package_stops_the_run(self) -> None:
-        self.hide_package("netaddr")
-        self.assert_stops(
-            "The control machine needs the Python package netaddr",
-            "No module named 'netaddr'",
         )
 
     def test_each_missing_collection_stops_the_run_and_is_named(self) -> None:

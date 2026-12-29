@@ -540,7 +540,6 @@ class PlatformRunbookTests(unittest.TestCase):
         for package in (
             "kubernetes==32.0.1",
             "ansible-core==2.19.2",
-            "netaddr==1.3.0",
         ):
             self.assertIn(package, rebuild)
         self.assertIn(
@@ -2346,6 +2345,25 @@ class TalosEverydayRunbookTests(BlockRunner):
         rollback = self.read("rollback-or-rebuild.md")
         self.assertNotIn("reset.yml", rollback)
 
+    def test_the_proxmox_token_is_read_hidden_and_never_typed_into_a_command(
+        self,
+    ) -> None:
+        for name in ("update-talos-nodes.md", "rebuild-from-empty-nodes.md"):
+            text = self.read(name)
+            with self.subTest(name):
+                block = one_block(text, "PROXMOX_VE_API_TOKEN")
+                self.assertEqual(len(block.strip().splitlines()), 1, "run it alone")
+                self.assertIn("read -rs", block)
+                result = self.run_blocks(
+                    block,
+                    "bash -c 'echo \"length ${#PROXMOX_VE_API_TOKEN}\"'",
+                    stdin="throwaway-token\n",
+                )
+                self.assertIn("length 15", result.stdout)
+                self.assertNotIn("throwaway-token", result.stdout + result.stderr)
+                for command in bash_blocks(text):
+                    self.assertNotIn("PROXMOX_VE_API_TOKEN=", command)
+
     def test_a_rebuild_does_not_end_an_old_read_only_credential(self) -> None:
         flat = re.sub(r"\s+", " ", self.read("readonly-credential.md"))
         self.assertNotIn("A rebuilt cluster has a new CA", flat)
@@ -2467,7 +2485,7 @@ class TalosEverydayRunbookTests(BlockRunner):
         [tofu] = re.findall(r'required_version = "([^"]+)"', versions)
         self.assertIn(f"OpenTofu {tofu}", text)
         workflow = (ROOT / ".github/workflows/validate.yml").read_text(encoding="utf-8")
-        for package in ("kubernetes", "ansible-core", "netaddr"):
+        for package in ("kubernetes", "ansible-core"):
             [pin] = set(re.findall(rf"{package}==[0-9.]+", workflow))
             self.assertIn(pin, text)
         self.assertNotIn("terraform (", text)
