@@ -18,6 +18,14 @@
     talos_bootstrap_delay: 5
     talos_etcd_data_retries: 60
     talos_etcd_data_delay: 5
+    # Empty applies the machine configuration to every Node. Set it to one
+    # Node's name to change only that Node, leaving the others untouched.
+    talos_configure_node: ""
+    talos_configure_node_name: >-
+      {{ talos_configure_node | default('', true) | string | trim }}
+    talos_configured_nodes: >-
+      {{ talos_nodes if talos_configure_node_name == ''
+      else talos_nodes | selectattr('name', 'equalto', talos_configure_node_name) | list }}
 
   pre_tasks:
     - name: Initialize missing Talos secret variable facts
@@ -41,6 +49,18 @@
           Missing required Ansible Vault variable(s):
           {{ missing_talos_secret_vars | unique | join(', ') }}
       when: missing_talos_secret_vars | length > 0
+
+    - name: Require talos_configure_node to name exactly one Node
+      ansible.builtin.assert:
+        that: >-
+          talos_configure_node_name == '' or
+          talos_configured_nodes | length == 1
+        fail_msg: >-
+          talos_configure_node must be empty or name exactly one Node
+          ({{ talos_nodes | map(attribute='name') | join(', ') }});
+          '{{ talos_configure_node }}' matched
+          {{ talos_configured_nodes | length }} Node(s).
+        quiet: true
 
   tasks:
     - name: Create the Talos configuration directory
@@ -72,7 +92,7 @@
           - --nodes
           - "{{ item.address }}"
           - version
-      loop: "{{ talos_nodes }}"
+      loop: "{{ talos_configured_nodes }}"
       loop_control:
         label: "{{ item.name }}"
       register: talos_api_query

@@ -45,14 +45,24 @@ its disk.
 The order is `node03`, then `node02`, then `node01`. The next Node starts only
 after `BootstrapReady` passes.
 
+Each Node's disk resize, Talos configuration application and restart happen
+before the next Node starts. The configuration is applied only to the current
+Node with `-e talos_configure_node=<node>` on the site playbook, so a later Node
+keeps the old configuration and its 16 GiB volume until its turn.
+
 Each Node restarts once its disk is larger. Restarting `node02` interrupts
 Mouseion. Restarting `node01` interrupts the Kubernetes API.
 
 A disk cannot shrink, so there is no way back to 64 GiB in place:
 
 - If a Node does not grow, its volume is unchanged and it keeps running at 16 GiB.
-- If a Node does not start, rebuild that Node with the
-  [existing runbook](../platform/update-talos-nodes.md#rollback-or-rebuild). Its
+- If a Worker does not start, replace that Node with the targeted replacement in
+  the [existing runbook](../platform/update-talos-nodes.md#rollback-or-rebuild)
+  and start only it, so later un-grown Nodes are untouched. Its `local-path`
+  data is lost.
+- If the Master (`node01`) does not start, it holds the only copy of etcd, so
+  the cluster is rebuilt from empty Nodes with
+  [rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md). Its
   `local-path` data is lost.
 
 All three Nodes, grown or rebuilt, are declared with the same disk size and volume
