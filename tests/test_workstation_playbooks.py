@@ -50,7 +50,14 @@ SYNTAX_CHECK_COMMANDS = (
 )
 TEST_MAC = "02:00:00:00:00:01"
 GATE_LINE_PATTERN = re.compile(
-    r'"msg": "((?:ssh|ports|wake-armed|nvidia): (?:PASS|FAIL \([^"]*\)))"'
+    r'"msg": "((?:ssh|ports|wake-armed|nvidia|desktop-session|display): '
+    r'(?:PASS|FAIL \([^"]*\)))"'
+)
+DISPLAY_HELPER = ROOT / "ansible/files/workstation-display-configure"
+DISPLAY_OUTPUTS_OK = (
+    "Output: 1 Virtual-workstation 01234567-89ab-cdef-0123-456789abcdef\n"
+    "\tenabled\n"
+    "\tconnected\n"
 )
 NVIDIA_LSMOD_OK = "Module Size Used by\nnvidia 12345 0\n"
 NVIDIA_MODINFO_OK = (
@@ -903,7 +910,11 @@ class WorkstationPlaybookTests(unittest.TestCase):
         )
 
     def write_ssh_stub(self) -> None:
-        desktop_handlers = '''elif command == "loginctl":
+        desktop_handlers = '''elif command == "id":
+    if remote[1:] == ["-u", "desktop"]:
+        emit("SSH_STUB_DESKTOP_UID", "1000")
+        raise SystemExit(int(os.environ.get("SSH_STUB_DESKTOP_UID_RC", "0")))
+elif command == "loginctl":
     if remote[1:] == ["list-sessions", "--json=short"]:
         emit("SSH_STUB_LOGINCTL_SESSIONS", "[]")
         raise SystemExit(
@@ -916,6 +927,31 @@ class WorkstationPlaybookTests(unittest.TestCase):
 elif command == "pgrep":
     if remote[1:] == ["-u", "desktop", "-x", "kwin_wayland"]:
         raise SystemExit(int(os.environ.get("SSH_STUB_PGREP_RC", "0")))
+elif command == "sudo":
+    if len(remote) >= 4 and remote[1:4] == ["-u", "desktop", "env"]:
+        rest = remote[4:]
+        command_index = 0
+        while command_index < len(rest) and "=" in rest[command_index]:
+            command_index += 1
+        subcommand = rest[command_index:]
+        if subcommand == [
+            "systemctl",
+            "--user",
+            "is-active",
+            "workstation-display.service",
+        ]:
+            emit("SSH_STUB_DISPLAY_SERVICE", "active")
+            raise SystemExit(
+                int(os.environ.get("SSH_STUB_DISPLAY_SERVICE_RC", "0"))
+            )
+        if subcommand == ["kscreen-doctor", "-o"]:
+            emit(
+                "SSH_STUB_DISPLAY_OUTPUTS",
+                "Output: 1 Virtual-workstation uuid\\n\\tenabled\\n\\tconnected\\n",
+            )
+            raise SystemExit(
+                int(os.environ.get("SSH_STUB_DISPLAY_OUTPUTS_RC", "0"))
+            )
 '''
         stub_source = SSH_STUB.replace(
             'sys.stderr.write(f"stub ssh: unexpected command {remote!r}\\n")',
@@ -941,13 +977,6 @@ elif command == "pgrep":
             (match.start(), match.group(1))
             for match in GATE_LINE_PATTERN.finditer(output)
         ]
-        matches.extend(
-            (match.start(), match.group(1))
-            for match in re.finditer(
-                r'"msg": "(desktop-session: (?:PASS|FAIL \([^"]*\)))"',
-                output,
-            )
-        )
         return [line for _, line in sorted(matches)]
 
     def write_workstation_stubs(self) -> None:
@@ -1049,6 +1078,9 @@ elif command == "pgrep":
             [111, 631, 3389, 5900, 47990],
         )
         self.assertEqual(variables["workstation_gpu_name"], "RTX 3080")
+        self.assertEqual(
+            variables["workstation_display_output_name"], "Virtual-workstation"
+        )
         vault_example = VAULT_EXAMPLE.read_text(encoding="utf-8")
         self.assertIn('vault_workstation_mac: "00:00:5E:00:53:01"', vault_example)
         self.assertIn('# vault_workstation_timezone: "Etc/UTC"', vault_example)
@@ -1524,6 +1556,321 @@ elif command == "pgrep":
         )
         self.assertNotIn("reboot", [call[0] for call in calls])
 
+    def test_config_playbook_configures_the_virtual_display(self) -> None:
+        play = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))[1]
+        packages = task_by_name(play, "Install the virtual display packages")
+        self.assertEqual(
+            packages["ansible.builtin.dnf"],
+            {"name": ["krfb", "kscreen"], "state": "present"},
+        )
+        helper = task_by_name(
+            play, "Install the virtual display configure helper"
+        )
+        self.assertEqual(
+            helper["ansible.builtin.copy"],
+            {
+                "src": "{{ playbook_dir }}/../files/workstation-display-configure",
+                "dest": "/usr/local/bin/workstation-display-configure",
+                "owner": "root",
+                "group": "root",
+                "mode": "0755",
+            },
+        )
+        self.assertTrue(DISPLAY_HELPER.is_file())
+        helper_text = DISPLAY_HELPER.read_text(encoding="utf-8")
+        self.assertIn('["kscreen-doctor", "-o"]', helper_text)
+        self.assertIn("output.{name}.disable", helper_text)
+
+        directories = task_by_name(
+            play, "Create the desktop systemd user directories"
+        )
+        self.assertEqual(
+            directories["ansible.builtin.file"],
+            {
+                "path": "{{ item }}",
+                "state": "directory",
+                "owner": "desktop",
+                "group": "desktop",
+                "mode": "0755",
+            },
+        )
+        self.assertEqual(
+            directories["loop"],
+            [
+                "/home/desktop/.config/systemd",
+                "/home/desktop/.config/systemd/user",
+                "/home/desktop/.config/systemd/user/graphical-session.target.wants",
+            ],
+        )
+
+        unit = task_by_name(play, "Write the virtual display user service")
+        unit_args = unit["ansible.builtin.copy"]
+        self.assertEqual(
+            unit_args["dest"],
+            "/home/desktop/.config/systemd/user/workstation-display.service",
+        )
+        self.assertEqual(unit_args["owner"], "desktop")
+        self.assertEqual(unit_args["group"], "desktop")
+        self.assertEqual(unit_args["mode"], "0644")
+        self.assertNotIn("--password", unit_args["content"])
+        self.assertEqual(
+            [
+                line.strip()
+                for line in unit_args["content"].splitlines()
+                if line.strip()
+            ],
+            [
+                "[Unit]",
+                "After=graphical-session.target",
+                "PartOf=graphical-session.target",
+                "StartLimitIntervalSec=0",
+                "[Service]",
+                "Type=simple",
+                "ExecStart=/usr/bin/krfb-virtualmonitor --name workstation --resolution 1920x1080",
+                "ExecStartPost=/usr/local/bin/workstation-display-configure",
+                "Restart=always",
+                "RestartSec=2",
+                "[Install]",
+                "WantedBy=graphical-session.target",
+            ],
+        )
+
+        enable = task_by_name(play, "Enable the virtual display user service")
+        self.assertEqual(
+            enable["ansible.builtin.file"],
+            {
+                "src": "../workstation-display.service",
+                "dest": "/home/desktop/.config/systemd/user/graphical-session.target.wants/workstation-display.service",
+                "state": "link",
+                "owner": "desktop",
+                "group": "desktop",
+            },
+        )
+
+        read_uid = task_by_name(play, "Read the desktop user id")
+        self.assertEqual(
+            read_uid["ansible.builtin.command"]["argv"],
+            ["id", "-u", "desktop"],
+        )
+        self.assertIs(read_uid["changed_when"], False)
+        record_uid = task_by_name(play, "Record the desktop user id")
+        self.assertIn(
+            "workstation_desktop_uid_result",
+            str(record_uid["ansible.builtin.set_fact"]["workstation_desktop_uid"]),
+        )
+        check_bus = task_by_name(
+            play, "Check whether the desktop user bus exists"
+        )
+        self.assertEqual(
+            check_bus["ansible.builtin.stat"]["path"],
+            "/run/user/{{ workstation_desktop_uid }}/bus",
+        )
+
+        user_systemd_tasks = {
+            "Reload the desktop systemd user manager": [
+                "systemctl",
+                "--user",
+                "daemon-reload",
+            ],
+            "Read whether the virtual display service is active": [
+                "systemctl",
+                "--user",
+                "is-active",
+                "workstation-display.service",
+            ],
+            "Start the virtual display user service": [
+                "systemctl",
+                "--user",
+                "start",
+                "workstation-display.service",
+            ],
+        }
+        for name, argv in user_systemd_tasks.items():
+            task = task_by_name(play, name)
+            self.assertEqual(task["ansible.builtin.command"]["argv"], argv)
+            self.assertEqual(task["become_user"], "desktop")
+            self.assertEqual(
+                task["environment"],
+                {
+                    "XDG_RUNTIME_DIR": "/run/user/{{ workstation_desktop_uid }}",
+                    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/{{ workstation_desktop_uid }}/bus",
+                },
+            )
+            self.assertIn(
+                "workstation_desktop_bus.stat.exists", str(task["when"])
+            )
+        reload_task = task_by_name(
+            play, "Reload the desktop systemd user manager"
+        )
+        self.assertIs(reload_task["changed_when"], False)
+        active_task = task_by_name(
+            play, "Read whether the virtual display service is active"
+        )
+        self.assertIs(active_task["failed_when"], False)
+        self.assertIs(active_task["changed_when"], False)
+        start_task = task_by_name(
+            play, "Start the virtual display user service"
+        )
+        self.assertIs(start_task["changed_when"], True)
+        self.assertIn(
+            "workstation_display_service_state.stdout", str(start_task["when"])
+        )
+        self.assertIn("!= 'active'", str(start_task["when"]))
+
+        order = [
+            task_index(play, name)
+            for name in (
+                "Set the default systemd target to graphical.target",
+                "Install the virtual display packages",
+                "Install the virtual display configure helper",
+                "Create the desktop systemd user directories",
+                "Write the virtual display user service",
+                "Enable the virtual display user service",
+                "Read the desktop user id",
+                "Record the desktop user id",
+                "Check whether the desktop user bus exists",
+                "Reload the desktop systemd user manager",
+                "Read whether the virtual display service is active",
+                "Start the virtual display user service",
+            )
+        ]
+        self.assertEqual(order, sorted(order))
+
+    def test_display_configure_helper_disables_only_other_enabled_outputs(
+        self,
+    ) -> None:
+        stub_source = '''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+args = sys.argv[1:]
+with open(os.environ["KSCREEN_STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(args) + "\\n")
+
+if args == ["-o"]:
+    counter = Path(os.environ["KSCREEN_STUB_COUNTER"])
+    count = int(counter.read_text(encoding="utf-8")) if counter.exists() else 0
+    count += 1
+    counter.write_text(str(count), encoding="utf-8")
+    target_after = int(os.environ.get("KSCREEN_STUB_TARGET_AFTER", "1"))
+    if count >= target_after:
+        sys.stdout.write(os.environ["KSCREEN_STUB_OUTPUTS"])
+    else:
+        sys.stdout.write(
+            os.environ.get(
+                "KSCREEN_STUB_EARLY_OUTPUTS",
+                "Output: 1 HDMI-A-1 placeholder\\n\\tdisabled\\n",
+            )
+        )
+    raise SystemExit(int(os.environ.get("KSCREEN_STUB_OUTPUTS_RC", "0")))
+
+raise SystemExit(0)
+'''
+        stub = self.bin / "kscreen-doctor"
+        stub.write_text(stub_source, encoding="utf-8")
+        stub.chmod(0o755)
+
+        cases = (
+            (
+                "only virtual output enabled",
+                "Output: 1 Virtual-workstation uuid\n\tenabled\n",
+                None,
+                1,
+                "5",
+                [["-o"]],
+            ),
+            (
+                "disables another enabled output",
+                (
+                    "Output: 1 Virtual-workstation uuid\n\tenabled\n"
+                    "Output: 2 HDMI-A-1 uuid2\n\tenabled\n"
+                ),
+                None,
+                1,
+                "5",
+                [["-o"], ["output.HDMI-A-1.disable"]],
+            ),
+            (
+                "ignores ANSI colors and disabled outputs",
+                (
+                    "\x1b[01;32mOutput: \x1b[0;0m1 Virtual-workstation uuid\n"
+                    "\t\x1b[01;32menabled\x1b[0;0m\n"
+                    "\tconnected\n"
+                    "\x1b[01;32mOutput: \x1b[0;0m2 HDMI-A-1 uuid2\n"
+                    "\t\x1b[01;31mdisabled\x1b[0;0m\n"
+                ),
+                None,
+                1,
+                "5",
+                [["-o"]],
+            ),
+            (
+                "waits for the virtual output to appear",
+                (
+                    "Output: 1 Virtual-workstation uuid\n\tenabled\n"
+                    "Output: 2 HDMI-A-1 uuid2\n\tenabled\n"
+                ),
+                "Output: 1 HDMI-A-1 placeholder\n\tdisabled\n",
+                2,
+                "5",
+                [["-o"], ["-o"], ["output.HDMI-A-1.disable"]],
+            ),
+            (
+                "timeout does not disable outputs",
+                "Output: 1 HDMI-A-1 uuid\n\tenabled\n",
+                None,
+                99,
+                "0",
+                [["-o"]],
+            ),
+        )
+        for label, outputs, early, target_after, timeout, expected_calls in cases:
+            with self.subTest(case=label):
+                case_dir = self.work / "display-helper-cases" / label.replace(
+                    " ", "-"
+                )
+                case_dir.mkdir(parents=True, exist_ok=True)
+                log = case_dir / "calls.jsonl"
+                counter = case_dir / "counter"
+                environment = os.environ.copy()
+                environment.update(
+                    {
+                        "PATH": f"{self.bin}{os.pathsep}{environment.get('PATH', '')}",
+                        "KSCREEN_STUB_LOG": str(log),
+                        "KSCREEN_STUB_COUNTER": str(counter),
+                        "KSCREEN_STUB_OUTPUTS": outputs,
+                        "KSCREEN_STUB_TARGET_AFTER": str(target_after),
+                        "WORKSTATION_DISPLAY_CONFIGURE_TIMEOUT": timeout,
+                    }
+                )
+                if early is not None:
+                    environment["KSCREEN_STUB_EARLY_OUTPUTS"] = early
+                result = subprocess.run(
+                    [sys.executable, str(DISPLAY_HELPER)],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                calls = [
+                    json.loads(line)
+                    for line in log.read_text(encoding="utf-8").splitlines()
+                    if line.strip()
+                ]
+                self.assertEqual(calls, expected_calls)
+                self.assertFalse(
+                    any(
+                        "enable" in " ".join(call)
+                        for call in calls
+                    )
+                )
+                if label == "timeout does not disable outputs":
+                    self.assertIn("did not appear", result.stderr)
+
     def test_check_playbook_is_local_read_only_and_ordered(self) -> None:
         plays = yaml.safe_load(CHECK.read_text(encoding="utf-8"))
         self.assertEqual(len(plays), 1)
@@ -1570,6 +1917,7 @@ elif command == "pgrep":
             task_index(play, "Report the wake-armed gate"),
             task_index(play, "Report the nvidia gate"),
             task_index(play, "Report the desktop-session gate"),
+            task_index(play, "Report the display gate"),
         ]
         self.assertEqual(reports, sorted(reports))
         fail = task_by_name(play, "Fail when any Workstation gate failed")
@@ -1598,6 +1946,12 @@ elif command == "pgrep":
         desktop_session_overrides: dict[str, str] | None = None,
         desktop_sessions_rc: str = "0",
         desktop_pgrep_rc: str = "0",
+        desktop_uid: str = "1000",
+        desktop_uid_rc: str = "0",
+        display_service: str = "active",
+        display_service_rc: str = "0",
+        display_outputs: str = DISPLAY_OUTPUTS_OK,
+        display_outputs_rc: str = "0",
         ssh_fail: bool = False,
     ) -> dict[str, str]:
         self.write_ssh_stub()
@@ -1620,6 +1974,12 @@ elif command == "pgrep":
             "SSH_STUB_LOGINCTL_SESSIONS_RC": desktop_sessions_rc,
             "SSH_STUB_SESSION_1": desktop_session_properties,
             "SSH_STUB_PGREP_RC": desktop_pgrep_rc,
+            "SSH_STUB_DESKTOP_UID": desktop_uid,
+            "SSH_STUB_DESKTOP_UID_RC": desktop_uid_rc,
+            "SSH_STUB_DISPLAY_SERVICE": display_service,
+            "SSH_STUB_DISPLAY_SERVICE_RC": display_service_rc,
+            "SSH_STUB_DISPLAY_OUTPUTS": display_outputs,
+            "SSH_STUB_DISPLAY_OUTPUTS_RC": display_outputs_rc,
             "SSH_STUB_FAIL": "1" if ssh_fail else "0",
         }
         for session, properties in (desktop_session_overrides or {}).items():
@@ -1668,6 +2028,7 @@ elif command == "pgrep":
                 "wake-armed: PASS",
                 "nvidia: PASS",
                 "desktop-session: PASS",
+                "display: PASS",
             ],
         )
         self.assertRegex(result.stdout, r"localhost\s+:.*changed=0")
@@ -1699,10 +2060,11 @@ elif command == "pgrep":
                 "wake-armed: FAIL (no SSH)",
                 "nvidia: FAIL (no SSH)",
                 "desktop-session: FAIL (no SSH)",
+                "display: FAIL (no SSH)",
             ],
         )
         self.assertIn(
-            "Workstation check failed: ssh, ports, wake-armed, nvidia, desktop-session",
+            "Workstation check failed: ssh, ports, wake-armed, nvidia, desktop-session, display",
             output,
         )
 
@@ -1725,6 +2087,7 @@ elif command == "pgrep":
         self.assertEqual(gates[2], "wake-armed: PASS")
         self.assertEqual(gates[3], "nvidia: PASS")
         self.assertEqual(gates[4], "desktop-session: PASS")
+        self.assertEqual(gates[5], "display: PASS")
         self.assertIn("Workstation check failed: ports", output)
 
     def test_open_unlisted_port_fails_ports(self) -> None:
@@ -1751,6 +2114,7 @@ elif command == "pgrep":
                 "wake-armed: PASS",
                 "nvidia: PASS",
                 "desktop-session: PASS",
+                "display: PASS",
             ],
         )
 
@@ -1771,6 +2135,7 @@ elif command == "pgrep":
         self.assertEqual(gates[2], "wake-armed: PASS")
         self.assertEqual(gates[3], "nvidia: PASS")
         self.assertEqual(gates[4], "desktop-session: PASS")
+        self.assertEqual(gates[5], "display: PASS")
 
     def test_firewall_lists_must_equal_the_allowed_lan_rich_rules(self) -> None:
         allowed = listening_tcp_socket()
@@ -1802,6 +2167,7 @@ elif command == "pgrep":
                 self.assertEqual(gates[2], "wake-armed: PASS")
                 self.assertEqual(gates[3], "nvidia: PASS")
                 self.assertEqual(gates[4], "desktop-session: PASS")
+                self.assertEqual(gates[5], "display: PASS")
 
     def test_wake_armed_gate_reports_failure_and_reason(self) -> None:
         allowed = listening_tcp_socket()
@@ -1836,6 +2202,7 @@ elif command == "pgrep":
                         reason,
                         "nvidia: PASS",
                         "desktop-session: PASS",
+                        "display: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: wake-armed", output)
@@ -1889,6 +2256,7 @@ elif command == "pgrep":
                         "wake-armed: PASS",
                         f"nvidia: FAIL ({reason})",
                         "desktop-session: PASS",
+                        "display: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: nvidia", output)
@@ -2401,6 +2769,7 @@ raise SystemExit(2)
                 "wake-armed: PASS",
                 "nvidia: PASS",
                 "desktop-session: PASS",
+                "display: PASS",
             ],
         )
         calls = self.ssh_calls()
@@ -2495,9 +2864,184 @@ raise SystemExit(2)
                         "wake-armed: PASS",
                         "nvidia: PASS",
                         expected_line,
+                        "display: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: desktop-session", output)
+
+    def test_display_gate_uses_the_ssh_commands(self) -> None:
+        play = yaml.safe_load(CHECK.read_text(encoding="utf-8"))[0]
+        uid = task_by_name(play, "Read the desktop user id over SSH")
+        self.assertEqual(
+            str(uid["ansible.builtin.command"]["argv"]),
+            "{{ workstation_ssh_options + [workstation_ssh_target, 'id', '-u', 'desktop'] }}",
+        )
+        service = task_by_name(
+            play, "Read the virtual display service state over SSH"
+        )
+        service_argv = str(service["ansible.builtin.command"]["argv"])
+        for token in (
+            "workstation_ssh_options",
+            "'sudo'",
+            "'-u'",
+            "'desktop'",
+            "'env'",
+            "XDG_RUNTIME_DIR=/run/user/",
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/",
+            "'systemctl'",
+            "'--user'",
+            "'is-active'",
+            "'workstation-display.service'",
+        ):
+            self.assertIn(token, service_argv)
+        outputs = task_by_name(play, "Read the KScreen outputs over SSH")
+        outputs_argv = str(outputs["ansible.builtin.command"]["argv"])
+        for token in (
+            "workstation_ssh_options",
+            "'sudo'",
+            "'-u'",
+            "'desktop'",
+            "'env'",
+            "XDG_RUNTIME_DIR=/run/user/",
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/",
+            "WAYLAND_DISPLAY=wayland-0",
+            "'kscreen-doctor'",
+            "'-o'",
+        ):
+            self.assertIn(token, outputs_argv)
+        missing = task_by_name(play, "Record a missing virtual output reason")
+        self.assertIn(
+            "workstation_display_output_name",
+            str(missing["ansible.builtin.set_fact"]),
+        )
+        result = task_by_name(play, "Record the display gate result")
+        self.assertIn(
+            "workstation_display_ok",
+            result["ansible.builtin.set_fact"],
+        )
+
+    def test_display_gate_passes_and_reports_failures(self) -> None:
+        allowed = listening_tcp_socket()
+        self.addCleanup(allowed.close)
+        allowed_port = allowed.getsockname()[1]
+        forbidden_port = closed_tcp_port()
+        rich_rules = rich_rule_for(allowed_port) + "\n"
+
+        result, gates = self.run_check(
+            allowed_port, [forbidden_port], rich_rules=rich_rules
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(
+            gates,
+            [
+                "ssh: PASS",
+                "ports: PASS",
+                "wake-armed: PASS",
+                "nvidia: PASS",
+                "desktop-session: PASS",
+                "display: PASS",
+            ],
+        )
+        calls = self.ssh_calls()
+        self.assertTrue(
+            any(
+                "sudo" in call
+                and "XDG_RUNTIME_DIR=/run/user/1000" in call
+                and "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/1000/bus" in call
+                and "systemctl" in call
+                and "is-active" in call
+                and "workstation-display.service" in call
+                for call in calls
+            )
+        )
+        self.assertTrue(
+            any(
+                "sudo" in call
+                and "WAYLAND_DISPLAY=wayland-0" in call
+                and "kscreen-doctor" in call
+                and "-o" in call
+                for call in calls
+            )
+        )
+
+        colored_outputs = (
+            "\x1b[01;32mOutput: \x1b[0;0m1 Virtual-workstation uuid\n"
+            "\t\x1b[01;32menabled\x1b[0;0m\n"
+            "\tconnected\n"
+        )
+        colored_result, colored_gates = self.run_check(
+            allowed_port,
+            [forbidden_port],
+            rich_rules=rich_rules,
+            display_outputs=colored_outputs,
+        )
+        colored_stdout = colored_result.stdout + colored_result.stderr
+        self.assertEqual(colored_result.returncode, 0, colored_stdout)
+        self.assertEqual(colored_gates[-1], "display: PASS")
+
+        cases = {
+            "service inactive": (
+                {"display_service": "inactive\n", "display_service_rc": "3"},
+                "display: FAIL (workstation-display.service is not active)",
+            ),
+            "output missing": (
+                {
+                    "display_outputs": (
+                        "Output: 1 HDMI-A-1 uuid\n\tenabled\n"
+                    )
+                },
+                "display: FAIL (output Virtual-workstation missing; "
+                "other output(s) enabled: HDMI-A-1)",
+            ),
+            "other output enabled": (
+                {
+                    "display_outputs": (
+                        "Output: 1 Virtual-workstation uuid\n\tenabled\n"
+                        "Output: 2 HDMI-A-1 uuid2\n\tenabled\n"
+                    )
+                },
+                "display: FAIL (other output(s) enabled: HDMI-A-1)",
+            ),
+            "virtual output disabled": (
+                {
+                    "display_outputs": (
+                        "Output: 1 Virtual-workstation uuid\n\tdisabled\n"
+                    )
+                },
+                "display: FAIL (output Virtual-workstation is not enabled)",
+            ),
+            "outputs unreadable": (
+                {"display_outputs": "", "display_outputs_rc": "1"},
+                "display: FAIL (cannot read display outputs)",
+            ),
+            "desktop user id unreadable": (
+                {"desktop_uid": "", "desktop_uid_rc": "1"},
+                "display: FAIL (cannot read desktop user id)",
+            ),
+        }
+        for label, (settings, expected_line) in cases.items():
+            with self.subTest(case=label):
+                result, gates = self.run_check(
+                    allowed_port,
+                    [forbidden_port],
+                    rich_rules=rich_rules,
+                    **settings,
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertEqual(
+                    gates,
+                    [
+                        "ssh: PASS",
+                        "ports: PASS",
+                        "wake-armed: PASS",
+                        "nvidia: PASS",
+                        "desktop-session: PASS",
+                        expected_line,
+                    ],
+                )
+                self.assertIn("Workstation check failed: display", output)
 
 
 if __name__ == "__main__":
