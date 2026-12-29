@@ -230,8 +230,8 @@ plan_changes() {
 }
 ```
 
-Before any new plan, also on a retry, check that the state knows every Node VM
-that Proxmox lists. On the control machine:
+Before any new plan, also on a retry, check that the state matches Proxmox.
+On the control machine:
 
 ```bash
 cd tofu
@@ -300,7 +300,7 @@ repository root, substituting the stale Node's module in the command below for
 `module.talos_vm["node01"]`. Never remove the VM: it belongs to the other state
 entry. Then make and verify a new recovery bundle with the commands that follow
 the replacement apply. The older bundle holds the wrong state and must not be
-restored:
+restored, even if it was the newest bundle before this repair:
 
 ```bash
 cd tofu
