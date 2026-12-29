@@ -203,6 +203,61 @@ def socket_lb_errors(play: dict) -> list[str]:
     return errors
 
 
+CONNECTIVITY_CLEANUP = "Remove the isolated Cilium connectivity namespace"
+
+
+def task_chain_with_ancestors(
+    tasks: list[dict], name: str
+) -> list[dict] | None:
+    for task in tasks:
+        if task.get("name") == name:
+            return [task]
+        for section in ("block", "rescue", "always"):
+            chain = task_chain_with_ancestors(task.get(section) or [], name)
+            if chain is not None:
+                return [task, *chain]
+    return None
+
+
+def connectivity_cleanup_errors(play: dict) -> list[str]:
+    errors: list[str] = []
+    chain = task_chain_with_ancestors(play.get("tasks", []), CONNECTIVITY_CLEANUP)
+    if chain is None:
+        return [f"missing task: {CONNECTIVITY_CLEANUP}"]
+    task = chain[-1]
+    for item in chain:
+        where = (
+            "the removal task"
+            if item is task
+            else "an enclosing block of the removal task"
+        )
+        for key in ("ignore_errors", "failed_when"):
+            if key in item:
+                errors.append(f"{where} must not set {key}")
+    removal = task.get("kubernetes.core.k8s")
+    if not isinstance(removal, dict):
+        errors.append("the removal task must use kubernetes.core.k8s")
+        return errors
+    for key, value in (
+        ("state", "absent"),
+        ("api_version", "v1"),
+        ("kind", "Namespace"),
+        ("name", "cilium-test"),
+    ):
+        if removal.get(key) != value:
+            errors.append(f"the removal task must set {key} to {value}")
+    if removal.get("wait") is not True:
+        errors.append("the removal task must set wait: true")
+    timeout = removal.get("wait_timeout")
+    if (
+        not isinstance(timeout, int)
+        or isinstance(timeout, bool)
+        or timeout != 300
+    ):
+        errors.append("the removal task must set wait_timeout: 300")
+    return errors
+
+
 def assertions(play: dict) -> list[str]:
     return [
         str(condition)
@@ -334,6 +389,54 @@ class BootstrapNetworkTests(unittest.TestCase):
                 play = copy.deepcopy(load_playbook())
                 mutate(play)
                 self.assertIn(expected, "\n".join(grpc_web_errors(play)))
+
+    def test_connectivity_namespace_removal_waits_for_deletion(self) -> None:
+        play = load_playbook()
+        chain = task_chain_with_ancestors(
+            play.get("tasks", []), CONNECTIVITY_CLEANUP
+        )
+        self.assertIsNotNone(chain)
+        for item in chain:
+            self.assertNotIn("ignore_errors", item)
+            self.assertNotIn("failed_when", item)
+        self.assertEqual(connectivity_cleanup_errors(play), [])
+
+    def test_connectivity_namespace_removal_without_wait_is_rejected(self) -> None:
+        play = copy.deepcopy(load_playbook())
+        task = task_by_name(play, CONNECTIVITY_CLEANUP)
+        task["kubernetes.core.k8s"].pop("wait", None)
+        errors = connectivity_cleanup_errors(play)
+        self.assertIn("the removal task must set wait: true", errors)
+
+    def test_connectivity_namespace_removal_that_hides_a_failure_is_rejected(
+        self,
+    ) -> None:
+        def task_hides_failure(play: dict) -> None:
+            task = task_by_name(play, CONNECTIVITY_CLEANUP)
+            task["failed_when"] = False
+
+        def enclosing_block_hides_failure(play: dict) -> None:
+            chain = task_chain_with_ancestors(
+                play.get("tasks", []), CONNECTIVITY_CLEANUP
+            )
+            self.assertGreater(len(chain), 1)
+            chain[0]["ignore_errors"] = True
+
+        for mutate, expected in (
+            (
+                task_hides_failure,
+                "the removal task must not set failed_when",
+            ),
+            (
+                enclosing_block_hides_failure,
+                "an enclosing block of the removal task must not set "
+                "ignore_errors",
+            ),
+        ):
+            with self.subTest(mutate=mutate.__name__):
+                play = copy.deepcopy(load_playbook())
+                mutate(play)
+                self.assertIn(expected, connectivity_cleanup_errors(play))
 
     def test_missing_socket_lb_setting_is_rejected(self) -> None:
         play = copy.deepcopy(load_playbook())
