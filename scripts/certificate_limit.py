@@ -147,6 +147,7 @@ def listed_issuances() -> list[Issuance]:
 def served_certificate() -> Certificate:
     """The verified certificate that the Gateway serves."""
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     try:
         with socket.create_connection(
             (GATEWAY_ADDRESS, GATEWAY_ROUTE_HTTPS_PORT), timeout=TIMEOUT
