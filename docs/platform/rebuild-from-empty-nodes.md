@@ -262,7 +262,12 @@ holds an older one. A `talos-node` VM that an interrupted apply of this rebuild
 left behind holds nothing: remove it with `qm destroy <vmid>`.
 
 A new VM's firewall is set only after the VM exists, so the replacements are
-created stopped, with `running_nodes=none`. Name the Nodes to replace:
+created stopped, with `running_nodes=none`. The plan passes `-replace` for the
+VM and both firewall resources of each Node because, without the firewall
+resources, OpenTofu updates them in place and the check refuses the plan. The
+apply runs one change at a time with `-parallelism=1` because, in parallel,
+Proxmox can give a new VM the ID that a deleted one just freed, and the apply
+then hangs. Name the Nodes to replace:
 
 ```bash
 NODES='node01 node02 node03'
@@ -280,7 +285,9 @@ plan_replacement() {
     plan="$HOME/.cache/scratch/switch-to-talos/rebuild.plan"
     replace=()
     for node; do
-      replace+=("-replace=module.talos_vm[\"$node\"].proxmox_virtual_environment_vm.vm")
+      for resource in vm.vm firewall_options.vm firewall_rules.allowed_sources; do
+        replace+=("-replace=module.talos_vm[\"$node\"].proxmox_virtual_environment_$resource")
+      done
     done
     [ "$#" -gt 0 ] && install -d -m 0700 "${plan%/*}" && rm -f "$plan" &&
       tofu plan -var running_nodes=none "${replace[@]}" "${TARGET[@]}" -out="$plan" &&
@@ -324,7 +331,7 @@ bundle at once (`LIFE-08`), also when the apply failed part way: only this state
 knows the new VMs. A retry starts again at the comparison with Proxmox.
 
 ```bash
-tofu apply "$HOME/.cache/scratch/switch-to-talos/rebuild.plan"
+tofu apply -parallelism=1 "$HOME/.cache/scratch/switch-to-talos/rebuild.plan"
 cd ..
 RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py create --source-root "$(pwd)" &&
   RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py verify
