@@ -29,12 +29,12 @@ flowchart TB
   Bitwarden["Bitwarden Secrets Manager: runtime secrets"]
   PlatformRepo["alexandria-platform Desired-state repository"]
   dev01["dev01: trusted control machine"]
-  Mouseion["Mouseion"]
+  Mouseion["Mouseion on the cluster"]
 
   PlatformRepo -->|"desired state"| ArgoCD
   ArgoCD -->|"reconciles"| Reconciled
   Bootstrap -->|"installs and configures"| ArgoCD
-  dev01 -->|"hosts"| Mouseion
+  ArgoCD -->|"reconciles"| Mouseion
   Mouseion -->|"App database"| db01
   Mouseion -->|"App bucket"| obj01
   db01 -->|"encrypted backups"| Synology
@@ -71,8 +71,10 @@ Working now:
   to the Synology NAS; its recovery drill passed.
 - The Object store VM `obj01` runs Garage with encrypted restic snapshots to
   the Synology NAS; its recovery drill passed.
-- Mouseion runs on `dev01` against its App database on `db01` and its App
-  bucket on `obj01`.
+- Mouseion runs on the cluster against its App database on `db01` and its App
+  bucket on `obj01`. The Compose deployment on `dev01` is stopped and kept as
+  the way back; `dev01` keeps its database and object store access until it is
+  retired (ADR 0013 §1, §5).
 - Bitwarden Secrets Manager is the runtime secret authority; see the
   [Bitwarden runtime authority runbook](docs/bitwarden/runtime-authority.md).
 
@@ -80,7 +82,7 @@ In progress:
 
 - Private HTTPS for cluster applications: [#186](https://github.com/justin-hayes/alexandria-infra/issues/186).
 - Safe operator access to Argo CD and the cluster: [#187](https://github.com/justin-hayes/alexandria-infra/issues/187).
-- Preparing the cluster to receive Mouseion: [#188](https://github.com/justin-hayes/alexandria-infra/issues/188).
+- Accepting Mouseion on the cluster and retiring Compose: [#311](https://github.com/justin-hayes/alexandria-infra/issues/311).
 
 ## Repositories
 

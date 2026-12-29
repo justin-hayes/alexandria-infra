@@ -130,7 +130,9 @@ Then choose the path that fits:
   Without `ANALYZE`, the app starts with no planner statistics and its first
   queries can be very slow.
 
-  Stop the app, then swap the names:
+  Stop the app, then swap the names. Mouseion runs on the cluster: stop it
+  through Git and Argo CD as in [K6's real recovery](../garage/backup-and-recovery.md#real-recovery), which also says
+  when it may start again.
 
   ```sql
   BEGIN;
@@ -140,9 +142,12 @@ Then choose the path that fits:
   ```
 
   Run `ansible/playbooks/database.yml` before starting the app. `pg_dump` does
-  not copy the database's own privileges, and the playbook restores them. Drop
-  the damaged copy once the app is healthy.
-- **The whole server is lost:**
+  not copy the database's own privileges, and the playbook restores them. Start
+  Mouseion only as K6 describes, after its check. Drop the damaged copy once the
+  app is healthy.
+- **The whole server is lost:** stop each app that uses this server first; for
+  Mouseion, stop it as in [K6's real recovery](../garage/backup-and-recovery.md#real-recovery) and keep it stopped until
+  K6's checks pass.
   1. Rebuild `db01` through [provisioning](provisioning.md). With the retained
      backup repository, provisioning stops in its restore-ready state: the
      data disk and backup share are mounted, PostgreSQL 19 and pgBackRest are
@@ -195,7 +200,7 @@ Then choose the path that fits:
      ```
 
      `pg_is_in_recovery()` returns `f`; confirm the
-     [P8](provisioning.md#p8-client-admission) check from dev01 passes, and
+     [P8](provisioning.md#p8-client-admission) check passes, and
      retain sanitized evidence under `docs/evidence/`.
 
 Remove the scratch cluster with `pg_dropcluster --stop 19 scratch` afterwards.

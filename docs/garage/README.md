@@ -33,9 +33,11 @@ objective is verified restoration within eight hours and no more than 15
 minutes of lost files (`OBJ-02`).
 
 Mouseion is the first app: one `mouseion` bucket limited to 15 GiB, with no
-expiry rule and the default backup retention. Its clients are dev01 and the
-three Nodes, by exact address (ADR 0013 §1); dev01 stays a client until
-Compose on it is retired.
+expiry rule and the default backup retention. Mouseion runs on the cluster, so
+the three Nodes are its live clients, by exact address (ADR 0013 §1). dev01
+stays an admitted client, for the stopped Compose way back, until the ADR 0013
+§5 retirement. Afterwards dev01 is not a client, except that K6's test restore
+admits it for the length of the test.
 
 ## Ownership
 
@@ -56,10 +58,10 @@ Clients of the `mouseion` bucket by exact address. Pod traffic leaves the
 cluster with the Node's address, so the Nodes are the clients (ADR 0013 §1).
 
 ```text
-dev01 192.168.0.100 (Mouseion web)
-node01 192.168.0.10 (Node)
-node02 192.168.0.11 (Node)
-node03 192.168.0.12 (Node)
+node01 192.168.0.10 (Node, live Mouseion)
+node02 192.168.0.11 (Node, live Mouseion)
+node03 192.168.0.12 (Node, live Mouseion)
+dev01 192.168.0.100 (stopped Compose way back, until ADR 0013 §5)
    |  https://s3.infra.justinhayes.me:443, verified TLS
    v
 obj01 192.168.0.16

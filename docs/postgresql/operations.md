@@ -109,11 +109,36 @@ private keys or Ansible Vault values.
 
 Rotate every 180 days and after suspected exposure (`DATA-08`). For Mouseion:
 
-1. Stop `web` on dev01.
-2. Replace the value in Bitwarden.
-3. Run `ansible/playbooks/database.yml`.
-4. Update `MOUSEION_DB_PASSWORD` in dev01's `.env`.
-5. Start `web` and confirm it is healthy.
+1. Replace `mouseion.database.password` in Bitwarden (project `mouseion`).
+2. Run `ansible/playbooks/database.yml`, which sets the role password. New
+   connections with the old password now fail, so continue at once.
+3. Refresh the `ExternalSecret` and confirm that it synced after step 1:
+
+   ```bash
+   kubectl --context alexandria-talos -n mouseion annotate externalsecret \
+     mouseion-database force-sync="$(date +%s)" --overwrite
+   kubectl --context alexandria-talos -n mouseion get externalsecret \
+     mouseion-database \
+     -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.refreshTime}{"\n"}'
+   ```
+
+   It prints `True` and a time after step 1; repeat until it does.
+4. Restart the web Deployment and confirm it is healthy:
+
+   ```bash
+   kubectl --context alexandria-talos -n mouseion rollout restart \
+     deployment/mouseion-web
+   kubectl --context alexandria-talos -n mouseion rollout status \
+     deployment/mouseion-web --timeout=10m
+   ```
+
+   Sign in to confirm that Mouseion works.
+
+Until the [ADR 0013 §5](../adr/0013-mouseion-runs-on-the-cluster.md)
+retirement, the stopped Compose deployment is the way back and holds its own copy
+of the password. Update that host's runtime settings with the new value too, or
+defer the rotation until after the retirement. Afterwards only the cluster path
+applies.
 
 ## Minor upgrade
 
