@@ -1703,7 +1703,7 @@ class ReplacementPlanTests(RebuildRunner):
 
     def test_one_node_is_replaced_with_the_others_out_of_the_plan(self) -> None:
         update = (DOCS / "update-talos-nodes.md").read_text(encoding="utf-8")
-        one = one_block(update, "-target=")
+        one = one_block(update, "TARGET=(-target=")
         start = one_block(self.text, "plan_changes talos")
         self.set_plan(*replacement(("node02",)))
         result = self.review(one)

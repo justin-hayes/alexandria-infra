@@ -47,8 +47,8 @@ apiVersion: v1alpha1
 kind: VolumeConfig
 name: EPHEMERAL
 provisioning:
-  # Talos's own partitions take the first 4.01 GiB of the 64 GiB disk. With 44GiB
-  # here, the 16 GiB volume below is 9 MiB short and is never created.
+  # Talos's own partitions take the first 4.01 GiB of the 96 GiB disk. With 43GiB
+  # here and the 48 GiB volume below, the layout is 4.01 + 43 + 48 = 95.01 GiB.
   maxSize: 43GiB
 ---
 apiVersion: v1alpha1
@@ -58,7 +58,8 @@ provisioning:
   diskSelector:
     match: system_disk
   minSize: 16GiB
-  maxSize: 16GiB
+  maxSize: 48GiB
+  grow: true
 ---
 apiVersion: v1alpha1
 kind: NetworkDefaultActionConfig
