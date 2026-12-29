@@ -891,6 +891,72 @@
         - (workstation_sunshine_version_rc | int) == 0
         - workstation_sunshine_version not in workstation_sunshine_version_stdout
 
+    - name: Start the Sunshine applications results as failed
+      ansible.builtin.set_fact:
+        workstation_sunshine_apps_rc: 1
+        workstation_sunshine_apps_stdout: ""
+        workstation_sunshine_app_names: []
+
+    - name: Read the Sunshine applications over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'sudo', '-u', 'desktop', 'cat',
+             '/home/desktop/.config/sunshine/apps.json'] }}
+      register: workstation_sunshine_apps_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the Sunshine applications
+      ansible.builtin.set_fact:
+        workstation_sunshine_apps_rc: >-
+          {{ workstation_sunshine_apps_query.rc | default(1) }}
+        workstation_sunshine_apps_stdout: >-
+          {{ workstation_sunshine_apps_query.stdout | default('') }}
+      when: workstation_ssh_ok
+
+    - name: Parse the Sunshine applications
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_apps_rc | int) == 0
+        - (workstation_sunshine_apps_stdout | trim | length) > 0
+      block:
+        - name: Parse the Sunshine applications JSON
+          ansible.builtin.set_fact:
+            workstation_sunshine_app_names: >-
+              {{ (workstation_sunshine_apps_stdout | from_json)['apps']
+                 | map(attribute='name') | list }}
+      rescue:
+        - name: Record an unreadable Sunshine applications file
+          ansible.builtin.set_fact:
+            workstation_sunshine_apps_rc: 1
+
+    - name: Record an unreadable Sunshine applications reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + ['cannot read Sunshine applications'] }}
+      when:
+        - workstation_ssh_ok
+        - >-
+          (workstation_sunshine_apps_rc | int) != 0
+          or (workstation_sunshine_apps_stdout | trim | length) == 0
+
+    - name: Record a Sunshine applications mismatch reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + [
+               'Sunshine applications are not Desktop and Steam Big Picture'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_apps_rc | int) == 0
+        - (workstation_sunshine_apps_stdout | trim | length) > 0
+        - >-
+          (workstation_sunshine_app_names | map('string') | sort)
+          != (['Desktop', 'Steam Big Picture'] | sort)
+
     - name: Record the sunshine gate result
       ansible.builtin.set_fact:
         workstation_sunshine_ok: >-
