@@ -102,6 +102,13 @@ def evaluate_expression(
     return rendered
 
 
+def missing_required_messages(output: str) -> str:
+    """Only the lines carrying the Missing required message, without source context."""
+    return "\n".join(
+        line for line in output.splitlines() if "Missing required" in line
+    )
+
+
 def iter_tasks(play: dict):
     for section in ("pre_tasks", "tasks", "post_tasks"):
         for task in play.get(section, []) or []:
@@ -271,10 +278,11 @@ class ArgoCDRepositorySecretTests(unittest.TestCase):
         )
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, output)
+        missing = missing_required_messages(output)
         self.assertIn("Missing required", output)
-        self.assertIn(INSTALLATION_ID_VAR, output)
-        self.assertNotIn(APP_ID_VAR, output)
-        self.assertNotIn(PRIVATE_KEY_VAR, output)
+        self.assertIn(INSTALLATION_ID_VAR, missing)
+        self.assertNotIn(APP_ID_VAR, missing)
+        self.assertNotIn(PRIVATE_KEY_VAR, missing)
         self.assertNotIn(app_id, output)
         self.assertNotIn(private_key, output)
 
@@ -287,10 +295,11 @@ class ArgoCDRepositorySecretTests(unittest.TestCase):
         )
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, output)
+        missing = missing_required_messages(output)
         self.assertIn("Missing required", output)
-        self.assertIn(PRIVATE_KEY_VAR, output)
-        self.assertNotIn(APP_ID_VAR, output)
-        self.assertNotIn(INSTALLATION_ID_VAR, output)
+        self.assertIn(PRIVATE_KEY_VAR, missing)
+        self.assertNotIn(APP_ID_VAR, missing)
+        self.assertNotIn(INSTALLATION_ID_VAR, missing)
 
     def test_playbook_defines_exactly_one_repository_secret(self) -> None:
         play = load_playbook()
