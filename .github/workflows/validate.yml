@@ -93,6 +93,7 @@ jobs:
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/workstation-wake.yml
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/workstation.yml
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/workstation-check.yml
+          ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/workstation-update.yml
 
       - name: Run automated tests
         working-directory: tests

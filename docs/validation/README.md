@@ -8,7 +8,7 @@ credentials, or deployment authorities.
 The gate performs these checks:
 
 - exact OpenTofu formatting, backend-free initialization, and configuration validation for the `tofu` and `tofu/external` roots and the `tofu/modules/talos-vm` module, and `tofu test` with a mocked provider in the `tofu` root (which set of Node VMs runs);
-- installation of the pinned Ansible collections and syntax checks for the site, control-machine-check, database, object-store, talos, storage-restart-check, workstation-kickstart, workstation-wake, workstation, and workstation-check playbooks;
+- installation of the pinned Ansible collections and syntax checks for the site, control-machine-check, database, object-store, talos, storage-restart-check, workstation-kickstart, workstation-wake, workstation, workstation-check, and workstation-update playbooks;
 - installation of `pykickstart==3.78` for the Kickstart file validation with `ksvalidator`;
 - installation of the pinned `talosctl` from its GitHub release after checking the Linux amd64 SHA-256, for the Talos configuration tests;
 - a check that every dependency of those collections is itself pinned in `ansible/requirements.yml`, at a compatible version, so that no install needs Ansible Galaxy (locally, a collection left over from an earlier install can hide a missing pin; CI starts clean);
@@ -55,6 +55,7 @@ ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/works
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/workstation-wake.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/workstation.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/workstation-check.yml
+ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/workstation-update.yml
 python3 -m unittest -v --durations 0 $(ls tests/test_*.py | grep -v '^tests/test_database_playbook\.py$' | grep -v '^tests/test_object_store_playbook\.py$')
 (cd tofu && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate && tofu test)
 (cd tofu/external && tofu fmt -check -recursive && tofu init -backend=false -input=false && tofu validate)

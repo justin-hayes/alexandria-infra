@@ -45,6 +45,8 @@ SYNTAX_CHECK_COMMANDS = (
     "ansible/playbooks/workstation.yml",
     "ansible-playbook --syntax-check -i ansible/inventory.yml "
     "ansible/playbooks/workstation-check.yml",
+    "ansible-playbook --syntax-check -i ansible/inventory.yml "
+    "ansible/playbooks/workstation-update.yml",
 )
 TEST_MAC = "02:00:00:00:00:01"
 GATE_LINE_PATTERN = re.compile(
@@ -244,6 +246,590 @@ def rich_rule_for(port: int, protocol: str = "tcp", cidr: str = "192.168.0.0/24"
         f'rule family="ipv4" source address="{cidr}" '
         f'port port="{port}" protocol="{protocol}" accept'
     )
+
+
+class WorkstationUpdateTests(unittest.TestCase):
+    """Update the Workstation without losing its NVIDIA driver."""
+
+    UPDATE_PLAYBOOK = PLAYBOOKS / "workstation-update.yml"
+    SYNTAX_CHECK = (
+        "ansible-playbook --syntax-check -i ansible/inventory.yml "
+        "ansible/playbooks/workstation-update.yml"
+    )
+    DNF_CONF_TASK_NAMES = (
+        "Check /etc/dnf/dnf.conf exists",
+        "Read /etc/dnf/dnf.conf",
+        "Record the /etc/dnf/dnf.conf contents",
+        "Read the current installonly_limit in /etc/dnf/dnf.conf",
+        "Check whether installonly_limit keeps at least three kernels",
+        "Keep at least three kernels in /etc/dnf/dnf.conf",
+    )
+    UNAME_STUB = """#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+program = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with open(os.environ["WORKSTATION_STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps([program, *args]) + "\\n")
+
+if program == "uname" and args == ["-r"]:
+    sys.stdout.write(os.environ.get("STUB_RUNNING_KERNEL", "testkernel-1") + "\\n")
+    raise SystemExit(0)
+
+sys.stderr.write(f"stub {program}: unexpected arguments {args!r}\\n")
+raise SystemExit(2)
+"""
+
+    def setUp(self) -> None:
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.work = Path(directory.name)
+        self.home = self.work / "home"
+        self.home.mkdir()
+        self.bin = self.work / "bin"
+        self.bin.mkdir()
+
+    @property
+    def ansible_playbook(self) -> str:
+        return find_tool(
+            "ansible-playbook",
+            "ansible-playbook is required to run the workstation update tests",
+        )
+
+    def environment(self, **extra: str) -> dict[str, str]:
+        environment = os.environ.copy()
+        for name in (
+            "ANSIBLE_VAULT_PASSWORD_FILE",
+            "ANSIBLE_CONFIG",
+            "ANSIBLE_INVENTORY",
+        ):
+            environment.pop(name, None)
+        keep_ansible_collections(environment)
+        environment.update(
+            {
+                "HOME": str(self.home),
+                "PATH": f"{self.bin}{os.pathsep}{environment.get('PATH', '')}",
+                "ANSIBLE_NOCOLOR": "1",
+                "ANSIBLE_RETRY_FILES_ENABLED": "0",
+                "ANSIBLE_LOCAL_TEMP": str(self.work / "ansible-local"),
+                "ANSIBLE_REMOTE_TEMP": str(self.work / "ansible-remote"),
+                **extra,
+            }
+        )
+        return environment
+
+    def run_playbook(
+        self,
+        playbook: Path,
+        extra: dict[str, Any] | None = None,
+        environment_extra: dict[str, str] | None = None,
+        timeout: int = 180,
+    ) -> subprocess.CompletedProcess[str]:
+        command = [
+            self.ansible_playbook,
+            "-i",
+            "localhost,",
+            "-c",
+            "local",
+        ]
+        if extra:
+            command.extend(["-e", json.dumps(extra)])
+        command.append(str(playbook))
+        return subprocess.run(
+            command,
+            cwd=self.work,
+            env=self.environment(**(environment_extra or {})),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+
+    def update_play(self) -> dict[str, Any]:
+        plays = yaml.safe_load(self.UPDATE_PLAYBOOK.read_text(encoding="utf-8"))
+        self.assertEqual(len(plays), 3)
+        return plays[1]
+
+    def write_update_stubs(self) -> None:
+        for name in ("grubby", "rpm", "modinfo", "akmods", "reboot"):
+            stub = self.bin / name
+            stub.write_text(WORKSTATION_STUB, encoding="utf-8")
+            stub.chmod(0o755)
+        uname = self.bin / "uname"
+        uname.write_text(self.UNAME_STUB, encoding="utf-8")
+        uname.chmod(0o755)
+
+    def restart_port(self) -> int:
+        listener = listening_tcp_socket()
+        self.addCleanup(listener.close)
+        return listener.getsockname()[1]
+
+    def run_update_subset(
+        self,
+        *,
+        task_names: tuple[str, ...] | None = None,
+        running_kernel: str = "testkernel-1",
+        default_kernel: str = "testkernel-2",
+        modinfo_version: str = "580.1",
+        modinfo_version_after_build: str | None = None,
+        akmod_version: str = "580.1",
+        loaded_version: str | None = "580.1",
+        dnf_conf_text: str | None = "[main]\ninstallonly_limit=3\n",
+        dnf_conf_path: Path | None = None,
+        ssh_port: int = 9,
+        akmods_rc: str = "0",
+        akmods_succeeds: str = "1",
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]], Path]:
+        play = self.update_play()
+        tasks: list[dict[str, Any]] = []
+        for original in play_tasks(play):
+            task = copy.deepcopy(original)
+            if task_names is not None and task.get("name") not in task_names:
+                continue
+            if "ansible.builtin.dnf" in task:
+                task.pop("ansible.builtin.dnf")
+                task["ansible.builtin.debug"] = {
+                    "msg": "dnf task replaced in the test"
+                }
+            elif "ansible.builtin.reboot" in task:
+                task.pop("ansible.builtin.reboot")
+                task["ansible.builtin.command"] = {"argv": ["reboot"]}
+            tasks.append(task)
+        directory = Path(tempfile.mkdtemp(prefix="update-subset-", dir=self.work))
+        playbook = directory / "update.yml"
+        subset = {
+            "hosts": "localhost",
+            "connection": "local",
+            "gather_facts": False,
+            "vars": copy.deepcopy(play.get("vars") or {}),
+            "tasks": tasks,
+        }
+        playbook.write_text(
+            yaml.safe_dump([subset], sort_keys=False), encoding="utf-8"
+        )
+        if dnf_conf_path is None:
+            dnf_conf_path = directory / "dnf.conf"
+            if dnf_conf_text is not None:
+                dnf_conf_path.write_text(dnf_conf_text, encoding="utf-8")
+        loaded_path = directory / "nvidia-version"
+        if loaded_version is not None:
+            loaded_path.write_text(loaded_version + "\n", encoding="utf-8")
+        self.write_update_stubs()
+        log = directory / "calls.jsonl"
+        environment = {
+            "WORKSTATION_STUB_LOG": str(log),
+            "STUB_BUILD_MARKER": str(directory / "akmods-built"),
+            "STUB_RUNNING_KERNEL": running_kernel,
+            "STUB_DEFAULT_KERNEL": f"/boot/vmlinuz-{default_kernel}",
+            "STUB_MODINFO_VERSION": modinfo_version,
+            "STUB_MODINFO_VERSION_AFTER_BUILD": (
+                modinfo_version
+                if modinfo_version_after_build is None
+                else modinfo_version_after_build
+            ),
+            "STUB_AKMOD_VERSION": akmod_version,
+            "STUB_AKMODS_RC": akmods_rc,
+            "STUB_AKMODS_SUCCEEDS": akmods_succeeds,
+        }
+        extra = {
+            "workstation_dnf_conf_path": str(dnf_conf_path),
+            "workstation_nvidia_loaded_version_path": str(loaded_path),
+            "workstation_address": "127.0.0.1",
+            "workstation_ssh_port": ssh_port,
+            "workstation_ssh_timeout": 5,
+        }
+        result = self.run_playbook(
+            playbook, extra=extra, environment_extra=environment
+        )
+        calls: list[list[str]] = []
+        if log.exists():
+            calls = [
+                json.loads(line)
+                for line in log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        return result, calls, dnf_conf_path
+
+    def test_update_playbook_wakes_updates_packages_and_imports_the_check(self) -> None:
+        plays = yaml.safe_load(self.UPDATE_PLAYBOOK.read_text(encoding="utf-8"))
+        self.assertEqual(len(plays), 3)
+        self.assertEqual(
+            plays[0]["ansible.builtin.import_playbook"], "workstation-wake.yml"
+        )
+        play = plays[1]
+        self.assertEqual(play["hosts"], "workstation")
+        self.assertIs(play["become"], True)
+        self.assertIs(play["gather_facts"], True)
+        self.assertEqual(
+            play["vars_files"],
+            ["../group_vars/workstation.yml", "../group_vars/all/vars.yml"],
+        )
+        self.assertEqual(
+            plays[2]["ansible.builtin.import_playbook"], "workstation-check.yml"
+        )
+
+        dnf_conf = task_by_name(
+            play, "Keep at least three kernels in /etc/dnf/dnf.conf"
+        )
+        self.assertEqual(
+            dnf_conf["community.general.ini_file"],
+            {
+                "path": "{{ workstation_dnf_conf_path }}",
+                "section": "main",
+                "option": "installonly_limit",
+                "value": "3",
+                "state": "present",
+                "no_extra_spaces": True,
+            },
+        )
+        self.assertIn("workstation_dnf_installonly_limit_ok", str(dnf_conf["when"]))
+        limit_read = task_by_name(
+            play, "Read the current installonly_limit in /etc/dnf/dnf.conf"
+        )
+        read_expression = str(
+            limit_read["ansible.builtin.set_fact"][
+                "workstation_dnf_installonly_limit"
+            ]
+        )
+        self.assertIn("[main]", read_expression)
+        self.assertIn("installonly_limit", read_expression)
+        limit_check = task_by_name(
+            play, "Check whether installonly_limit keeps at least three kernels"
+        )
+        limit_expression = str(
+            limit_check["ansible.builtin.set_fact"][
+                "workstation_dnf_installonly_limit_ok"
+            ]
+        )
+        self.assertIn(">= 3", limit_expression)
+
+        update = task_by_name(play, "Update all Workstation packages")
+        self.assertEqual(
+            update["ansible.builtin.dnf"],
+            {"name": "*", "state": "latest", "update_cache": True},
+        )
+
+        grubby = task_by_name(play, "Read the kernel that will start next")
+        self.assertEqual(
+            grubby["ansible.builtin.command"]["argv"],
+            ["grubby", "--default-kernel"],
+        )
+        self.assertIs(grubby["changed_when"], False)
+        next_kernel = task_by_name(play, "Record the kernel that will start next")
+        self.assertIn(
+            "regex_replace('^/boot/vmlinuz-', '')",
+            str(
+                next_kernel["ansible.builtin.set_fact"][
+                    "workstation_next_kernel"
+                ]
+            ),
+        )
+        kernel_devel = task_by_name(
+            play, "Install kernel-devel for the kernel that starts next"
+        )
+        self.assertEqual(
+            kernel_devel["ansible.builtin.dnf"],
+            {
+                "name": "kernel-devel-{{ workstation_next_kernel }}",
+                "state": "present",
+            },
+        )
+        modinfo = task_by_name(
+            play, "Read the installed NVIDIA module for the kernel that starts next"
+        )
+        self.assertEqual(
+            modinfo["ansible.builtin.command"]["argv"],
+            [
+                "modinfo",
+                "-k",
+                "{{ workstation_next_kernel }}",
+                "-F",
+                "version",
+                "nvidia",
+            ],
+        )
+        rpm = task_by_name(play, "Read the installed akmod-nvidia version")
+        self.assertEqual(
+            rpm["ansible.builtin.command"]["argv"],
+            ["rpm", "-q", "--qf", "%{VERSION}", "akmod-nvidia"],
+        )
+        needs_build = task_by_name(
+            play,
+            "Record whether the NVIDIA module must be built for the kernel that starts next",
+        )
+        needs_expression = str(
+            needs_build["ansible.builtin.set_fact"]["workstation_nvidia_needs_build"]
+        )
+        self.assertIn("workstation_nvidia_next_module_version", needs_expression)
+        self.assertIn("workstation_installed_driver_version", needs_expression)
+        build = task_by_name(
+            play, "Build the NVIDIA module for the kernel that starts next"
+        )
+        self.assertEqual(
+            build["ansible.builtin.command"]["argv"],
+            ["akmods", "--force", "--kernels", "{{ workstation_next_kernel }}"],
+        )
+        self.assertEqual(build["when"], "workstation_nvidia_needs_build")
+        self.assertIs(build["failed_when"], False)
+        self.assertIs(build["changed_when"], True)
+        recheck = task_by_name(
+            play, "Re-read the NVIDIA module for the kernel that starts next"
+        )
+        self.assertEqual(
+            recheck["ansible.builtin.command"]["argv"],
+            ["modinfo", "-k", "{{ workstation_next_kernel }}", "nvidia"],
+        )
+        failed = task_by_name(
+            play, "Fail when the NVIDIA module is missing for the kernel that starts next"
+        )
+        self.assertIn(
+            "{{ workstation_next_kernel }}",
+            failed["ansible.builtin.fail"]["msg"],
+        )
+        self.assertIn("workstation_nvidia_next_module.rc", failed["when"])
+
+        restart_fact = task_by_name(
+            play, "Record whether the kernel or the driver changed"
+        )
+        restart_expression = str(
+            restart_fact["ansible.builtin.set_fact"][
+                "workstation_update_restart_required"
+            ]
+        )
+        for token in (
+            "workstation_running_kernel_before",
+            "workstation_next_kernel",
+            "workstation_loaded_driver_version_before",
+            "workstation_installed_driver_version",
+        ):
+            self.assertIn(token, restart_expression)
+        restart = task_by_name(
+            play, "Restart the Workstation when the kernel or the driver changed"
+        )
+        self.assertIn("ansible.builtin.reboot", restart)
+        self.assertEqual(restart["when"], "workstation_update_restart_required")
+        wait = task_by_name(
+            play, "Wait for SSH on the Workstation after a restart"
+        )
+        self.assertEqual(
+            wait["ansible.builtin.wait_for"],
+            {
+                "host": "{{ workstation_address }}",
+                "port": "{{ workstation_ssh_port }}",
+                "delay": 2,
+                "timeout": "{{ workstation_ssh_timeout }}",
+            },
+        )
+        self.assertEqual(wait["delegate_to"], "localhost")
+        self.assertIs(wait["become"], False)
+        self.assertEqual(wait["when"], "workstation_update_restart_required")
+
+        order_names = (
+            "Check /etc/dnf/dnf.conf exists",
+            "Read the current installonly_limit in /etc/dnf/dnf.conf",
+            "Keep at least three kernels in /etc/dnf/dnf.conf",
+            "Read the running kernel before updating",
+            "Read the loaded NVIDIA driver version before updating",
+            "Update all Workstation packages",
+            "Read the kernel that will start next",
+            "Install kernel-devel for the kernel that starts next",
+            "Read the installed NVIDIA module for the kernel that starts next",
+            "Read the installed akmod-nvidia version",
+            "Record whether the NVIDIA module must be built for the kernel that starts next",
+            "Build the NVIDIA module for the kernel that starts next",
+            "Re-read the NVIDIA module for the kernel that starts next",
+            "Fail when the NVIDIA module is missing for the kernel that starts next",
+            "Record whether the kernel or the driver changed",
+            "Restart the Workstation when the kernel or the driver changed",
+            "Wait for SSH on the Workstation after a restart",
+        )
+        order = [task_index(play, name) for name in order_names]
+        self.assertEqual(order, sorted(order))
+
+    def test_no_version_lock_or_automatic_updates_in_workstation_playbooks(self) -> None:
+        for path in (
+            self.UPDATE_PLAYBOOK,
+            CONFIG,
+            WAKE,
+            CHECK,
+            KICKSTART,
+            GROUP_VARS,
+        ):
+            text = path.read_text(encoding="utf-8")
+            for forbidden in ("versionlock", "dnf-automatic"):
+                self.assertNotIn(
+                    forbidden,
+                    text,
+                    f"{path.relative_to(ROOT)} mentions {forbidden}",
+                )
+
+    def test_update_playbook_syntax_check_is_in_validate_job_and_docs(self) -> None:
+        workflow = WORKFLOW.read_text(encoding="utf-8")
+        validate_start = workflow.index("  validate:\n")
+        database_start = workflow.index("  database:\n")
+        validate_job = workflow[validate_start:database_start]
+        doc_lines = [
+            line.strip()
+            for line in VALIDATION_DOC.read_text(encoding="utf-8").splitlines()
+        ]
+        check_command = (
+            "ansible-playbook --syntax-check -i ansible/inventory.yml "
+            "ansible/playbooks/workstation-check.yml"
+        )
+        self.assertIn(self.SYNTAX_CHECK, SYNTAX_CHECK_COMMANDS)
+        self.assertIn(self.SYNTAX_CHECK, validate_job)
+        self.assertIn(self.SYNTAX_CHECK, doc_lines)
+        self.assertLess(
+            validate_job.index(check_command), validate_job.index(self.SYNTAX_CHECK)
+        )
+        prose = [
+            line
+            for line in VALIDATION_DOC.read_text(encoding="utf-8").splitlines()
+            if "syntax checks for" in line
+        ]
+        self.assertTrue(any("workstation-update" in line for line in prose))
+
+    def test_update_keeps_installonly_limit_at_least_three_without_lowering_a_larger_value(
+        self,
+    ) -> None:
+        cases = (
+            (
+                "keeps a larger value",
+                "[main]\ninstallonly_limit=5\nbest=True\n",
+                "installonly_limit=5",
+                False,
+            ),
+            (
+                "raises a lower value",
+                "[main]\ninstallonly_limit=2\nbest=True\n",
+                "installonly_limit=3",
+                True,
+            ),
+            (
+                "adds a missing value",
+                "[main]\n# comment\nbest=True\n",
+                "installonly_limit=3",
+                True,
+            ),
+            (
+                "creates a missing file",
+                None,
+                "installonly_limit=3",
+                True,
+            ),
+        )
+        for label, content, expected_line, changed in cases:
+            with self.subTest(case=label):
+                result, _calls, conf = self.run_update_subset(
+                    task_names=self.DNF_CONF_TASK_NAMES,
+                    dnf_conf_text=content,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                lines = [
+                    line.strip()
+                    for line in conf.read_text(encoding="utf-8").splitlines()
+                ]
+                self.assertIn(expected_line, lines)
+                if label in ("keeps a larger value", "raises a lower value", "adds a missing value"):
+                    self.assertIn("best=True", lines)
+                if changed:
+                    self.assertRegex(output, r"changed=[1-9]")
+                else:
+                    self.assertRegex(output, r"changed=0")
+
+    def test_update_refuses_to_restart_and_names_the_kernel_when_the_module_is_missing(
+        self,
+    ) -> None:
+        result, calls, _conf = self.run_update_subset(
+            running_kernel="testkernel-old",
+            default_kernel="testkernel-new",
+            modinfo_version="",
+            modinfo_version_after_build="",
+        )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("testkernel-new", output)
+        self.assertIn(
+            "The NVIDIA module was not built for kernel testkernel-new", output
+        )
+        self.assertIn(
+            ["akmods", "--force", "--kernels", "testkernel-new"], calls
+        )
+        self.assertNotIn("reboot", [call[0] for call in calls])
+
+    def test_update_restarts_once_when_the_kernel_changed_and_the_module_exists(
+        self,
+    ) -> None:
+        result, calls, _conf = self.run_update_subset(
+            running_kernel="testkernel-old",
+            default_kernel="testkernel-new",
+            ssh_port=self.restart_port(),
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(
+            [call for call in calls if call[0] == "reboot"], [["reboot"]]
+        )
+        self.assertNotIn("akmods", [call[0] for call in calls])
+        self.assertIn(
+            "Wait for SSH on the Workstation after a restart", output
+        )
+
+    def test_update_restarts_once_when_only_the_driver_changed(self) -> None:
+        result, calls, _conf = self.run_update_subset(
+            running_kernel="testkernel-new",
+            default_kernel="testkernel-new",
+            loaded_version="570.0",
+            ssh_port=self.restart_port(),
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(
+            [call for call in calls if call[0] == "reboot"], [["reboot"]]
+        )
+        self.assertNotIn("akmods", [call[0] for call in calls])
+
+    def test_update_builds_the_module_when_its_version_differs(self) -> None:
+        result, calls, _conf = self.run_update_subset(
+            running_kernel="testkernel-new",
+            default_kernel="testkernel-new",
+            loaded_version="570.0",
+            modinfo_version="570.0",
+            modinfo_version_after_build="580.1",
+            akmod_version="580.1",
+            ssh_port=self.restart_port(),
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(
+            [call for call in calls if call[0] == "akmods"],
+            [["akmods", "--force", "--kernels", "testkernel-new"]],
+        )
+        self.assertEqual(
+            [call for call in calls if call[0] == "reboot"], [["reboot"]]
+        )
+
+    def test_update_does_not_restart_or_build_when_nothing_changed(self) -> None:
+        conf = self.work / "dnf.conf"
+        conf.write_text("[main]\ninstallonly_limit=3\n", encoding="utf-8")
+        for run in range(2):
+            with self.subTest(run=run):
+                result, calls, _conf = self.run_update_subset(
+                    running_kernel="testkernel-9",
+                    default_kernel="testkernel-9",
+                    dnf_conf_path=conf,
+                )
+                output = result.stdout + result.stderr
+                self.assertEqual(result.returncode, 0, output)
+                self.assertRegex(output, r"changed=0")
+                self.assertRegex(output, r"failed=0")
+                self.assertNotIn("reboot", [call[0] for call in calls])
+                self.assertNotIn("akmods", [call[0] for call in calls])
 
 
 class WorkstationPlaybookTests(unittest.TestCase):
