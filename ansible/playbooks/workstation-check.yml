@@ -417,13 +417,175 @@
       ansible.builtin.debug:
         msg: "{{ workstation_nvidia_gate_line }}"
 
+    # Gate desktop-session: an active Wayland session of desktop is on seat0
+    # and kwin_wayland runs as desktop.
+    - name: Start the desktop session query results as failed
+      ansible.builtin.set_fact:
+        workstation_desktop_sessions_rc: 1
+        workstation_desktop_sessions_stdout: ""
+        workstation_desktop_session_ids: []
+        workstation_desktop_matching_sessions: []
+        workstation_desktop_has_named_session: false
+        workstation_desktop_pgrep_rc: 1
+        workstation_desktop_session_fail_reasons: []
+
+    - name: Read the loginctl sessions over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'loginctl', 'list-sessions', '--json=short'] }}"
+      register: workstation_desktop_sessions_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the loginctl sessions
+      ansible.builtin.set_fact:
+        workstation_desktop_sessions_rc: "{{ workstation_desktop_sessions_query.rc | default(1) }}"
+        workstation_desktop_sessions_stdout: "{{ workstation_desktop_sessions_query.stdout | default('') }}"
+      when: workstation_ssh_ok
+
+    - name: Parse the loginctl session identifiers
+      ansible.builtin.set_fact:
+        workstation_desktop_session_ids: >-
+          {{ (workstation_desktop_sessions_stdout | from_json)
+             | map(attribute='session') | map('string') | list }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_sessions_rc | int) == 0
+        - (workstation_desktop_sessions_stdout | trim | length) > 0
+
+    - name: Read each login session's properties over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'loginctl', 'show-session', item, '-p', 'Name', '-p', 'Type', '-p', 'Seat', '-p', 'State'] }}"
+      loop: "{{ workstation_desktop_session_ids }}"
+      register: workstation_desktop_session_queries
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_sessions_rc | int) == 0
+        - (workstation_desktop_session_ids | length) > 0
+      failed_when: false
+      changed_when: false
+
+    - name: Record a matching desktop session
+      ansible.builtin.set_fact:
+        workstation_desktop_matching_sessions: >-
+          {{ workstation_desktop_matching_sessions + [item.item] }}
+      loop: "{{ (workstation_desktop_session_queries | default({})).results | default([]) }}"
+      when:
+        - (item.rc | default(1) | int) == 0
+        - "'Name=desktop' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'Type=wayland' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'Seat=seat0' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'State=active' in (item.stdout_lines | default([]) | map('trim') | list)"
+
+    - name: Record whether a desktop session exists
+      ansible.builtin.set_fact:
+        workstation_desktop_has_named_session: true
+      loop: "{{ (workstation_desktop_session_queries | default({})).results | default([]) }}"
+      when:
+        - (item.rc | default(1) | int) == 0
+        - "'Name=desktop' in (item.stdout_lines | default([]) | map('trim') | list)"
+
+    - name: Record a loginctl sessions query failure reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['cannot read sessions'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_sessions_rc | int) != 0
+
+    - name: Record a missing desktop session reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['no desktop session'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_sessions_rc | int) == 0
+        - not workstation_desktop_has_named_session
+
+    - name: Record a non-Wayland desktop session reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['desktop session is not Wayland'] }}
+      loop: "{{ (workstation_desktop_session_queries | default({})).results | default([]) }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_matching_sessions | length) == 0
+        - (item.rc | default(1) | int) == 0
+        - "'Name=desktop' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'Type=wayland' not in (item.stdout_lines | default([]) | map('trim') | list)"
+
+    - name: Record a desktop session seat reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['desktop session is not on seat0'] }}
+      loop: "{{ (workstation_desktop_session_queries | default({})).results | default([]) }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_matching_sessions | length) == 0
+        - (item.rc | default(1) | int) == 0
+        - "'Name=desktop' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'Seat=seat0' not in (item.stdout_lines | default([]) | map('trim') | list)"
+
+    - name: Record an inactive desktop session reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['desktop session is not active'] }}
+      loop: "{{ (workstation_desktop_session_queries | default({})).results | default([]) }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_matching_sessions | length) == 0
+        - (item.rc | default(1) | int) == 0
+        - "'Name=desktop' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'State=active' not in (item.stdout_lines | default([]) | map('trim') | list)"
+
+    - name: Read whether kwin_wayland runs as desktop over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'pgrep', '-u', 'desktop', '-x', 'kwin_wayland'] }}"
+      register: workstation_desktop_pgrep_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the kwin_wayland query result
+      ansible.builtin.set_fact:
+        workstation_desktop_pgrep_rc: "{{ workstation_desktop_pgrep_query.rc | default(1) }}"
+      when: workstation_ssh_ok
+
+    - name: Record a missing kwin_wayland reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['kwin_wayland is not running as desktop'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_pgrep_rc | int) != 0
+
+    - name: Record the desktop-session gate result
+      ansible.builtin.set_fact:
+        workstation_desktop_session_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_desktop_sessions_rc | int) == 0
+             and (workstation_desktop_matching_sessions | length) > 0
+             and (workstation_desktop_pgrep_rc | int) == 0 }}
+        workstation_desktop_session_gate_line: >-
+          {{ 'desktop-session: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('desktop-session: FAIL ('
+                   ~ (workstation_desktop_session_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_desktop_session_fail_reasons | length) > 0
+                   else 'desktop-session: PASS') }}
+
+    - name: Report the desktop-session gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_desktop_session_gate_line }}"
+
     - name: Collect the failed Workstation gates
       ansible.builtin.set_fact:
         workstation_failed_gates: >-
           {{ ([ 'ssh' ] if not workstation_ssh_ok else [])
              + ([ 'ports' ] if not workstation_ports_ok else [])
              + ([ 'wake-armed' ] if not workstation_wake_armed_ok else [])
-             + ([ 'nvidia' ] if not workstation_nvidia_ok else []) }}
+             + ([ 'nvidia' ] if not workstation_nvidia_ok else [])
+             + ([ 'desktop-session' ] if not workstation_desktop_session_ok else []) }}
 
     - name: Fail when any Workstation gate failed
       ansible.builtin.fail:
