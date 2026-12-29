@@ -273,8 +273,8 @@ and deletes the temporary key afterwards, including on failure. Because Garage
 permission on that bucket from every other key for the duration of the copy and
 restores each key's original grants on success or failure; `If-None-Match: *`
 remains as a second guard. Stop the app before running `live`: its key cannot
-write to the bucket while the copy runs and receives refusals. Stop Mouseion
-[through Git](#real-recovery), as K6 does. If the command is
+write to the bucket while the copy runs and receives refusals. For Mouseion,
+[Stop Mouseion](#stop-mouseion) first. If the command is
 killed before restoring grants, rerun `ansible/playbooks/object-store.yml` to
 re-reconcile every app key's permissions. Pre-existing live objects that differ
 are reported and fail the command unchanged. Other apps' buckets are not
@@ -351,16 +351,17 @@ Prerequisites and authoritative inputs:
 
 - The `mouseion` bucket on `obj01` holds Mouseion's files, with at least two
   snapshots, and both health checks are green.
-- `ssh` from dev01 to `justin@192.168.0.15` (`db01`) and `justin@192.168.0.16`
-  (`obj01`), with `sudo` that asks for no password.
+- `ssh` from dev01 to `db01` (`192.168.0.15`) and `obj01` (`192.168.0.16`) as
+  configured in the operator's SSH config, with `sudo` that asks for no
+  password.
 - `docker`, `jq`, `openssl`, `python3` with PyYAML, `ansible-playbook` with
-  the pinned collections, and `kubectl` with the context `alexandria-talos` on
-  dev01.
+  the pinned collections and the Vault passphrase, and `kubectl` with the admin
+  context `alexandria-talos` on dev01.
 - A Mouseion checkout on dev01 that has the release tag being tested, which must
   include `check-objects` and `compose.external-s3.yaml`. The images are pulled
   by digest from the release.
-- A clean `alexandria-platform` checkout on current `main`, for the release pins
-  in `workloads/mouseion/`.
+- An `alexandria-platform` checkout that can fetch, for the release pins of the
+  revision Argo CD has reconciled.
 
 **Hard stops.** Mouseion's cleanup and queued jobs run as soon as `web` starts,
 so a wrong setting can change live data. Never start `web` if:
@@ -372,27 +373,59 @@ so a wrong setting can change live data. Never start `web` if:
 own hard stops, or `check-objects` fails.
 
 Run every step on dev01, from the root of this repository, in one `bash` shell.
-Stop at the first command that fails. If the shell is lost, set the variables
-again and redefine the functions in steps 0 and 5.
+Stop at the first command that fails. If you stop at any point after step 0, run
+`remove_dev01`: it is the one command that removes a temporary admission, and it
+does nothing when there is none. If the shell is lost, set the variables again,
+redefine the functions of steps 0, 5 and 6, and run `remove_dev01`.
 
-**0. Admit dev01 to the object store.** Before the
+**0. Define the admission guard.** Step 6 needs port 443 of `obj01`. Before the
 [ADR 0013 §5](../adr/0013-mouseion-runs-on-the-cluster.md) retirement, dev01 is
-already a client of the `mouseion` bucket, for the way back: this step verifies
-that and leaves it as it is. After the retirement, dev01 is not a client, so
-this step adds it for the test only. The playbook gets the changed list from an
-extra-vars file outside the repository. Never edit the tracked `group_vars`.
+already a client of the `mouseion` bucket, for the way back: the guard verifies
+that and leaves it as it is. After the retirement, dev01 is not a client, so the
+guard adds it for one command only. The playbook gets the changed list from an
+extra-vars file outside the repository, and asks for the Vault passphrase. Never
+edit the tracked `group_vars`.
+
+`with_dev01_admitted <command>` runs the command in its own subshell and removes
+a temporary admission when that subshell ends, also after a failure or `Ctrl-C`.
+It deletes the extra-vars file only once port 443 is closed again:
 
 ```bash
 ADMIT_VARS=$HOME/.cache/mouseion-restore-admission.json
+
+object_store() {
+  (cd ansible && ansible-playbook -i inventory.yml --ask-vault-pass \
+    playbooks/object-store.yml --limit 192.168.0.16 "$@")
+}
+
+port_443() {
+  timeout 10 bash -c '</dev/tcp/192.168.0.16/443' 2>/dev/null
+}
+
 remove_dev01() {
   [ -f "$ADMIT_VARS" ] || return 0
-  (cd ansible && ansible-playbook -i inventory.yml playbooks/object-store.yml \
-    --limit 192.168.0.16) && rm -f -- "$ADMIT_VARS"
+  if ! object_store; then
+    echo "STOP: the removal failed; run remove_dev01 again"
+    return 1
+  fi
+  if port_443; then
+    echo "STOP: port 443 is still open; run remove_dev01 again"
+    return 1
+  fi
+  rm -f -- "$ADMIT_VARS"
+  echo "temporary admission removed; port 443 is closed"
 }
-trap remove_dev01 EXIT
 
-mkdir -p "$HOME/.cache"
-python3 - "$ADMIT_VARS" <<'EOF'
+with_dev01_admitted() (
+  set -euo pipefail
+  if [ -f "$ADMIT_VARS" ]; then
+    echo "STOP: an earlier admission may remain; run remove_dev01 first"
+    exit 1
+  fi
+  mkdir -p "$HOME/.cache"
+  trap remove_dev01 EXIT
+  trap 'exit 130' INT TERM
+  python3 - "$ADMIT_VARS" <<'EOF'
 import json, sys, yaml
 with open("ansible/group_vars/object_store.yml") as handle:
     apps = yaml.safe_load(handle)["object_store_apps"]
@@ -403,26 +436,27 @@ else:
     app["clients"].append({"name": "dev01", "address": "192.168.0.100"})
     with open(sys.argv[1], "w") as handle:
         json.dump({"object_store_apps": apps}, handle)
-    print("dev01 must be admitted for this test")
+    print("dev01 is admitted for this command only")
 EOF
-if [ -f "$ADMIT_VARS" ]; then
-  (cd ansible && ansible-playbook -i inventory.yml playbooks/object-store.yml \
-    --limit 192.168.0.16 -e "@$ADMIT_VARS")
-fi
-timeout 10 bash -c '</dev/tcp/192.168.0.16/443' && echo admitted
+  if [ -f "$ADMIT_VARS" ]; then
+    object_store -e "@$ADMIT_VARS"
+  fi
+  if ! port_443; then
+    echo "STOP: port 443 of obj01 does not answer"
+    exit 1
+  fi
+  "$@"
+)
 ```
 
-The last command must print `admitted`. If it does not, stop: before the
-retirement, repair the declared admission as in
-[G5](provisioning.md#g5-client-admission). The trap removes a temporary
-admission if the shell exits early. If the shell was killed and the file still
-exists, run `remove_dev01` again after defining it.
+If it stops because port 443 does not answer before the retirement, repair the
+declared admission as in [G5](provisioning.md#g5-client-admission).
 
 **1. Choose the time `T`.** List the newest snapshots:
 
 ```bash
 set -o pipefail
-ssh justin@192.168.0.16 "sudo restic --repo /srv/garage-backup/restic \
+ssh 192.168.0.16 "sudo restic --repo /srv/garage-backup/restic \
   --password-file /etc/alexandria/object-restic-password --no-lock \
   snapshots --host obj01 --tag bucket=mouseion --json" |
   jq -r 'sort_by(.time) | .[-12:][] | "\(.time)  \(.short_id)"'
@@ -442,7 +476,7 @@ echo "$T | $PG_TARGET"
 ([K4](#k4-restore)):
 
 ```bash
-ssh justin@192.168.0.16 \
+ssh 192.168.0.16 \
   "sudo /usr/local/sbin/alexandria-object-restore scratch --app mouseion --at $T"
 ```
 
@@ -454,16 +488,16 @@ It prints the two chosen snapshots and the path of the scratch key,
 second copy of the data keeps `/srv/pgdata` below 70 percent:
 
 ```bash
-ssh justin@192.168.0.15 "df -h /srv/pgdata && sudo du -sh /srv/pgdata/19/main"
+ssh 192.168.0.15 "df -h /srv/pgdata && sudo du -sh /srv/pgdata/19/main"
 ```
 
 ```bash
-ssh justin@192.168.0.15 "sudo pg_createcluster 19 scratch \
+ssh 192.168.0.15 "sudo pg_createcluster 19 scratch \
   --datadir=/srv/pgdata/19/scratch --port=5543"
-ssh justin@192.168.0.15 "sudo -u postgres pgbackrest --stanza=main \
+ssh 192.168.0.15 "sudo -u postgres pgbackrest --stanza=main \
   --pg1-path=/srv/pgdata/19/scratch --delta --archive-mode=off --type=time \
   --target='$PG_TARGET' --target-action=promote restore"
-ssh justin@192.168.0.15 "sudo pg_ctlcluster 19 scratch start"
+ssh 192.168.0.15 "sudo pg_ctlcluster 19 scratch start"
 ```
 
 Validate it. The first command must print `f`; repeat it while recovery is still
@@ -471,11 +505,11 @@ running, and do not run the others until it does. The second must print a time n
 later than `T`, and the third must report no error:
 
 ```bash
-ssh justin@192.168.0.15 "sudo -u postgres psql -p 5543 -d mouseion -Atqc \
+ssh 192.168.0.15 "sudo -u postgres psql -p 5543 -d mouseion -Atqc \
   'SELECT pg_is_in_recovery()'"
-ssh justin@192.168.0.15 "sudo -u postgres psql -p 5543 -d mouseion -Atqc \
+ssh 192.168.0.15 "sudo -u postgres psql -p 5543 -d mouseion -Atqc \
   'SELECT max(created_at) FROM river_job'"
-ssh justin@192.168.0.15 "sudo -u postgres /usr/lib/postgresql/19/bin/pg_amcheck \
+ssh 192.168.0.15 "sudo -u postgres /usr/lib/postgresql/19/bin/pg_amcheck \
   --port=5543 --all --install-missing"
 ```
 
@@ -526,7 +560,7 @@ CREATE ROLE mouseion LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION
 CREATE DATABASE mouseion OWNER mouseion TEMPLATE template0;
 SQL
 
-ssh justin@192.168.0.15 "sudo -u postgres pg_dump -p 5543 -Fc \
+ssh 192.168.0.15 "sudo -u postgres pg_dump -p 5543 -Fc \
   --exclude-extension=amcheck mouseion" |
   docker exec -i mouseion-restore-db pg_restore -U mouseion -d mouseion \
     --no-owner --no-privileges --exit-on-error
@@ -534,24 +568,72 @@ docker exec mouseion-restore-db psql -U mouseion -d mouseion -c 'ANALYZE'
 ```
 
 **5. Prepare a separate Mouseion stack.** Use a new worktree. By default this
-tests what live Mouseion runs: the images and dictionary pinned in the
-`alexandria-platform` checkout, and the commit of that release's tag. To test
-another build, set `RESTORE_COMMIT` and the images to that build instead.
+tests what live Mouseion runs. Take the release pins from the platform revision
+that the Application `mouseion` has reconciled, not from the current `main`, and
+check that the running Pods use them. To test another build instead, set
+`RESTORE_COMMIT` and the images to that build.
+
+The reconciled revision is the second source's. These commands only read:
 
 ```bash
 MOUSEION_DIR=$HOME/Code/mouseion
 PLATFORM_DIR=$HOME/Code/alexandria-platform
-git -C "$PLATFORM_DIR" switch main && git -C "$PLATFORM_DIR" pull --ff-only
+git -C "$PLATFORM_DIR" fetch origin
+APPLICATION=$(kubectl --context alexandria-talos -n argocd get application \
+  mouseion -o json)
+PLATFORM_REV=$(jq -er '
+  select(.status.sync.status == "Synced" and .status.health.status == "Healthy"
+    and .spec.sources[1].repoURL
+      == "https://github.com/justin-hayes/alexandria-platform.git")
+  | .status.sync.revisions[1]' <<<"$APPLICATION") &&
+  git -C "$PLATFORM_DIR" cat-file -e "$PLATFORM_REV^{commit}" &&
+  echo "reconciled $PLATFORM_REV"
 pin() {
-  python3 -c 'import functools, sys, yaml
-value = yaml.safe_load(open(sys.argv[1]))
-print(functools.reduce(dict.__getitem__, sys.argv[2].split("."), value))' \
-    "$PLATFORM_DIR/workloads/mouseion/$1" "$2"
+  git -C "$PLATFORM_DIR" show "$PLATFORM_REV:workloads/mouseion/$1" |
+    python3 -c 'import functools, sys, yaml
+value = yaml.safe_load(sys.stdin)
+print(functools.reduce(dict.__getitem__, sys.argv[1].split("."), value))' "$2"
 }
 REGISTRY=ghcr.io/justin-hayes/mouseion
 RESTORE_WEB_IMAGE=$REGISTRY/web@$(pin release.yaml web.digest)
 RESTORE_NLP_IMAGE=$REGISTRY/nlp@$(pin release.yaml nlp.digest)
 DICTIONARY_IMAGE=$REGISTRY/dictionary@$(pin values.yaml dictionary.image.digest)
+
+kubectl --context alexandria-talos -n mouseion get pods \
+  -l app.kubernetes.io/name=mouseion -o json |
+  python3 -c '
+import json, sys
+web, nlp, dictionary = sys.argv[1:]
+pods = [p for p in json.load(sys.stdin)["items"]
+        if not p["metadata"].get("deletionTimestamp")]
+for component, image in (("web", web), ("nlp", nlp)):
+    found = [p for p in pods
+             if p["metadata"]["labels"]["app.kubernetes.io/component"] == component]
+    assert found, "STOP: no running " + component + " Pod"
+    for pod in found:
+        spec, status = pod["spec"], pod["status"]
+        assert status["phase"] == "Running", "STOP: " + component + " is not Running"
+        containers = spec.get("initContainers", []) + spec["containers"]
+        assert all(c["image"] == image for c in containers), \
+            "STOP: " + component + " declares another image"
+        states = (status.get("initContainerStatuses", [])
+                  + status.get("containerStatuses", []))
+        assert len(states) == len(containers) and all(
+            s["imageID"].endswith(image.split("@")[1]) for s in states), \
+            "STOP: " + component + " runs another digest"
+        if component == "web":
+            volumes = [v["image"]["reference"] for v in spec["volumes"] if "image" in v]
+            assert volumes == [dictionary], "STOP: web mounts another dictionary"
+print("live Pods match the pins")' \
+  "$RESTORE_WEB_IMAGE" "$RESTORE_NLP_IMAGE" "$DICTIONARY_IMAGE"
+```
+
+Both checks must succeed: the first prints `reconciled <commit>`, the second
+`live Pods match the pins`. Anything else is a hard stop: an unsynced,
+unhealthy, or mismatched release is not what live Mouseion runs. Then prepare
+the copy:
+
+```bash
 git -C "$MOUSEION_DIR" fetch --tags
 RESTORE_COMMIT=$(git -C "$MOUSEION_DIR" rev-parse \
   "v$(pin release.yaml chart.version)^{commit}")
@@ -597,7 +679,7 @@ GARAGE_RPC_SECRET=unused
 GARAGE_ADMIN_TOKEN=unused
 EOF
 )
-ssh justin@192.168.0.16 \
+ssh 192.168.0.16 \
   "sudo cat /root/.alexandria-object-restore-mouseion.key" |
   jq -r '"MOUSEION_S3_ACCESS_KEY_ID=\(.access_key_id)",
     "MOUSEION_S3_SECRET_ACCESS_KEY=\(.secret_access_key)"' \
@@ -677,72 +759,70 @@ restore_check
 The last line must be `true`. Anything else is a hard stop: correct the settings
 and run it again.
 
-**6. Check the pair, then test Mouseion.** Run `check-objects` before `web`
-starts:
+**6. Check the pair, then test Mouseion.** The whole step runs under step 0's
+guard, so dev01 holds a temporary admission only while it runs. `check-objects`
+runs before `web` starts. Starting the stack downloads about 5 GB of language
+models. `web` is healthy before the language service is ready, and an upload
+fails until then, so the function waits for both.
 
-```bash
-restore_check && restore_compose run --rm --no-deps web check-objects
-```
-
-It must exit zero and end with `0 missing, 0 damaged`. `DEBUG` lines saying
-`Response has no supported checksum` are expected. If it fails, do not
-start `web`: the exercise has failed. Keep its output as evidence and go to
-step 7.
-
-Start the stack. This downloads about 5 GB of language models. `web` is healthy
-before the language service is ready, and an upload fails until then, so wait for
-both:
-
-```bash
-restore_check && restore_compose up -d --wait web
-until restore_compose logs nlp | grep 'server listening' > /dev/null; do
-  sleep 5
-done
-```
-
-`web` answers on `http://127.0.0.1:18080`. From another machine, forward the port
-first:
+`web` answers on `http://127.0.0.1:18080`. To use it from another machine,
+forward the port first, in another terminal:
 
 ```bash
 ssh -L 18080:127.0.0.1:18080 <user>@192.168.0.100
 ```
 
-Then test each of these:
+When the function asks, test each of these, and stop with `Ctrl-C` if one fails:
 
 1. **Sign-in:** the usual account and password work.
 2. **A book:** one opens from the library and its text loads.
 3. **A cover:** a book's cover image is shown.
 4. **An upload:** on **Devices & sync**, add a Calibre library named `restore`.
-   Push an EPUB that Mouseion does not already hold, using the login that the
-   page shows once:
-
-   ```bash
-   printf '{"uuid":"%s","title":"Restore test","authors":["Restore test"],"languages":["<ISO 639-2 code, such as deu>"],"main_text_confirmed":true}' \
-     "$(cat /proc/sys/kernel/random/uuid)" > "$RESTORE_DIR/upload.json"
-   read -rp 'Username: ' CALIBRE_USER
-   read -rsp 'Password: ' CALIBRE_PASSWORD; echo
-   printf 'X-Auth-User: %s\nX-Auth-Key: %s\n' "$CALIBRE_USER" "$CALIBRE_PASSWORD" |
-     curl --fail-with-body --header @- \
-     --form "metadata=<$RESTORE_DIR/upload.json" --form "epub=@<file>.epub" \
-     http://127.0.0.1:18080/calibre/v1/books
-   ```
-
-   It prints a `book_id`. Run `check-objects` again: it must pass and count at
-   least one more object.
-
-   ```bash
-   restore_check && restore_compose run --rm --no-deps web check-objects
-   ```
-
+   Give the function the path of an EPUB that Mouseion does not already hold,
+   its language, and the login that the page shows once. The upload prints a
+   `book_id`, and the second `check-objects` must count at least one more
+   object.
 5. **A background job:** `sweep_unreferenced_objects` and `study_day_rollover`
    run at startup. Jobs since `T` can only be this stack's. At least one must be
-   `completed`, and none `discarded`:
+   `completed`, and none `discarded`.
 
-   ```bash
-   docker exec mouseion-restore-db psql -U mouseion -d mouseion -c \
-     "SELECT kind, state, count(*) FROM river_job
-      WHERE attempted_at > '$T' GROUP BY kind, state ORDER BY kind, state"
-   ```
+```bash
+restore_test() {
+  restore_check
+  restore_compose run --rm --no-deps web check-objects
+  restore_check
+  restore_compose up -d --wait web
+  until restore_compose logs nlp | grep 'server listening' > /dev/null; do
+    sleep 5
+  done
+
+  read -rp 'Press Enter after tests 1 to 3 pass (Ctrl-C to stop) ' _
+  read -rp 'EPUB file: ' EPUB
+  read -rp 'ISO 639-2 language code, such as deu: ' LANG_CODE
+  printf '{"uuid":"%s","title":"Restore test","authors":["Restore test"],"languages":["%s"],"main_text_confirmed":true}' \
+    "$(cat /proc/sys/kernel/random/uuid)" "$LANG_CODE" > "$RESTORE_DIR/upload.json"
+  read -rp 'Username: ' CALIBRE_USER
+  read -rsp 'Password: ' CALIBRE_PASSWORD; echo
+  printf 'X-Auth-User: %s\nX-Auth-Key: %s\n' "$CALIBRE_USER" "$CALIBRE_PASSWORD" |
+    curl --fail-with-body --header @- \
+    --form "metadata=<$RESTORE_DIR/upload.json" --form "epub=@$EPUB" \
+    http://127.0.0.1:18080/calibre/v1/books
+  restore_check
+  restore_compose run --rm --no-deps web check-objects
+
+  docker exec mouseion-restore-db psql -U mouseion -d mouseion -c \
+    "SELECT kind, state, count(*) FROM river_job
+     WHERE attempted_at > '$T' GROUP BY kind, state ORDER BY kind, state"
+  read -rp 'Press Enter if test 5 passes (Ctrl-C to stop) ' _
+}
+
+with_dev01_admitted restore_test
+```
+
+Each `check-objects` must exit zero and end with `0 missing, 0 damaged`; `DEBUG`
+lines saying `Response has no supported checksum` are expected. If the first one
+fails, `web` is never started: the exercise has failed. Keep the output as
+evidence and go to step 7.
 
 **7. Remove everything,** whether or not the test passed. Remove the stack before
 its bucket and database:
@@ -753,17 +833,22 @@ docker rm --force --volumes mouseion-restore-db
 docker network rm mouseion-restore
 git -C "$MOUSEION_DIR" worktree remove --force "$RESTORE_DIR/mouseion"
 rm -rf -- "${RESTORE_DIR:?}"
-ssh justin@192.168.0.15 "sudo pg_dropcluster --stop 19 scratch"
-ssh justin@192.168.0.16 \
+ssh 192.168.0.15 "sudo pg_dropcluster --stop 19 scratch"
+ssh 192.168.0.16 \
   "sudo /usr/local/sbin/alexandria-object-restore remove-scratch --app mouseion"
 remove_dev01
-trap - EXIT
 ```
 
-`remove_dev01` does nothing unless step 0 admitted dev01. When it did, the
-playbook run from the tracked list closes port 443 to dev01 again: confirm that
-`timeout 10 bash -c '</dev/tcp/192.168.0.16/443'` now fails. If the run fails,
-rerun `remove_dev01` until it succeeds; do not leave the admission in place.
+`remove_dev01` prints nothing unless a temporary admission was left. After the
+retirement, also confirm that port 443 is closed to dev01:
+
+```bash
+if port_443; then echo "port 443 is open"; else echo "port 443 is closed"; fi
+```
+
+It must print `closed` after the retirement, and `open` before it, when dev01
+stays a declared client. An unexpected `open` is a hard stop: run the playbook
+with no extra-vars file as `object_store` in step 0 does, and check again.
 
 Confirm that nothing is left. The first two commands print nothing, the third
 lists only `main`, and the fourth lists no `mouseion-restore`:
@@ -771,8 +856,8 @@ lists only `main`, and the fourth lists no `mouseion-restore`:
 ```bash
 docker ps -a --filter name=mouseion-restore --format '{{.Names}}'
 docker volume ls --filter name=mouseion-restore --format '{{.Name}}'
-ssh justin@192.168.0.15 "pg_lsclusters"
-ssh justin@192.168.0.16 "sudo garage bucket list"
+ssh 192.168.0.15 "pg_lsclusters"
+ssh 192.168.0.16 "sudo garage bucket list"
 ```
 
 Expected observation: `restore_check` prints `true`; `check-objects` passes before
@@ -782,7 +867,8 @@ Mouseion runs throughout, with its Pods not restarted
 restart counts before and after).
 
 Rollback: step 7 is safe at any point. Live Mouseion, its database, and its bucket
-are never written to. A temporary admission is removed by `remove_dev01`.
+are never written to. A temporary admission is removed by the guard, or by
+`remove_dev01`.
 
 Retained evidence: record `T`, the snapshot IDs, the Mouseion commit, the image
 digests, whether dev01 was admitted temporarily and then removed, both
@@ -796,6 +882,11 @@ This replaces live data. Mouseion runs on the cluster, so it is stopped and
 started through Git and Argo CD, never by editing live resources. The Compose
 `web` and `nlp` services on dev01 stay stopped: never start them while cluster
 Mouseion can run.
+
+The order is: steps 1 and 2, [Stop Mouseion](#stop-mouseion), steps 4 to 7, then
+[Start Mouseion](#start-mouseion). Steps 4 to 7 only restore and check data;
+they neither stop nor start anything. [B4](../postgresql/backup-and-recovery.md#b4-restore)
+and the [way back to Compose](#way-back-to-compose) use the same steps.
 
 Prerequisites and authoritative inputs:
 
@@ -811,14 +902,16 @@ Prerequisites and authoritative inputs:
 last recorded one:
 
 ```bash
-ssh justin@192.168.0.15 "sudo -u postgres psql -d mouseion -Atqc \
+ssh 192.168.0.15 "sudo -u postgres psql -d mouseion -Atqc \
   'SELECT version, dirty FROM schema_migrations'"
 ```
 
 **2. Choose one `T`** for both halves, as in step 1 of the
 [test restore](#test-restore). To lose the least, use the newest snapshot from
-before the damage that both K4 and B4 accept. If a server is lost, rebuild it
-first.
+before the damage that both K4 and B4 accept. If `obj01` is lost, rebuild it
+first. A lost `db01` is rebuilt in step 4.
+
+#### Stop Mouseion
 
 **3. Stop Mouseion through Git.** Open a pull request in `alexandria-platform`
 that removes Application `mouseion` from the desired state. It keeps the
@@ -845,7 +938,7 @@ The platform's prose in `README.md` and `docs/packages.md` still describes the
 Application while it is stopped. Leave it: the revert makes it true again.
 
 ```bash
-cd /home/justin/Code/alexandria-platform
+cd "$HOME/Code/alexandria-platform"
 git switch main && git pull --ff-only
 git switch -c stop-mouseion
 # make the edits above
@@ -866,10 +959,10 @@ else must change. Only then:
 gh pr merge stop-mouseion --squash
 ```
 
-**4. Confirm the deletion in Argo CD.** Deletion waits for confirmation, so the
-merge alone does not stop Mouseion. Wait until the `root` sync shows
-**Confirm Pruning**, confirm it, and then confirm the deletion of the `mouseion`
-Application, at `https://argocd.apps.justinhayes.me` or with the CLI:
+Deletion waits for confirmation in Argo CD, so the merge alone does not stop
+Mouseion. Wait until the `root` sync shows **Confirm Pruning**, confirm it, and
+then confirm the deletion of the `mouseion` Application, at
+`https://argocd.apps.justinhayes.me` or with the CLI:
 
 ```bash
 argocd app confirm-deletion root
@@ -882,11 +975,15 @@ Continue only when the Application prints `Error from server (NotFound)` and
 the namespace prints `No resources found in mouseion namespace.` Wait and repeat
 until both do. Never remove an Argo CD finalizer or delete resources by hand.
 
-**5. Restore the database** to `T` by
-[B4's](../postgresql/backup-and-recovery.md#b4-restore) matching path: one app
-lost data, or the whole server is lost. Include its `database.yml` run.
+#### Restore the data
 
-**6. Restore the files** to the same `T` on `obj01`. Check the scratch bucket as
+**4. Restore the database** to `T`, with Mouseion stopped: restore and validate
+a scratch cluster as [B4](../postgresql/backup-and-recovery.md#b4-restore)
+describes, then follow its matching
+[data path](../postgresql/backup-and-recovery.md#move-the-restored-data-into-live-services):
+one app lost data, or the whole server is lost. Include its `database.yml` run.
+
+**5. Restore the files** to the same `T` on `obj01`. Check the scratch bucket as
 [K4](#k4-restore) describes before running `live`:
 
 ```bash
@@ -898,29 +995,33 @@ sudo /usr/local/sbin/alexandria-object-restore remove-scratch --app mouseion
 `live` adds only missing files. Files written after `T` stay in the bucket, and
 Mouseion's cleanup removes them later.
 
-**7. Check the schema** with the command of step 1. It must print
+**6. Check the schema** with the command of step 1. It must print
 `<version>|f`, no newer than the version recorded there. Hard stop: a dirty flag
 `t` or a newer version.
 
-**8. Check the pair before Mouseion starts.** Run `check-objects` in a
+**7. Check the pair before Mouseion starts.** Run `check-objects` in a
 short-lived Pod with the web labels, the pinned web image, and the settings and
 Secrets the web Deployment uses. It never starts the web server and runs no
-migrations:
+migrations. Each attempt creates a new Pod with a generated name, and reads only
+that Pod:
 
 ```bash
-PLATFORM=/home/justin/Code/alexandria-platform
-git -C "$PLATFORM" switch main && git -C "$PLATFORM" pull --ff-only
-WEB_DIGEST=$(python3 -c \
-  'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["web"]["digest"])' \
-  "$PLATFORM/workloads/mouseion/release.yaml")
-ACCESS_KEY_ID=$(python3 -c \
-  'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["web"]["objectStore"]["accessKeyId"])' \
-  "$PLATFORM/workloads/mouseion/values.yaml")
-kubectl --context alexandria-talos -n mouseion apply -f - <<EOF
+(
+  set -euo pipefail
+  PLATFORM=$HOME/Code/alexandria-platform
+  git -C "$PLATFORM" switch main && git -C "$PLATFORM" pull --ff-only
+  WEB_DIGEST=$(python3 -c \
+    'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["web"]["digest"])' \
+    "$PLATFORM/workloads/mouseion/release.yaml")
+  ACCESS_KEY_ID=$(python3 -c \
+    'import sys, yaml; print(yaml.safe_load(open(sys.argv[1]))["web"]["objectStore"]["accessKeyId"])' \
+    "$PLATFORM/workloads/mouseion/values.yaml")
+  k() { kubectl --context alexandria-talos -n mouseion "$@"; }
+  POD=$(k create -o name -f - <<EOF
 apiVersion: v1
 kind: Pod
 metadata:
-  name: restore-check
+  generateName: restore-check-
   namespace: mouseion
   labels:
     app.kubernetes.io/name: mouseion
@@ -996,27 +1097,38 @@ spec:
     - name: tmp
       emptyDir: {}
 EOF
-DEADLINE=$((SECONDS + 3600))
-until PHASE=$(kubectl --context alexandria-talos -n mouseion get pod restore-check \
-  -o jsonpath='{.status.phase}') && [[ "$PHASE" == Succeeded || "$PHASE" == Failed ]] ||
-  ((SECONDS >= DEADLINE)); do
-  sleep 10
-done
-echo "$PHASE"
-kubectl --context alexandria-talos -n mouseion logs pod/restore-check
-kubectl --context alexandria-talos -n mouseion delete pod restore-check
+  )
+  trap 'k delete "$POD"' EXIT
+  k get "$POD" -o jsonpath='{.metadata.name} {.metadata.uid} {.metadata.creationTimestamp}{"\n"}'
+  DEADLINE=$((SECONDS + 3600))
+  until PHASE=$(k get "$POD" -o jsonpath='{.status.phase}') &&
+    [[ "$PHASE" == Succeeded || "$PHASE" == Failed ]]; do
+    if ((SECONDS >= DEADLINE)); then
+      k describe "$POD"
+      exit 1
+    fi
+    sleep 10
+  done
+  LOGS=$(k logs "$POD")
+  printf '%s\n' "$LOGS"
+  [[ "$PHASE" == Succeeded ]]
+  grep -Eq '(^|[^0-9])0 missing, 0 damaged' <<<"$LOGS"
+  echo "restore check passed"
+)
 ```
 
-It must print `Succeeded` and a summary ending in `0 missing, 0 damaged`.
-Anything else is a hard stop: do not start Mouseion. Always delete the Pod; if
-it never starts, inspect it with `kubectl describe pod restore-check`, then
-delete it.
+It prints the Pod's name, UID and creation time, its log, and
+`restore check passed`, and deletes the Pod. Anything else is a hard stop: do
+not start Mouseion. If the Pod cannot be created, stop. Record the name, UID and
+creation time with the log.
 
-**9. Start Mouseion by reverting the stop pull request.** Only after step 8
+#### Start Mouseion
+
+**8. Start Mouseion by reverting the stop pull request.** Only after step 7
 passed:
 
 ```bash
-cd /home/justin/Code/alexandria-platform
+cd "$HOME/Code/alexandria-platform"
 git switch main && git pull --ff-only
 git switch -c start-mouseion
 git revert --no-edit \
@@ -1040,26 +1152,67 @@ kubectl --context alexandria-talos -n mouseion rollout status \
 
 A missing Deployment means Argo CD has not synced yet; repeat the command.
 
-**10. Test** sign-in, a book, a cover, an upload, and a background job. Then
+**9. Test** sign-in, a book, a cover, an upload, and a background job. Then
 confirm that both health checks are green and that a new snapshot of the bucket
 has succeeded.
 
+**10. Report readiness** (`LIFE-03`, `LIFE-04`). Every recovery ends with a
+sanitized verifier report. From the trusted control machine, in the
+`alexandria-infra` checkout on current `main`:
+
+```bash
+python3 scripts/verify_platform.py --verdict MouseionReady \
+  --report docs/evidence/platform/
+git status --short
+```
+
+It must end with `MouseionReady: granted` and exit 0. The control machine must
+be a client that `db01` and `obj01` admit: after the
+[ADR 0013 §5](../adr/0013-mouseion-runs-on-the-cluster.md) retirement, request
+the verdict with the temporary admission in the
+[`MouseionReady` prerequisites](../validation/README.md#mouseionready-prerequisites),
+and on any other machine that is not admitted, stop. Keep the report, check that
+it holds no secret, and commit it through a pull request.
+
+#### Way back to Compose
+
+A [way back to Compose](../platform/move-mouseion.md#way-back) that finds a
+changed schema restores the data with this runbook. It has already removed the
+Application `mouseion`, so skip [Stop Mouseion](#stop-mouseion) and never run
+[Start Mouseion](#start-mouseion). Run steps 1, 2 and 4 to 6, with the version
+recorded before the move as the version of step 6. Then, immediately before
+going back to the way back's Compose start, check again:
+
+```bash
+kubectl --context alexandria-talos -n argocd get application mouseion
+kubectl --context alexandria-talos -n mouseion get pods
+ssh 192.168.0.15 "sudo -u postgres psql -d mouseion -Atqc \
+  'SELECT version, dirty FROM schema_migrations'"
+```
+
+The first prints `Error from server (NotFound)`, the second
+`No resources found in mouseion namespace.`, and the third the original
+`<version>|f`. Hard stop: anything else; do not start Compose. The way back runs
+`check-objects` in Compose itself.
+
 Expected observation: Argo CD deletes Mouseion only after confirmation, no
 Mouseion Pod runs during the restore, the schema and `check-objects` checks pass
-before the revert, and the reverted Application brings Mouseion back.
+before the revert, the reverted Application brings Mouseion back, and the report
+grants `MouseionReady`.
 
 Hard stop: `check-objects` reports a missing or damaged file. Leave Mouseion
 stopped and keep the output. Its startup jobs would run against a pair that does
 not match.
 
-Rollback: before the database swap or `live` of steps 5 and 6, reverting the
-stop pull request (step 9) starts Mouseion on the unchanged data. After them,
-start Mouseion only when steps 7 and 8 pass; keep the damaged database copy and
+Rollback: before the database swap or `live` of steps 4 and 5,
+[Start Mouseion](#start-mouseion) starts it on the unchanged data. After them,
+start Mouseion only when steps 6 and 7 pass; keep the damaged database copy and
 the scratch evidence until then.
 
 Retained evidence: record `T`, the snapshot IDs, the B4 path used, the schema
-version before and after, the `check-objects` summary, the stop and start pull
-requests, and the measured loss and duration under `docs/evidence/`.
+version before and after, the check Pod's name, UID, creation time and
+`check-objects` summary, the stop and start pull requests, the readiness report,
+and the measured loss and duration under `docs/evidence/`.
 
 ### Emergency: turn off automated sync
 
@@ -1067,31 +1220,53 @@ In an emergency, turn off Argo CD's automated sync so that it does not undo or
 act on the change being made. This stops nothing that is already running. Sign
 in as above; if GitHub sign-in is unavailable, use
 [break-glass access](../platform/break-glass-argocd-port-forward.md). Turn off
-`root` first, because it is Ansible-owned and its self-heal would restore the
-`mouseion` Application's policy:
+`root` first, because its self-heal would restore the `mouseion` Application's
+policy. `mouseion` has two sources, so the Argo CD CLI requires
+`--source-position` for it, even though the policy belongs to the whole
+Application:
 
 ```bash
 argocd app set root --sync-policy none
-argocd app set mouseion --sync-policy none
+kubectl --context alexandria-talos -n argocd get application root \
+  -o jsonpath='{.spec.syncPolicy}{"\n"}'
+argocd app set mouseion --source-position 1 --sync-policy none
+kubectl --context alexandria-talos -n argocd get application mouseion \
+  -o jsonpath='{.spec.syncPolicy}{"\n"}'
 ```
 
-In the web UI, the same is **Disable Auto-Sync** in each Application's details,
-`root` first. Record the time and what changed, as for any emergency change.
+Each printed policy must have no `automated` field; it keeps
+`{"syncOptions":["Prune=confirm"]}`. If `automated` is still there, the sync is
+not off: repeat the command and check again. In the web UI, the same is
+**Disable Auto-Sync** in each Application's details, `root` first. Record the
+time and what changed, as for any emergency change.
 
-To return to Git, put the reverted or fixed declaration on `main` first, then
-restore the policy, `root` first, with exactly the declared settings
-(`allowEmpty` false, prune and self-heal on). The Argo CD playbook refuses a
-`root` whose policy differs, so restore it before running
-[return to Git](../platform/return-to-git.md):
+To return to Git, put the reverted or fixed declaration on `main` first. Then
+restore `root` with exactly its declared settings; the Argo CD playbook refuses
+a `root` whose policy differs:
 
 ```bash
 argocd app set root --sync-policy automated --auto-prune --self-heal \
   --allow-empty=false
-argocd app set mouseion --sync-policy automated --auto-prune --self-heal \
-  --allow-empty=false
+kubectl --context alexandria-talos -n argocd get application root \
+  -o jsonpath='{.spec.syncPolicy}{"\n"}'
 ```
 
-Skip `mouseion` if Git no longer declares it. Then follow
-[return to Git](../platform/return-to-git.md), which reapplies the Ansible-owned
-`root` Application and checks the handoff. Confirm that both Applications are
-Synced and Healthy.
+It must show `automated` with `allowEmpty` false and `prune` and `selfHeal`
+true, and keep `Prune=confirm`. `root` then restores the `mouseion` Application
+from Git, including its policy. Check it the same way:
+
+```bash
+kubectl --context alexandria-talos -n argocd get application mouseion \
+  -o jsonpath='{.spec.syncPolicy}{"\n"}'
+```
+
+If it does not show the same `automated` settings once `root` is Synced, and Git
+still declares `mouseion`, set them:
+
+```bash
+argocd app set mouseion --source-position 1 --sync-policy automated \
+  --auto-prune --self-heal --allow-empty=false
+```
+
+Then follow [return to Git](../platform/return-to-git.md) and confirm that both
+Applications are Synced and Healthy.
