@@ -1,5 +1,11 @@
 # Switch the Nodes to Talos
 
+**Finished: do not follow this runbook.** The k3s VMs and the `running_nodes`
+variable that it selects them with were removed after the switch
+([#284](https://github.com/justin-hayes/alexandria-infra/issues/284)), so there
+is no going back to k3s. To replace the cluster, use
+[rebuild from empty Nodes](rebuild-from-empty-nodes.md).
+
 This runbook replaces the three k3s Nodes with three Talos Nodes, and says how
 to go back. It is followed once, for the planned rebuild on Talos, from start to
 finish. It covers `LIFE-04`, `LIFE-05`, `LIFE-08`, and `LIFE-11`, and reflects

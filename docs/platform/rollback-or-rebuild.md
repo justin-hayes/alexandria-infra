@@ -102,7 +102,8 @@ Choose the action from these observations:
 For the Mouseion move from Compose to the cluster and its
 [way back](move-mouseion.md#way-back), follow
 [Move Mouseion](move-mouseion.md). That is separate from going back from Talos
-in [Going back](switch-to-talos.md#going-back).
+in [Going back](switch-to-talos.md#going-back), which ended when the old
+VMs were deleted.
 
 Roll back a Reconciled platform change in `alexandria-platform` by opening a
 pull request against `main` that reverts the offending commit, running the
