@@ -402,12 +402,13 @@ Then confirm the new address serves before declaring the outage over:
 ```bash
 REMAINING=$(( $(date -u -d "$(cat ~/.cache/scratch/move-mouseion/deadline)" +%s) - $(date -u +%s) ))
 [ "$REMAINING" -gt 0 ]
-curl --max-time "$REMAINING" -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://mouseion.apps.justinhayes.me/ &&
+curl --max-time "$REMAINING" -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://mouseion.apps.justinhayes.me/login &&
   date -u +%FT%TZ | tee ~/.cache/scratch/move-mouseion/restored
 ```
 
-The curl line prints a 2xx or 3xx HTTP status and certificate verification
-result `0`; `000`, a 5xx status, an untrusted certificate or a timeout before
+The curl line prints `200 0`: the sign-in page loads and the certificate
+verification result is `0`. Do not test `/`, which answers a signed-out `curl`
+with 401. `000`, a 5xx status, an untrusted certificate or a timeout before
 the deadline goes to the Way back. The outage ends at the recorded `restored`
 time, when the web Pod is Ready and the new address serves; the remaining checks
 below run after service restoration and do not extend the outage. Record the
