@@ -42,7 +42,7 @@ module "talos_vm" {
   gateway                  = var.node_gateway
   cores                    = 4
   memory                   = 8192
-  disk_size                = 64
+  disk_size                = 96
   image                    = proxmox_download_file.talos_image.id
   firewall_allowed_sources = local.talos_firewall_sources
 }

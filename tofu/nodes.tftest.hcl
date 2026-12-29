@@ -35,9 +35,9 @@ run "the_nodes_are_three_running_talos_vms" {
   }
   assert {
     condition = { for k, vm in module.talos_vm : k => [vm.planned.name, vm.planned.address, vm.planned.cores, vm.planned.memory, vm.planned.disk_size] } == {
-      node01 = ["talos-node01", "192.168.0.10/24", 4, 8192, 64]
-      node02 = ["talos-node02", "192.168.0.11/24", 4, 8192, 64]
-      node03 = ["talos-node03", "192.168.0.12/24", 4, 8192, 64]
+      node01 = ["talos-node01", "192.168.0.10/24", 4, 8192, 96]
+      node02 = ["talos-node02", "192.168.0.11/24", 4, 8192, 96]
+      node03 = ["talos-node03", "192.168.0.12/24", 4, 8192, 96]
     }
     error_message = "The Talos VMs must have the Node addresses and sizes."
   }

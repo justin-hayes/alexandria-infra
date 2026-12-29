@@ -666,6 +666,71 @@ class TalosPlaybookTests(unittest.TestCase):
         self.assertEqual([node_value(c["argv"]) for c in applies], ["192.168.0.11"])
         self.assertNotIn("--insecure", applies[0]["argv"])
 
+    def test_configure_node_limits_first_run_configuration_to_that_node(self) -> None:
+        self.assert_passed(
+            self.run_playbook(extra={"talos_configure_node": "node03"})
+        )
+
+        config_calls = [
+            call
+            for call in self.calls()
+            if command_kind(call["argv"]) in {"version", "dry-run", "apply-config"}
+        ]
+        self.assertEqual(
+            [(command_kind(c["argv"]), node_value(c["argv"])) for c in config_calls],
+            [
+                ("version", "192.168.0.12"),
+                ("apply-config", "192.168.0.12"),
+            ],
+        )
+        self.assertEqual(
+            Path(option_value(config_calls[-1]["argv"], "--file")).name,
+            "node03.yaml",
+        )
+        state = json.loads((self.state / "state.json").read_text(encoding="utf-8"))
+        self.assertEqual(list(state["applied"]), ["192.168.0.12"])
+
+    def test_configure_node_restricts_an_existing_cluster_to_that_node(self) -> None:
+        self.assert_passed(self.run_playbook())
+        state_path = self.state / "state.json"
+        state = json.loads(state_path.read_text(encoding="utf-8"))
+        for address in NODE_ADDRESSES:
+            state["applied"][address] = "something-else"
+        state_path.write_text(json.dumps(state), encoding="utf-8")
+        call_count = len(self.calls())
+
+        self.assert_passed(
+            self.run_playbook(extra={"talos_configure_node": "node03"})
+        )
+
+        calls = self.calls()[call_count:]
+        config_calls = [
+            call
+            for call in calls
+            if command_kind(call["argv"]) in {"version", "dry-run", "apply-config"}
+        ]
+        self.assertEqual(
+            [(command_kind(c["argv"]), node_value(c["argv"])) for c in config_calls],
+            [
+                ("version", "192.168.0.12"),
+                ("dry-run", "192.168.0.12"),
+                ("apply-config", "192.168.0.12"),
+            ],
+        )
+        applied = json.loads(state_path.read_text(encoding="utf-8"))["applied"]
+        self.assertEqual(applied["192.168.0.10"], "something-else")
+        self.assertEqual(applied["192.168.0.11"], "something-else")
+        self.assertNotEqual(applied["192.168.0.12"], "something-else")
+
+    def test_unknown_configure_node_stops_before_applying_anything(self) -> None:
+        result = self.run_playbook(extra={"talos_configure_node": "node04"})
+
+        self.assert_stopped_before_anything(
+            result,
+            "talos_configure_node must be empty or name exactly one Node",
+        )
+        self.assertIn("node04", result.stdout + result.stderr)
+
     def test_failed_dry_run_stops_without_applying_or_printing_the_diff(self) -> None:
         self.assert_passed(self.run_playbook())
         call_count = len(self.calls())
