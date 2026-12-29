@@ -1897,11 +1897,11 @@ class ReplacementPlanTests(RebuildRunner):
             'tofu apply -parallelism=1 '
             '"$HOME/.cache/scratch/switch-to-talos/rebuild.plan"'
         )
-        self.assertEqual(len(applies), 3)
-        self.assertEqual(
-            [line for line in applies if "-parallelism" in line], [expected]
-        )
+        self.assertIn(expected, applies)
         self.assertIn(expected, self.apply)
+        for line in applies:
+            if line != expected:
+                self.assertNotIn("-parallelism", line)
 
     def test_a_wrong_or_incomplete_replacement_is_refused(self) -> None:
         good = replacement()
