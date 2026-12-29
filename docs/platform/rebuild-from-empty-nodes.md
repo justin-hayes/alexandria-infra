@@ -249,17 +249,68 @@ On the Proxmox host, paste the `STATE_VMS=...` line that it printed, then:
 
 ```bash
 qm list | awk -v state="$STATE_VMS" '
-  BEGIN { split(state, list, " "); for (i in list) known[list[i]] = 1 }
-  NR > 1 && $2 ~ /^(talos-)?node0[1-3]$/ && !(($1 ":" $2) in known) {
-    print "STOP: not in the state: VM " $1 " " $2; unknown = 1 }
-  END { if (NR < 2) print "STOP: qm list shows no VM"
-        else if (!unknown) print "every Node VM is in the state" }'
+  BEGIN {
+    n = split(state, list, " ")
+    for (i = 1; i <= n; i++) {
+      known[list[i]] = 1
+      split(list[i], part, ":")
+      ids[i] = part[1]; names[i] = part[2]
+      count[part[1]]++
+      if (!(part[1] in first)) { first[part[1]] = part[2]; first_at[part[1]] = i }
+    }
+  }
+  NR > 1 {
+    pve[$1] = $2
+    if ($2 ~ /^(talos-)?node0[1-3]$/ && !(($1 ":" $2) in known)) {
+      print "STOP: not in the state: VM " $1 " " $2; unknown = 1
+    }
+  }
+  END {
+    if (NR < 2) { print "STOP: qm list shows no VM"; unknown = 1 }
+    for (i = 1; i <= n; i++) {
+      id = ids[i]
+      if (count[id] > 1 && i > first_at[id]) {
+        message = "STOP: state entries " first[id] " and " names[i] " share VM ID " id
+        if (id in pve) message = message " (Proxmox VM " pve[id] ")"
+        print message; unknown = 1
+      }
+      if (count[id] == 1 && (id in pve) && pve[id] != names[i]) {
+        print "STOP: state entry " names[i] " has VM ID " id ", which belongs to Proxmox VM " pve[id]
+        unknown = 1
+      }
+    }
+    if (!unknown) print "the state matches Proxmox"
+  }'
 ```
 
-It prints `every Node VM is in the state`. After `STOP`, do not plan: a plan could
+It prints `the state matches Proxmox`. After `STOP`, do not plan: a plan could
 create a second VM at that address. Restore the newest bundle if the checkout
 holds an older one. A `talos-node` VM that an interrupted apply of this rebuild
 left behind holds nothing: remove it with `qm destroy <vmid>`.
+
+If a state entry points at the wrong VM, repair the state before planning. The
+stale entry is the one whose name differs from the VM's name in `qm list`. Only
+a Talos Node entry can be repaired: if the stale entry is not `talos-node01`,
+`talos-node02` or `talos-node03` (for example `db01` or `obj01`), stop and
+change nothing. The state entry name `talos-node01` maps to the module index
+`node01`, `talos-node02` to `node02`, and `talos-node03` to `node03`.
+
+Remove that Node's module from the state on the control machine, from the
+repository root, substituting the stale Node's module in the command below for
+`module.talos_vm["node01"]`. Never remove the VM: it belongs to the other state
+entry. Then make and verify a new recovery bundle with the commands that follow
+the replacement apply. The older bundle holds the wrong state and must not be
+restored:
+
+```bash
+cd tofu
+tofu state rm 'module.talos_vm["node01"]'
+cd ..
+RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py create --source-root "$(pwd)" &&
+  RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py verify
+```
+
+Repeat the comparison with Proxmox above.
 
 A new VM's firewall is set only after the VM exists, so the replacements are
 created stopped, with `running_nodes=none`. Name the Nodes to replace:

@@ -2045,7 +2045,7 @@ class ProxmoxCheckTests(RebuildRunner):
         nodes = {k: v for k, v in self.ADDRESSES.items() if k != "db01"}
         self.state(nodes)
         output = self.compared()
-        self.assertIn("every Node VM is in the state", output)
+        self.assertIn("the state matches Proxmox", output)
         self.assertNotIn("STOP", output)
         for name, state in (
             ("an older state knows the old VM", {**nodes, "talos-node02": "902"}),
@@ -2056,20 +2056,102 @@ class ProxmoxCheckTests(RebuildRunner):
                 self.state(state)
                 output = self.compared()
                 self.assertIn("STOP: not in the state: VM ", output)
-                self.assertNotIn("every Node VM", output)
+                self.assertNotIn("the state matches Proxmox", output)
         self.state(nodes)
         for name, state in (("no answer", ""), ("not a state", "{}")):
             with self.subTest(name):
                 self.state_json.write_text(state)
                 output = self.compared()
                 self.assertIn("STOP: the state cannot be read", output)
-                self.assertNotIn("every Node VM", output)
+                self.assertNotIn("the state matches Proxmox", output)
         with self.subTest("qm list fails"):
             self.state(nodes)
             (self.pve / "list").unlink()
             output = self.compared()
             self.assertIn("STOP: qm list shows no VM", output)
-            self.assertNotIn("every Node VM", output)
+            self.assertNotIn("the state matches Proxmox", output)
+
+    def test_the_state_left_by_the_failed_attempt_stops(self) -> None:
+        nodes = {k: v for k, v in self.ADDRESSES.items() if k != "db01"}
+        self.state({**nodes, "talos-node01": "202"})
+        self.list_vms({k: v for k, v in self.ADDRESSES.items() if k != "talos-node01"})
+        output = self.compared()
+        self.assertIn(
+            "STOP: state entries talos-node01 and talos-node02 share VM ID 202 "
+            "(Proxmox VM talos-node02)",
+            output.splitlines(),
+        )
+        self.assertNotIn("the state matches Proxmox", output)
+
+    def test_an_id_belonging_to_another_vm_stops_without_a_duplicate(self) -> None:
+        nodes = {k: v for k, v in self.ADDRESSES.items() if k != "db01"}
+        with self.subTest("a Talos Node"):
+            self.state({
+                k: ("150" if k == "talos-node01" else v)
+                for k, v in nodes.items()
+            })
+            self.list_vms({k: v for k, v in self.ADDRESSES.items() if k != "talos-node01"})
+            output = self.compared()
+            self.assertIn(
+                "STOP: state entry talos-node01 has VM ID 150, which belongs to "
+                "Proxmox VM db01",
+                output.splitlines(),
+            )
+            self.assertNotIn("the state matches Proxmox", output)
+        with self.subTest("db01"):
+            self.state(self.ADDRESSES)
+            self.list_vms({
+                **{k: v for k, v in self.ADDRESSES.items() if k != "db01"},
+                "db01-old": "150",
+            })
+            output = self.compared()
+            self.assertIn(
+                "STOP: state entry db01 has VM ID 150, which belongs to "
+                "Proxmox VM db01-old",
+                output.splitlines(),
+            )
+            self.assertNotIn("the state matches Proxmox", output)
+
+    def test_a_vm_missing_from_proxmox_passes(self) -> None:
+        nodes = {k: v for k, v in self.ADDRESSES.items() if k != "db01"}
+        self.state(nodes)
+        self.list_vms({k: v for k, v in self.ADDRESSES.items() if k != "talos-node02"})
+        output = self.compared()
+        self.assertIn("the state matches Proxmox", output.splitlines())
+        self.assertNotIn("STOP", output)
+
+    def test_a_stale_state_entry_is_repaired_in_order(self) -> None:
+        flat = flat_text(self.text)
+        repair = flat[flat.index("If a state entry points at the wrong VM"):]
+        repair = repair[:repair.index("A new VM's firewall")]
+        block = one_block(self.text, "tofu state rm")
+        for expected in (
+            "cd tofu",
+            "tofu state rm 'module.talos_vm[\"node01\"]'",
+            "cd ..",
+            'recovery_bundle.py create --source-root "$(pwd)"',
+            "recovery_bundle.py verify",
+        ):
+            self.assertIn(expected, block)
+        assert_order(
+            self,
+            repair,
+            "tofu state rm",
+            "recovery_bundle.py create",
+            "recovery_bundle.py verify",
+            "Repeat the comparison",
+        )
+        for expected in (
+            "The stale entry is the one whose name differs from the VM's name",
+            "talos-node01",
+            "talos-node02",
+            "talos-node03",
+            "db01",
+            "obj01",
+            "Never remove the VM",
+            "The older bundle holds the wrong state and must not be restored",
+        ):
+            self.assertIn(expected, repair)
 
     def test_new_vms_are_stopped_and_firewalled_before_they_start(self) -> None:
         result = self.run_blocks(self.check)
@@ -2195,7 +2277,7 @@ class TalosRebuildTests(RebuildRunner):
             "scripts/talos_config.py",
             "STATE_VMS=",
             "plan_replacement $NODES",
-            '--source-root "$(pwd)"',
+            "tofu apply",
             "pvesh",
             "plan_changes talos",
             "ansible 192.168.0.15 -i inventory.yml",
@@ -2316,7 +2398,11 @@ class TalosRebuildTests(RebuildRunner):
         # The last two blocks of the probe step run only when a probe answers.
         probe = self.commands.split("ansible 192.168.0.15")[-1].split("\n### ")[0]
         failure = bash_blocks(probe)
-        blocks = [b for b in bash_blocks(self.commands) if b not in failure]
+        # The repair block runs only after a STOP for a stale state entry.
+        repair = [b for b in bash_blocks(self.commands) if "tofu state rm" in b]
+        blocks = [
+            b for b in bash_blocks(self.commands) if b not in failure and b not in repair
+        ]
         result = self.run_blocks(
             *blocks,
             'echo "ended in ${PWD##*/}"',
