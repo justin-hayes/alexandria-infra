@@ -50,6 +50,10 @@ checkout. The canonical trusted checkout is
 - `api.github.com` reachable from the control machine. The `repository-scope`
   gate sends one read-only `GET` there; during a GitHub outage it is an
   evaluation error (exit 2) and no verdict is granted.
+- `openssl`, and `api.certspotter.com` reachable from the control machine, for
+  the certificate check in step 5. It needs no account. Only a lost cluster that
+  is rebuilt at the certificate limit also needs
+  [`cmctl`](https://cert-manager.io/docs/reference/cmctl/), in step 8.
 - The readiness command runs without `--context` and uses the
   [read-only credential](readonly-credential.md), which step 8 issues for the
   new cluster.
@@ -74,6 +78,7 @@ checkout. The canonical trusted checkout is
   substrate values (the Talos and Kubernetes pins, Cilium `1.20.6`, Gateway API
   `v1.6.3`, Argo CD chart `10.20.14` and `v3.6.7`, context `alexandria-talos`).
 - `scripts/recovery_bundle.py`, `scripts/talos_config.py`,
+  `scripts/certificate_limit.py`,
   `scripts/issue-readonly-credential.sh`, `scripts/verify_platform.py`,
   `scripts/validate_repository.py`, and the Bootstrap playbooks
   `ansible/playbooks/site.yml`, `ansible/playbooks/bootstrap-network.yml`,
@@ -416,6 +421,36 @@ plan_replacement() {
 }
 ```
 
+Before all three Nodes are replaced, check that the limit of Let's Encrypt
+leaves room for the wildcard certificate again. The certificate is not backed up
+(`EDGE-08`), so each new cluster uses another one, and Let's Encrypt allows five
+for the same names and restores one every 34 hours. Skip this check only in
+these two cases:
+
+- **The cluster is lost:** its Gateway no longer serves HTTPS, and it is being
+  rebuilt for that reason. A retry after the old VMs were replaced counts as
+  lost too, unless the new Gateway already serves HTTPS. Waiting protects
+  nothing, so rebuild at once. At the limit, until the certificate is issued at
+  most about 34 hours later, apps have no HTTPS, `PlatformReady` is withheld and
+  the four-hour bound is missed. Step 8 says how to request the certificate
+  again.
+- **Only one Node is replaced:** the cluster keeps its certificate.
+
+```bash
+python3 scripts/certificate_limit.py || echo "STOP: exit $?, replace no VM"
+```
+
+Go on only if it exits 0, which prints how many certificates are available and
+no `STOP`. Otherwise the old cluster keeps working, so destroy nothing:
+
+- **Exit 1:** none is available. Wait until the printed UTC time and run the
+  check again. When it passes, start again from step 1, which restarts the clock.
+  Step 3 says whether to restore the bundle again.
+- **Exit 2:** it cannot tell. Run the check again later: the free query limit of
+  Cert Spotter is hourly. Never count by hand or go on without an answer.
+
+Then plan the replacement:
+
 ```bash
 cd tofu
 plan_replacement $NODES
@@ -588,6 +623,24 @@ kubectl --context alexandria-talos -n argocd get applications -o name |
     --for=jsonpath='{.status.health.status}'=Healthy --timeout=20m
 kubectl --context alexandria-talos -n argocd get applications
 kubectl --context alexandria-talos top nodes
+```
+
+**No certificate yet.** Only after a lost cluster was rebuilt at the certificate
+limit, the Gateway waits for its certificate, and the wait above fails. Read why:
+
+```bash
+kubectl --context alexandria-talos -n platform-gateway get certificate wildcard-apps \
+  -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.message}{"\n"}{end}'
+```
+
+At the limit, the message of Let's Encrypt says `retry after` and a UTC time.
+cert-manager tries again by itself, but at intervals that grow from 1 to 32
+hours. So once that time has passed, make it try at once with
+[`cmctl`](https://cert-manager.io/docs/reference/cmctl/#renew), then repeat the
+wait above. An attempt before that time fails and lengthens the interval:
+
+```bash
+cmctl renew --context alexandria-talos -n platform-gateway wildcard-apps
 ```
 
 **Data and Mouseion handoff.** The rebuild does not change `db01` or `obj01`, so
@@ -782,6 +835,9 @@ python3 scripts/recovery_bundle.py verify
   its OpenTofu state and variables; on an empty host, follow the
   [build spec](../spec/build-spec.md). Never restore an older bundle after an apply,
   and never plan while Proxmox lists a Node VM that the state does not know.
+- A certificate check that does not exit 0, unless step 5 says to skip it. Never
+  count certificates by hand, and never replace the VMs of a working cluster
+  without an answer.
 - Never apply a plan that its check refused or with an address or action that its
   step does not list, above all one that changes `db01` or `obj01`. Never start a
   new VM that the Proxmox check has not passed.
@@ -824,7 +880,7 @@ python3 scripts/recovery_bundle.py verify
   [rollback or rebuild](rollback-or-rebuild.md).
 - If the recreated network is ambiguous or a legacy datapath resource appears,
   replace the VMs again from step 5, in the same checkout (`BOOT-07`,
-  `LIFE-06`).
+  `LIFE-06`). Step 5 says when its certificate check may be skipped.
 - If Argo CD access is needed while Git, DNS, or sign-in is down, use
   [break-glass access](break-glass-argocd-port-forward.md), then
   [return to Git](return-to-git.md). Do not leave a temporary local login.
@@ -837,7 +893,8 @@ python3 scripts/recovery_bundle.py verify
 Record under `docs/evidence/platform/` the UTC start and finish times, the
 Synology snapshot check result (`LIFE-08`), the repository revision and
 component pins, the observed versions of the Nodes (`versions`), the bundle path
-and `verify` result, the OpenTofu plan lines and apply result, the result of the
+and `verify` result, the result of the certificate check or why it was skipped,
+the OpenTofu plan lines and apply result, the result of the
 `db01` probes, both `site.yml` run summaries, the sanitized private DNS address
 comparison and split-DNS verification result, the operator's browser and CLI
 sign-in results, both policy answers, the storage restart check, the new bundle

@@ -110,6 +110,7 @@ EXPECTED_REFERENCES = {
     "scripts/setup-bitwarden-authority.sh",
     "ansible/playbooks/storage-restart-check.yml",
     "scripts/talos_config.py",
+    "scripts/certificate_limit.py",
     "ansible/playbooks/site.yml",
     "ansible/playbooks/bootstrap-network.yml",
     "ansible/playbooks/bootstrap-argocd.yml",
@@ -2131,6 +2132,7 @@ class TalosRebuildTests(RebuildRunner):
             "recovery_bundle.py restore --to",
             "scripts/talos_config.py",
             "STATE_VMS=",
+            "python3 scripts/certificate_limit.py",
             "plan_replacement $NODES",
             "tofu apply",
             "pvesh",
@@ -2159,6 +2161,59 @@ class TalosRebuildTests(RebuildRunner):
             "Stop if a claim holds data that cannot be downloaded again", flat
         )
         self.assertIn("pinned Talos image", flat)
+
+    def test_the_certificate_limit_is_checked_before_the_vms_are_replaced(self) -> None:
+        block = one_block(self.commands, "scripts/certificate_limit.py")
+        before, after = self.commands.split(block)
+        for destroys in ("plan_replacement $NODES", "tofu apply"):
+            self.assertNotIn(destroys, before)
+            self.assertIn(destroys, after)
+        # A retry starts at the comparison with Proxmox, so it passes the check.
+        self.assertIn("STATE_VMS=", before)
+
+        for code in (0, 1, 2):
+            with self.subTest(code):
+                self.stub("python3", f"#!/usr/bin/env bash\nexit {code}\n")
+                self.assertEqual(
+                    self.run_blocks(block).stdout,
+                    f"STOP: exit {code}, replace no VM\n" if code else "",
+                )
+
+        step = flat_text(self.commands.split("\n### 5. ")[1].split("\n### ")[0])
+        for expected in (
+            "Go on only if it exits 0",
+            "**Exit 1:** none is available. Wait until the printed UTC time",
+            "**Exit 2:** it cannot tell. Run the check again later",
+            "Never count by hand or go on without an answer",
+            "its Gateway no longer serves HTTPS, and it is being rebuilt for that reason",
+            "A retry after the old VMs were replaced counts as lost too,"
+            " unless the new Gateway already serves HTTPS",
+            "at most about 34 hours later, apps have no HTTPS, `PlatformReady` is"
+            " withheld and the four-hour bound is missed",
+        ):
+            self.assertIn(expected, step)
+
+    def test_a_lost_cluster_requests_its_certificate_again(self) -> None:
+        for name in ("kubectl", "cmctl"):
+            self.stub(name, f'#!/usr/bin/env bash\necho "{name} $*" >> "$STUB_LOG"\n')
+        step = self.commands.split("\n### 8. ")[1].split("\n### ")[0]
+        result = self.run_blocks(
+            one_block(step, "get certificate wildcard-apps"),
+            one_block(step, "cmctl renew"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        read, renew = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(
+            read.startswith(
+                "kubectl --context alexandria-talos -n platform-gateway"
+                " get certificate wildcard-apps -o jsonpath="
+            ),
+            read,
+        )
+        self.assertEqual(
+            renew,
+            "cmctl renew --context alexandria-talos -n platform-gateway wildcard-apps",
+        )
 
     def test_a_bundle_follows_every_apply_also_when_it_fails(self) -> None:
         self.stub("python3", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
@@ -2281,8 +2336,16 @@ class TalosRebuildTests(RebuildRunner):
         failure = bash_blocks(probe)
         # The repair block runs only after a STOP for a stale state entry.
         repair = [b for b in bash_blocks(self.commands) if "tofu state rm" in b]
+        # These blocks run only without a certificate after a lost cluster.
+        no_certificate = [
+            b for b in bash_blocks(self.commands) if "certificate wildcard-apps" in b
+            or "cmctl renew" in b
+        ]
+        self.assertEqual(len(no_certificate), 2)
         blocks = [
-            b for b in bash_blocks(self.commands) if b not in failure and b not in repair
+            b
+            for b in bash_blocks(self.commands)
+            if b not in failure and b not in repair and b not in no_certificate
         ]
         result = self.run_blocks(
             *blocks,
@@ -2309,6 +2372,9 @@ class TalosRebuildTests(RebuildRunner):
         ):
             self.assertIn(expected, log)
         [replaced] = [x for x in log.splitlines() if x.startswith("applied: plan -replace=")]
+        assert_order(
+            self, log, "python3 scripts/certificate_limit.py in repo", replaced
+        )
         self.assertTrue(replaced.endswith(STOPPED), replaced)
         self.assertIn(f"applied: plan -out={self.scratch}/talos.plan\n", log)
         self.assert_no_override_left()
