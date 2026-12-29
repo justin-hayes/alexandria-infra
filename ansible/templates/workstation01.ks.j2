@@ -1,0 +1,36 @@
+# Generated from ansible/templates/workstation01.ks.j2.
+text
+lang en_US.UTF-8
+keyboard us
+timezone UTC --utc
+url --mirrorlist="https://mirrors.fedoraproject.org/mirrorlist?repo=fedora-{{ workstation_fedora_release }}&arch=x86_64"
+repo --name=updates --mirrorlist="https://mirrors.fedoraproject.org/mirrorlist?repo=updates-released-f{{ workstation_fedora_release }}&arch=x86_64"
+network --bootproto=static --device=link --ip={{ workstation_address }} --netmask={{ workstation_netmask }} --gateway={{ workstation_gateway }} --nameserver={{ workstation_nameserver }} --hostname={{ workstation_hostname }} --onboot=yes --activate
+ignoredisk --only-use=/dev/disk/by-id/{{ vault_workstation_disk_id }}
+clearpart --all --initlabel --drives=/dev/disk/by-id/{{ vault_workstation_disk_id }}
+autopart --type=btrfs
+rootpw --lock
+user --name={{ workstation_admin_user }} --groups=wheel --lock
+sshkey --username={{ workstation_admin_user }} "{{ workstation_ssh_public_key }}"
+firewall --enabled --service=ssh
+services --enabled=sshd
+selinux --enforcing
+firstboot --disable
+reboot --eject
+
+%post
+mkdir -p /etc/sudoers.d
+cat > /etc/sudoers.d/{{ workstation_admin_user }} <<'EOF'
+{{ workstation_admin_user }} ALL=(ALL) NOPASSWD: ALL
+EOF
+chmod 0440 /etc/sudoers.d/{{ workstation_admin_user }}
+chown root:root /etc/sudoers.d/{{ workstation_admin_user }}
+%end
+
+%packages
+@core
+openssh-server
+python3
+python3-libdnf5
+ethtool
+%end
