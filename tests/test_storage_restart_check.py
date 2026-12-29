@@ -124,8 +124,6 @@ def render(value: Any, variables: dict) -> Any:
 
 def resolve_variables(play: dict) -> dict:
     variables: dict[str, Any] = yaml.safe_load(VARS.read_text(encoding="utf-8"))
-    variables["cluster_platform"] = "talos"
-    variables["kube_context"] = variables["kube_context_talos"]
     for key, value in play.get("vars", {}).items():
         variables[key] = render(value, variables)
     return variables
@@ -251,13 +249,12 @@ class StorageRestartCheckTests(unittest.TestCase):
     def run_refusal(
         self,
         *,
-        platform: str = "talos",
         confirm: str | None = "node02",
         extra: tuple[str, ...] = (),
         **stub: str,
     ) -> tuple[str, list[list[str]]]:
         """Run the playbook expecting a refusal; return its output and calls."""
-        arguments = ["-e", f"cluster_platform={platform}"]
+        arguments: list[str] = []
         if confirm is not None:
             arguments += ["-e", f"confirm_restart={confirm}"]
         for item in extra:
@@ -308,7 +305,7 @@ class StorageRestartCheckTests(unittest.TestCase):
             return self.run_stubbed(
                 Path(directory),
                 playbook,
-                ["-e", "cluster_platform=talos"],
+                [],
                 **stub,
             )
 
@@ -327,13 +324,8 @@ class StorageRestartCheckTests(unittest.TestCase):
         self.assertEqual(variables["storage_worker_name"], "node02")
         self.assertEqual(variables["storage_worker_address"], "192.168.0.11")
 
-    def test_refuses_the_k3s_platform(self) -> None:
-        output, calls = self.run_refusal(platform="k3s")
-        self.assertIn("cluster_platform is talos", output)
-        self.assertEqual(calls, [])
-
     def test_refuses_another_context(self) -> None:
-        output, calls = self.run_refusal(extra=("kube_context=k3s-ansible",))
+        output, calls = self.run_refusal(extra=("kube_context=other-context",))
         self.assertIn("only alexandria-talos is allowed", output)
         self.assertEqual(calls, [])
 

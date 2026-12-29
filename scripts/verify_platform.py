@@ -38,7 +38,6 @@ ROOT = Path(__file__).resolve().parents[1]
 ALLOWLIST_RELATIVE = Path("docs/validation/readiness-allowlist.json")
 OWNERSHIP_RELATIVE = Path("docs/validation/ownership.json")
 VARS_RELATIVE = Path("ansible/group_vars/all/vars.yml")
-INVENTORY_RELATIVE = Path("ansible/inventory.yml")
 ARGOCD_PLAYBOOK_RELATIVE = Path("ansible/playbooks/bootstrap-argocd.yml")
 POSTGRESQL_CA_RELATIVE = Path("ansible/files/postgresql-ca.crt")
 
@@ -99,58 +98,29 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
 PREREQUISITE_VERDICTS: dict[str, tuple[str, ...]] = {
     "MouseionReady": ("PlatformReady",),
 }
-PLATFORM_K3S = "k3s"
-PLATFORM_TALOS = "talos"
-PLATFORM_NAMES = (PLATFORM_K3S, PLATFORM_TALOS)
-_SUBSTRATE_PINS = (
-    ("Cilium", "vars", "cilium_version"),
-    ("Gateway API", "vars", "gateway_api_version"),
-    ("Argo CD chart", "vars", "argocd_chart_version"),
-    ("Argo CD", "vars", "argocd_version"),
+EXPECTED_NODES = 3
+IPAM_MODE = "kubernetes"
+COMPONENT_PINS = (
+    ("Talos", "talos_version"),
+    ("Kubernetes", "kubernetes_version"),
+    ("Cilium", "cilium_version"),
+    ("Gateway API", "gateway_api_version"),
+    ("Argo CD chart", "argocd_chart_version"),
+    ("Argo CD", "argocd_version"),
 )
-PLATFORM_EXPECTATIONS: dict[str, dict[str, Any]] = {
-    PLATFORM_K3S: {
-        "expected_nodes": 3,
-        "ipam_mode": "cluster-pool",
-        "component_pins": (("K3s", "inventory", "k3s_version"), *_SUBSTRATE_PINS),
-    },
-    PLATFORM_TALOS: {
-        "expected_nodes": 3,
-        "ipam_mode": "kubernetes",
-        "component_pins": (
-            ("Talos", "vars", "talos_version"),
-            ("Kubernetes", "vars", "kubernetes_version"),
-            *_SUBSTRATE_PINS,
-        ),
-    },
-}
 NODE_FIREWALL_PROBE_TIMEOUT = 3.0
-_K3S_WORKER_RULES: dict[str, tuple[int, ...]] = {
-    "required": (22,),
-    "forbidden": (2379, 4240, 4244, 5001, 6443, 10250),
-}
 _TALOS_WORKER_RULES: dict[str, tuple[int, ...]] = {
     "required": (50000,),
     "forbidden": (2379, 4240, 4244, 6443, 10250, 50001),
 }
-# The TCP ports each Node must and must not answer, by platform and address.
-NODE_FIREWALL_RULES: dict[str, dict[str, dict[str, tuple[int, ...]]]] = {
-    PLATFORM_K3S: {
-        "192.168.0.10": {
-            "required": (22, 6443),
-            "forbidden": (2379, 4240, 4244, 5001, 10250),
-        },
-        "192.168.0.11": _K3S_WORKER_RULES,
-        "192.168.0.12": _K3S_WORKER_RULES,
+# The TCP ports each Node must and must not answer, by address.
+NODE_FIREWALL_RULES: dict[str, dict[str, tuple[int, ...]]] = {
+    "192.168.0.10": {
+        "required": (6443, 50000),
+        "forbidden": (2379, 4240, 4244, 10250, 50001),
     },
-    PLATFORM_TALOS: {
-        "192.168.0.10": {
-            "required": (6443, 50000),
-            "forbidden": (2379, 4240, 4244, 10250, 50001),
-        },
-        "192.168.0.11": _TALOS_WORKER_RULES,
-        "192.168.0.12": _TALOS_WORKER_RULES,
-    },
+    "192.168.0.11": _TALOS_WORKER_RULES,
+    "192.168.0.12": _TALOS_WORKER_RULES,
 }
 # With no --kubeconfig or --context, these gates use the admin context because
 # the alexandria-readonly credential cannot make their requests. Every other
@@ -2444,16 +2414,11 @@ class Evaluation:
         http_probe: Any = None,
         split_dns_client: Any = None,
         route_probe: Any = None,
-        platform: str = PLATFORM_K3S,
         readonly_kubeconfig: Path | None = None,
         github_client: Any = None,
         release_client: Any = None,
     ):
-        if platform not in PLATFORM_EXPECTATIONS:
-            raise ValueError(f"unknown platform {platform!r}")
         self.cluster = cluster
-        self.platform = platform
-        self.expectations = PLATFORM_EXPECTATIONS[platform]
         self.readonly_kubeconfig = Path(
             readonly_kubeconfig or READONLY_KUBECONFIG
         ).expanduser()
@@ -2474,11 +2439,11 @@ class Evaluation:
 
     @property
     def expected_nodes(self) -> int:
-        return int(self.expectations["expected_nodes"])
+        return EXPECTED_NODES
 
     @property
     def ipam_mode(self) -> str:
-        return str(self.expectations["ipam_mode"])
+        return IPAM_MODE
 
     def now(self) -> datetime:
         current = self._now if self._now is not None else datetime.now(timezone.utc)
@@ -2515,11 +2480,10 @@ class Evaluation:
         return self._vars
 
     def admin_context(self) -> str:
-        """The admin context of the platform being checked."""
-        name = f"kube_context_{self.platform}"
-        context = self.variables().get(name)
+        """The admin context declared by the Bootstrap substrate."""
+        context = self.variables().get("kube_context")
         if not isinstance(context, str) or not context:
-            raise ClusterUnreachable(f"{name} is missing from vars.yml")
+            raise ClusterUnreachable("kube_context is missing from vars.yml")
         return context
 
     def tailnet_devices(
@@ -6139,7 +6103,7 @@ def gate_smoke_denials(context: Evaluation) -> tuple[bool, str]:
 def gate_node_firewall(context: Evaluation) -> tuple[bool, str]:
     unanswered_nodes: list[str] = []
     problems: list[str] = []
-    node_rules = NODE_FIREWALL_RULES[context.platform]
+    node_rules = NODE_FIREWALL_RULES
     for address, rules in node_rules.items():
         required = rules["required"]
         forbidden = rules["forbidden"]
@@ -6794,50 +6758,16 @@ def _read_vars(root: Path) -> Any:
     return yaml.safe_load((root / VARS_RELATIVE).read_text(encoding="utf-8"))
 
 
-def _committed_platform(root: Path) -> str:
-    """The platform that vars.yml names as current."""
-    try:
-        variables = _read_vars(root)
-    except (OSError, yaml.YAMLError) as error:
-        raise ClusterUnreachable(
-            f"cannot read cluster_platform: {type(error).__name__}"
-        ) from error
-    platform = (
-        variables.get("cluster_platform") if isinstance(variables, dict) else None
-    )
-    if platform not in PLATFORM_NAMES:
-        raise ClusterUnreachable(
-            f"cluster_platform must be k3s or talos, not {platform!r}"
-        )
-    return platform
-
-
-def _component_pins(root: Path, platform: str) -> dict[str, str]:
-    expectations = PLATFORM_EXPECTATIONS[platform]
+def _component_pins(root: Path) -> dict[str, str]:
     pins: dict[str, str] = {}
     try:
         variables = _read_vars(root)
     except Exception:
         variables = {}
-    try:
-        inventory = yaml.safe_load((root / INVENTORY_RELATIVE).read_text(encoding="utf-8"))
-    except Exception:
-        inventory = {}
     if not isinstance(variables, dict):
         variables = {}
-    k3s_vars: dict[str, Any] = {}
-    if isinstance(inventory, dict):
-        all_group = inventory.get("all", {})
-        children = all_group.get("children", {}) if isinstance(all_group, dict) else {}
-        k3s_group = children.get("k3s_cluster", {}) if isinstance(children, dict) else {}
-        if isinstance(k3s_group, dict) and isinstance(k3s_group.get("vars"), dict):
-            k3s_vars = k3s_group["vars"]
-    sources: dict[str, dict[str, Any]] = {
-        "vars": variables,
-        "inventory": k3s_vars,
-    }
-    for label, source, key in expectations["component_pins"]:
-        value = sources[source].get(key)
+    for label, key in COMPONENT_PINS:
+        value = variables.get(key)
         pins[label] = str(value) if value is not None else "not declared yet"
     return pins
 
@@ -6956,7 +6886,6 @@ def build_report(
     verdict_state: str | None,
     platform_revision: str | None = None,
     platform_pins: dict[str, str] | None = None,
-    platform: str = PLATFORM_K3S,
     mouseion_release: str | None = None,
 ) -> str:
     if not isinstance(platform_revision, str) or not PLATFORM_REVISION.fullmatch(
@@ -6974,8 +6903,8 @@ def build_report(
     ]
     if mouseion_release:
         lines.append(f"- Mouseion release probed: {mouseion_release}")
-    pins = _component_pins(root, platform)
-    for name, _source, _key in PLATFORM_EXPECTATIONS[platform]["component_pins"]:
+    pins = _component_pins(root)
+    for name, _key in COMPONENT_PINS:
         value = sanitize_detail(pins.get(name, "not declared yet"), limit=200)
         lines.append(f"- Component pin {name}: {value}")
     observed_platform_pins = platform_pins or {}
@@ -7034,11 +6963,6 @@ def run(
         else repository_root / ALLOWLIST_RELATIVE
     )
     parser = _ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--platform",
-        choices=PLATFORM_NAMES,
-        help="platform to check (default: cluster_platform in group_vars)",
-    )
     parser.add_argument("--verdict", choices=VERDICTS)
     parser.add_argument("--gate", action="append", dest="gates", metavar="GATE")
     parser.add_argument("--report", type=Path, metavar="DIRECTORY")
@@ -7055,7 +6979,7 @@ def run(
         help=(
             "kubeconfig context for every gate except readonly-credential "
             f"(default: {READONLY_CONTEXT}, and for the gates that need the admin "
-            "context, the platform's kube_context_* in group_vars)"
+            "context, kube_context in group_vars)"
         ),
     )
     try:
@@ -7075,12 +6999,6 @@ def run(
             "ERROR: pass exactly one of --verdict or one or more --gate",
             file=sys.stderr,
         )
-        return 2
-
-    try:
-        platform = args.platform or _committed_platform(repository_root)
-    except ClusterUnreachable as error:
-        print(f"ERROR: {error}", file=sys.stderr)
         return 2
 
     all_known_gates = {
@@ -7168,7 +7086,6 @@ def run(
             readonly_kubeconfig=readonly_kubeconfig,
             github_client=github_client,
             release_client=release_client,
-            platform=platform,
         )
         try:
             if credential == "explicit":
@@ -7301,7 +7218,6 @@ def run(
             verdict_state=verdict_state,
             platform_revision=platform_revision,
             platform_pins=platform_pins,
-            platform=platform,
             mouseion_release=next(
                 (e.mouseion_release for e in evaluations.values() if e.mouseion_release),
                 None,

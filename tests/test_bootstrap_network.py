@@ -20,40 +20,6 @@ DATAPATH_ASSERTION = "Confirm the active Cilium datapath settings"
 SOCKET_ASSERTION = (
     "cilium_config.resources[0].data['bpf-lb-sock-hostns-only'] == 'true'"
 )
-# What site.yml passes when it imports the playbook for Talos.
-TALOS_INPUTS = {
-    "expected_nodes": 3,
-    "ipam_mode": "kubernetes",
-    "extra_cilium_values": {
-        "cgroup": {
-            "autoMount": {"enabled": False},
-            "hostRoot": "/sys/fs/cgroup",
-        },
-        "securityContext": {
-            "capabilities": {
-                "cleanCiliumState": ["NET_ADMIN", "SYS_ADMIN", "SYS_RESOURCE"],
-                "ciliumAgent": [
-                    "CHOWN",
-                    "KILL",
-                    "NET_ADMIN",
-                    "NET_RAW",
-                    "IPC_LOCK",
-                    "SYS_ADMIN",
-                    "SYS_RESOURCE",
-                    "DAC_OVERRIDE",
-                    "FOWNER",
-                    "SETGID",
-                    "SETUID",
-                ],
-            }
-        },
-    },
-    "cilium_test_namespace_labels": {
-        "pod-security.kubernetes.io/enforce": "privileged"
-    },
-}
-
-
 GRPC_WEB_ASSERTION = (
     "((cilium_gatewayclass_config.resources[0].spec.httpOptions | default({}))"
     ".get('grpcWebTranslation') or {}).get('enabled') is sameas false"
@@ -74,7 +40,7 @@ def load_variables() -> dict:
 
 
 def talos_variables() -> dict:
-    variables = {**load_variables(), "cluster_platform": "talos"}
+    variables = load_variables()
     variables["kube_context"] = render(variables["kube_context"], variables)
     return variables
 
@@ -480,7 +446,7 @@ class BootstrapNetworkTests(unittest.TestCase):
         play = load_playbook()
         resolved = play_variables(play, load_variables())
         self.assertEqual(resolved["expected_nodes"], 3)
-        self.assertEqual(resolved["ipam_mode"], "cluster-pool")
+        self.assertEqual(resolved["ipam_mode"], "kubernetes")
         self.assertEqual(
             (
                 resolved["lb_ipam_pool_start"],
@@ -504,7 +470,15 @@ class BootstrapNetworkTests(unittest.TestCase):
         namespace = render(
             namespace_task["kubernetes.core.k8s"]["definition"], resolved
         )
-        self.assertEqual(namespace["metadata"], {"name": "cilium-test"})
+        self.assertEqual(
+            namespace["metadata"],
+            {
+                "name": "cilium-test",
+                "labels": {
+                    "pod-security.kubernetes.io/enforce": "privileged"
+                },
+            },
+        )
         ready_task = task_by_name(
             play, "Confirm the complete three-Node cluster is Ready"
         )
@@ -520,27 +494,22 @@ class BootstrapNetworkTests(unittest.TestCase):
             ready_condition(cluster_nodes={"resources": [{}, {}]}, **resolved)
         )
 
-    def test_site_playbook_passes_inputs_for_talos_only(self) -> None:
-        imports = {
-            item["when"]: item.get("vars")
+    def test_site_playbook_imports_the_playbook_once_without_condition(self) -> None:
+        imports = [
+            item
             for item in yaml.safe_load(SITE.read_text())
             if item.get("ansible.builtin.import_playbook") == PLAYBOOK.name
-        }
-        self.assertEqual(
-            imports,
-            {
-                "cluster_platform == 'k3s'": None,
-                "cluster_platform == 'talos'": TALOS_INPUTS,
-            },
-        )
+        ]
+        self.assertEqual(len(imports), 1)
+        self.assertNotIn("when", imports[0])
 
-    def test_talos_inputs_render_cilium_values_pool_and_node_count(
+    def test_default_inputs_render_cilium_values_pool_and_node_count(
         self,
     ) -> None:
         play = load_playbook()
         variables = talos_variables()
-        resolved = play_variables(play, variables, TALOS_INPUTS)
-        values = helm_values(play, variables, TALOS_INPUTS)
+        resolved = play_variables(play, variables)
+        values = helm_values(play, variables)
 
         self.assertEqual(values["ipam"]["mode"], "kubernetes")
         self.assertEqual(
@@ -715,10 +684,10 @@ class BootstrapNetworkTests(unittest.TestCase):
             )
         )
 
-        talos = play_variables(play, talos_variables(), TALOS_INPUTS)
-        argv = render(read_task["ansible.builtin.command"]["argv"], talos)
+        live = play_variables(play, load_variables())
+        argv = render(read_task["ansible.builtin.command"]["argv"], live)
         self.assertIn("alexandria-talos", argv)
-        self.assertEqual(talos["kube_api_endpoint"], "192.168.0.10")
+        self.assertEqual(live["kube_api_endpoint"], "192.168.0.10")
 
         task_names = [task.get("name") for task in play.get("tasks", [])]
         for mutation_name in (

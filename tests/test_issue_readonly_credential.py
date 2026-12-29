@@ -208,7 +208,7 @@ class IssueReadonlyCredentialTests(unittest.TestCase):
         admin = kube / "config"
         other = kube / "other.config"
         link = kube / "link.config"
-        content = "current-context: k3s-ansible\n"
+        content = "current-context: other-context\n"
         admin.write_text(content)
         other.write_text(content)
         link.symlink_to(other)
@@ -231,12 +231,8 @@ class IssueReadonlyCredentialTests(unittest.TestCase):
         )
         return Path(shutil.copy(SCRIPT, root / "scripts" / SCRIPT.name))
 
-    def test_uses_the_context_of_the_current_platform(self) -> None:
-        script = self.script_beside(
-            cluster_platform="talos",
-            kube_context_k3s="k3s-ansible",
-            kube_context_talos="alexandria-talos",
-        )
+    def test_uses_the_kube_context_from_group_vars(self) -> None:
+        script = self.script_beside(kube_context="alexandria-talos")
         result = self.run_script(script=script)
         self.assertEqual(result.returncode, 0, result.stderr)
         for call in self.calls():
@@ -245,71 +241,27 @@ class IssueReadonlyCredentialTests(unittest.TestCase):
     def test_reads_quoted_values_as_yaml_does(self) -> None:
         script = self.script_beside()
         variables = script.parents[1] / "ansible/group_vars/all/vars.yml"
-        variables.write_text(
-            'cluster_platform: "talos"\n' "kube_context_talos: 'alexandria-talos'\n",
-            encoding="utf-8",
-        )
-        result = self.run_script(script=script)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.calls()[0][2:4], ["--context", "alexandria-talos"])
-
-    def test_stops_when_the_platform_or_its_context_is_missing_or_unknown(
-        self,
-    ) -> None:
-        contexts = {
-            "kube_context_k3s": "k3s-ansible",
-            "kube_context_talos": "alexandria-talos",
-        }
-        for variables, message in (
-            ({**contexts, "cluster_platform": "k8s"}, "not 'k8s'"),
-            (contexts, "cluster_platform is missing"),
-            ({"cluster_platform": "k3s"}, "kube_context_k3s is missing"),
-            (
-                {"cluster_platform": "talos", "kube_context_k3s": "k3s-ansible"},
-                "kube_context_talos is missing",
-            ),
+        for text in (
+            'kube_context: "alexandria-talos"\n',
+            "kube_context: 'alexandria-talos'\n",
+            "kube_context: alexandria-talos  # current\n",
         ):
-            with self.subTest(variables=variables):
-                result = self.run_script(script=self.script_beside(**variables))
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn(message, result.stderr)
-                self.assertEqual(self.calls(), [])
-                self.assertFalse(self.out.exists())
-
-    def test_accepts_only_a_whole_value_of_k3s_or_talos(self) -> None:
-        script = self.script_beside()
-        variables = script.parents[1] / "ansible/group_vars/all/vars.yml"
-        contexts = (
-            "kube_context_k3s: k3s-ansible\n"
-            "kube_context_talos: alexandria-talos\n"
-        )
-        for lines in (
-            "cluster_platform: talos other\n",
-            "cluster_platform: k3s,talos\n",
-            "cluster_platform: talos#comment\n",
-            'cluster_platform: "talos" other\n',
-            "cluster_platform: \"talos'\n",
-            "cluster_platform: talos\n  other\n",
-            "cluster_platform: k3s\ncluster_platform: talos\n",
-        ):
-            with self.subTest(lines=lines):
-                variables.write_text(lines + contexts, encoding="utf-8")
-                result = self.run_script(script=script)
-                self.assertNotEqual(result.returncode, 0)
-                self.assertIn("must be k3s or talos", result.stderr)
-                self.assertEqual(self.calls(), [])
-                self.assertFalse(self.out.exists())
-        for line in (
-            "cluster_platform: talos  # switched\n",
-            "cluster_platform: 'talos' # switched\n",
-        ):
-            with self.subTest(line=line):
-                variables.write_text(line + contexts, encoding="utf-8")
+            with self.subTest(text=text):
+                variables.write_text(text, encoding="utf-8")
                 result = self.run_script(script=script)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(
                     self.calls()[-1][2:4], ["--context", "alexandria-talos"]
                 )
+
+    def test_stops_when_kube_context_is_missing(self) -> None:
+        for variables in ({}, {"kube_context": ""}):
+            with self.subTest(variables=variables):
+                result = self.run_script(script=self.script_beside(**variables))
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("kube_context is missing", result.stderr)
+                self.assertEqual(self.calls(), [])
+                self.assertFalse(self.out.exists())
 
     def test_rejects_a_certificate_that_does_not_last_30_days(self) -> None:
         for days, message in (

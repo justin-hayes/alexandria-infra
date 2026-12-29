@@ -57,51 +57,11 @@
         enabled: true
         state: started
 
-# A condition on an import also skips gathering facts, so no Node of the other
-# platform is contacted.
-- name: Configure the k3s Nodes
-  ansible.builtin.import_playbook: k3s.yml
-  when: cluster_platform == 'k3s'
-
 - name: Configure the Talos Nodes
   ansible.builtin.import_playbook: talos.yml
-  when: cluster_platform == 'talos'
 
-- name: Install and verify the Cilium bootstrap datapath on k3s
+- name: Install and verify the Cilium bootstrap datapath
   ansible.builtin.import_playbook: bootstrap-network.yml
-  when: cluster_platform == 'k3s'
-
-- name: Install and verify the Cilium bootstrap datapath on Talos
-  ansible.builtin.import_playbook: bootstrap-network.yml
-  when: cluster_platform == 'talos'
-  vars:
-    expected_nodes: 3
-    ipam_mode: kubernetes
-    extra_cilium_values:
-      cgroup:
-        autoMount:
-          enabled: false
-        hostRoot: /sys/fs/cgroup
-      securityContext:
-        capabilities:
-          cleanCiliumState:
-            - NET_ADMIN
-            - SYS_ADMIN
-            - SYS_RESOURCE
-          ciliumAgent:
-            - CHOWN
-            - KILL
-            - NET_ADMIN
-            - NET_RAW
-            - IPC_LOCK
-            - SYS_ADMIN
-            - SYS_RESOURCE
-            - DAC_OVERRIDE
-            - FOWNER
-            - SETGID
-            - SETUID
-    cilium_test_namespace_labels:
-      pod-security.kubernetes.io/enforce: privileged
 
 # Deliver the pre-ESO Bitwarden token Secrets before Argo CD waits for the
 # complete catalog. ESO stores and canaries in that catalog depend on them, so

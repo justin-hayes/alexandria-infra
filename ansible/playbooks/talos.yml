@@ -20,14 +20,6 @@
     talos_etcd_data_delay: 5
 
   pre_tasks:
-    - name: Require the Talos platform
-      ansible.builtin.assert:
-        that: cluster_platform | default('') == 'talos'
-        fail_msg: >-
-          This playbook runs only while cluster_platform is talos, not
-          "{{ cluster_platform | default('undefined') }}".
-        quiet: true
-
     - name: Initialize missing Talos secret variable facts
       ansible.builtin.set_fact:
         missing_talos_secret_vars: []

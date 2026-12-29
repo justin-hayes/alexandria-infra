@@ -6,11 +6,34 @@
   vars:
     kubeconfig_path: "{{ lookup('env', 'HOME') }}/.kube/config"
     expected_nodes: 3
-    ipam_mode: cluster-pool
+    ipam_mode: kubernetes
     lb_ipam_pool_start: 192.168.0.240
     lb_ipam_pool_stop: 192.168.0.247
-    extra_cilium_values: {}
-    cilium_test_namespace_labels: {}
+    extra_cilium_values:
+      cgroup:
+        autoMount:
+          enabled: false
+        hostRoot: /sys/fs/cgroup
+      securityContext:
+        capabilities:
+          cleanCiliumState:
+            - NET_ADMIN
+            - SYS_ADMIN
+            - SYS_RESOURCE
+          ciliumAgent:
+            - CHOWN
+            - KILL
+            - NET_ADMIN
+            - NET_RAW
+            - IPC_LOCK
+            - SYS_ADMIN
+            - SYS_RESOURCE
+            - DAC_OVERRIDE
+            - FOWNER
+            - SETGID
+            - SETUID
+    cilium_test_namespace_labels:
+      pod-security.kubernetes.io/enforce: privileged
     gateway_api_crd_files:
       gatewayclasses: gateway.networking.k8s.io_gatewayclasses.yaml
       gateways: gateway.networking.k8s.io_gateways.yaml
@@ -109,7 +132,7 @@
           The kubeconfig for context {{ kube_context }} must target
           https://{{ kube_api_endpoint }}:6443 before any cluster change.
 
-    - name: Wait for the K3s API server
+    - name: Wait for the Kubernetes API server
       ansible.builtin.command:
         cmd: kubectl --context {{ kube_context }} get --raw=/readyz
       register: api_ready

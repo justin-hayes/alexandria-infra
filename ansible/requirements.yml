@@ -12,21 +12,9 @@ collections:
     source: https://github.com/ansible-collections/kubernetes.core.git
     # 5.1.0
     version: c93a7e2459b0e589f065d954799973eb16c71e7b
-  # Required by k3s-ansible.
+  # Used by ansible.posix.mount on the backup share.
   - name: ansible-collections/ansible.posix
     type: git
     source: https://github.com/ansible-collections/ansible.posix.git
     # 2.2.2
     version: e98d9a0756458be1ac710988498000973889075c
-  # Required by k3s-ansible, which names it only in its own
-  # collections/requirements.yml.
-  - name: ansible-collections/ansible.utils
-    type: git
-    source: https://github.com/ansible-collections/ansible.utils.git
-    # 6.0.0
-    version: eb547851578a57801dfd142984c63ab30ba5aea4
-  - name: k3s-io/k3s-ansible
-    type: git
-    source: https://github.com/k3s-io/k3s-ansible.git
-    # This is the collection commit, not the k3s version.
-    version: 165062c410ab8bd194a815d2cbd76f6d83755fd1

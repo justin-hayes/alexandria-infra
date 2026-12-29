@@ -27,15 +27,20 @@ CONTEXT = "alexandria-talos"
 NODE_ADDRESSES = ("192.168.0.10", "192.168.0.11", "192.168.0.12")
 CONTROL_PLANE = "192.168.0.10"
 CONFIG_NAMES = ("node01.yaml", "node02.yaml", "node03.yaml", "talosconfig")
-K3S_KUBECONFIG = {
+OTHER_KUBECONFIG = {
     "apiVersion": "v1",
     "kind": "Config",
-    "current-context": "k3s-ansible",
+    "current-context": "existing-context",
     "contexts": [
-        {"name": "k3s-ansible", "context": {"cluster": "k3s", "user": "k3s"}}
+        {
+            "name": "existing-context",
+            "context": {"cluster": "existing", "user": "existing"},
+        }
     ],
-    "clusters": [{"name": "k3s", "cluster": {"server": "https://192.0.2.1:6443"}}],
-    "users": [{"name": "k3s", "user": {"token": "k3s-stub"}}],
+    "clusters": [
+        {"name": "existing", "cluster": {"server": "https://192.0.2.1:6443"}}
+    ],
+    "users": [{"name": "existing", "user": {"token": "stub-token"}}],
 }
 
 TALOSCTL_STUB = """#!/usr/bin/env python3
@@ -396,7 +401,6 @@ class TalosPlaybookTests(unittest.TestCase):
         self,
         *,
         sentinel: bool = True,
-        platform: str = "talos",
         environment_extra: dict[str, str] | None = None,
         extra: dict[str, str] | None = None,
         unreachable: str | None = None,
@@ -445,8 +449,6 @@ class TalosPlaybookTests(unittest.TestCase):
             "-vvv",
             "-e",
             f"@{VARS}",
-            "-e",
-            f"cluster_platform={platform}",
         ]
         if sentinel:
             command.extend(["-e", f"{VAULT_VAR}={SENTINEL}"])
@@ -510,7 +512,7 @@ class TalosPlaybookTests(unittest.TestCase):
 
     def test_playbook_stays_local_and_installs_nothing_on_the_cluster(self) -> None:
         text = PLAYBOOK.read_text(encoding="utf-8")
-        for forbidden in ("k3s-ansible", "bootstrap-credentials", "bootstrap-argocd"):
+        for forbidden in ("bootstrap-credentials", "bootstrap-argocd"):
             self.assertNotIn(forbidden, text)
         plays = yaml.safe_load(text)
         self.assertEqual(len(plays), 1)
@@ -567,23 +569,26 @@ class TalosPlaybookTests(unittest.TestCase):
         self.assertIn("--force", argv)
         self.assertEqual(option_value(argv, "--force-context-name"), CONTEXT)
 
-    def write_k3s_kubeconfig(self) -> None:
+    def write_existing_kubeconfig(self) -> None:
         self.kubeconfig.parent.mkdir(exist_ok=True)
-        self.kubeconfig.write_text(yaml.safe_dump(K3S_KUBECONFIG), encoding="utf-8")
+        self.kubeconfig.write_text(
+            yaml.safe_dump(OTHER_KUBECONFIG), encoding="utf-8"
+        )
 
-    def test_existing_k3s_context_survives(self) -> None:
-        self.write_k3s_kubeconfig()
+    def test_existing_unrelated_context_survives(self) -> None:
+        self.write_existing_kubeconfig()
 
         self.assert_passed(self.run_playbook())
 
         contexts = self.contexts()
-        self.assertEqual(sorted(contexts), [CONTEXT, "k3s-ansible"])
+        self.assertEqual(sorted(contexts), [CONTEXT, "existing-context"])
         self.assertEqual(
-            contexts["k3s-ansible"], K3S_KUBECONFIG["contexts"][0]["context"]
+            contexts["existing-context"],
+            OTHER_KUBECONFIG["contexts"][0]["context"],
         )
         config = yaml.safe_load(self.kubeconfig.read_text(encoding="utf-8"))
         for section in ("clusters", "users"):
-            self.assertIn(K3S_KUBECONFIG[section][0], config[section])
+            self.assertIn(OTHER_KUBECONFIG[section][0], config[section])
 
     def test_context_that_is_not_ready_is_fetched_again(self) -> None:
         self.assert_passed(self.run_playbook())
@@ -755,12 +760,6 @@ class TalosPlaybookTests(unittest.TestCase):
         self.assertFalse(self.config_dir.exists())
         self.assertFalse(self.kubeconfig.parent.exists())
         self.assertEqual(self.calls(), [])
-
-    def test_k3s_platform_stops_before_any_task(self) -> None:
-        result = self.run_playbook(platform="k3s")
-
-        self.assert_stopped_before_anything(result, "cluster_platform is talos")
-        self.assertNotIn("TASK [Create", result.stdout)
 
     def test_missing_or_blank_vault_variable_stops_before_any_task(self) -> None:
         for result in (

@@ -27,21 +27,12 @@
     storage_volume_names: []
 
   pre_tasks:
-    - name: Require the Talos platform
-      ansible.builtin.assert:
-        that: cluster_platform | default('') == 'talos'
-        fail_msg: >-
-          This playbook runs only while cluster_platform is talos, not
-          "{{ cluster_platform | default('undefined') }}".
-        quiet: true
-
-    # After going back, k3s answers at the same address.
     - name: Require the Talos context
       ansible.builtin.assert:
-        that: kube_context == kube_context_talos
+        that: kube_context == 'alexandria-talos'
         fail_msg: >-
           Refusing to run the storage restart check with context
-          {{ kube_context }}; only {{ kube_context_talos }} is allowed.
+          {{ kube_context }}; only alexandria-talos is allowed.
         quiet: true
 
     - name: Read the server of the Talos context

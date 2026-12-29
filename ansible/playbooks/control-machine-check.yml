@@ -1,7 +1,7 @@
 ---
 # A missing tool or package would otherwise stop the run after the Nodes have
 # already changed. The Python that runs this playbook also runs the localhost
-# modules and the ansible.utils filters, so the packages must be there. This
+# modules, so the packages must be there. This
 # playbook uses only ansible.builtin modules, so it loads when collections are
 # missing.
 - name: Check the control machine before a Node changes
@@ -14,17 +14,8 @@
       - community.general
       - kubernetes.core
       - ansible.posix
-      - ansible.utils
 
   tasks:
-    - name: Require a known platform
-      ansible.builtin.assert:
-        that: cluster_platform | default('') in ['k3s', 'talos']
-        fail_msg: >-
-          cluster_platform must be k3s or talos, not
-          "{{ cluster_platform | default('undefined') }}".
-        quiet: true
-
     - name: Try the required tools and Python packages
       ansible.builtin.command:
         argv: "{{ item.argv }}"
@@ -50,11 +41,9 @@
         - need: tailscale
           argv: [tailscale, version]
         - need: "talosctl {{ talos_version | default('') }}"
-          platform: talos
           argv: [talosctl, version, --client]
           output: '(?m)^\s*Tag:\s*v{{ talos_version | default("") | regex_escape }}\s*$'
           shows: 'Tag:'
-      when: item.platform | default(cluster_platform) == cluster_platform
       loop_control:
         label: "{{ item.need }}"
       register: control_machine
@@ -91,8 +80,7 @@
     - name: Find the missing Ansible collections
       ansible.builtin.set_fact:
         missing_collections: >-
-          {{ (required_collections
-              + (['k3s.orchestration'] if cluster_platform == 'k3s' else []))
+          {{ required_collections
              | reject('in', installed_collection_names) | list }}
 
     - name: Start the list of missing control machine requirements

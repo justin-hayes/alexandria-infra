@@ -29,9 +29,9 @@ checkout. The canonical trusted checkout is
   `netaddr==1.3.0`, all in the Python that runs `ansible-playbook`. The
   control-machine check that step 1 runs and `site.yml` includes first checks
   for `kubectl`, Helm 3.x, the Python packages `kubernetes` and `netaddr`,
-  `talosctl` on Talos only, `argocd`, the presence of `tofu`, `jq`, `gpg`, and
-  `tailscale`, and the required Ansible collections on both platforms (k3s also
-  requires `k3s.orchestration`), and stops before it changes a Node.
+  `talosctl` at the pinned version, `argocd`, the presence of `tofu`, `jq`,
+  `gpg`, and `tailscale`, and the required Ansible collections, and stops before
+  it changes a Node.
 - `talosctl` at the `talos_version` in `ansible/group_vars/all/vars.yml`,
   OpenTofu 1.13.13, `jq`, `gpg`, `tailscale` and `argocd`.
 - The Proxmox API endpoint and token, for the `tofu` commands. The token's
@@ -88,8 +88,7 @@ checkout. The canonical trusted checkout is
 
 ## Commands
 
-From step 3 on, most blocks are those of the
-[switch to Talos](switch-to-talos.md), so their scratch directory is
+From step 3 on, the blocks use the scratch directory
 `~/.cache/scratch/switch-to-talos`.
 
 ### 1. Check the control machine, start the clock and check the share
