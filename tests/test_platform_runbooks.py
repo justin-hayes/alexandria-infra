@@ -2190,6 +2190,7 @@ class SplitDnsFromARunbookTests(BlockRunner):
 class TalosRebuildTests(RebuildRunner):
     def test_the_rebuild_replaces_the_talos_vms_and_follows_the_switch(self) -> None:
         parts = (
+            "playbooks/control-machine-check.yml",
             "get pv,pvc -A",
             "recovery_bundle.py restore --to",
             "scripts/talos_config.py",
@@ -2211,6 +2212,10 @@ class TalosRebuildTests(RebuildRunner):
         )
         positions = [self.commands.index(part) for part in parts]
         self.assertEqual(positions, sorted(positions), parts)
+        self.assertLess(
+            self.commands.index("playbooks/control-machine-check.yml"),
+            self.commands.index("tee ~/.cache/scratch/switch-to-talos/start"),
+        )
         for gone in ("reset.yml", "k3s_cluster", "Template"):
             self.assertNotIn(gone, self.text)
         flat = re.sub(r"\s+", " ", self.text)
@@ -2333,6 +2338,8 @@ class TalosRebuildTests(RebuildRunner):
         self.assertIn("ended in repo", result.stdout)
         log = self.log.read_text(encoding="utf-8")
         for expected in (
+            "ansible-playbook -i inventory.yml --ask-vault-pass"
+            " playbooks/control-machine-check.yml --limit localhost in ansible",
             "ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml"
             " --limit localhost in ansible",
             "python3 scripts/recovery_bundle.py create --source-root",
