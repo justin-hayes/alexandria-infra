@@ -61,7 +61,7 @@ Changing `ansible/group_vars/all/vault.yml` requires a new recovery bundle as
 described in [recovery bundle](../platform/recovery-bundle.md); verify it with
 `python3 scripts/recovery_bundle.py verify`.
 
-The install needs a monitor and keyboard at the machine for this ticket only.
+The install needs a monitor and keyboard at the machine for the install only.
 Prepare a USB stick with the Fedora 45 Everything network installer, after
 checking its published checksum. The Workstation address is static at
 `192.168.0.19`, outside the router's DHCP range.
@@ -85,9 +85,12 @@ checking its published checksum. The Workstation address is static at
    static address for `workstation01`, SSH access for `justin` from
    `workstation_ssh_public_key_path`, and no passwords in the Kickstart file.
 
-3. After the restart, confirm the SSH host key at the machine's own console,
-   then press Enter to stop the serving playbook. It stops the HTTP server and
-   removes the rendered file. Remove the USB stick.
+3. After the restart, confirm the SSH host key at the machine's own console:
+   compare the fingerprint of `/etc/ssh/ssh_host_ed25519_key.pub` there with
+   the fingerprint `ssh-keyscan -t ed25519 192.168.0.19 | ssh-keygen -lf -`
+   reports from the trusted control machine. Then press Enter to stop the
+   serving playbook. It stops the HTTP server and removes the rendered file.
+   Remove the USB stick.
 
 4. From `ansible/` on the trusted control machine, configure the Workstation
    twice. `playbooks/workstation.yml` wakes it first, then installs and
