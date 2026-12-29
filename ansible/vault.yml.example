@@ -1,4 +1,4 @@
-# Example Ansible Vault entries for the PostgreSQL and object store deployments.
+# Example Ansible Vault entries for the PostgreSQL, object store and Workstation deployments.
 # Store real values in encrypted vault files outside Git, never in this file.
 # Every placeholder below must be replaced with the real value before use.
 vault_postgresql_ca_key: "replace-with-postgresql-ca-private-key"
@@ -15,3 +15,4 @@ vault_bitwarden_platform_machine_account_token: "replace-with-bitwarden-platform
 vault_bitwarden_mouseion_machine_account_token: "replace-with-bitwarden-mouseion-machine-account-token"
 vault_argocd_repository_app_private_key: "replace-with-github-app-private-key"
 vault_talos_secrets: "replace-with-talos-secrets"
+vault_workstation_disk_id: "replace-with-workstation-disk-id"
