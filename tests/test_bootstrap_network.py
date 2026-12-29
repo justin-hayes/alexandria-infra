@@ -8,6 +8,8 @@ from typing import Any
 import jinja2
 import yaml
 
+from playbook_test_support import tasks_with_ancestors
+
 
 ROOT = Path(__file__).parents[1]
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
@@ -145,18 +147,11 @@ def helm_values(
     return render(helm_task.get("values"), resolved)
 
 
-def all_tasks(tasks: list[dict]) -> list[dict]:
-    flattened: list[dict] = []
-    for task in tasks:
-        flattened.append(task)
-        for section in ("block", "rescue", "always"):
-            flattened.extend(all_tasks(task.get(section) or []))
-    return flattened
-
-
 def task_by_name(play: dict, name: str) -> dict:
     return next(
-        task for task in all_tasks(play.get("tasks", [])) if task.get("name") == name
+        task
+        for task, _ in tasks_with_ancestors(play)
+        if task.get("name") == name
     )
 
 
@@ -206,31 +201,26 @@ def socket_lb_errors(play: dict) -> list[str]:
 CONNECTIVITY_CLEANUP = "Remove the isolated Cilium connectivity namespace"
 
 
-def task_chain_with_ancestors(
-    tasks: list[dict], name: str
-) -> list[dict] | None:
-    for task in tasks:
+def task_chain_with_ancestors(play: dict, name: str) -> list[dict] | None:
+    for task, ancestors in tasks_with_ancestors(play):
         if task.get("name") == name:
-            return [task]
-        for section in ("block", "rescue", "always"):
-            chain = task_chain_with_ancestors(task.get(section) or [], name)
-            if chain is not None:
-                return [task, *chain]
+            return [*ancestors, task]
     return None
 
 
 def connectivity_cleanup_errors(play: dict) -> list[str]:
     errors: list[str] = []
-    chain = task_chain_with_ancestors(play.get("tasks", []), CONNECTIVITY_CLEANUP)
+    chain = task_chain_with_ancestors(play, CONNECTIVITY_CLEANUP)
     if chain is None:
         return [f"missing task: {CONNECTIVITY_CLEANUP}"]
     task = chain[-1]
     for item in chain:
-        where = (
-            "the removal task"
-            if item is task
-            else "an enclosing block of the removal task"
-        )
+        if item is task:
+            where = "the removal task"
+        elif item is play:
+            where = "the play of the removal task"
+        else:
+            where = "an enclosing block of the removal task"
         for key in ("ignore_errors", "failed_when"):
             if key in item:
                 errors.append(f"{where} must not set {key}")
@@ -392,10 +382,9 @@ class BootstrapNetworkTests(unittest.TestCase):
 
     def test_connectivity_namespace_removal_waits_for_deletion(self) -> None:
         play = load_playbook()
-        chain = task_chain_with_ancestors(
-            play.get("tasks", []), CONNECTIVITY_CLEANUP
-        )
+        chain = task_chain_with_ancestors(play, CONNECTIVITY_CLEANUP)
         self.assertIsNotNone(chain)
+        self.assertIs(chain[0], play)
         for item in chain:
             self.assertNotIn("ignore_errors", item)
             self.assertNotIn("failed_when", item)
@@ -416,11 +405,16 @@ class BootstrapNetworkTests(unittest.TestCase):
             task["failed_when"] = False
 
         def enclosing_block_hides_failure(play: dict) -> None:
-            chain = task_chain_with_ancestors(
-                play.get("tasks", []), CONNECTIVITY_CLEANUP
-            )
-            self.assertGreater(len(chain), 1)
-            chain[0]["ignore_errors"] = True
+            chain = task_chain_with_ancestors(play, CONNECTIVITY_CLEANUP)
+            self.assertIsNotNone(chain)
+            self.assertGreater(len(chain), 2)
+            chain[-2]["ignore_errors"] = True
+
+        def play_hides_ignore_errors(play: dict) -> None:
+            play["ignore_errors"] = True
+
+        def play_hides_failed_when(play: dict) -> None:
+            play["failed_when"] = False
 
         for mutate, expected in (
             (
@@ -431,6 +425,14 @@ class BootstrapNetworkTests(unittest.TestCase):
                 enclosing_block_hides_failure,
                 "an enclosing block of the removal task must not set "
                 "ignore_errors",
+            ),
+            (
+                play_hides_ignore_errors,
+                "the play of the removal task must not set ignore_errors",
+            ),
+            (
+                play_hides_failed_when,
+                "the play of the removal task must not set failed_when",
             ),
         ):
             with self.subTest(mutate=mutate.__name__):
