@@ -30,7 +30,7 @@ The open tickets in `alexandria-platform` are:
 - [5: Prove the private path with platform-smoke](https://github.com/justin-hayes/alexandria-platform/issues/5)
 - [6: Sign in to Argo CD with GitHub](https://github.com/justin-hayes/alexandria-platform/issues/6)
 - [7: Create the Mouseion namespace and its limits](https://github.com/justin-hayes/alexandria-platform/issues/7)
-- [8: Pin the Mouseion release and pass MouseionOnboardingReady](https://github.com/justin-hayes/alexandria-platform/issues/8)
+- [8: Pin the Mouseion release and pass its onboarding verdict](https://github.com/justin-hayes/alexandria-platform/issues/8)
 - [10: Issue the wildcard certificate](https://github.com/justin-hayes/alexandria-platform/issues/10)
 - [11: Add the Mouseion secret store](https://github.com/justin-hayes/alexandria-platform/issues/11)
 - [12: Create the shared Gateway](https://github.com/justin-hayes/alexandria-platform/issues/12)

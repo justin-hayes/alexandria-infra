@@ -1180,7 +1180,7 @@ class PlatformRunbookTests(unittest.TestCase):
                 "outside the installation returns 404 without recording its name",
             )
 
-    def test_mouseion_verdict_names_its_temporary_pods(self) -> None:
+    def test_mouseion_ready_names_what_it_needs(self) -> None:
         for name in (
             "switch-to-talos.md",
             "update-talos-nodes.md",
@@ -1189,13 +1189,14 @@ class PlatformRunbookTests(unittest.TestCase):
             prerequisites = self.runbook_texts[name].split("## Prerequisites")[1]
             flat = re.sub(r"\s+", " ", prerequisites.split("\n## ")[0])
             for expected in (
-                "`MouseionOnboardingReady` creates one temporary Pod per Node",
-                "count against the namespace's quota and pull Mouseion's images",
-                "a run that is killed can leave its Pods, and their share of the "
-                "quota, behind. [ADR 0011]"
-                "(../adr/0011-readiness-may-create-temporary-pods.md#consequences)",
+                "`MouseionReady` needs Mouseion deployed and serving",
+                "web and NLP Pods Running with their data and models, and a 200 "
+                "from the login page",
+                "applies only where the cluster runs Mouseion",
+                "a client that `db01` and `obj01` admit",
             ):
                 self.assertIn(expected, flat, name)
+            self.assertNotIn("temporary Pod", flat, name)
             self.assertNotIn("gets its gates from", self.runbook_texts[name])
             self.assertNotIn("until its gates", flat_text(self.runbook_texts[name]))
             self.assertNotIn("no gates are defined", self.runbook_texts[name])
@@ -1654,7 +1655,7 @@ class SwitchRunbookTests(unittest.TestCase):
             "scripts/issue-readonly-credential.sh",
             "--verdict BootstrapReady --report",
             "--verdict PlatformReady --report",
-            "--verdict MouseionOnboardingReady --report",
+            "--verdict MouseionReady --report",
         )
 
     def test_going_back_selects_none_before_k3s(self) -> None:
@@ -1686,7 +1687,7 @@ SHARED_WITH_THE_SWITCH = (
     ("7", "tailscale status"),
     ("7", "rbac can"),
     ("8", "storage-restart-check.yml"),
-    ("9", "--verdict MouseionOnboardingReady"),
+    ("9", "--verdict MouseionReady"),
     ("9", "osImage"),
     ("9", "plan_changes after"),
     ("9", "export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery\npython3"),
@@ -2123,7 +2124,8 @@ class TalosRebuildTests(RebuildRunner):
             "playbooks/storage-restart-check.yml",
             "--verdict BootstrapReady --report",
             "--verdict PlatformReady --report",
-            "--verdict MouseionOnboardingReady --report",
+            "tee ~/.cache/scratch/switch-to-talos/finish",
+            "--verdict MouseionReady --report",
             "plan_changes after",
             "recovery_bundle.py create --source-root /home",
         )

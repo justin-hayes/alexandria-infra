@@ -83,11 +83,11 @@ ADR 0013 §1, §5). After the retirement, dev01 has only the read-only login.
 | `DATA-10` scratch restore | [B4](backup-and-recovery.md#b4-restore) |
 | `DATA-11` checks and capacity | [B3](backup-and-recovery.md#b3-five-minute-checks) |
 | `DATA-12` separate deployment | [Scope](#scope) |
-| `READY-06` onboarding prerequisites | [Onboarding checklist](#mouseiononboardingready-postgresql-checklist) |
+| `READY-06` Mouseion readiness | [Mouseion checklist](#mouseionready-postgresql-checklist) |
 
-## MouseionOnboardingReady PostgreSQL checklist
+## MouseionReady PostgreSQL checklist
 
-The PostgreSQL part of `READY-06`, for moving Mouseion onto the cluster:
+The PostgreSQL part of `READY-06`, for Mouseion on the cluster:
 
 - [ ] The Nodes are admitted to the `mouseion` database as the `mouseion`
       login, from their exact addresses, and not as the read-only login

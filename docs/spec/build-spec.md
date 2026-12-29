@@ -135,7 +135,7 @@ empty Talos VMs.
 `db01` and `obj01` are new and empty too. Restore their data with the
 [PostgreSQL](../postgresql/backup-and-recovery.md) and
 [object storage](../garage/backup-and-recovery.md) runbooks;
-`MouseionOnboardingReady` needs both.
+`MouseionReady` needs both.
 
 For any declared Standalone VM, `site.yml` applies the Standalone VM baseline:
 LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and

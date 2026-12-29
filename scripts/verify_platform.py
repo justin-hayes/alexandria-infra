@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Platform readiness verification (ADR 0008 §4, ADR 0011)."""
+"""Platform readiness verification (ADR 0008 §4)."""
 
 from __future__ import annotations
 
@@ -45,7 +45,6 @@ POSTGRESQL_CA_RELATIVE = Path("ansible/files/postgresql-ca.crt")
 VERDICTS = (
     "BootstrapReady",
     "PlatformReady",
-    "MouseionOnboardingReady",
     "MouseionReady",
 )
 BOOTSTRAP_GATES = (
@@ -86,13 +85,6 @@ PLATFORM_GATES = (
 VERDICT_GATES: dict[str, tuple[str, ...]] = {
     "BootstrapReady": BOOTSTRAP_GATES,
     "PlatformReady": PLATFORM_GATES,
-    "MouseionOnboardingReady": PLATFORM_GATES
-    + (
-        "mouseion-boundary",
-        "mouseion-bindings",
-        "mouseion-inputs",
-        "mouseion-release",
-    ),
     "MouseionReady": PLATFORM_GATES
     + (
         "mouseion-bindings",
@@ -105,7 +97,6 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
 # A verdict also applies the allowlist entries of the verdicts it includes
 # (ADR 0008 §4).
 PREREQUISITE_VERDICTS: dict[str, tuple[str, ...]] = {
-    "MouseionOnboardingReady": ("PlatformReady",),
     "MouseionReady": ("PlatformReady",),
 }
 PLATFORM_K3S = "k3s"
@@ -172,10 +163,8 @@ ADMIN_GATES = frozenset(
         "gateway-route",
         "readonly-role",
         "argocd-local-access",
-        "mouseion-boundary",
         "mouseion-active",
         "mouseion-bindings",
-        "mouseion-release",
     }
 )
 ADMIN_KUBECONFIG = "~/.kube/config"
@@ -449,16 +438,15 @@ _MOUSEION_PATH = f"/api/v1/namespaces/{MOUSEION_NAMESPACE}"
 MOUSEION_LABELS = {
     "alexandria.io/tenancy": "workload",
     "alexandria.io/workload": "mouseion",
-    "alexandria.io/lifecycle": "admitted",
+    "alexandria.io/lifecycle": "active",
     **{
         f"pod-security.kubernetes.io/{mode}{suffix}": value
         for mode in ("enforce", "audit", "warn")
         for suffix, value in (("", "restricted"), ("-version", "v1.36"))
     },
+    "alexandria.io/gateway-access": "true",
 }
 MOUSEION_BOUNDARY_APPLICATION = "mouseion-boundary"
-MOUSEION_GATEWAY_LABEL = "alexandria.io/gateway-access"
-MOUSEION_LIFECYCLE_LABEL = "alexandria.io/lifecycle"
 MOUSEION_QUOTA = {
     "pods": "30",
     "services": "10",
@@ -644,21 +632,6 @@ MOUSEION_PODS_PATH = f"{_MOUSEION_PATH}/pods"
 IMAGE_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 OBSERVED_IMAGE_DIGEST = re.compile(r"(?:^|@)(sha256:[0-9a-f]{64})$")
 RELEASE_VERSION = re.compile(r"[0-9][A-Za-z0-9.+-]{0,63}")
-NODE_NAME = re.compile(r"[a-z0-9](?:[a-z0-9.-]{0,251}[a-z0-9])?")
-# The only Pods readiness creates (ADR 0011).
-MOUSEION_PULL_PATH = (
-    f"{_MOUSEION_PATH}/pods?fieldManager=alexandria-readiness-release"
-)
-MOUSEION_PULL_LABEL = "alexandria.io/probe"
-POD_UID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
-# The kubelet pulls one image at a time, and these are large. Both bounds are
-# approximate: they are checked between API calls, each with its own timeout.
-MOUSEION_PULL_SECONDS = 900.0
-MOUSEION_REMOVAL_SECONDS = 120.0
-MOUSEION_POLL_SECONDS = 5.0
-# Waiting reasons that the kubelet may clear by retrying, and those it cannot.
-PULL_RETRIES = frozenset({"ErrImagePull", "ImagePullBackOff"})
-PULL_FAILURES = frozenset({"ErrImageNeverPull", "InvalidImageName"})
 # What the ServiceAccount must not do, as (namespace, verb, group, resource,
 # subresource). An empty namespace asks cluster-wide.
 MOUSEION_REFUSED = tuple(
@@ -871,113 +844,6 @@ def mouseion_dry_run_probes(
     )
 
 
-def mouseion_pull_probe(
-    name: str, run: str, node: str, digests: dict[str, str]
-) -> tuple[str, str, dict[str, Any]]:
-    """A Pod that makes one Node pull the release images with no pull secret.
-
-    As (method, path, body). Every image volume is mounted: the kubelet reports
-    a failed pull only for a volume that a container mounts.
-    """
-    return (
-        "POST",
-        MOUSEION_PULL_PATH,
-        {
-            "apiVersion": "v1",
-            "kind": "Pod",
-            "metadata": {
-                "name": name,
-                "namespace": MOUSEION_NAMESPACE,
-                "labels": {MOUSEION_PULL_LABEL: run},
-            },
-            "spec": {
-                "nodeName": node,
-                "serviceAccountName": MOUSEION_SERVICE_ACCOUNT,
-                "automountServiceAccountToken": False,
-                "restartPolicy": "Never",
-                "securityContext": {
-                    "runAsNonRoot": True,
-                    "runAsUser": 65535,
-                    "seccompProfile": {"type": "RuntimeDefault"},
-                },
-                "containers": [
-                    {
-                        "name": "probe",
-                        "image": MOUSEION_PROBE_IMAGE,
-                        "command": ["/pause"],
-                        "securityContext": {
-                            "allowPrivilegeEscalation": False,
-                            "readOnlyRootFilesystem": True,
-                            "capabilities": {"drop": ["ALL"]},
-                        },
-                        "volumeMounts": [
-                            {
-                                "name": image,
-                                "mountPath": f"/pull/{image}",
-                                "readOnly": True,
-                            }
-                            for image in MOUSEION_IMAGES
-                        ],
-                    }
-                ],
-                "volumes": [
-                    {
-                        "name": image,
-                        "image": {
-                            "reference": f"{MOUSEION_IMAGE_REPOSITORY}/{image}"
-                            f"@{digests[image]}",
-                            "pullPolicy": "Always",
-                        },
-                    }
-                    for image in MOUSEION_IMAGES
-                ],
-            },
-        },
-    )
-
-
-def mouseion_pull_delete(uid: str) -> dict[str, Any]:
-    """Delete options that remove only the Pod that was created."""
-    return {
-        "apiVersion": "v1",
-        "kind": "DeleteOptions",
-        "preconditions": {"uid": uid},
-    }
-
-
-def _is_mouseion_pull_request(
-    method: str, path: str, body: dict[str, Any] | None
-) -> bool:
-    """Whether this creates or deletes a pull probe Pod, exactly as generated."""
-    try:
-        if method == "DELETE":
-            prefix = f"{_MOUSEION_PATH}/pods/"
-            uid = body["preconditions"]["uid"]
-            return (
-                path.startswith(prefix)
-                and bool(ABSENT_NAME.fullmatch(path.removeprefix(prefix)))
-                and bool(POD_UID.fullmatch(uid))
-                and body == mouseion_pull_delete(uid)
-            )
-        if method != "POST" or path != MOUSEION_PULL_PATH:
-            return False
-        name = body["metadata"]["name"]
-        run = body["metadata"]["labels"][MOUSEION_PULL_LABEL]
-        node = body["spec"]["nodeName"]
-        digests = {
-            volume["name"]: volume["image"]["reference"].rpartition("@")[2]
-            for volume in body["spec"]["volumes"]
-        }
-        return (
-            all(ABSENT_NAME.fullmatch(value) for value in (name, run))
-            and bool(NODE_NAME.fullmatch(node))
-            and all(IMAGE_DIGEST.fullmatch(digest) for digest in digests.values())
-            and body == mouseion_pull_probe(name, run, node, digests)[2]
-        )
-    except (KeyError, TypeError, AttributeError):
-        return False
-
-
 def _is_access_review(body: Any) -> bool:
     return (
         isinstance(body, dict)
@@ -992,15 +858,12 @@ def _is_access_review(body: Any) -> bool:
 def check_kubernetes_request(
     method: str, path: str, body: dict[str, Any] | None
 ) -> None:
-    """Refuse all but reads, access reviews, refusal probes, dry-run Pods and
-    the pull probe Pods of mouseion-release (ADR 0011)."""
+    """Refuse all but reads, access reviews, refusal probes and dry-run Pods."""
     if method == "GET" and body is None:
         segments = path.partition("?")[0].split("/")
         if not _CONNECT_SUBRESOURCES.intersection(segments):
             return
     if method == "POST" and path == SUBJECT_ACCESS_REVIEW_PATH and _is_access_review(body):
-        return
-    if _is_mouseion_pull_request(method, path, body):
         return
     # A probe must match exactly: method, path, query and body.
     absent = ABSENT_NAME.search(f"{path} {json.dumps(body)}")
@@ -1202,9 +1065,6 @@ class RecordedCluster:
 
     def __init__(self, answers: Any):
         self._answers = answers
-        self._replayed: dict[str, int] = {}
-        # What "$pod1", "$pod2", ... and "$run" stand for in recorded answers.
-        self._names: dict[str, str] = {}
 
     def get(self, path: str) -> Response:
         return self._recorded("GET", path)
@@ -1212,15 +1072,7 @@ class RecordedCluster:
     def probe(
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> Response:
-        if method == "POST" and path == MOUSEION_PULL_PATH and body is not None:
-            count = sum(key.startswith("$pod") for key in self._names)
-            self._names[f"$pod{count + 1}"] = body["metadata"]["name"]
-            self._names["$run"] = body["metadata"]["labels"][MOUSEION_PULL_LABEL]
-        response = self._recorded(method, path)
-        text = json.dumps(response.body)
-        for placeholder, value in self._names.items():
-            text = text.replace(f'"{placeholder}"', json.dumps(value))
-        return Response(response.status, json.loads(text))
+        return self._recorded(method, path)
 
     def _recorded(self, method: str, path: str) -> Response:
         if not isinstance(self._answers, dict):
@@ -1234,11 +1086,6 @@ class RecordedCluster:
         recorded = ABSENT_NAME.sub(ABSENT_PREFIX.rstrip("-"), path)
         key = f"{method} {recorded}"
         entry = requests.get(key)
-        # A list of answers is replayed in order, and the last one repeats.
-        if isinstance(entry, list) and entry:
-            index = self._replayed.get(key, 0)
-            self._replayed[key] = index + 1
-            entry = entry[min(index, len(entry) - 1)]
         if not isinstance(entry, dict):
             raise ClusterUnreachable(
                 f"recorded answers have no answer for {method} {path}"
@@ -2622,7 +2469,7 @@ class Evaluation:
         self._route_probe = route_probe
         self._github_client = github_client
         self._release_client = release_client
-        # The release mouseion-release probed, for the report.
+        # The release mouseion-deployed read, for the report.
         self.mouseion_release: str | None = None
 
     @property
@@ -4263,84 +4110,25 @@ def _mouseion_permission_problems(context: Evaluation) -> list[str]:
     return problems
 
 
-def _mouseion_application_problems(context: Evaluation) -> list[str]:
-    applications = _list_items(
-        context,
-        "/apis/argoproj.io/v1alpha1/applications",
-        "Argo CD Applications",
-    )
-    using = sorted(
-        _name(application)
-        for application in applications
-        if _spec(application).get("project") == MOUSEION_NAMESPACE
-    )
-    if not using:
-        return []
-    return [f"Applications use the {MOUSEION_NAMESPACE} project: " + _summarize(using)]
-
-
-def _mouseion_boundary_problems(
-    context: Evaluation,
-    *,
-    lifecycle: str,
-    gateway_access: str | None,
-    forbid_mouseion_project: bool,
-) -> list[str]:
+def _mouseion_boundary_problems(context: Evaluation) -> list[str]:
     namespace = _get_json(context, _MOUSEION_PATH, "Namespace mouseion")
     if namespace is None:
         return [f"Namespace {MOUSEION_NAMESPACE} not found"]
     labels = _labels(namespace)
-    expected = {
-        **MOUSEION_LABELS,
-        MOUSEION_LIFECYCLE_LABEL: lifecycle,
-    }
-    if gateway_access is not None:
-        expected[MOUSEION_GATEWAY_LABEL] = gateway_access
     problems: list[str] = []
-    wrong = [key for key, value in expected.items() if labels.get(key) != value]
+    wrong = [key for key, value in MOUSEION_LABELS.items() if labels.get(key) != value]
     if wrong:
         problems.append("Namespace labels wrong or missing: " + _summarize(wrong))
-    if gateway_access is None and MOUSEION_GATEWAY_LABEL in labels:
-        problems.append(f"Namespace carries {MOUSEION_GATEWAY_LABEL}")
     problems.extend(_mouseion_boundary_application_problems(context))
     problems.extend(_untracked(namespace, "", "Namespace"))
-    if forbid_mouseion_project:
-        problems.extend(_mouseion_application_problems(context))
     problems.extend(_mouseion_object_problems(context))
     problems.extend(_mouseion_dry_run_problems(context))
     problems.extend(_mouseion_permission_problems(context))
     return problems
 
 
-def gate_mouseion_boundary(context: Evaluation) -> tuple[bool, str]:
-    problems = _mouseion_boundary_problems(
-        context,
-        lifecycle="admitted",
-        gateway_access=None,
-        forbid_mouseion_project=True,
-    )
-    if problems:
-        return False, "; ".join(problems)
-    return (
-        True,
-        "Application mouseion-boundary owns Namespace mouseion, admitted without "
-        "Gateway access, with the declared labels, quota, container limits, "
-        "tokenless ServiceAccount and default deny; dry runs were refused by Pod "
-        "Security (privileged) and the LimitRange CPU maximum (5 CPUs) and "
-        f"applied the defaults; {MOUSEION_USER} is refused all "
-        f"{len(MOUSEION_REFUSED)} reviewed actions and no binding beyond the "
-        "default self-service grants reaches it; no Application uses the "
-        "mouseion project",
-    )
-
-
 def gate_mouseion_active(context: Evaluation) -> tuple[bool, str]:
-    problems = _mouseion_boundary_problems(
-        context,
-        lifecycle="active",
-        gateway_access="true",
-        forbid_mouseion_project=False,
-    )
+    problems = _mouseion_boundary_problems(context)
     if problems:
         return False, "; ".join(problems)
     return (
@@ -4936,76 +4724,6 @@ def gate_mouseion_deployed(context: Evaluation) -> tuple[bool, str]:
     )
 
 
-def _admitted_problem(pod: dict[str, Any], sent: dict[str, Any], uid: str) -> str | None:
-    """Why the cluster's Pod is not the probe that was submitted."""
-    metadata, spec, expected = _metadata(pod), _spec(pod), sent["spec"]
-    label = sent["metadata"]["labels"][MOUSEION_PULL_LABEL]
-    if metadata.get("name") != sent["metadata"]["name"] or metadata.get("uid") != uid:
-        return "Pod identity differs"
-    if metadata.get("namespace") != MOUSEION_NAMESPACE:
-        return "Pod namespace differs"
-    if _labels(pod).get(MOUSEION_PULL_LABEL) != label:
-        return "Pod lost its probe label"
-    if spec.get("imagePullSecrets"):
-        return "Pod was given an image pull Secret"
-    changed = [
-        key
-        for key in (
-            "nodeName",
-            "serviceAccountName",
-            "automountServiceAccountToken",
-            "securityContext",
-            "volumes",
-        )
-        if spec.get(key) != expected[key]
-    ]
-    changed += [
-        key
-        for key in (
-            "initContainers",
-            "ephemeralContainers",
-            "hostNetwork",
-            "hostPID",
-            "hostIPC",
-        )
-        if spec.get(key)
-    ]
-    containers = spec.get("containers")
-    wanted = expected["containers"][0]
-    if (
-        not isinstance(containers, list)
-        or len(containers) != 1
-        or not isinstance(containers[0], dict)
-    ):
-        changed.append("containers")
-    else:
-        changed += [
-            key for key, value in wanted.items() if containers[0].get(key) != value
-        ]
-    if changed:
-        return "Pod differs from the probe in " + _summarize(changed)
-    return None
-
-
-def _pull_outcome(pod: dict[str, Any]) -> tuple[str | None, str | None]:
-    """The settled outcome (empty once pulled), and a pull the kubelet retries."""
-    phase = _status(pod).get("phase")
-    if phase == "Running":
-        return "", None
-    if phase in ("Failed", "Succeeded"):
-        return f"Pod {phase}", None
-    retrying = None
-    for container in _status(pod).get("containerStatuses") or []:
-        state = container.get("state") if isinstance(container, dict) else None
-        waiting = state.get("waiting") if isinstance(state, dict) else None
-        reason = waiting.get("reason") if isinstance(waiting, dict) else None
-        if reason in PULL_FAILURES:
-            return reason, None
-        if reason in PULL_RETRIES:
-            retrying = reason
-    return None, retrying
-
-
 def _admission_refusal(status: int, body: Any) -> str | None:
     """Which check on the object refused it, or None for any other refusal."""
     if status == 422:
@@ -5022,218 +4740,6 @@ def _admission_refusal(status: int, body: Any) -> str | None:
     if re.search(r"(maximum|minimum) [a-z-]+ usage per (Container|Pod)", message):
         return "LimitRange"
     return None
-
-
-class _PullProbes:
-    """One probe Pod per Node, and the identity of each that was created."""
-
-    def __init__(
-        self, context: Evaluation, digests: dict[str, str], nodes: list[str]
-    ) -> None:
-        self.context = context
-        self.run = new_absent_name()
-        self.sent: dict[str, dict[str, Any]] = {
-            node: mouseion_pull_probe(new_absent_name(), self.run, node, digests)[2]
-            for node in nodes
-        }
-        # Name to UID, only as answered for a successful creation.
-        self.created: dict[str, str] = {}
-        # Names whose creation had no clear answer: never ours to delete.
-        self.unclear: set[str] = set()
-
-    def create(self) -> list[str]:
-        for node, body in self.sent.items():
-            name = body["metadata"]["name"]
-            self.unclear.add(name)
-            response = self.context.probe("POST", MOUSEION_PULL_PATH, body)
-            status = response.status
-            if status in (200, 201):
-                answered = response.body if isinstance(response.body, dict) else {}
-                uid = _metadata(answered).get("uid")
-                if (
-                    _name(answered) != name
-                    or not isinstance(uid, str)
-                    or not POD_UID.fullmatch(uid)
-                ):
-                    raise ClusterUnreachable(
-                        "creating a probe Pod answered without its identity"
-                    )
-                self.created[name] = uid
-                self.unclear.discard(name)
-                problem = _admitted_problem(answered, body, uid)
-                if problem:
-                    return [f"Node {node}: {problem}"]
-                continue
-            if status == 409:
-                # Someone else's Pod: leave it.
-                self.unclear.discard(name)
-                return [f"Node {node}: Pod name already exists (HTTP 409)"]
-            cause = _admission_refusal(status, response.body)
-            if status in (401, 403) and cause is None or status >= 500:
-                raise ClusterUnreachable(f"creating a probe Pod returned HTTP {status}")
-            self.unclear.discard(name)
-            return [f"Node {node}: Pod refused by {cause or 'the API'} (HTTP {status})"]
-        return []
-
-    def _listed(self) -> list[dict[str, Any]]:
-        selector = urllib.parse.quote(f"{MOUSEION_PULL_LABEL}={self.run}", safe="")
-        # Not context.get, which would cache the first answer.
-        response = self.context.probe(
-            "GET", f"{_MOUSEION_PATH}/pods?labelSelector={selector}"
-        )
-        items = response.body.get("items") if isinstance(response.body, dict) else None
-        if (
-            response.status != 200
-            or not isinstance(items, list)
-            or not all(isinstance(item, dict) for item in items)
-        ):
-            raise ClusterUnreachable(
-                f"listing the probe Pods returned HTTP {response.status}"
-            )
-        return items
-
-    def wait(self) -> list[str]:
-        """Wait for each Pod to run or fail for good."""
-        nodes = {body["metadata"]["name"]: node for node, body in self.sent.items()}
-        deadline = time.monotonic() + MOUSEION_PULL_SECONDS
-        outcomes: dict[str, str | None] = {}
-        retrying: dict[str, str] = {}
-        while True:
-            for pod in self._listed():
-                node = nodes.get(_name(pod))
-                if node is None:
-                    continue
-                name = _name(pod)
-                problem = _admitted_problem(pod, self.sent[node], self.created[name])
-                if problem:
-                    outcomes[node] = problem
-                    continue
-                outcomes[node], reason = _pull_outcome(pod)
-                if reason:
-                    retrying[node] = reason
-            if (
-                all(outcomes.get(node) is not None for node in self.sent)
-                or time.monotonic() >= deadline
-            ):
-                break
-            time.sleep(MOUSEION_POLL_SECONDS)
-        problems = []
-        for node in self.sent:
-            outcome = outcomes.get(node)
-            if outcome is None:
-                reason = f"{retrying[node]}, " if node in retrying else ""
-                problems.append(f"Node {node}: {reason}not Running in time")
-            elif outcome:
-                problems.append(f"Node {node}: {outcome}")
-        return problems
-
-    def remove(self) -> list[str]:
-        """Delete the created Pods by name and UID and confirm each is gone.
-
-        Never raises an evaluation error: an unconfirmed removal is a failure
-        of the gate."""
-        deadline = time.monotonic() + MOUSEION_REMOVAL_SECONDS
-        left = set(self.created) | self.unclear
-        undeleted = set(self.created)
-        failures: dict[str, None] = {}
-        while True:
-            for name in sorted(left):
-                path = f"{_MOUSEION_PATH}/pods/{name}"
-                with contextlib.suppress(ClusterUnreachable):
-                    if name in undeleted:
-                        response = self.context.probe(
-                            "DELETE", path, mouseion_pull_delete(self.created[name])
-                        )
-                        if response.status in (200, 202):
-                            undeleted.discard(name)
-                            pod = response.body if isinstance(response.body, dict) else {}
-                            if _labels(pod).get(MOUSEION_PULL_LABEL) != self.run:
-                                failures[f"probe Pod {name} lost its label"] = None
-                        elif response.status == 404:
-                            undeleted.discard(name)
-                        else:
-                            failures[
-                                f"deleting {name} returned HTTP {response.status}"
-                            ] = None
-                    if self.context.probe("GET", path).status == 404:
-                        left.discard(name)
-            if not left or time.monotonic() >= deadline:
-                break
-            time.sleep(MOUSEION_POLL_SECONDS)
-        if left:
-            failures[
-                f"probe Pods may remain in {MOUSEION_NAMESPACE}: "
-                + ", ".join(sorted(left))
-            ] = None
-        return list(failures)
-
-
-def _mouseion_pull_problems(
-    context: Evaluation, digests: dict[str, str], nodes: list[str]
-) -> list[str]:
-    probes = _PullProbes(context, digests, nodes)
-    failure: ClusterUnreachable | None = None
-    problems: list[str] = []
-    removal: list[str] = []
-    try:
-        problems = probes.create() or probes.wait()
-    except ClusterUnreachable as error:
-        failure = error
-    finally:
-        removal = probes.remove()
-        # An exception on its way out would otherwise hide them.
-        if removal and sys.exc_info()[0] is not None:
-            print(f"ERROR: {'; '.join(removal)}", file=sys.stderr)
-    if failure is not None:
-        if removal:
-            raise GateFailed("; ".join(removal + [str(failure)]))
-        raise failure
-    # First, so that a long report cannot cut them off.
-    return removal + problems
-
-
-def gate_mouseion_release(context: Evaluation) -> tuple[bool, str]:
-    problems = _mouseion_application_problems(context)
-    deployments = _list_items(
-        context,
-        f"/apis/apps/v1/namespaces/{MOUSEION_NAMESPACE}/deployments",
-        "Deployments",
-    )
-    if deployments:
-        problems.append(
-            f"Deployments exist in {MOUSEION_NAMESPACE}: "
-            + _summarize(sorted(map(_name, deployments)))
-        )
-    account = _get_json(
-        context,
-        f"{_MOUSEION_PATH}/serviceaccounts/{MOUSEION_SERVICE_ACCOUNT}",
-        "ServiceAccount mouseion",
-    )
-    if account is None:
-        problems.append(f"ServiceAccount {MOUSEION_SERVICE_ACCOUNT} not found")
-    elif account.get("imagePullSecrets"):
-        problems.append(
-            f"ServiceAccount {MOUSEION_SERVICE_ACCOUNT} names an image pull Secret"
-        )
-    # A gate that has already failed creates no Pod (ADR 0011).
-    if problems:
-        return False, "; ".join(problems)
-    nodes = [_name(node) for node in _list_items(context, "/api/v1/nodes", "Nodes")]
-    if len(nodes) < context.expected_nodes or not all(
-        NODE_NAME.fullmatch(node) for node in nodes
-    ):
-        return False, f"expected {context.expected_nodes} named Nodes"
-    release = _mouseion_release(context)
-    context.mouseion_release = release.summary
-    problems = _mouseion_pull_problems(context, release.digests, nodes)
-    if problems:
-        return False, "; ".join(problems)
-    return (
-        True,
-        f"each of {len(nodes)} Nodes pulled the web, NLP and dictionary images by "
-        "digest with no pull secret; the probe Pods are gone; no Application uses "
-        "the mouseion project and mouseion has no Deployment",
-    )
 
 
 def _device_label(device: dict[str, Any]) -> str:
@@ -7188,10 +6694,8 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "readonly-credential": gate_readonly_credential,
     "metrics": gate_metrics,
     "storage": gate_storage,
-    "mouseion-boundary": gate_mouseion_boundary,
     "mouseion-bindings": gate_mouseion_bindings,
     "mouseion-inputs": gate_mouseion_inputs,
-    "mouseion-release": gate_mouseion_release,
     "mouseion-active": gate_mouseion_active,
     "mouseion-deployed": gate_mouseion_deployed,
     "mouseion-serving": gate_mouseion_serving,
