@@ -26,8 +26,10 @@ need the whole machine. The readiness command also requires every **Node** to be
 ### §2 Fedora, Kickstart and Ansible
 
 The Workstation runs Fedora KDE. Kickstart installs it from the Everything network
-installer, and Ansible configures it. The cost accepted is that we own mismatches
-between the kernel and the NVIDIA driver.
+installer, and Ansible configures it. Bazzite DX was the alternative: it includes
+the driver and whole-image rollback, but it has no Sunshine RPM and fits this
+repository's Ansible less well. The cost accepted is that we own mismatches between
+the kernel and the NVIDIA driver.
 
 ### §3 The boundary
 
@@ -51,8 +53,9 @@ nobody present.
 - Because of §1 and §4, the site playbook never contacts the Workstation, so a
   sleeping machine cannot fail work on the cluster or the **Standalone VMs**. Its
   check does not feed `BootstrapReady`, `PlatformReady` or `MouseionReady`.
-- Because of §2, an update restarts the Workstation only if an NVIDIA module exists
-  for the newest installed kernel. Older kernels are kept to go back to.
+- An update restarts the Workstation only if an NVIDIA module exists for the newest
+  installed kernel, and older kernels are kept to go back to. This limits the cost
+  accepted in §2.
 - Because of §3, nothing on the Workstation may be the only copy. It has no
   backups.
 - Suspend with the NVIDIA driver is not proven yet. If it fails its test, the idle
@@ -65,8 +68,8 @@ Operating system:
 
 - **Fedora KDE, with Kickstart and Ansible**: chosen. Sunshine publishes an RPM for
   it, and it fits this repository's Ansible.
-- **Bazzite DX**: rejected. It includes the NVIDIA driver and whole-image rollback,
-  but it has no Sunshine RPM and fits this repository's Ansible less well.
+- **Bazzite DX**: rejected, for the reasons in §2. It has no Sunshine RPM and fits
+  this repository's Ansible less well.
 - **A custom Bazzite image**: rejected. It would combine rollback with version
   control, but adds an image pipeline for one machine.
 
