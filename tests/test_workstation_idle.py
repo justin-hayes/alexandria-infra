@@ -67,7 +67,19 @@ sys.stderr.write(f"stub {program}: unexpected arguments {args!r}\\n")
 raise SystemExit(2)
 """
 
-INHIBIT_HEADER = "WHO UID USER PID COMM WHAT WHY MODE\n"
+INHIBIT_COLUMNS = (
+    ("WHO", 14),
+    ("UID", 5),
+    ("USER", 9),
+    ("PID", 5),
+    ("COMM", 13),
+    ("WHAT", 23),
+    ("WHY", 21),
+    ("MODE", 5),
+)
+INHIBIT_HEADER = "".join(
+    name.ljust(width) for name, width in INHIBIT_COLUMNS
+) + "\n"
 
 
 def inhibitor_row(
@@ -75,7 +87,19 @@ def inhibitor_row(
     mode: str = "block",
     why: str = "test",
 ) -> str:
-    return f"who 1000 justin 123 job {what} {why} {mode}\n"
+    values = {
+        "WHO": "who",
+        "UID": "1000",
+        "USER": "justin",
+        "PID": "123",
+        "COMM": "job",
+        "WHAT": what,
+        "WHY": why,
+        "MODE": mode,
+    }
+    return "".join(
+        values[name].ljust(width) for name, width in INHIBIT_COLUMNS
+    ) + "\n"
 
 
 class WorkstationIdleSleepTests(unittest.TestCase):

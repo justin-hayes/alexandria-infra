@@ -113,6 +113,45 @@ def stream_busy() -> bool | None:
     return any(count > 0 for count in counts)
 
 
+def inhibitor_fields(
+    line: str,
+    header_fields: list[str],
+    header_starts: list[int],
+    header_indices: dict[str, int],
+) -> list[str] | None:
+    fields = line.split()
+    if len(fields) == len(header_fields):
+        candidate = fields
+    else:
+        if len(fields) <= len(header_fields):
+            return None
+        if len(line) < header_starts[-1] + 1:
+            return None
+        candidate = []
+        for index, start in enumerate(header_starts):
+            end = (
+                header_starts[index + 1]
+                if index + 1 < len(header_starts)
+                else len(line)
+            )
+            value = line[start:end].strip()
+            if not value:
+                return None
+            candidate.append(value)
+    uid = candidate[header_indices["UID"]]
+    pid = candidate[header_indices["PID"]]
+    what = candidate[header_indices["WHAT"]]
+    mode = candidate[header_indices["MODE"]]
+    if (
+        not WHOLE_NUMBER.fullmatch(uid)
+        or not WHOLE_NUMBER.fullmatch(pid)
+        or not what
+        or mode not in ("block", "delay")
+    ):
+        return None
+    return candidate
+
+
 def inhibitor_busy() -> bool | None:
     """True for a blocking sleep inhibitor, False if none, None if unreadable."""
     result = run_command(["systemd-inhibit", "--list", "--no-pager"])
@@ -120,36 +159,40 @@ def inhibitor_busy() -> bool | None:
         return None
     lines = result.stdout.splitlines()
     header_index = -1
-    what_index = -1
-    mode_index = -1
+    header_fields: list[str] = []
+    header_starts: list[int] = []
+    header_indices: dict[str, int] = {}
     for index, line in enumerate(lines):
         fields = line.split()
-        if (
-            "WHO" in fields
-            and "WHAT" in fields
-            and "MODE" in fields
-            and fields[-1] == "MODE"
-        ):
+        required = ("WHO", "UID", "USER", "PID", "COMM", "WHAT", "WHY", "MODE")
+        if all(name in fields for name in required) and fields[-1] == "MODE":
             header_index = index
-            what_index = fields.index("WHAT")
-            mode_index = fields.index("MODE")
+            header_fields = fields
+            header_starts = [
+                match.start() for match in re.finditer(r"\S+", line)
+            ]
+            header_indices = {
+                name: fields.index(name) for name in required
+            }
             break
     if header_index < 0:
         return None
     busy = False
+    what_index = header_indices["WHAT"]
+    mode_index = header_indices["MODE"]
     for line in lines[header_index + 1 :]:
         text = line.strip()
         if not text:
             continue
         if INHIBIT_FOOTER.fullmatch(text):
             continue
-        fields = text.split()
-        if len(fields) <= what_index or len(fields) <= mode_index:
+        fields = inhibitor_fields(
+            line, header_fields, header_starts, header_indices
+        )
+        if fields is None:
             return None
         what = fields[what_index]
-        mode = fields[-1]
-        if mode not in ("block", "delay"):
-            return None
+        mode = fields[mode_index]
         if mode == "block" and "sleep" in what.split(":"):
             busy = True
     return busy

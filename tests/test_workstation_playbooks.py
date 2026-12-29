@@ -1999,8 +1999,8 @@ raise SystemExit(0)
             task_index(play, "Report the nvidia gate"),
             task_index(play, "Report the desktop-session gate"),
             task_index(play, "Report the display gate"),
-            task_index(play, "Report the idle-sleep gate"),
             task_index(play, "Report the sunshine gate"),
+            task_index(play, "Report the idle-sleep gate"),
         ]
         self.assertEqual(reports, sorted(reports))
         fail = task_by_name(play, "Fail when any Workstation gate failed")
@@ -2146,8 +2146,8 @@ raise SystemExit(0)
                 "nvidia: PASS",
                 "desktop-session: PASS",
                 "display: PASS",
-                "idle-sleep: PASS",
                 "sunshine: PASS",
+                "idle-sleep: PASS",
             ],
         )
         self.assertRegex(result.stdout, r"localhost\s+:.*changed=0")
@@ -2180,13 +2180,13 @@ raise SystemExit(0)
                 "nvidia: FAIL (no SSH)",
                 "desktop-session: FAIL (no SSH)",
                 "display: FAIL (no SSH)",
-                "idle-sleep: FAIL (no SSH)",
                 "sunshine: FAIL (no SSH)",
+                "idle-sleep: FAIL (no SSH)",
             ],
         )
         self.assertIn(
             "Workstation check failed: ssh, ports, wake-armed, nvidia, "
-            "desktop-session, display, idle-sleep, sunshine",
+            "desktop-session, display, sunshine, idle-sleep",
             output,
         )
 
@@ -2210,8 +2210,8 @@ raise SystemExit(0)
         self.assertEqual(gates[3], "nvidia: PASS")
         self.assertEqual(gates[4], "desktop-session: PASS")
         self.assertEqual(gates[5], "display: PASS")
-        self.assertEqual(gates[6], "idle-sleep: PASS")
-        self.assertEqual(gates[7], "sunshine: PASS")
+        self.assertEqual(gates[6], "sunshine: PASS")
+        self.assertEqual(gates[7], "idle-sleep: PASS")
         self.assertIn("Workstation check failed: ports", output)
 
     def test_open_unlisted_port_fails_ports(self) -> None:
@@ -2239,8 +2239,8 @@ raise SystemExit(0)
                 "nvidia: PASS",
                 "desktop-session: PASS",
                 "display: PASS",
-                "idle-sleep: PASS",
                 "sunshine: PASS",
+                "idle-sleep: PASS",
             ],
         )
 
@@ -2262,8 +2262,8 @@ raise SystemExit(0)
         self.assertEqual(gates[3], "nvidia: PASS")
         self.assertEqual(gates[4], "desktop-session: PASS")
         self.assertEqual(gates[5], "display: PASS")
-        self.assertEqual(gates[6], "idle-sleep: PASS")
-        self.assertEqual(gates[7], "sunshine: PASS")
+        self.assertEqual(gates[6], "sunshine: PASS")
+        self.assertEqual(gates[7], "idle-sleep: PASS")
 
     def test_firewall_lists_must_equal_the_allowed_lan_rich_rules(self) -> None:
         allowed = listening_tcp_socket()
@@ -2296,8 +2296,8 @@ raise SystemExit(0)
                 self.assertEqual(gates[3], "nvidia: PASS")
                 self.assertEqual(gates[4], "desktop-session: PASS")
                 self.assertEqual(gates[5], "display: PASS")
-                self.assertEqual(gates[6], "idle-sleep: PASS")
-                self.assertEqual(gates[7], "sunshine: PASS")
+                self.assertEqual(gates[6], "sunshine: PASS")
+                self.assertEqual(gates[7], "idle-sleep: PASS")
 
     def test_wake_armed_gate_reports_failure_and_reason(self) -> None:
         allowed = listening_tcp_socket()
@@ -2333,8 +2333,8 @@ raise SystemExit(0)
                         "nvidia: PASS",
                         "desktop-session: PASS",
                         "display: PASS",
-                        "idle-sleep: PASS",
                         "sunshine: PASS",
+                        "idle-sleep: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: wake-armed", output)
@@ -2389,8 +2389,8 @@ raise SystemExit(0)
                         f"nvidia: FAIL ({reason})",
                         "desktop-session: PASS",
                         "display: PASS",
-                        "idle-sleep: PASS",
                         "sunshine: PASS",
+                        "idle-sleep: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: nvidia", output)
@@ -2558,8 +2558,8 @@ raise SystemExit(0)
                         "nvidia: PASS",
                         "desktop-session: PASS",
                         "display: PASS",
-                        expected_line,
                         "sunshine: PASS",
+                        expected_line,
                     ],
                 )
                 self.assertIn("Workstation check failed: idle-sleep", output)
@@ -3046,8 +3046,8 @@ raise SystemExit(2)
                 "nvidia: PASS",
                 "desktop-session: PASS",
                 "display: PASS",
-                "idle-sleep: PASS",
                 "sunshine: PASS",
+                "idle-sleep: PASS",
             ],
         )
         calls = self.ssh_calls()
@@ -3143,8 +3143,8 @@ raise SystemExit(2)
                         "nvidia: PASS",
                         expected_line,
                         "display: PASS",
-                        "idle-sleep: PASS",
                         "sunshine: PASS",
+                        "idle-sleep: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: desktop-session", output)
@@ -3221,8 +3221,8 @@ raise SystemExit(2)
                 "nvidia: PASS",
                 "desktop-session: PASS",
                 "display: PASS",
-                "idle-sleep: PASS",
                 "sunshine: PASS",
+                "idle-sleep: PASS",
             ],
         )
         calls = self.ssh_calls()
@@ -3262,7 +3262,7 @@ raise SystemExit(2)
         self.assertEqual(colored_result.returncode, 0, colored_stdout)
         self.assertEqual(
             colored_gates[-3:],
-            ["display: PASS", "idle-sleep: PASS", "sunshine: PASS"],
+            ["display: PASS", "sunshine: PASS", "idle-sleep: PASS"],
         )
 
         cases = {
@@ -3329,8 +3329,8 @@ raise SystemExit(2)
                         "nvidia: PASS",
                         "desktop-session: PASS",
                         expected_line,
-                        "idle-sleep: PASS",
                         sunshine_line,
+                        "idle-sleep: PASS",
                     ],
                 )
                 if label == "desktop user id unreadable":
@@ -3892,8 +3892,8 @@ raise SystemExit(0)
                 "nvidia: PASS",
                 "desktop-session: PASS",
                 "display: PASS",
-                "idle-sleep: PASS",
                 "sunshine: PASS",
+                "idle-sleep: PASS",
             ],
         )
         calls = self.ssh_calls()
@@ -3942,8 +3942,8 @@ raise SystemExit(0)
                         "nvidia: PASS",
                         "desktop-session: PASS",
                         "display: PASS",
-                        "idle-sleep: PASS",
                         expected_line,
+                        "idle-sleep: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: sunshine", output)

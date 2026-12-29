@@ -778,6 +778,136 @@
       ansible.builtin.debug:
         msg: "{{ workstation_display_gate_line }}"
 
+    # Gate sunshine: the Sunshine user service is active for desktop and the
+    # binary reports the pinned version.
+    - name: Start the sunshine query results as failed
+      ansible.builtin.set_fact:
+        workstation_sunshine_uid_rc: 1
+        workstation_sunshine_uid: ""
+        workstation_sunshine_service_rc: 1
+        workstation_sunshine_service_stdout: ""
+        workstation_sunshine_version_rc: 1
+        workstation_sunshine_version_stdout: ""
+        workstation_sunshine_fail_reasons: []
+
+    - name: Read the desktop user id for Sunshine over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'id', '-u', 'desktop'] }}"
+      register: workstation_sunshine_uid_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the desktop user id for Sunshine over SSH
+      ansible.builtin.set_fact:
+        workstation_sunshine_uid_rc: >-
+          {{ workstation_sunshine_uid_query.rc | default(1) }}
+        workstation_sunshine_uid: >-
+          {{ workstation_sunshine_uid_query.stdout | default('') | trim }}
+      when: workstation_ssh_ok
+
+    - name: Read the Sunshine user service state over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'sudo', '-u', 'desktop', 'env',
+             'XDG_RUNTIME_DIR=/run/user/' ~ (workstation_sunshine_uid | string),
+             'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' ~ (workstation_sunshine_uid | string) ~ '/bus',
+             'systemctl', '--user', 'is-active', 'app-dev.lizardbyte.app.Sunshine.service'] }}
+      register: workstation_sunshine_service_query
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_uid_rc | int) == 0
+        - (workstation_sunshine_uid | length) > 0
+      failed_when: false
+      changed_when: false
+
+    - name: Record the Sunshine user service state
+      ansible.builtin.set_fact:
+        workstation_sunshine_service_rc: >-
+          {{ workstation_sunshine_service_query.rc | default(1) }}
+        workstation_sunshine_service_stdout: >-
+          {{ workstation_sunshine_service_query.stdout | default('') }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_uid_rc | int) == 0
+        - (workstation_sunshine_uid | length) > 0
+
+    - name: Read the Sunshine version over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'sunshine', '--version'] }}"
+      register: workstation_sunshine_version_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the Sunshine version
+      ansible.builtin.set_fact:
+        workstation_sunshine_version_rc: >-
+          {{ workstation_sunshine_version_query.rc | default(1) }}
+        workstation_sunshine_version_stdout: >-
+          {{ workstation_sunshine_version_query.stdout | default('') }}
+      when: workstation_ssh_ok
+
+    - name: Record a Sunshine desktop user id failure reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + ['cannot read desktop user id'] }}
+      when:
+        - workstation_ssh_ok
+        - >-
+          (workstation_sunshine_uid_rc | int) != 0
+          or (workstation_sunshine_uid | length) == 0
+
+    - name: Record an inactive Sunshine service reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + ['Sunshine service is not active'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_uid_rc | int) == 0
+        - (workstation_sunshine_uid | length) > 0
+        - >-
+          (workstation_sunshine_service_rc | int) != 0
+          or (workstation_sunshine_service_stdout | trim) != 'active'
+
+    - name: Record an unreadable Sunshine version reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + ['cannot read Sunshine version'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_version_rc | int) != 0
+
+    - name: Record a Sunshine version mismatch reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + [
+               'Sunshine version does not match ' ~ workstation_sunshine_version
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_version_rc | int) == 0
+        - workstation_sunshine_version not in workstation_sunshine_version_stdout
+
+    - name: Record the sunshine gate result
+      ansible.builtin.set_fact:
+        workstation_sunshine_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_sunshine_fail_reasons | length) == 0 }}
+        workstation_sunshine_gate_line: >-
+          {{ 'sunshine: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('sunshine: FAIL ('
+                   ~ (workstation_sunshine_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_sunshine_fail_reasons | length) > 0
+                   else 'sunshine: PASS') }}
+
+    - name: Report the sunshine gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_sunshine_gate_line }}"
+
     # Gate idle-sleep: the idle sleep timer is active and its last run
     # succeeded less than two minutes ago.
     - name: Start the idle sleep query results as failed
@@ -980,136 +1110,6 @@
       ansible.builtin.debug:
         msg: "{{ workstation_idle_sleep_gate_line }}"
 
-    # Gate sunshine: the Sunshine user service is active for desktop and the
-    # binary reports the pinned version.
-    - name: Start the sunshine query results as failed
-      ansible.builtin.set_fact:
-        workstation_sunshine_uid_rc: 1
-        workstation_sunshine_uid: ""
-        workstation_sunshine_service_rc: 1
-        workstation_sunshine_service_stdout: ""
-        workstation_sunshine_version_rc: 1
-        workstation_sunshine_version_stdout: ""
-        workstation_sunshine_fail_reasons: []
-
-    - name: Read the desktop user id for Sunshine over SSH
-      ansible.builtin.command:
-        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'id', '-u', 'desktop'] }}"
-      register: workstation_sunshine_uid_query
-      when: workstation_ssh_ok
-      failed_when: false
-      changed_when: false
-
-    - name: Record the desktop user id for Sunshine over SSH
-      ansible.builtin.set_fact:
-        workstation_sunshine_uid_rc: >-
-          {{ workstation_sunshine_uid_query.rc | default(1) }}
-        workstation_sunshine_uid: >-
-          {{ workstation_sunshine_uid_query.stdout | default('') | trim }}
-      when: workstation_ssh_ok
-
-    - name: Read the Sunshine user service state over SSH
-      ansible.builtin.command:
-        argv: >-
-          {{ workstation_ssh_options + [
-             workstation_ssh_target,
-             'sudo', '-u', 'desktop', 'env',
-             'XDG_RUNTIME_DIR=/run/user/' ~ (workstation_sunshine_uid | string),
-             'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' ~ (workstation_sunshine_uid | string) ~ '/bus',
-             'systemctl', '--user', 'is-active', 'app-dev.lizardbyte.app.Sunshine.service'] }}
-      register: workstation_sunshine_service_query
-      when:
-        - workstation_ssh_ok
-        - (workstation_sunshine_uid_rc | int) == 0
-        - (workstation_sunshine_uid | length) > 0
-      failed_when: false
-      changed_when: false
-
-    - name: Record the Sunshine user service state
-      ansible.builtin.set_fact:
-        workstation_sunshine_service_rc: >-
-          {{ workstation_sunshine_service_query.rc | default(1) }}
-        workstation_sunshine_service_stdout: >-
-          {{ workstation_sunshine_service_query.stdout | default('') }}
-      when:
-        - workstation_ssh_ok
-        - (workstation_sunshine_uid_rc | int) == 0
-        - (workstation_sunshine_uid | length) > 0
-
-    - name: Read the Sunshine version over SSH
-      ansible.builtin.command:
-        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'sunshine', '--version'] }}"
-      register: workstation_sunshine_version_query
-      when: workstation_ssh_ok
-      failed_when: false
-      changed_when: false
-
-    - name: Record the Sunshine version
-      ansible.builtin.set_fact:
-        workstation_sunshine_version_rc: >-
-          {{ workstation_sunshine_version_query.rc | default(1) }}
-        workstation_sunshine_version_stdout: >-
-          {{ workstation_sunshine_version_query.stdout | default('') }}
-      when: workstation_ssh_ok
-
-    - name: Record a Sunshine desktop user id failure reason
-      ansible.builtin.set_fact:
-        workstation_sunshine_fail_reasons: >-
-          {{ workstation_sunshine_fail_reasons + ['cannot read desktop user id'] }}
-      when:
-        - workstation_ssh_ok
-        - >-
-          (workstation_sunshine_uid_rc | int) != 0
-          or (workstation_sunshine_uid | length) == 0
-
-    - name: Record an inactive Sunshine service reason
-      ansible.builtin.set_fact:
-        workstation_sunshine_fail_reasons: >-
-          {{ workstation_sunshine_fail_reasons + ['Sunshine service is not active'] }}
-      when:
-        - workstation_ssh_ok
-        - (workstation_sunshine_uid_rc | int) == 0
-        - (workstation_sunshine_uid | length) > 0
-        - >-
-          (workstation_sunshine_service_rc | int) != 0
-          or (workstation_sunshine_service_stdout | trim) != 'active'
-
-    - name: Record an unreadable Sunshine version reason
-      ansible.builtin.set_fact:
-        workstation_sunshine_fail_reasons: >-
-          {{ workstation_sunshine_fail_reasons + ['cannot read Sunshine version'] }}
-      when:
-        - workstation_ssh_ok
-        - (workstation_sunshine_version_rc | int) != 0
-
-    - name: Record a Sunshine version mismatch reason
-      ansible.builtin.set_fact:
-        workstation_sunshine_fail_reasons: >-
-          {{ workstation_sunshine_fail_reasons + [
-               'Sunshine version does not match ' ~ workstation_sunshine_version
-             ] }}
-      when:
-        - workstation_ssh_ok
-        - (workstation_sunshine_version_rc | int) == 0
-        - workstation_sunshine_version not in workstation_sunshine_version_stdout
-
-    - name: Record the sunshine gate result
-      ansible.builtin.set_fact:
-        workstation_sunshine_ok: >-
-          {{ workstation_ssh_ok
-             and (workstation_sunshine_fail_reasons | length) == 0 }}
-        workstation_sunshine_gate_line: >-
-          {{ 'sunshine: FAIL (no SSH)' if not workstation_ssh_ok
-             else ('sunshine: FAIL ('
-                   ~ (workstation_sunshine_fail_reasons | join('; '))
-                   ~ ')'
-                   if (workstation_sunshine_fail_reasons | length) > 0
-                   else 'sunshine: PASS') }}
-
-    - name: Report the sunshine gate
-      ansible.builtin.debug:
-        msg: "{{ workstation_sunshine_gate_line }}"
-
     - name: Collect the failed Workstation gates
       ansible.builtin.set_fact:
         workstation_failed_gates: >-
@@ -1119,8 +1119,8 @@
              + ([ 'nvidia' ] if not workstation_nvidia_ok else [])
              + ([ 'desktop-session' ] if not workstation_desktop_session_ok else [])
              + ([ 'display' ] if not workstation_display_ok else [])
-             + ([ 'idle-sleep' ] if not workstation_idle_sleep_ok else [])
-             + ([ 'sunshine' ] if not workstation_sunshine_ok else []) }}
+             + ([ 'sunshine' ] if not workstation_sunshine_ok else [])
+             + ([ 'idle-sleep' ] if not workstation_idle_sleep_ok else []) }}
 
     - name: Fail when any Workstation gate failed
       ansible.builtin.fail:
