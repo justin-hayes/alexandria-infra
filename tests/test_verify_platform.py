@@ -110,9 +110,6 @@ MOUSEION_PODS = "/api/v1/namespaces/mouseion/pods"
 MOUSEION_PODS_KEY = f"GET {MOUSEION_PODS}"
 MOUSEION_LOGIN_KEY = "https://mouseion.apps.justinhayes.me:443/login"
 MOUSEION_RESOLVER_KEY = "A mouseion.apps.justinhayes.me"
-MOUSEION_READINESS_ISSUE = (
-    "https://github.com/justin-hayes/alexandria-infra/issues/308"
-)
 MOUSEION_PULL_CREATE_KEY = (
     f"POST {MOUSEION_PODS}?fieldManager=alexandria-readiness-release"
 )
@@ -4014,11 +4011,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 "BootstrapReady": {},
                 "PlatformReady": {},
                 "MouseionOnboardingReady": {},
-                "MouseionReady": {
-                    "mouseion-active": MOUSEION_READINESS_ISSUE,
-                    "mouseion-deployed": MOUSEION_READINESS_ISSUE,
-                    "mouseion-serving": MOUSEION_READINESS_ISSUE,
-                },
+                "MouseionReady": {},
             },
         )
         self.assertEqual(self.verify.validate_allowlist(allowlist), [])
@@ -4828,7 +4821,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("FAIL mouseion-active", output)
         self.assertIn("MouseionReady: withheld", output)
 
-    def test_mouseion_ready_is_withheld_by_exactly_the_three_new_gates_before_the_move(
+    def test_mouseion_ready_is_withheld_when_mouseion_does_not_run_on_the_cluster(
         self,
     ) -> None:
         answers = self.build_mouseion_ready_answers()
@@ -4861,7 +4854,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ["FAIL mouseion-active", "FAIL mouseion-deployed", "FAIL mouseion-serving"],
         )
         for line in failures:
-            self.assertIn(f"[allowlisted: {MOUSEION_READINESS_ISSUE}]", line)
+            self.assertNotIn("[allowlisted:", line)
 
     def test_a_platform_allowlist_entry_withholds_every_mouseion_verdict(
         self,

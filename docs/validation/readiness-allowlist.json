@@ -2,9 +2,5 @@
   "BootstrapReady": {},
   "PlatformReady": {},
   "MouseionOnboardingReady": {},
-  "MouseionReady": {
-    "mouseion-active": "https://github.com/justin-hayes/alexandria-infra/issues/308",
-    "mouseion-deployed": "https://github.com/justin-hayes/alexandria-infra/issues/308",
-    "mouseion-serving": "https://github.com/justin-hayes/alexandria-infra/issues/308"
-  }
+  "MouseionReady": {}
 }
