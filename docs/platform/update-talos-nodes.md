@@ -14,8 +14,7 @@ is `/home/justin/Code/alexandria-infra`; every command block starts there.
 
 ## Prerequisites
 
-- The committed `cluster_platform` and the `running_nodes` default in
-  `tofu/variables.tf` are `talos`, the three Nodes are Ready, and
+- The committed `cluster_platform` is `talos`, the three Nodes are Ready, and
   `BootstrapReady` is granted before you start.
 - The tools and Python packages of
   [rebuild from empty Nodes](rebuild-from-empty-nodes.md#prerequisites), and
@@ -68,7 +67,7 @@ Do the Talos patch or the Kubernetes patch, then
    ```
 
    Some tests repeat the version, among them
-   `tofu/running_nodes.tftest.hcl`, `tests/test_talos_config.py` and the fake
+   `tofu/nodes.tftest.hcl`, `tests/test_talos_config.py` and the fake
    tools in `tests/test_talos_playbook.py`. List every place with the old version
    and change them in the same pull request:
 
@@ -302,7 +301,7 @@ Then replace the VM as in
 [step 5 of the rebuild runbook](rebuild-from-empty-nodes.md#5-replace-the-three-talos-vms),
 from the definition of `plan_changes` on. In place of its `NODES` block, name the
 one Node, here the Worker `node02`, and set `NODES=node02` on the Proxmox host
-too. The target keeps `running_nodes=none` off the other Nodes:
+too. The target keeps `stopped_nodes` off the other Nodes:
 
 ```bash
 NODES=node02

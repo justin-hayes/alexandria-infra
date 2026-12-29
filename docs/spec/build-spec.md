@@ -2,8 +2,7 @@
 
 How to build the homelab's VMs on an empty Proxmox host (PVE 9.2.10, template
 `9000 debian-13-cloud`, Debian 13). It is not for a host that already has Node
-VMs: to move from k3s use [switch to Talos](../platform/switch-to-talos.md), and
-to rebuild the cluster use
+VMs: to rebuild the cluster use
 [rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md).
 
 ## 0. Prereqs on the control machine
@@ -51,8 +50,8 @@ else
 fi
 ```
 
-Go on only after `no Node VM exists`. Otherwise stop, and use the switch or the
-rebuild runbook.
+Go on only after `no Node VM exists`. Otherwise stop, and use the rebuild
+runbook.
 
 An empty host has lost its VMs. On the control machine, work in one terminal in a
 clean clone, with the recovery share mounted as in
@@ -80,6 +79,22 @@ find "$RESTORE_DIR/tofu/external" -maxdepth 1 -type f \
 rm -rf "$RESTORE_DIR"
 ```
 
+The apply creates every Node VM stopped, so that no Node runs before its firewall
+is set. The committed configuration always starts them, so `stopped_nodes` runs
+one command with a temporary override file that stops them. If the terminal closes
+while it runs, delete `tofu/stopped_override.tf` before any other plan.
+
+```bash
+stopped_nodes() {
+  (
+    trap 'rm -f stopped_override.tf' EXIT
+    printf 'module "talos_vm" {\n  started = false\n  on_boot = false\n}\n' \
+      >stopped_override.tf || { echo "STOP: no override file, nothing was run"; exit 1; }
+    "$@"
+  )
+}
+```
+
 If the new host differs, correct the endpoint, node name and SSH key in
 `tofu/terraform.tfvars`. Then:
 
@@ -90,7 +105,7 @@ export PROXMOX_VE_ENDPOINT=...
 export PROXMOX_VE_INSECURE=true
 read -rsp 'Proxmox API token: ' PROXMOX_VE_API_TOKEN && export PROXMOX_VE_API_TOKEN; echo
 tofu init
-tofu apply -var running_nodes=none
+stopped_nodes tofu apply
 cd ..
 ```
 
@@ -110,24 +125,15 @@ If `create` finds no state file and the `qm list` check above still prints
 [rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md), then repeat
 the apply and the bundle in the same checkout.
 
-`running_nodes=none` creates every Node VM stopped, so that no Node runs before
-its firewall is set. The configuration declares the three Talos VMs that are the
-cluster's Nodes, and the three k3s VMs below, cloned from template
-`9000 debian-13-cloud` on `local-lvm`:
-
-| name   | role   | ipv4           | cores | ram  | disk |
-|--------|--------|----------------|-------|------|------|
-| node01 | master | 192.168.0.10/24 | 4     | 8 GB | 32 G |
-| node02 | worker | 192.168.0.11/24 | 4     | 8 GB | 32 G |
-| node03 | worker | 192.168.0.12/24 | 4     | 8 GB | 32 G |
-
-Cloud-init seeds hostname, user `justin`, SSH key, static IP, DNS. Serial device + qemu-guest-agent already present.
+The configuration declares the three Talos VMs that are the cluster's Nodes, and
+the Standalone VMs `db01` and `obj01`, cloned from template
+`9000 debian-13-cloud` on `local-lvm`. Cloud-init seeds the hostname, user
+`justin`, SSH key, static IP and DNS of the Standalone VMs.
 
 ## 2. Install the cluster
 
-The cluster runs Talos Linux on its own three VMs, at the same addresses as the
-k3s VMs above, which stay stopped. How they are created from the pinned Talos
-image, configured, and verified is in
+The cluster runs Talos Linux on its own three VMs. How they are created from the
+pinned Talos image, configured, and verified is in
 [rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md). Follow it
 from step 1, in the same checkout, and skip step 3. Its step 5 replaces the new,
 empty Talos VMs.

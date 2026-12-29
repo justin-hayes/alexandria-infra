@@ -3,7 +3,6 @@ locals {
   talos_image_url      = "https://factory.talos.dev/image/376567988ad370138ad8b2698212367b8edcb69b5fd68c80be1f2ec7d603b4ba/v1.15.0/nocloud-amd64.qcow2"
   talos_image_checksum = "20b23aedc2f89b16011c378bcc0fdb3841d588d18a6b5eda933023bc76a38482"
 
-  # They take over the k3s Node addresses, so the two sets never run together.
   talos_nodes = {
     node01 = { name = "talos-node01", address = "192.168.0.10/24" }
     node02 = { name = "talos-node02", address = "192.168.0.11/24" }
@@ -21,26 +20,6 @@ locals {
   ]
 }
 
-module "vm" {
-  source = "./modules/vm"
-
-  for_each = var.nodes
-
-  proxmox_node = var.proxmox_node
-  vm_name      = each.value.name
-  template_id  = var.template_vm_id
-  datastore_id = var.datastore_id
-  cores        = var.node_cores
-  memory       = var.node_memory
-  ipv4         = "${each.value.ipv4}/${var.node_subnet}"
-  gateway      = var.node_gateway
-  dns_servers  = var.dns_servers
-  ci_user      = var.ci_user
-  ssh_key      = var.ssh_public_key
-  started      = var.running_nodes == "k3s"
-  on_boot      = var.running_nodes == "k3s"
-}
-
 resource "proxmox_download_file" "talos_image" {
   content_type       = "import"
   datastore_id       = "local"
@@ -50,6 +29,8 @@ resource "proxmox_download_file" "talos_image" {
   checksum_algorithm = "sha256"
 }
 
+# The Nodes always run. While a runbook creates a Node, a temporary override file
+# sets `started` and `on_boot` to false until the firewall of the VM exists.
 module "talos_vm" {
   source   = "./modules/talos-vm"
   for_each = local.talos_nodes
@@ -63,8 +44,6 @@ module "talos_vm" {
   memory                   = 8192
   disk_size                = 64
   image                    = proxmox_download_file.talos_image.id
-  started                  = var.running_nodes == "talos"
-  on_boot                  = var.running_nodes == "talos"
   firewall_allowed_sources = local.talos_firewall_sources
 }
 
@@ -87,9 +66,4 @@ module "standalone_vm" {
   dns_servers    = var.dns_servers
   ci_user        = var.ci_user
   ssh_key        = var.ssh_public_key
-}
-
-moved {
-  from = module.node
-  to   = module.vm
 }
