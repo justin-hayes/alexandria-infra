@@ -1,0 +1,31 @@
+{
+  "probe": {
+    "resolver": {
+      "queries": {
+        "A grafana.apps.justinhayes.me": {
+          "rcode": "NOERROR",
+          "answers": [
+            {
+              "name": "grafana.apps.justinhayes.me.",
+              "type": "A",
+              "ttl": 0,
+              "data": "192.168.0.240"
+            }
+          ]
+        }
+      }
+    },
+    "http": {
+      "https_requests": {
+        "https://grafana.apps.justinhayes.me:443/api/health": {
+          "status": 200,
+          "body": "{\"database\":\"ok\",\"version\":\"12.4.0\"}"
+        },
+        "https://grafana.apps.justinhayes.me:443/api/search": {
+          "status": 401,
+          "body": "{\"message\":\"Unauthorized\"}"
+        }
+      }
+    }
+  }
+}

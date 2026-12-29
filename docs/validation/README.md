@@ -293,8 +293,8 @@ one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, `readonly-role`,
-`argocd-sso`, `argocd-local-access`, `readonly-credential`, `metrics`, and
-`storage`. All seventeen are implemented:
+`argocd-sso`, `argocd-local-access`, `readonly-credential`, `metrics`,
+`storage`, and `grafana-access`. All eighteen are implemented:
 `certificates-internal` passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
@@ -444,6 +444,10 @@ StorageClass is marked as the default by either
 `storageclass.beta.kubernetes.io/is-default-class: "true"`, named `local-path`,
 with provisioner `rancher.io/local-path`; other non-default StorageClasses are
 allowed. An authorization or server error is an evaluation error.
+`grafana-access` resolves `grafana.apps.justinhayes.me` to `192.168.0.240`
+and sends two HTTPS GET requests with certificate verification and no
+credential through the Gateway: `/api/health` must answer 200 and an anonymous
+`/api/search` must answer 401. It reads nothing from the Kubernetes API.
 In `BootstrapReady`, `repository-scope` passes when `argocd` holds exactly one
 repository Secret with only the declared GitHub App fields and no credential
 template; GitHub confirms the credential; and the root Application proves the
