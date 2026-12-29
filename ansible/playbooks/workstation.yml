@@ -715,6 +715,11 @@
         state: present
         disable_gpg_check: true
 
+    - name: Install Steam
+      ansible.builtin.dnf:
+        name: steam
+        state: present
+
     - name: Install the Sunshine wait-for-display helper
       ansible.builtin.copy:
         src: "{{ playbook_dir }}/../files/workstation-wait-for-display"
@@ -789,6 +794,17 @@
               {
                 "name": "Desktop",
                 "image-path": "desktop.png"
+              },
+              {
+                "name": "Steam Big Picture",
+                "image-path": "steam.png",
+                "detached": ["setsid steam steam://open/bigpicture"],
+                "prep-cmd": [
+                  {
+                    "do": "",
+                    "undo": "setsid steam steam://close/bigpicture"
+                  }
+                ]
               }
             ]
           }

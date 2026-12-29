@@ -60,6 +60,21 @@ SUNSHINE_STREAM_MODE = ROOT / "ansible/files/workstation-stream-mode"
 SUNSHINE_VERSION = "2026.914.233613"
 SUNSHINE_VERSION_OUTPUT = f"Sunshine version v{SUNSHINE_VERSION}\n"
 SUNSHINE_PASSWORD_SENTINEL = "test-sunshine-admin-password-sentinel"
+SUNSHINE_APPS_OK = json.dumps(
+    {
+        "apps": [
+            {"name": "Desktop", "image-path": "desktop.png"},
+            {
+                "name": "Steam Big Picture",
+                "image-path": "steam.png",
+                "detached": ["setsid steam steam://open/bigpicture"],
+                "prep-cmd": [
+                    {"do": "", "undo": "setsid steam steam://close/bigpicture"}
+                ],
+            },
+        ]
+    }
+)
 DISPLAY_OUTPUTS_OK = (
     "Output: 1 Virtual-workstation 01234567-89ab-cdef-0123-456789abcdef\n"
     "\tenabled\n"
@@ -974,6 +989,16 @@ elif command == "sunshine":
         raise SystemExit(
             int(os.environ.get("SSH_STUB_SUNSHINE_VERSION_RC", "0"))
         )
+if command == "sudo" and remote[1:] == [
+    "-u",
+    "desktop",
+    "cat",
+    "/home/desktop/.config/sunshine/apps.json",
+]:
+    emit("SSH_STUB_SUNSHINE_APPS", {SUNSHINE_APPS_OK!r})
+    raise SystemExit(
+        int(os.environ.get("SSH_STUB_SUNSHINE_APPS_RC", "0"))
+    )
 '''
         stub_source = SSH_STUB.replace(
             'sys.stderr.write(f"stub ssh: unexpected command {remote!r}\\n")',
@@ -3437,7 +3462,22 @@ raise SystemExit(int(os.environ.get("KSCREEN_STUB_RC", "0")))
         apps_data = json.loads(apps_args["content"])
         self.assertEqual(
             apps_data,
-            {"apps": [{"name": "Desktop", "image-path": "desktop.png"}]},
+            {
+                "apps": [
+                    {"name": "Desktop", "image-path": "desktop.png"},
+                    {
+                        "name": "Steam Big Picture",
+                        "image-path": "steam.png",
+                        "detached": ["setsid steam steam://open/bigpicture"],
+                        "prep-cmd": [
+                            {
+                                "do": "",
+                                "undo": "setsid steam steam://close/bigpicture",
+                            }
+                        ],
+                    },
+                ]
+            },
         )
 
         digest = task_by_name(play, "Record the Sunshine credentials digest")
@@ -3540,6 +3580,7 @@ raise SystemExit(int(os.environ.get("KSCREEN_STUB_RC", "0")))
                 "Start the virtual display user service",
                 "Download the pinned Sunshine RPM",
                 "Install the Sunshine RPM",
+                "Install Steam",
                 "Install the Sunshine wait-for-display helper",
                 "Install the Sunshine stream mode script",
                 "Create the Sunshine user directories",
@@ -3555,6 +3596,82 @@ raise SystemExit(int(os.environ.get("KSCREEN_STUB_RC", "0")))
             )
         ]
         self.assertEqual(order, sorted(order))
+
+    def test_steam_is_installed_and_apps_json_has_two_apps(self) -> None:
+        play = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))[1]
+        steam = task_by_name(play, "Install Steam")
+        self.assertEqual(
+            steam["ansible.builtin.dnf"],
+            {"name": "steam", "state": "present"},
+        )
+        self.assertGreater(
+            task_index(play, "Install Steam"),
+            task_index(play, "Install the RPM Fusion free and nonfree release packages"),
+        )
+        self.assertGreater(
+            task_index(play, "Install Steam"),
+            task_index(play, "Install the Sunshine RPM"),
+        )
+        self.assertLess(
+            task_index(play, "Install Steam"),
+            task_index(play, "Install the Sunshine wait-for-display helper"),
+        )
+
+        dnf_packages: list[str] = []
+        for task in iter_tasks(play_tasks(play)):
+            if "ansible.builtin.dnf" not in task:
+                continue
+            name = task["ansible.builtin.dnf"].get("name")
+            dnf_packages.extend([str(item) for item in (name if isinstance(name, list) else [name])])
+        self.assertEqual(
+            sorted(dnf_packages),
+            sorted(
+                [
+                    "firewalld",
+                    "distribution-gpg-keys",
+                    "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-{{ workstation_fedora_release }}.noarch.rpm",
+                    "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-{{ workstation_fedora_release }}.noarch.rpm",
+                    "akmod-nvidia",
+                    "xorg-x11-drv-nvidia",
+                    "xorg-x11-drv-nvidia-cuda",
+                    "xorg-x11-drv-nvidia-power",
+                    "kernel-devel-{{ ansible_kernel }}",
+                    "kernel-devel-{{ workstation_next_kernel }}",
+                    "@kde-desktop-environment",
+                    "plasma-login-manager",
+                    "krfb",
+                    "kscreen",
+                    "/var/tmp/Sunshine-{{ workstation_sunshine_version }}-1.fc{{ workstation_fedora_release }}.x86_64.rpm",
+                    "steam",
+                ]
+            ),
+        )
+
+        apps = task_by_name(play, "Write the Sunshine applications")
+        apps_data = json.loads(apps["ansible.builtin.copy"]["content"])
+        self.assertEqual(list(apps_data.keys()), ["apps"])
+        self.assertEqual(len(apps_data["apps"]), 2)
+        self.assertEqual(
+            [app["name"] for app in apps_data["apps"]],
+            ["Desktop", "Steam Big Picture"],
+        )
+        desktop = apps_data["apps"][0]
+        self.assertEqual(desktop, {"name": "Desktop", "image-path": "desktop.png"})
+        steam_app = apps_data["apps"][1]
+        self.assertEqual(steam_app["image-path"], "steam.png")
+        self.assertEqual(
+            steam_app["detached"],
+            ["setsid steam steam://open/bigpicture"],
+        )
+        self.assertEqual(
+            steam_app["prep-cmd"],
+            [
+                {
+                    "do": "",
+                    "undo": "setsid steam steam://close/bigpicture",
+                }
+            ],
+        )
 
     def test_sunshine_administration_password_is_not_in_playbook_output(self) -> None:
         play = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))[1]
@@ -3661,6 +3778,33 @@ raise SystemExit(0)
             "workstation_sunshine_version",
             str(mismatch["ansible.builtin.set_fact"]),
         )
+        apps = task_by_name(play, "Read the Sunshine applications over SSH")
+        apps_argv = str(apps["ansible.builtin.command"]["argv"])
+        for token in (
+            "workstation_ssh_options",
+            "'sudo'",
+            "'-u'",
+            "'desktop'",
+            "'cat'",
+            "'/home/desktop/.config/sunshine/apps.json'",
+        ):
+            self.assertIn(token, apps_argv)
+        unreadable_apps = task_by_name(
+            play, "Record an unreadable Sunshine applications reason"
+        )
+        self.assertIn(
+            "cannot read Sunshine applications",
+            str(unreadable_apps["ansible.builtin.set_fact"]),
+        )
+        wrong_apps = task_by_name(
+            play, "Record a Sunshine applications mismatch reason"
+        )
+        self.assertIn(
+            "Desktop", str(wrong_apps["ansible.builtin.set_fact"])
+        )
+        self.assertIn(
+            "Steam Big Picture", str(wrong_apps["ansible.builtin.set_fact"])
+        )
         result = task_by_name(play, "Record the sunshine gate result")
         self.assertIn(
             "workstation_sunshine_ok", result["ansible.builtin.set_fact"]
@@ -3739,6 +3883,129 @@ raise SystemExit(0)
                         expected_line,
                     ],
                 )
+                self.assertIn("Workstation check failed: sunshine", output)
+
+    def test_sunshine_gate_requires_desktop_and_steam_big_picture_apps(self) -> None:
+        allowed = listening_tcp_socket()
+        self.addCleanup(allowed.close)
+        allowed_port = allowed.getsockname()[1]
+        forbidden_port = closed_tcp_port()
+        rich_rules = rich_rule_for(allowed_port) + "\n"
+        extra = {
+            "workstation_address": "127.0.0.1",
+            "workstation_allowed_ports": [f"{allowed_port}/tcp"],
+            "workstation_forbidden_tcp_ports": [forbidden_port],
+            "workstation_tcp_probe_timeout": 1,
+        }
+
+        def run_with_apps(
+            apps_output: str, apps_rc: str = "0"
+        ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+            environment = self.check_environment(rich_rules=rich_rules)
+            environment["SSH_STUB_SUNSHINE_APPS"] = apps_output
+            environment["SSH_STUB_SUNSHINE_APPS_RC"] = apps_rc
+            result = self.run_playbook(
+                CHECK, extra=extra, environment_extra=environment
+            )
+            output = result.stdout + result.stderr
+            return result, self.gate_lines(output)
+
+        result, gates = run_with_apps(SUNSHINE_APPS_OK)
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(gates[-1], "sunshine: PASS")
+        self.assertTrue(
+            any(
+                "sudo" in call
+                and "-u" in call
+                and "desktop" in call
+                and "cat" in call
+                and "/home/desktop/.config/sunshine/apps.json" in call
+                for call in self.ssh_calls()
+            )
+        )
+
+        swapped = json.dumps(
+            {
+                "apps": [
+                    {
+                        "name": "Steam Big Picture",
+                        "image-path": "steam.png",
+                        "detached": ["setsid steam steam://open/bigpicture"],
+                        "prep-cmd": [
+                            {
+                                "do": "",
+                                "undo": "setsid steam steam://close/bigpicture",
+                            }
+                        ],
+                    },
+                    {"name": "Desktop", "image-path": "desktop.png"},
+                ]
+            }
+        )
+        result, gates = run_with_apps(swapped)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(gates[-1], "sunshine: PASS")
+
+        cases = {
+            "missing Steam Big Picture": (
+                json.dumps(
+                    {"apps": [{"name": "Desktop", "image-path": "desktop.png"}]}
+                ),
+                "0",
+                "sunshine: FAIL (Sunshine applications are not Desktop and Steam Big Picture)",
+            ),
+            "missing Desktop": (
+                json.dumps(
+                    {
+                        "apps": [
+                            {"name": "Steam Big Picture", "image-path": "steam.png"}
+                        ]
+                    }
+                ),
+                "0",
+                "sunshine: FAIL (Sunshine applications are not Desktop and Steam Big Picture)",
+            ),
+            "extra app": (
+                json.dumps(
+                    {
+                        "apps": [
+                            {"name": "Desktop", "image-path": "desktop.png"},
+                            {"name": "Steam Big Picture", "image-path": "steam.png"},
+                            {"name": "Low Res Desktop", "image-path": "desktop.png"},
+                        ]
+                    }
+                ),
+                "0",
+                "sunshine: FAIL (Sunshine applications are not Desktop and Steam Big Picture)",
+            ),
+            "empty apps list": (
+                json.dumps({"apps": []}),
+                "0",
+                "sunshine: FAIL (Sunshine applications are not Desktop and Steam Big Picture)",
+            ),
+            "malformed JSON": (
+                "{not json",
+                "0",
+                "sunshine: FAIL (cannot read Sunshine applications)",
+            ),
+            "missing apps key": (
+                json.dumps({"other": []}),
+                "0",
+                "sunshine: FAIL (cannot read Sunshine applications)",
+            ),
+            "unreadable file": (
+                "",
+                "1",
+                "sunshine: FAIL (cannot read Sunshine applications)",
+            ),
+        }
+        for label, (apps_output, apps_rc, expected_line) in cases.items():
+            with self.subTest(case=label):
+                result, gates = run_with_apps(apps_output, apps_rc)
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertEqual(gates[-1], expected_line)
                 self.assertIn("Workstation check failed: sunshine", output)
 
 
