@@ -28,9 +28,9 @@ checkout. The canonical trusted checkout is
   `netaddr==1.3.0`, all in the Python that runs `ansible-playbook`. The
   control-machine check that step 1 runs and `site.yml` includes first checks
   for `kubectl`, Helm 3.x, the Python packages `kubernetes` and `netaddr`,
-  `talosctl` on Talos only, `argocd`, and the required Ansible collections on
-  both platforms (k3s also requires `k3s.orchestration`), and stops before it
-  changes a Node.
+  `talosctl` on Talos only, `argocd`, the presence of `tofu`, `jq`, `gpg`, and
+  `tailscale`, and the required Ansible collections on both platforms (k3s also
+  requires `k3s.orchestration`), and stops before it changes a Node.
 - `talosctl` at the `talos_version` in `ansible/group_vars/all/vars.yml`,
   OpenTofu 1.13.13, `jq`, `gpg`, `tailscale` and `argocd`.
 - The Proxmox API endpoint and token, for the `tofu` commands. The token's
@@ -277,35 +277,35 @@ qm list | awk -v state="$STATE_VMS" '
   NR > 1 {
     pve[$1] = $2
     if ($2 ~ /^(talos-)?node0[1-3]$/ && !(($1 ":" $2) in known)) {
-      print "STOP: not in the state: VM " $1 " " $2; unknown = 1
+      print "STOP: not in the state: VM " $1 " " $2; comparison_failed = 1
     }
   }
   END {
-    if (NR < 2) { print "STOP: qm list shows no VM"; unknown = 1 }
+    if (NR < 2) { print "STOP: qm list shows no VM"; comparison_failed = 1 }
     for (i = 1; i <= n; i++) {
       id = ids[i]
       if (count[id] > 1 && i > first_at[id]) {
         message = "STOP: state entries " first[id] " and " names[i] " share VM ID " id
         if (id in pve) message = message " (Proxmox VM " pve[id] ")"
-        print message; unknown = 1
+        print message; comparison_failed = 1
       }
       if (count[id] == 1 && (id in pve) && pve[id] != names[i]) {
         print "STOP: state entry " names[i] " has VM ID " id ", which belongs to Proxmox VM " pve[id]
-        unknown = 1
+        comparison_failed = 1
       }
     }
-    if (!unknown) print "the state matches Proxmox"
+    if (!comparison_failed) print "the state matches Proxmox"
   }'
 ```
 
-It prints `the state matches Proxmox`. After `STOP`, do not plan: a plan could
-create a second VM at that address. Restore the newest bundle if the checkout
-holds an older one. A `talos-node` VM that an interrupted apply of this rebuild
-left behind holds nothing: remove it with `qm destroy <vmid>`.
+It prints `the state matches Proxmox`. After any `STOP`, do not plan: a plan
+could create a second VM at that address.
 
-If a state entry points at the wrong VM, repair the state before planning. The
-stale entry is the one whose name differs from the VM's name in `qm list`. Only
-a Talos Node entry can be repaired: if the stale entry is not `talos-node01`,
+If a state entry points at the wrong VM — `qm list` printed `STOP: state entries
+... share VM ID ...` or `STOP: state entry ... has VM ID ..., which belongs to
+Proxmox VM ...` — repair the state only and do not destroy any VM. The stale
+entry is the one whose name differs from the VM's name in `qm list`. Only a Talos
+Node entry can be repaired: if the stale entry is not `talos-node01`,
 `talos-node02` or `talos-node03` (for example `db01` or `obj01`), stop and
 change nothing. The state entry name `talos-node01` maps to the module index
 `node01`, `talos-node02` to `node02`, and `talos-node03` to `node03`.
@@ -313,19 +313,30 @@ change nothing. The state entry name `talos-node01` maps to the module index
 Remove that Node's module from the state on the control machine, from the
 repository root, substituting the stale Node's module in the command below for
 `module.talos_vm["node01"]`. Never remove the VM: it belongs to the other state
-entry. Then make and verify a new recovery bundle with the commands that follow
-the replacement apply. The older bundle holds the wrong state and must not be
-restored, even if it was the newest bundle before this repair:
+entry; do not destroy any VM for this repair. Then make and verify a new recovery
+bundle with the commands that follow the replacement apply. The older bundle
+holds the wrong state and must not be restored, even if it was the newest bundle
+before this repair:
 
 ```bash
-cd tofu
-tofu state rm 'module.talos_vm["node01"]'
-cd ..
-RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py create --source-root "$(pwd)" &&
+(
+  set -euo pipefail
+  cd tofu
+  tofu state rm 'module.talos_vm["node01"]'
+  cd ..
+  RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py create --source-root "$(pwd)"
   RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py verify
+)
 ```
 
 Repeat the comparison with Proxmox above.
+
+If `qm list` printed `STOP: not in the state: VM ...`, or the state could not be
+read (`STOP: the state cannot be read`) or `qm list` showed no VM (`STOP: qm
+list shows no VM`), restore the newest bundle if the checkout holds an older one.
+A `talos-node` VM that an interrupted apply of this rebuild left behind, which no
+state entry names, holds nothing: after confirming no state entry names it,
+remove it with `qm destroy <vmid>`. Do not destroy any VM on any other `STOP`.
 
 A new VM's firewall is set only after the VM exists, so the replacements are
 created stopped, with `running_nodes=none`. The plan passes `-replace` for the
@@ -349,22 +360,24 @@ plan_replacement() {
   (
     set -o pipefail
     plan="$HOME/.cache/scratch/switch-to-talos/rebuild.plan"
+    resources='vm.vm firewall_options.vm firewall_rules.allowed_sources'
     replace=()
     for node; do
-      for resource in vm.vm firewall_options.vm firewall_rules.allowed_sources; do
+      for resource in $resources; do
         replace+=("-replace=module.talos_vm[\"$node\"].proxmox_virtual_environment_$resource")
       done
     done
     [ "$#" -gt 0 ] && install -d -m 0700 "${plan%/*}" && rm -f "$plan" &&
       tofu plan -var running_nodes=none "${replace[@]}" "${TARGET[@]}" -out="$plan" &&
-      tofu show -json "$plan" | jq -er '
+      tofu show -json "$plan" | jq -er --arg resources "$resources" '
         if .format_version == null then error("not a plan") else . end
         | ["delete,create", "create,delete", "create"] as $new
         | [ .resource_changes[]? | select(.change.actions != ["no-op"])
             | {address, after: .change.after, how: (.change.actions | join(","))} ] as $changes
         | [ $ARGS.positional[]
-            | "module.talos_vm[\"\(.)\"].proxmox_virtual_environment_"
-              + ("vm.vm", "firewall_options.vm", "firewall_rules.allowed_sources") ] as $wanted
+            | . as $node
+            | ($resources | split(" "))[]
+            | "module.talos_vm[\"\($node)\"].proxmox_virtual_environment_\(.)" ] as $wanted
         | [ ( ($wanted - [ $changes[] | select(.how | IN($new[])) | .address ])[]
               | "STOP: not replaced: \(.)" ),
             ( $changes[]
