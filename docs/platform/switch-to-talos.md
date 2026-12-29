@@ -33,11 +33,10 @@ is healthy. Mouseion and the Standalone VMs `db01` (`192.168.0.15`) and `obj01`
   [read-only credential](readonly-credential.md), issued and unexpired.
 - `api.github.com` reachable from the control machine, for the
   `repository-scope` gate of `BootstrapReady`.
-- `MouseionReady` needs Mouseion deployed and serving: web and NLP Pods
-  Running with their data and models, and a 200 from the login page. It applies
-  only where the cluster runs Mouseion. Its `mouseion-bindings` gate makes TLS
-  handshakes from the control machine, so that machine must be a client that
-  `db01` and `obj01` admit. If it is not, admit it for the run first, or stop.
+- `MouseionReady` applies only where the cluster runs Mouseion, and needs a
+  control machine that `db01` and `obj01` admit: meet its
+  [prerequisites](../validation/README.md#mouseionready-prerequisites) first, or
+  stop.
 - Time: a free half day, early enough that going back is still possible.
 
 ## Authoritative inputs
@@ -83,12 +82,17 @@ install -d -m 0700 ~/.cache/scratch/switch-to-talos
 ```
 
 `git status --short` prints nothing and the platform is `k3s`. Every verdict
-that applies must be granted on k3s; leave out `MouseionReady` when k3s does not
-run Mouseion:
+that applies must be granted on k3s:
 
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady
 python3 scripts/verify_platform.py --verdict PlatformReady
+```
+
+Only where k3s runs Mouseion, and the control machine meets the
+[`MouseionReady` prerequisites](../validation/README.md#mouseionready-prerequisites):
+
+```bash
 python3 scripts/verify_platform.py --verdict MouseionReady
 ```
 
@@ -550,12 +554,18 @@ namespace and volumes.
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
 python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/
 date -u +%FT%TZ | tee ~/.cache/scratch/switch-to-talos/finish
+```
+
+Only where the cluster runs Mouseion, and the control machine meets the
+[`MouseionReady` prerequisites](../validation/README.md#mouseionready-prerequisites), once Argo CD reports
+Application `mouseion` Synced and Healthy:
+
+```bash
 python3 scripts/verify_platform.py --verdict MouseionReady --report docs/evidence/platform/
 ```
 
-Each is `granted`; `MouseionReady` applies only where the cluster runs
-Mouseion, and is requested once Argo CD reports Application `mouseion` Synced
-and Healthy. The finish time comes before it. The reports name the pinned Talos and Kubernetes
+Each verdict requested is `granted`. The finish time comes before
+`MouseionReady`. The reports name the pinned Talos and Kubernetes
 versions, so record what the three Nodes run:
 
 ```bash
@@ -751,7 +761,18 @@ in a shell of its own (`bash` first, `exit` after), or
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
 python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/
 date -u +%FT%TZ | tee ~/.cache/scratch/switch-to-talos/finish
+```
+
+Only where the cluster runs Mouseion, and the control machine meets the
+[`MouseionReady` prerequisites](../validation/README.md#mouseionready-prerequisites):
+
+```bash
 python3 scripts/verify_platform.py --verdict MouseionReady --report docs/evidence/platform/
+```
+
+Then make and verify a new recovery bundle:
+
+```bash
 export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
 python3 scripts/recovery_bundle.py create --source-root /home/justin/Code/alexandria-infra
 python3 scripts/recovery_bundle.py verify

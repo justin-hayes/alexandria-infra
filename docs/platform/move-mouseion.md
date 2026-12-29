@@ -768,13 +768,52 @@ step 5 before declaring recovery complete.
      expected while Mouseion is on Compose: do not add the entries back.
 
    Either way `MouseionReady` stays withheld until Mouseion is deployed and
-   serving on the cluster again, by repeating the move. Any other result stops:
+   serving on the cluster again, through the
+   [retry](#retry-after-going-back) below. Any other result stops:
    fix the declaration and repeat this step before declaring recovery complete.
    The two `--report` outputs are the `LIFE-03` sanitized recovery reports;
    commit them and the failed-move evidence as described in the next section.
 
 Record a failed move as evidence as in the next section; the move ticket stays
 open.
+
+### Retry after going back
+
+`alexandria-platform#68` is merged and cannot be used again. Readiness returns
+through a new reviewed activation pull request:
+
+1. In `alexandria-platform`, branch from current `main` and revert the merge
+   commit of the way back's revert pull request, which restores the Application,
+   the route and the `mouseion-boundary` namespace changes:
+
+   ```bash
+   cd /home/justin/Code/alexandria-platform
+   git switch main
+   git pull --ff-only
+   git switch -c retry-move-mouseion
+   git revert --no-edit "$(gh pr view revert-move-mouseion --json mergeCommit --jq .mergeCommit.oid)"
+   python3 scripts/validate_repository.py all
+   ```
+
+   Only when it exits 0, push and open the draft:
+
+   ```bash
+   cd /home/justin/Code/alexandria-platform
+   git push -u origin retry-move-mouseion
+   gh pr create --draft --base main --title "Activate Mouseion on the cluster (do not merge before the move)" --body "Retries the activation after going back to Compose."
+   ```
+
+2. Start the move again from step 1 with these differences:
+
+   - Step 1 expects `PlatformReady: granted`, and `MouseionReady: withheld` with
+     the three `FAIL` lines `mouseion-active`, `mouseion-deployed` and
+     `mouseion-serving` not allowlisted: the allowlist is empty, so add no
+     entries. If step 9 had not yet removed them, they are still allowlisted.
+   - Wherever the runbook names pull request `68` or the branch
+     `spec/4453-move-mouseion`, use the new pull request and
+     `retry-move-mouseion`. Step 3's release comparison and repinning apply.
+   - In step 9, the allowlist is already empty: change nothing and request
+     `MouseionReady`. The seven days of acceptance start again from this verdict.
 
 ## Retained evidence
 

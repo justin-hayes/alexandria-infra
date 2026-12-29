@@ -1181,25 +1181,84 @@ class PlatformRunbookTests(unittest.TestCase):
             )
 
     def test_mouseion_ready_names_what_it_needs(self) -> None:
+        link = "(../validation/README.md#mouseionready-prerequisites)"
         for name in (
             "switch-to-talos.md",
             "update-talos-nodes.md",
             "rebuild-from-empty-nodes.md",
         ):
-            prerequisites = self.runbook_texts[name].split("## Prerequisites")[1]
-            flat = re.sub(r"\s+", " ", prerequisites.split("\n## ")[0])
+            text = self.runbook_texts[name]
+            prerequisites = text.split("## Prerequisites")[1].split("\n## ")[0]
+            flat = flat_text(prerequisites)
             for expected in (
-                "`MouseionReady` needs Mouseion deployed and serving",
-                "web and NLP Pods Running with their data and models, and a 200 "
-                "from the login page",
-                "applies only where the cluster runs Mouseion",
-                "a client that `db01` and `obj01` admit",
+                "`MouseionReady` applies only where the cluster runs Mouseion",
+                "`db01` and `obj01` admit",
+                link,
             ):
                 self.assertIn(expected, flat, name)
+            for block in bash_blocks(text):
+                if "--verdict MouseionReady" in block:
+                    self.assertNotIn("--verdict PlatformReady", block, name)
+                    self.assertNotIn("--verdict BootstrapReady", block, name)
             self.assertNotIn("temporary Pod", flat, name)
-            self.assertNotIn("gets its gates from", self.runbook_texts[name])
-            self.assertNotIn("until its gates", flat_text(self.runbook_texts[name]))
-            self.assertNotIn("no gates are defined", self.runbook_texts[name])
+            self.assertNotIn("gets its gates from", text)
+            self.assertNotIn("until its gates", flat_text(text))
+            self.assertNotIn("no gates are defined", text)
+
+        canonical = (ROOT / "docs/validation/README.md").read_text(encoding="utf-8")
+        section = canonical.split("### `MouseionReady` prerequisites")[1].split("\n## ")[0]
+        flat = flat_text(section)
+        for expected in (
+            "web and NLP Pods Running with their data and models, and a 200 from "
+            "the login page",
+            "applies only where the cluster runs Mouseion",
+            "a client that `db01` and `obj01` admit",
+            "from any other machine that is not admitted, stop",
+            "trap remove_admission EXIT",
+            "port 443 is still open",
+        ):
+            self.assertIn(expected, flat)
+
+    def test_rebuild_bound_does_not_wait_for_mouseion(self) -> None:
+        rebuild = self.runbook_texts["rebuild-from-empty-nodes.md"]
+        commands = rebuild.split("## Commands")[1].split("\n## ")[0]
+        before_finish = commands.split("tee ~/.cache/scratch/switch-to-talos/finish")[0]
+        self.assertNotIn("--verdict BootstrapReady", before_finish)
+        self.assertNotIn("--verdict MouseionReady", before_finish)
+        health = [
+            block
+            for block in bash_blocks(before_finish)
+            if "status.health.status" in block
+        ]
+        self.assertEqual(len(health), 1)
+        self.assertIn("(root|mouseion)", health[0])
+        self.assertNotRegex(
+            health[0].replace("\\\n", " "),
+            r"wait applications --all +--for=jsonpath='\{\.status\.health",
+        )
+        flat = flat_text(rebuild)
+        for expected in (
+            "outside the four-hour bound",
+            "Data and Mouseion handoff",
+            "the four-hour bound includes neither Mouseion's health",
+        ):
+            self.assertIn(expected, flat)
+
+    def test_move_way_back_has_an_executable_retry(self) -> None:
+        move = self.runbook_texts["move-mouseion.md"]
+        retry = move.split("### Retry after going back")[1].split("\n## ")[0]
+        flat = flat_text(retry)
+        assert_order(
+            self,
+            flat,
+            "new reviewed activation pull request",
+            "git revert",
+            "gh pr create --draft",
+            "`PlatformReady: granted`",
+            "`MouseionReady: withheld`",
+            "not allowlisted",
+        )
+        self.assertNotIn("repeating the move", flat_text(move))
 
     def test_move_mouseion_runbook_names_the_prepared_pr_and_its_commands(self) -> None:
         move = self.runbook_texts["move-mouseion.md"]
@@ -1704,7 +1763,6 @@ SHARED_WITH_THE_SWITCH = (
     ("5", "/dev/tcp/"),
     ("5", "ansible 192.168.0.15"),
     ("6", "playbooks/site.yml --limit localhost"),
-    ("7", "wait applications"),
     ("7", "--gate readonly-credential"),
     ("7", "tailscale status"),
     ("7", "rbac can"),
@@ -2144,9 +2202,9 @@ class TalosRebuildTests(RebuildRunner):
             "playbooks/site.yml --limit localhost",
             "scripts/issue-readonly-credential.sh",
             "playbooks/storage-restart-check.yml",
-            "--verdict BootstrapReady --report",
             "--verdict PlatformReady --report",
             "tee ~/.cache/scratch/switch-to-talos/finish",
+            "--verdict BootstrapReady --report",
             "--verdict MouseionReady --report",
             "plan_changes after",
             "recovery_bundle.py create --source-root /home",
