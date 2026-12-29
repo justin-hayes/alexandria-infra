@@ -457,8 +457,8 @@ repositories only, and permit exactly `contents:read` and `metadata:read`. HTTP
 401, 403 or 404 fails the gate; a network or server error is an evaluation
 error.
 `MouseionReady` holds every `PlatformReady` gate, `mouseion-bindings`,
-`mouseion-inputs`, `mouseion-active`, `mouseion-deployed` and
-`mouseion-serving`. `MouseionOnboardingReady` was removed after the move; use
+`mouseion-inputs`, `mouseion-active`, `mouseion-deployed`, `mouseion-serving`
+and `mouseion-alert`. `MouseionOnboardingReady` was removed after the move; use
 `MouseionReady`.
 `mouseion-active` uses the admin context for access reviews and dry runs, which
 store nothing. Application `argocd/mouseion-boundary` must exist in project
@@ -546,6 +546,15 @@ their status, never a Secret. Claims `mouseion-stanza` (10Gi) and
 `mouseion-huggingface` (5Gi) must exist with class `local-path` and access mode
 `ReadWriteOnce`, and neither may be `Lost` or being deleted. A claim stays
 `Pending` until a Pod uses it, so `Pending` passes.
+`mouseion-alert` uses the read-only credential, reads no Secret and sends
+nothing. ExternalSecret `argocd/argocd-notifications-healthchecks` must report
+`Ready` with a refresh within the last two hours; ConfigMap
+`argocd-notifications-cm` must hold the `service.webhook.healthchecks` service,
+the `on-mouseion-failed` and `on-mouseion-deployed` triggers, the templates they
+send (the failed template posting to `/fail` and the deployed template to the
+service address itself), and one global subscription to both triggers with no
+`oncePer`; and Deployment `argocd-notifications-controller` must be available
+and run with `--secret-name=argocd-notifications-healthchecks`.
 No readiness gate proves an anonymous clean pull (`READY-05`), and only part of
 it has evidence:
 

@@ -480,9 +480,12 @@ live in [`docs/garage/`](../garage/README.md).
   chart version and both image digests and absence of every registry credential
   path.
 - **READY-06:** `MouseionReady` proves that Mouseion is `active` on the cluster
-  ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §3). It requires
+  ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §3) and that its
+  failure alert is configured
+  ([ADR 0017](../adr/0017-mouseion-deploys-itself.md) §4). It requires
   `PlatformReady` and the gates `mouseion-bindings`, `mouseion-inputs`,
-  `mouseion-active`, `mouseion-deployed`, and `mouseion-serving`.
+  `mouseion-active`, `mouseion-deployed`, `mouseion-serving`, and
+  `mouseion-alert`.
 - **READY-07:** Every hard gate is pass/fail. Warning-only exceptions cannot
   produce a readiness verdict.
 

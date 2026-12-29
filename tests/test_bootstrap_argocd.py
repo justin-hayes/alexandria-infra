@@ -43,6 +43,34 @@ DEX_CONFIG = {
         }
     ],
 }
+NOTIFICATIONS_HEALTHCHECKS = "argocd-notifications-healthchecks"
+NOTIFICATIONS_SERVICE_URL = "$healthchecks-url"
+NOTIFICATIONS_TEMPLATES = {
+    "mouseion-failed": "/fail",
+    "mouseion-deployed": None,
+}
+NOTIFICATIONS_TRIGGERS = {
+    "on-mouseion-failed": (
+        "app.metadata.name == 'mouseion' and "
+        "(app.status.health.status == 'Degraded' or "
+        "app.status?.operationState.phase in ['Error', 'Failed'])"
+    ),
+    "on-mouseion-deployed": (
+        "app.metadata.name == 'mouseion' and "
+        "app.status.sync.status == 'Synced' and "
+        "app.status.health.status == 'Healthy'"
+    ),
+}
+NOTIFICATIONS_SENDS = {
+    "on-mouseion-failed": "mouseion-failed",
+    "on-mouseion-deployed": "mouseion-deployed",
+}
+NOTIFICATIONS_SUBSCRIPTIONS = [
+    {
+        "recipients": ["healthchecks"],
+        "triggers": ["on-mouseion-failed", "on-mouseion-deployed"],
+    }
+]
 SERVER_RESTRICTION = {
     "apiVersion": "cilium.io/v2",
     "kind": "CiliumNetworkPolicy",
@@ -183,6 +211,97 @@ def local_access_errors(play: dict, variables: dict) -> list[str]:
     return errors
 
 
+def notifications_errors(values: Any) -> list[str]:
+    """ADR 0017 §4: report Mouseion deployments to Healthchecks.io."""
+    errors: list[str] = []
+    notifications = (
+        values.get("notifications") if isinstance(values, dict) else None
+    )
+    if not isinstance(notifications, dict):
+        return ["argocd_values must configure notifications"]
+    if notifications.get("secret") != {
+        "create": False,
+        "name": NOTIFICATIONS_HEALTHCHECKS,
+    }:
+        errors.append(
+            "notifications.secret must set create: false and name: "
+            f"{NOTIFICATIONS_HEALTHCHECKS}"
+        )
+    notifiers = notifications.get("notifiers")
+    service_text = (
+        notifiers.get("service.webhook.healthchecks")
+        if isinstance(notifiers, dict)
+        else None
+    )
+    service = yaml.safe_load(service_text) if isinstance(service_text, str) else None
+    if (
+        not isinstance(service, dict)
+        or service.get("url") != NOTIFICATIONS_SERVICE_URL
+    ):
+        errors.append(
+            "notifications must define webhook service healthchecks with "
+            f"address {NOTIFICATIONS_SERVICE_URL}"
+        )
+    templates = notifications.get("templates")
+    templates = templates if isinstance(templates, dict) else {}
+    for name, expected_path in NOTIFICATIONS_TEMPLATES.items():
+        key = f"template.{name}"
+        text = templates.get(key)
+        template = yaml.safe_load(text) if isinstance(text, str) else None
+        webhook = template.get("webhook") if isinstance(template, dict) else None
+        config = webhook.get("healthchecks") if isinstance(webhook, dict) else None
+        if not isinstance(config, dict):
+            errors.append(
+                f"notifications must define template {name} for webhook healthchecks"
+            )
+            continue
+        if str(config.get("method", "POST")).upper() != "POST":
+            errors.append(f"template {name} must use method POST")
+        if expected_path is None:
+            if config.get("path") not in (None, ""):
+                errors.append(
+                    f"template {name} must post to the service address itself"
+                )
+        elif config.get("path") != expected_path:
+            errors.append(f"template {name} must post to path {expected_path}")
+    triggers = notifications.get("triggers")
+    triggers = triggers if isinstance(triggers, dict) else {}
+    for name, expected_when in NOTIFICATIONS_TRIGGERS.items():
+        key = f"trigger.{name}"
+        text = triggers.get(key)
+        conditions = yaml.safe_load(text) if isinstance(text, str) else None
+        if (
+            not isinstance(conditions, list)
+            or len(conditions) != 1
+            or not isinstance(conditions[0], dict)
+        ):
+            errors.append(
+                f"notifications must define trigger {name} with one condition"
+            )
+            continue
+        trigger = conditions[0]
+        if trigger.get("when") != expected_when:
+            errors.append(f"trigger {name} must use condition {expected_when}")
+        expected_send = [NOTIFICATIONS_SENDS[name]]
+        if trigger.get("send") != expected_send:
+            errors.append(
+                f"trigger {name} must send template {NOTIFICATIONS_SENDS[name]}"
+            )
+        elif f"template.{expected_send[0]}" not in templates:
+            errors.append(
+                f"trigger {name} references undefined template "
+                f"{NOTIFICATIONS_SENDS[name]}"
+            )
+    if notifications.get("subscriptions") != NOTIFICATIONS_SUBSCRIPTIONS:
+        errors.append(
+            "notifications must have one global subscription with recipients "
+            "[healthchecks] and both Mouseion triggers, without oncePer or a selector"
+        )
+    if "oncePer" in yaml.safe_dump(notifications, sort_keys=True):
+        errors.append("notifications must not use oncePer")
+    return errors
+
+
 def bootstrap_argocd_errors(
     play: dict, variables: dict, imports: list[str]
 ) -> list[str]:
@@ -297,6 +416,7 @@ def bootstrap_argocd_errors(
         errors.append(
             "the release must deny Pods, other Nodes and the outside world access to argocd-server"
         )
+    errors.extend(notifications_errors(values))
 
     names = [task.get("name") for task in play_tasks(play)]
     label_task = task_by_name(play, LABEL_TASK) or {}
@@ -783,6 +903,95 @@ class BootstrapArgocdTests(unittest.TestCase):
                     "the release must deny Pods, other Nodes and the outside world access to argocd-server",
                     errors,
                 )
+
+    def test_notifications_report_mouseion_to_healthchecks(self) -> None:
+        values = helm_values(load_playbook(), load_variables())
+        notifications = values["notifications"]
+        self.assertEqual(
+            notifications["secret"],
+            {"create": False, "name": NOTIFICATIONS_HEALTHCHECKS},
+        )
+        self.assertEqual(
+            yaml.safe_load(notifications["notifiers"]["service.webhook.healthchecks"]),
+            {"url": NOTIFICATIONS_SERVICE_URL},
+        )
+        for name, expected_when in NOTIFICATIONS_TRIGGERS.items():
+            [trigger] = yaml.safe_load(
+                notifications["triggers"][f"trigger.{name}"]
+            )
+            self.assertEqual(trigger["when"], expected_when)
+            self.assertEqual(trigger["send"], [NOTIFICATIONS_SENDS[name]])
+        failed = yaml.safe_load(
+            notifications["templates"]["template.mouseion-failed"]
+        )
+        self.assertEqual(
+            failed["webhook"]["healthchecks"]["path"], "/fail"
+        )
+        deployed = yaml.safe_load(
+            notifications["templates"]["template.mouseion-deployed"]
+        )
+        self.assertNotIn("path", deployed["webhook"]["healthchecks"])
+        self.assertEqual(
+            notifications["subscriptions"], NOTIFICATIONS_SUBSCRIPTIONS
+        )
+        self.assertNotIn("oncePer", yaml.safe_dump(notifications))
+
+    def test_wrong_notifications_values_are_rejected(self) -> None:
+        def mutate(function):
+            def apply(play: dict) -> None:
+                function(play["vars"]["argocd_values"]["notifications"])
+
+            return apply
+
+        cases = (
+            (
+                lambda notifications: notifications["secret"].update(
+                    name="argocd-notifications-other"
+                ),
+                f"notifications.secret must set create: false and name: {NOTIFICATIONS_HEALTHCHECKS}",
+            ),
+            (
+                lambda notifications: notifications["notifiers"].update(
+                    {"service.webhook.healthchecks": "url: https://example.com\n"}
+                ),
+                "notifications must define webhook service healthchecks with address $healthchecks-url",
+            ),
+            (
+                lambda notifications: notifications["triggers"].pop(
+                    "trigger.on-mouseion-failed"
+                ),
+                "notifications must define trigger on-mouseion-failed with one condition",
+            ),
+            (
+                lambda notifications: notifications["triggers"].__setitem__(
+                    "trigger.on-mouseion-failed",
+                    "- when: app.metadata.name == 'mouseion' and "
+                    "app.status.operationState.phase in ['Error', 'Failed']\n"
+                    "  send: [mouseion-failed]\n",
+                ),
+                "trigger on-mouseion-failed must use condition "
+                + NOTIFICATIONS_TRIGGERS["on-mouseion-failed"],
+            ),
+            (
+                lambda notifications: notifications["templates"].__setitem__(
+                    "template.mouseion-failed",
+                    notifications["templates"]["template.mouseion-failed"].replace(
+                        "path: /fail", "path: /"
+                    ),
+                ),
+                "template mouseion-failed must post to path /fail",
+            ),
+            (
+                lambda notifications: notifications["subscriptions"][0].update(
+                    oncePer="app.status.sync.revision"
+                ),
+                "notifications must not use oncePer",
+            ),
+        )
+        for mutate_notifications, expected in cases:
+            with self.subTest(expected=expected):
+                errors = self.mutated_errors(mutate(mutate_notifications))
+                self.assertIn(expected, errors)
 
     def test_missing_or_late_gateway_label_is_rejected(self) -> None:
         def missing(play: dict) -> None:
