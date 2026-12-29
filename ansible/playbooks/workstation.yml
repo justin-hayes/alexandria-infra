@@ -240,3 +240,132 @@
         immediate: true
         state: disabled
       loop: "{{ workstation_stale_rich_rules }}"
+
+    # Install RPM Fusion from Fedora's packaged signing keys, then the NVIDIA
+    # driver for the running kernel and the kernel that starts next.
+    - name: Install distribution-gpg-keys
+      ansible.builtin.dnf:
+        name: distribution-gpg-keys
+        state: present
+
+    - name: Import the RPM Fusion free and nonfree signing keys
+      ansible.builtin.rpm_key:
+        key: "{{ item }}"
+        state: present
+      loop:
+        - "/usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-free-fedora-{{ workstation_fedora_release }}"
+        - "/usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-nonfree-fedora-{{ workstation_fedora_release }}"
+
+    - name: Install the RPM Fusion free and nonfree release packages
+      ansible.builtin.dnf:
+        name:
+          - "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-{{ workstation_fedora_release }}.noarch.rpm"
+          - "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-{{ workstation_fedora_release }}.noarch.rpm"
+        state: present
+        disable_gpg_check: false
+
+    - name: Install the NVIDIA driver packages
+      ansible.builtin.dnf:
+        name:
+          - akmod-nvidia
+          - xorg-x11-drv-nvidia
+          - xorg-x11-drv-nvidia-cuda
+          - xorg-x11-drv-nvidia-power
+          - "kernel-devel-{{ ansible_kernel }}"
+        state: present
+
+    - name: Enable the NVIDIA suspend and resume services
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+      loop:
+        - nvidia-suspend.service
+        - nvidia-resume.service
+
+    - name: Read the kernel that will start next
+      ansible.builtin.command:
+        argv:
+          - grubby
+          - --default-kernel
+      register: workstation_default_kernel
+      changed_when: false
+
+    - name: Record the kernel that will start next
+      ansible.builtin.set_fact:
+        workstation_next_kernel: >-
+          {{ workstation_default_kernel.stdout
+             | trim
+             | regex_replace('^/boot/vmlinuz-', '') }}
+
+    - name: Install kernel-devel for the kernel that starts next
+      ansible.builtin.dnf:
+        name: "kernel-devel-{{ workstation_next_kernel }}"
+        state: present
+
+    - name: Read the installed NVIDIA module for the kernel that starts next
+      ansible.builtin.command:
+        argv:
+          - modinfo
+          - -k
+          - "{{ workstation_next_kernel }}"
+          - -F
+          - version
+          - nvidia
+      register: workstation_nvidia_next_module_version
+      failed_when: false
+      changed_when: false
+
+    - name: Read the installed akmod-nvidia version
+      ansible.builtin.command:
+        argv:
+          - rpm
+          - -q
+          - --qf
+          - "%{VERSION}"
+          - akmod-nvidia
+      register: workstation_akmod_nvidia_version
+      failed_when: false
+      changed_when: false
+
+    - name: Record whether the NVIDIA module must be built for the kernel that starts next
+      ansible.builtin.set_fact:
+        workstation_nvidia_needs_build: >-
+          {{ (workstation_nvidia_next_module_version.rc | int) != 0
+             or ((workstation_nvidia_next_module_version.stdout | trim)
+                 != (workstation_akmod_nvidia_version.stdout | trim)) }}
+
+    - name: Build the NVIDIA module for the kernel that starts next
+      ansible.builtin.command:
+        argv:
+          - akmods
+          - --force
+          - --kernels
+          - "{{ workstation_next_kernel }}"
+      when: workstation_nvidia_needs_build
+      changed_when: true
+
+    - name: Re-read the NVIDIA module for the kernel that starts next
+      ansible.builtin.command:
+        argv:
+          - modinfo
+          - -k
+          - "{{ workstation_next_kernel }}"
+          - nvidia
+      register: workstation_nvidia_next_module
+      failed_when: false
+      changed_when: false
+
+    - name: Fail when the NVIDIA module is missing for the kernel that starts next
+      ansible.builtin.fail:
+        msg: "The NVIDIA module was not built for kernel {{ workstation_next_kernel }}"
+      when: (workstation_nvidia_next_module.rc | int) != 0
+
+    - name: Check whether the NVIDIA module is loaded
+      ansible.builtin.stat:
+        path: "{{ workstation_nvidia_module_path | default('/sys/module/nvidia') }}"
+      register: workstation_nvidia_module_loaded
+
+    - name: Restart the Workstation when the NVIDIA module is not loaded
+      ansible.builtin.reboot:
+        msg: "Restarting to load the NVIDIA driver"
+      when: not workstation_nvidia_module_loaded.stat.exists

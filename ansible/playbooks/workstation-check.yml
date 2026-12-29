@@ -288,12 +288,142 @@
       ansible.builtin.debug:
         msg: "{{ workstation_wake_armed_gate_line }}"
 
+    # Gate nvidia: the NVIDIA module is loaded for the running kernel, the GPU
+    # is the expected model, and the power services are enabled.
+    - name: Start the NVIDIA query results as failed
+      ansible.builtin.set_fact:
+        workstation_nvidia_lsmod_rc: 1
+        workstation_nvidia_lsmod_stdout: ""
+        workstation_nvidia_modinfo_rc: 1
+        workstation_nvidia_smi_rc: 1
+        workstation_nvidia_smi_stdout: ""
+        workstation_nvidia_services_rc: 1
+        workstation_nvidia_services_stdout: ""
+
+    - name: Read the loaded kernel modules over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'lsmod'] }}"
+      register: workstation_nvidia_lsmod_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Read the NVIDIA module information for the running kernel over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'modinfo -k $(uname -r) nvidia'] }}"
+      register: workstation_nvidia_modinfo_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Read the NVIDIA GPU name over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'nvidia-smi', '--query-gpu=name', '--format=csv,noheader'] }}"
+      register: workstation_nvidia_smi_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Read whether the NVIDIA power services are enabled over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'systemctl', 'is-enabled', 'nvidia-suspend.service', 'nvidia-resume.service'] }}"
+      register: workstation_nvidia_services_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the NVIDIA query results
+      ansible.builtin.set_fact:
+        workstation_nvidia_lsmod_rc: "{{ workstation_nvidia_lsmod_query.rc | default(1) }}"
+        workstation_nvidia_lsmod_stdout: "{{ workstation_nvidia_lsmod_query.stdout | default('') }}"
+        workstation_nvidia_modinfo_rc: "{{ workstation_nvidia_modinfo_query.rc | default(1) }}"
+        workstation_nvidia_smi_rc: "{{ workstation_nvidia_smi_query.rc | default(1) }}"
+        workstation_nvidia_smi_stdout: "{{ workstation_nvidia_smi_query.stdout | default('') }}"
+        workstation_nvidia_services_rc: "{{ workstation_nvidia_services_query.rc | default(1) }}"
+        workstation_nvidia_services_stdout: "{{ workstation_nvidia_services_query.stdout | default('') }}"
+      when: workstation_ssh_ok
+
+    - name: Start the nvidia gate failure reasons
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: []
+
+    - name: Record a missing loaded NVIDIA module reason
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: >-
+          {{ workstation_nvidia_fail_reasons + ['NVIDIA module not loaded'] }}
+      when: >-
+        workstation_ssh_ok
+        and ((workstation_nvidia_lsmod_rc | int) != 0
+             or (workstation_nvidia_lsmod_stdout.splitlines()
+                 | map('trim') | select('match', '^nvidia ') | list | length) == 0)
+
+    - name: Record a missing kernel module reason
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: >-
+          {{ workstation_nvidia_fail_reasons + ['NVIDIA module missing for the running kernel'] }}
+      when: >-
+        workstation_ssh_ok
+        and (workstation_nvidia_modinfo_rc | int) != 0
+
+    - name: Record an nvidia-smi failure reason
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: >-
+          {{ workstation_nvidia_fail_reasons + ['nvidia-smi failed'] }}
+      when: >-
+        workstation_ssh_ok
+        and (workstation_nvidia_smi_rc | int) != 0
+
+    - name: Record an unexpected GPU reason
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: >-
+          {{ workstation_nvidia_fail_reasons + ['GPU does not name ' ~ workstation_gpu_name] }}
+      when: >-
+        workstation_ssh_ok
+        and (workstation_nvidia_smi_rc | int) == 0
+        and workstation_gpu_name not in workstation_nvidia_smi_stdout
+
+    - name: Record disabled NVIDIA power services reason
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: >-
+          {{ workstation_nvidia_fail_reasons + ['NVIDIA power services not enabled'] }}
+      when: >-
+        workstation_ssh_ok
+        and ((workstation_nvidia_services_rc | int) != 0
+             or (workstation_nvidia_services_stdout.splitlines()
+                 | map('trim') | reject('equalto', '') | list) != ['enabled', 'enabled'])
+
+    - name: Record the nvidia gate result
+      ansible.builtin.set_fact:
+        workstation_nvidia_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_nvidia_lsmod_rc | int) == 0
+             and (workstation_nvidia_lsmod_stdout.splitlines()
+                  | map('trim') | select('match', '^nvidia ') | list | length) > 0
+             and (workstation_nvidia_modinfo_rc | int) == 0
+             and (workstation_nvidia_smi_rc | int) == 0
+             and workstation_gpu_name in workstation_nvidia_smi_stdout
+             and (workstation_nvidia_services_rc | int) == 0
+             and (workstation_nvidia_services_stdout.splitlines()
+                  | map('trim') | reject('equalto', '') | list) == ['enabled', 'enabled'] }}
+        workstation_nvidia_gate_line: >-
+          {{ 'nvidia: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('nvidia: FAIL ('
+                   ~ (workstation_nvidia_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_nvidia_fail_reasons | length) > 0
+                   else 'nvidia: PASS') }}
+
+    - name: Report the nvidia gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_nvidia_gate_line }}"
+
     - name: Collect the failed Workstation gates
       ansible.builtin.set_fact:
         workstation_failed_gates: >-
           {{ ([ 'ssh' ] if not workstation_ssh_ok else [])
              + ([ 'ports' ] if not workstation_ports_ok else [])
-             + ([ 'wake-armed' ] if not workstation_wake_armed_ok else []) }}
+             + ([ 'wake-armed' ] if not workstation_wake_armed_ok else [])
+             + ([ 'nvidia' ] if not workstation_nvidia_ok else []) }}
 
     - name: Fail when any Workstation gate failed
       ansible.builtin.fail:

@@ -27,3 +27,4 @@ workstation_forbidden_tcp_ports:
   - 3389
   - 5900
   - 47990
+workstation_gpu_name: "RTX 3080"
