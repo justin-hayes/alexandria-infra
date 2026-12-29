@@ -5,7 +5,7 @@ Infrastructure-as-code definitions for the homelab: a Proxmox server and a Synol
 ## Language
 
 **Node**:
-A VM that runs Talos Linux and belongs to the Kubernetes cluster. All nodes share one configuration (4 cores / 8 GiB RAM / 64 GiB disk) and a static IP from the cluster range (`192.168.0.10`–`.12`).
+A VM that runs Talos Linux and belongs to the Kubernetes cluster. All nodes share one configuration (4 cores / 8 GiB RAM / 96 GiB disk) and a static IP from the cluster range (`192.168.0.10`–`.12`).
 _Avoid_: machine, host
 
 **Master**:
