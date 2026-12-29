@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import json
 import os
 import re
@@ -47,8 +48,63 @@ SYNTAX_CHECK_COMMANDS = (
 )
 TEST_MAC = "02:00:00:00:00:01"
 GATE_LINE_PATTERN = re.compile(
-    r'"msg": "((?:ssh|ports|wake-armed): (?:PASS|FAIL \([^"]*\)))"'
+    r'"msg": "((?:ssh|ports|wake-armed|nvidia): (?:PASS|FAIL \([^"]*\)))"'
 )
+NVIDIA_LSMOD_OK = "Module Size Used by\nnvidia 12345 0\n"
+NVIDIA_MODINFO_OK = (
+    "filename: /lib/modules/6.17.0-test/nvidia.ko\nversion: 580.1\n"
+)
+NVIDIA_SMI_OK = "NVIDIA GeForce RTX 3080\n"
+NVIDIA_SERVICES_OK = "enabled\nenabled\n"
+WORKSTATION_STUB = """#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+program = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with open(os.environ["WORKSTATION_STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps([program, *args]) + "\\n")
+
+if program == "grubby":
+    if args == ["--default-kernel"]:
+        sys.stdout.write(
+            os.environ.get("STUB_DEFAULT_KERNEL", "/boot/vmlinuz-testkernel-1")
+            + "\\n"
+        )
+        raise SystemExit(0)
+elif program == "rpm":
+    if args[:1] == ["-q"]:
+        sys.stdout.write(os.environ.get("STUB_AKMOD_VERSION", "580.1"))
+        raise SystemExit(0)
+elif program == "modinfo":
+    version = os.environ.get("STUB_MODINFO_VERSION", "580.1")
+    marker = os.environ.get("STUB_BUILD_MARKER", "")
+    if marker and Path(marker).exists():
+        version = os.environ.get("STUB_MODINFO_VERSION_AFTER_BUILD", version)
+    if not version:
+        sys.stderr.write("modinfo: ERROR: Module nvidia not found.\\n")
+        raise SystemExit(1)
+    if "-F" in args:
+        sys.stdout.write(version + "\\n")
+    else:
+        sys.stdout.write(
+            "filename: /lib/modules/test/nvidia.ko\\n"
+            f"version: {version}\\n"
+        )
+    raise SystemExit(0)
+elif program == "akmods":
+    marker = os.environ.get("STUB_BUILD_MARKER", "")
+    if marker and os.environ.get("STUB_AKMODS_SUCCEEDS", "1") == "1":
+        Path(marker).write_text("built", encoding="utf-8")
+    raise SystemExit(int(os.environ.get("STUB_AKMODS_RC", "0")))
+elif program == "reboot":
+    raise SystemExit(0)
+
+sys.stderr.write(f"stub {program}: unexpected arguments {args!r}\\n")
+raise SystemExit(2)
+"""
 
 SSH_STUB = """#!/usr/bin/env python3
 import json
@@ -103,6 +159,28 @@ elif command == "nmcli":
 elif command == "ethtool":
     emit("SSH_STUB_ETHTOOL", "Settings for eth0:\\n\\tWake-on: g\\n")
     raise SystemExit(0)
+elif command == "lsmod":
+    emit("SSH_STUB_LSMOD", "Module Size Used by\\nnvidia 12345 0\\n")
+    raise SystemExit(int(os.environ.get("SSH_STUB_LSMOD_RC", "0")))
+elif command.startswith("modinfo "):
+    emit(
+        "SSH_STUB_MODINFO",
+        "filename: /lib/modules/6.17.0-test/nvidia.ko\\nversion: 580.1\\n",
+    )
+    raise SystemExit(int(os.environ.get("SSH_STUB_MODINFO_RC", "0")))
+elif command == "nvidia-smi":
+    emit("SSH_STUB_NVIDIA_SMI", "NVIDIA GeForce RTX 3080\\n")
+    raise SystemExit(int(os.environ.get("SSH_STUB_NVIDIA_SMI_RC", "0")))
+elif command == "systemctl":
+    if remote[1:] == [
+        "is-enabled",
+        "nvidia-suspend.service",
+        "nvidia-resume.service",
+    ]:
+        emit("SSH_STUB_NVIDIA_SERVICES", "enabled\\nenabled\\n")
+        raise SystemExit(
+            int(os.environ.get("SSH_STUB_NVIDIA_SERVICES_RC", "0"))
+        )
 
 sys.stderr.write(f"stub ssh: unexpected command {remote!r}\\n")
 raise SystemExit(2)
@@ -255,6 +333,74 @@ class WorkstationPlaybookTests(unittest.TestCase):
     def gate_lines(self, output: str) -> list[str]:
         return GATE_LINE_PATTERN.findall(output)
 
+    def write_workstation_stubs(self) -> None:
+        for name in ("grubby", "rpm", "modinfo", "akmods", "reboot"):
+            stub = self.bin / name
+            stub.write_text(WORKSTATION_STUB, encoding="utf-8")
+            stub.chmod(0o755)
+
+    def run_nvidia_subset(
+        self, module_path: Path, **stub: str
+    ) -> tuple[subprocess.CompletedProcess[str], list[list[str]]]:
+        play = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))[1]
+        names = (
+            "Read the kernel that will start next",
+            "Record the kernel that will start next",
+            "Read the installed NVIDIA module for the kernel that starts next",
+            "Read the installed akmod-nvidia version",
+            "Record whether the NVIDIA module must be built for the kernel that starts next",
+            "Build the NVIDIA module for the kernel that starts next",
+            "Re-read the NVIDIA module for the kernel that starts next",
+            "Fail when the NVIDIA module is missing for the kernel that starts next",
+            "Check whether the NVIDIA module is loaded",
+            "Restart the Workstation when the NVIDIA module is not loaded",
+        )
+        tasks: list[dict[str, Any]] = []
+        for name in names:
+            task = copy.deepcopy(task_by_name(play, name))
+            if "ansible.builtin.reboot" in task:
+                task.pop("ansible.builtin.reboot")
+                task["ansible.builtin.command"] = {"argv": ["reboot"]}
+            tasks.append(task)
+        self.write_workstation_stubs()
+        directory = self.work / "nvidia-subsets" / str(
+            len(list((self.work / "nvidia-subsets").glob("*")))
+            if (self.work / "nvidia-subsets").is_dir()
+            else 0
+        )
+        directory.mkdir(parents=True)
+        playbook = directory / "nvidia.yml"
+        subset = {
+            "hosts": "localhost",
+            "connection": "local",
+            "gather_facts": False,
+            "tasks": tasks,
+        }
+        playbook.write_text(
+            yaml.safe_dump([subset], sort_keys=False), encoding="utf-8"
+        )
+        log = directory / "calls.jsonl"
+        environment = {
+            "WORKSTATION_STUB_LOG": str(log),
+            "STUB_BUILD_MARKER": str(directory / "akmods-built"),
+            "STUB_DEFAULT_KERNEL": "/boot/vmlinuz-testkernel-9",
+            "STUB_AKMOD_VERSION": "580.1",
+            **stub,
+        }
+        result = self.run_playbook(
+            playbook,
+            extra={"workstation_nvidia_module_path": str(module_path)},
+            environment_extra=environment,
+        )
+        calls: list[list[str]] = []
+        if log.exists():
+            calls = [
+                json.loads(line)
+                for line in log.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ]
+        return result, calls
+
     def test_inventory_adds_workstation_outside_standalone(self) -> None:
         inventory = yaml.safe_load(INVENTORY.read_text(encoding="utf-8"))
         all_group = inventory["all"]
@@ -285,6 +431,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
             variables["workstation_forbidden_tcp_ports"],
             [111, 631, 3389, 5900, 47990],
         )
+        self.assertEqual(variables["workstation_gpu_name"], "RTX 3080")
         vault_example = VAULT_EXAMPLE.read_text(encoding="utf-8")
         self.assertIn('vault_workstation_mac: "00:00:5E:00:53:01"', vault_example)
         self.assertIn('# vault_workstation_timezone: "Etc/UTC"', vault_example)
@@ -515,6 +662,251 @@ class WorkstationPlaybookTests(unittest.TestCase):
         self.assertIn("workstation_firewalld_active_services", str(read_services))
         self.assertIn("workstation_firewalld_permanent_services", str(read_services))
 
+    def test_config_playbook_installs_rpm_fusion_and_the_nvidia_driver(self) -> None:
+        play = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))[1]
+        gpg = task_by_name(play, "Install distribution-gpg-keys")
+        self.assertEqual(
+            gpg["ansible.builtin.dnf"],
+            {"name": "distribution-gpg-keys", "state": "present"},
+        )
+        keys = task_by_name(play, "Import the RPM Fusion free and nonfree signing keys")
+        self.assertEqual(
+            keys["ansible.builtin.rpm_key"],
+            {"key": "{{ item }}", "state": "present"},
+        )
+        self.assertEqual(
+            keys["loop"],
+            [
+                "/usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-free-fedora-{{ workstation_fedora_release }}",
+                "/usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-nonfree-fedora-{{ workstation_fedora_release }}",
+            ],
+        )
+        release = task_by_name(
+            play, "Install the RPM Fusion free and nonfree release packages"
+        )
+        self.assertEqual(
+            release["ansible.builtin.dnf"],
+            {
+                "name": [
+                    "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-{{ workstation_fedora_release }}.noarch.rpm",
+                    "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-{{ workstation_fedora_release }}.noarch.rpm",
+                ],
+                "state": "present",
+                "disable_gpg_check": False,
+            },
+        )
+        packages = task_by_name(play, "Install the NVIDIA driver packages")
+        self.assertEqual(
+            packages["ansible.builtin.dnf"],
+            {
+                "name": [
+                    "akmod-nvidia",
+                    "xorg-x11-drv-nvidia",
+                    "xorg-x11-drv-nvidia-cuda",
+                    "xorg-x11-drv-nvidia-power",
+                    "kernel-devel-{{ ansible_kernel }}",
+                ],
+                "state": "present",
+            },
+        )
+        services = task_by_name(
+            play, "Enable the NVIDIA suspend and resume services"
+        )
+        self.assertEqual(
+            services["ansible.builtin.systemd_service"],
+            {"name": "{{ item }}", "enabled": True},
+        )
+        self.assertEqual(
+            services["loop"],
+            ["nvidia-suspend.service", "nvidia-resume.service"],
+        )
+
+        grubby = task_by_name(play, "Read the kernel that will start next")
+        self.assertEqual(
+            grubby["ansible.builtin.command"]["argv"],
+            ["grubby", "--default-kernel"],
+        )
+        self.assertIs(grubby["changed_when"], False)
+        next_name = task_by_name(
+            play, "Record the kernel that will start next"
+        )
+        next_expression = str(
+            next_name["ansible.builtin.set_fact"]["workstation_next_kernel"]
+        )
+        self.assertIn("regex_replace('^/boot/vmlinuz-', '')", next_expression)
+        next_devel = task_by_name(
+            play, "Install kernel-devel for the kernel that starts next"
+        )
+        self.assertEqual(
+            next_devel["ansible.builtin.dnf"],
+            {"name": "kernel-devel-{{ workstation_next_kernel }}", "state": "present"},
+        )
+        modinfo = task_by_name(
+            play, "Read the installed NVIDIA module for the kernel that starts next"
+        )
+        self.assertEqual(
+            modinfo["ansible.builtin.command"]["argv"],
+            [
+                "modinfo",
+                "-k",
+                "{{ workstation_next_kernel }}",
+                "-F",
+                "version",
+                "nvidia",
+            ],
+        )
+        rpm = task_by_name(play, "Read the installed akmod-nvidia version")
+        self.assertEqual(
+            rpm["ansible.builtin.command"]["argv"],
+            ["rpm", "-q", "--qf", "%{VERSION}", "akmod-nvidia"],
+        )
+        needs_build = task_by_name(
+            play,
+            "Record whether the NVIDIA module must be built for the kernel that starts next",
+        )
+        needs_expression = str(
+            needs_build["ansible.builtin.set_fact"][
+                "workstation_nvidia_needs_build"
+            ]
+        )
+        self.assertIn("workstation_nvidia_next_module_version", needs_expression)
+        self.assertIn("workstation_akmod_nvidia_version", needs_expression)
+        build = task_by_name(
+            play, "Build the NVIDIA module for the kernel that starts next"
+        )
+        self.assertEqual(
+            build["ansible.builtin.command"]["argv"],
+            ["akmods", "--force", "--kernels", "{{ workstation_next_kernel }}"],
+        )
+        self.assertEqual(build["when"], "workstation_nvidia_needs_build")
+        self.assertIs(build["failed_when"], False)
+        self.assertIs(build["changed_when"], True)
+        recheck = task_by_name(
+            play, "Re-read the NVIDIA module for the kernel that starts next"
+        )
+        self.assertEqual(
+            recheck["ansible.builtin.command"]["argv"],
+            ["modinfo", "-k", "{{ workstation_next_kernel }}", "nvidia"],
+        )
+        failed = task_by_name(
+            play, "Fail when the NVIDIA module is missing for the kernel that starts next"
+        )
+        self.assertIn(
+            "{{ workstation_next_kernel }}",
+            failed["ansible.builtin.fail"]["msg"],
+        )
+        self.assertIn("workstation_nvidia_next_module.rc", failed["when"])
+        stat = task_by_name(play, "Check whether the NVIDIA module is loaded")
+        self.assertIn(
+            "/sys/module/nvidia", stat["ansible.builtin.stat"]["path"]
+        )
+        reboot = task_by_name(
+            play, "Restart the Workstation when the NVIDIA module is not loaded"
+        )
+        self.assertIn("ansible.builtin.reboot", reboot)
+        self.assertEqual(
+            reboot["when"], "not workstation_nvidia_module_loaded.stat.exists"
+        )
+        order = [
+            task_index(play, name)
+            for name in (
+                "Install distribution-gpg-keys",
+                "Import the RPM Fusion free and nonfree signing keys",
+                "Install the RPM Fusion free and nonfree release packages",
+                "Install the NVIDIA driver packages",
+                "Enable the NVIDIA suspend and resume services",
+                "Read the kernel that will start next",
+                "Install kernel-devel for the kernel that starts next",
+                "Read the installed NVIDIA module for the kernel that starts next",
+                "Read the installed akmod-nvidia version",
+                "Record whether the NVIDIA module must be built for the kernel that starts next",
+                "Build the NVIDIA module for the kernel that starts next",
+                "Re-read the NVIDIA module for the kernel that starts next",
+                "Fail when the NVIDIA module is missing for the kernel that starts next",
+                "Check whether the NVIDIA module is loaded",
+                "Restart the Workstation when the NVIDIA module is not loaded",
+            )
+        ]
+        self.assertEqual(order, sorted(order))
+
+    def test_config_playbook_fails_without_restarting_when_the_nvidia_module_was_not_built(
+        self,
+    ) -> None:
+        result, calls = self.run_nvidia_subset(
+            self.work / "absent-nvidia-module",
+            STUB_MODINFO_VERSION="",
+            STUB_MODINFO_VERSION_AFTER_BUILD="",
+        )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn("testkernel-9", output)
+        self.assertIn(
+            "The NVIDIA module was not built for kernel testkernel-9", output
+        )
+        self.assertIn(
+            ["akmods", "--force", "--kernels", "testkernel-9"], calls
+        )
+        self.assertNotIn("reboot", [call[0] for call in calls])
+
+    def test_config_playbook_fails_naming_the_kernel_when_akmods_fails(self) -> None:
+        result, calls = self.run_nvidia_subset(
+            self.work / "absent-nvidia-module",
+            STUB_MODINFO_VERSION="",
+            STUB_MODINFO_VERSION_AFTER_BUILD="",
+            STUB_AKMODS_RC="1",
+            STUB_AKMODS_SUCCEEDS="0",
+        )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
+        self.assertIn(
+            "The NVIDIA module was not built for kernel testkernel-9", output
+        )
+        self.assertIn(
+            ["akmods", "--force", "--kernels", "testkernel-9"], calls
+        )
+        self.assertNotIn("reboot", [call[0] for call in calls])
+
+    def test_config_playbook_restarts_once_when_the_module_is_built_but_not_loaded(
+        self,
+    ) -> None:
+        result, calls = self.run_nvidia_subset(self.work / "absent-nvidia-module")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(
+            [call for call in calls if call[0] == "reboot"], [["reboot"]]
+        )
+        self.assertNotIn("akmods", [call[0] for call in calls])
+
+    def test_config_playbook_does_not_restart_when_module_loaded_and_is_idempotent(
+        self,
+    ) -> None:
+        loaded = self.work / "loaded-nvidia-module"
+        loaded.write_text("", encoding="utf-8")
+        for _ in range(2):
+            result, calls = self.run_nvidia_subset(loaded)
+            output = result.stdout + result.stderr
+            self.assertEqual(result.returncode, 0, output)
+            self.assertRegex(output, r"changed=0")
+            self.assertRegex(output, r"failed=0")
+            self.assertNotIn("akmods", [call[0] for call in calls])
+            self.assertNotIn("reboot", [call[0] for call in calls])
+
+    def test_config_playbook_rebuilds_when_module_version_differs(self) -> None:
+        loaded = self.work / "loaded-nvidia-module"
+        loaded.write_text("", encoding="utf-8")
+        result, calls = self.run_nvidia_subset(
+            loaded,
+            STUB_MODINFO_VERSION="570.0",
+            STUB_MODINFO_VERSION_AFTER_BUILD="580.1",
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(
+            [call for call in calls if call[0] == "akmods"],
+            [["akmods", "--force", "--kernels", "testkernel-9"]],
+        )
+        self.assertNotIn("reboot", [call[0] for call in calls])
+
     def test_check_playbook_is_local_read_only_and_ordered(self) -> None:
         plays = yaml.safe_load(CHECK.read_text(encoding="utf-8"))
         self.assertEqual(len(plays), 1)
@@ -559,6 +951,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
             task_index(play, "Report the SSH gate"),
             task_index(play, "Report the ports gate"),
             task_index(play, "Report the wake-armed gate"),
+            task_index(play, "Report the nvidia gate"),
         ]
         self.assertEqual(reports, sorted(reports))
         fail = task_by_name(play, "Fail when any Workstation gate failed")
@@ -572,6 +965,14 @@ class WorkstationPlaybookTests(unittest.TestCase):
         ports_output: str = "",
         device_status: str = "eth0:ethernet:connected\n",
         ethtool: str = "Settings for eth0:\n\tWake-on: g\n",
+        lsmod: str = NVIDIA_LSMOD_OK,
+        lsmod_rc: str = "0",
+        modinfo: str = NVIDIA_MODINFO_OK,
+        modinfo_rc: str = "0",
+        nvidia_smi: str = NVIDIA_SMI_OK,
+        nvidia_smi_rc: str = "0",
+        nvidia_services: str = NVIDIA_SERVICES_OK,
+        nvidia_services_rc: str = "0",
         ssh_fail: bool = False,
     ) -> dict[str, str]:
         self.write_ssh_stub()
@@ -582,6 +983,14 @@ class WorkstationPlaybookTests(unittest.TestCase):
             "SSH_STUB_PORTS": ports_output,
             "SSH_STUB_DEVICE_STATUS": device_status,
             "SSH_STUB_ETHTOOL": ethtool,
+            "SSH_STUB_LSMOD": lsmod,
+            "SSH_STUB_LSMOD_RC": lsmod_rc,
+            "SSH_STUB_MODINFO": modinfo,
+            "SSH_STUB_MODINFO_RC": modinfo_rc,
+            "SSH_STUB_NVIDIA_SMI": nvidia_smi,
+            "SSH_STUB_NVIDIA_SMI_RC": nvidia_smi_rc,
+            "SSH_STUB_NVIDIA_SERVICES": nvidia_services,
+            "SSH_STUB_NVIDIA_SERVICES_RC": nvidia_services_rc,
             "SSH_STUB_FAIL": "1" if ssh_fail else "0",
         }
 
@@ -619,7 +1028,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(
             gates,
-            ["ssh: PASS", "ports: PASS", "wake-armed: PASS"],
+            ["ssh: PASS", "ports: PASS", "wake-armed: PASS", "nvidia: PASS"],
         )
         self.assertRegex(result.stdout, r"localhost\s+:.*changed=0")
         calls = self.ssh_calls()
@@ -648,9 +1057,12 @@ class WorkstationPlaybookTests(unittest.TestCase):
                 "ssh: FAIL (cannot log in)",
                 "ports: FAIL (no SSH)",
                 "wake-armed: FAIL (no SSH)",
+                "nvidia: FAIL (no SSH)",
             ],
         )
-        self.assertIn("Workstation check failed: ssh, ports, wake-armed", output)
+        self.assertIn(
+            "Workstation check failed: ssh, ports, wake-armed, nvidia", output
+        )
 
     def test_failed_ports_gate_is_named_and_wake_gate_still_runs(self) -> None:
         allowed = listening_tcp_socket()
@@ -669,6 +1081,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
         self.assertEqual(gates[0], "ssh: PASS")
         self.assertEqual(gates[1], f"ports: FAIL (forbidden port(s) open: {open_forbidden})")
         self.assertEqual(gates[2], "wake-armed: PASS")
+        self.assertEqual(gates[3], "nvidia: PASS")
         self.assertIn("Workstation check failed: ports", output)
 
     def test_open_unlisted_port_fails_ports(self) -> None:
@@ -693,6 +1106,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
                 "ssh: PASS",
                 f"ports: FAIL (forbidden port(s) open: {unlisted_port})",
                 "wake-armed: PASS",
+                "nvidia: PASS",
             ],
         )
 
@@ -711,6 +1125,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
             gates[1], f"ports: FAIL (allowed port(s) closed: {allowed_port})"
         )
         self.assertEqual(gates[2], "wake-armed: PASS")
+        self.assertEqual(gates[3], "nvidia: PASS")
 
     def test_firewall_lists_must_equal_the_allowed_lan_rich_rules(self) -> None:
         allowed = listening_tcp_socket()
@@ -740,6 +1155,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
                 self.assertEqual(gates[0], "ssh: PASS")
                 self.assertIn("ports: FAIL (firewall rules differ", gates[1])
                 self.assertEqual(gates[2], "wake-armed: PASS")
+                self.assertEqual(gates[3], "nvidia: PASS")
 
     def test_wake_armed_gate_reports_failure_and_reason(self) -> None:
         allowed = listening_tcp_socket()
@@ -768,9 +1184,90 @@ class WorkstationPlaybookTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, output)
                 self.assertEqual(
                     gates,
-                    ["ssh: PASS", "ports: PASS", reason],
+                    ["ssh: PASS", "ports: PASS", reason, "nvidia: PASS"],
                 )
                 self.assertIn("Workstation check failed: wake-armed", output)
+
+    def test_nvidia_gate_fails_when_checks_fail(self) -> None:
+        allowed = listening_tcp_socket()
+        self.addCleanup(allowed.close)
+        allowed_port = allowed.getsockname()[1]
+        forbidden_port = closed_tcp_port()
+        cases = {
+            "nvidia-smi fails": (
+                {"nvidia_smi": "", "nvidia_smi_rc": "1"},
+                "nvidia-smi failed",
+            ),
+            "nvidia-smi names no GPU": (
+                {"nvidia_smi": ""},
+                "GPU does not name RTX 3080",
+            ),
+            "nvidia-smi names another GPU": (
+                {"nvidia_smi": "NVIDIA GeForce RTX 4090\n"},
+                "GPU does not name RTX 3080",
+            ),
+            "module not loaded": (
+                {"lsmod": "Module Size Used by\n"},
+                "NVIDIA module not loaded",
+            ),
+            "module missing for running kernel": (
+                {"modinfo": "", "modinfo_rc": "1"},
+                "NVIDIA module missing for the running kernel",
+            ),
+            "power services not enabled": (
+                {"nvidia_services": "enabled\ndisabled\n"},
+                "NVIDIA power services not enabled",
+            ),
+        }
+        for label, (settings, reason) in cases.items():
+            with self.subTest(case=label):
+                result, gates = self.run_check(
+                    allowed_port,
+                    [forbidden_port],
+                    rich_rules=rich_rule_for(allowed_port) + "\n",
+                    **settings,
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertEqual(
+                    gates,
+                    [
+                        "ssh: PASS",
+                        "ports: PASS",
+                        "wake-armed: PASS",
+                        f"nvidia: FAIL ({reason})",
+                    ],
+                )
+                self.assertIn("Workstation check failed: nvidia", output)
+
+    def test_check_playbook_nvidia_gate_uses_the_ssh_queries(self) -> None:
+        play = yaml.safe_load(CHECK.read_text(encoding="utf-8"))[0]
+        lsmod = task_by_name(play, "Read the loaded kernel modules over SSH")
+        self.assertEqual(
+            str(lsmod["ansible.builtin.command"]["argv"]),
+            "{{ workstation_ssh_options + [workstation_ssh_target, 'lsmod'] }}",
+        )
+        modinfo = task_by_name(
+            play, "Read the NVIDIA module information for the running kernel over SSH"
+        )
+        self.assertIn(
+            "'modinfo -k $(uname -r) nvidia'",
+            str(modinfo["ansible.builtin.command"]["argv"]),
+        )
+        smi = task_by_name(play, "Read the NVIDIA GPU name over SSH")
+        self.assertIn(
+            "'nvidia-smi', '--query-gpu=name', '--format=csv,noheader'",
+            str(smi["ansible.builtin.command"]["argv"]),
+        )
+        services = task_by_name(
+            play, "Read whether the NVIDIA power services are enabled over SSH"
+        )
+        self.assertIn(
+            "'systemctl', 'is-enabled', 'nvidia-suspend.service', 'nvidia-resume.service'",
+            str(services["ansible.builtin.command"]["argv"]),
+        )
+        result = task_by_name(play, "Record the nvidia gate result")
+        self.assertIn("workstation_gpu_name", str(result))
 
     def test_workstation_files_reference_only_workstation_vault_variables(self) -> None:
         scan_files: list[Path] = []
