@@ -4120,7 +4120,9 @@ raise SystemExit(0)
         result, gates = run_with_apps(SUNSHINE_APPS_OK)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        self.assertEqual(gates[-1], "sunshine: PASS")
+        self.assertEqual(
+            gates[-2:], ["sunshine: PASS", "idle-sleep: PASS"]
+        )
         self.assertTrue(
             any(
                 "sudo" in call
@@ -4152,7 +4154,9 @@ raise SystemExit(0)
         )
         result, gates = run_with_apps(swapped)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(gates[-1], "sunshine: PASS")
+        self.assertEqual(
+            gates[-2:], ["sunshine: PASS", "idle-sleep: PASS"]
+        )
 
         cases = {
             "missing Steam Big Picture": (
@@ -4217,7 +4221,9 @@ raise SystemExit(0)
                 result, gates = run_with_apps(apps_output, apps_rc)
                 output = result.stdout + result.stderr
                 self.assertNotEqual(result.returncode, 0, output)
-                self.assertEqual(gates[-1], expected_line)
+                self.assertEqual(
+                    gates[-2:], [expected_line, "idle-sleep: PASS"]
+                )
                 self.assertIn("Workstation check failed: sunshine", output)
 
 
