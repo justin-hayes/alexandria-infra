@@ -5,12 +5,17 @@ Live evidence for [justin-hayes/alexandria-infra#311](https://github.com/justin-
 All times are UTC on 2026-12-29.
 
 **Result:** dev01 has no Compose Mouseion, and no access to Mouseion's bucket or
-its `mouseion` database login. One step is open: the LLM key that dev01 used is
-not revoked yet.
+its `mouseion` database login.
 
-**Deviation:** ADR 0013 §5 and #311 ask for a second `MouseionReady: granted` at
-least seven days after the first. The operator waived the wait and accepted the
-move on the same day.
+**Deviations:** the operator decided both.
+
+- ADR 0013 §5 and #311 ask for a second `MouseionReady: granted` at
+  least seven days after the first. The operator waived the wait and accepted the
+  move on the same day.
+- #311 asks to revoke dev01's LLM key. It is the same key that the cluster uses,
+  so the operator kept it. dev01's copies were deleted with `.env` and its
+  backup, and a search of the operator's code, settings, scratch and worktree
+  folders found no other.
 
 ## Verdicts
 
@@ -62,9 +67,3 @@ of the volume, with its SHA-256 checked, before the volume was removed.
 | `python3 -m unittest tests.test_database_playbook tests.test_object_store_playbook -k client` | 6 tests, OK |
 | `.env`, its backup and `compose.override.yaml` on dev01 | deleted |
 | Settings kept from the file store move | already deleted on 2026-12-25 |
-
-## Open
-
-- The LLM key in dev01's `.env` is the same one the cluster uses, so revoking it
-  would have broken live Mouseion. It must first be replaced in Bitwarden and
-  reach the web Pod.
