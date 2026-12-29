@@ -575,3 +575,124 @@
           - graphical.target
       when: (workstation_default_target.stdout | trim) != 'graphical.target'
       changed_when: true
+
+    # Provide the desktop's virtual display and keep it as the only output.
+    - name: Install the virtual display packages
+      ansible.builtin.dnf:
+        name:
+          - krfb
+          - kscreen
+        state: present
+
+    - name: Install the virtual display configure helper
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-display-configure"
+        dest: /usr/local/bin/workstation-display-configure
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create the desktop systemd user directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: desktop
+        group: desktop
+        mode: "0755"
+      loop:
+        - /home/desktop/.config/systemd
+        - /home/desktop/.config/systemd/user
+        - /home/desktop/.config/systemd/user/graphical-session.target.wants
+
+    - name: Write the virtual display user service
+      ansible.builtin.copy:
+        dest: /home/desktop/.config/systemd/user/workstation-display.service
+        content: |
+          [Unit]
+          After=graphical-session.target
+          PartOf=graphical-session.target
+          StartLimitIntervalSec=0
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/bin/krfb-virtualmonitor --name workstation --resolution 1920x1080
+          ExecStartPost=/usr/local/bin/workstation-display-configure
+          Restart=always
+          RestartSec=2
+
+          [Install]
+          WantedBy=graphical-session.target
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Enable the virtual display user service
+      ansible.builtin.file:
+        src: ../workstation-display.service
+        dest: /home/desktop/.config/systemd/user/graphical-session.target.wants/workstation-display.service
+        state: link
+        owner: desktop
+        group: desktop
+
+    - name: Read the desktop user id
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+          - desktop
+      register: workstation_desktop_uid_result
+      changed_when: false
+
+    - name: Record the desktop user id
+      ansible.builtin.set_fact:
+        workstation_desktop_uid: "{{ workstation_desktop_uid_result.stdout | trim }}"
+
+    - name: Check whether the desktop user bus exists
+      ansible.builtin.stat:
+        path: "/run/user/{{ workstation_desktop_uid }}/bus"
+      register: workstation_desktop_bus
+
+    - name: Reload the desktop systemd user manager
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - daemon-reload
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      changed_when: false
+      when: workstation_desktop_bus.stat.exists
+
+    - name: Read whether the virtual display service is active
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - is-active
+          - workstation-display.service
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      register: workstation_display_service_state
+      failed_when: false
+      changed_when: false
+      when: workstation_desktop_bus.stat.exists
+
+    - name: Start the virtual display user service
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - start
+          - workstation-display.service
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      when:
+        - workstation_desktop_bus.stat.exists
+        - (workstation_display_service_state.stdout | trim) != 'active'
+      changed_when: true

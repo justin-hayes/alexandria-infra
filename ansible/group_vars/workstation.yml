@@ -28,3 +28,4 @@ workstation_forbidden_tcp_ports:
   - 5900
   - 47990
 workstation_gpu_name: "RTX 3080"
+workstation_display_output_name: "Virtual-workstation"

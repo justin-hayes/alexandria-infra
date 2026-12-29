@@ -584,6 +584,200 @@
       ansible.builtin.debug:
         msg: "{{ workstation_desktop_session_gate_line }}"
 
+    # Gate display: the virtual display service is active for desktop, the
+    # virtual output exists, and it is the only enabled output.
+    - name: Start the display query results as failed
+      ansible.builtin.set_fact:
+        workstation_display_uid_rc: 1
+        workstation_display_uid: ""
+        workstation_display_service_rc: 1
+        workstation_display_service_stdout: ""
+        workstation_display_outputs_rc: 1
+        workstation_display_outputs_stdout: ""
+        workstation_display_output_names: []
+        workstation_display_enabled_outputs: []
+        workstation_display_fail_reasons: []
+
+    - name: Read the desktop user id over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'id', '-u', 'desktop'] }}"
+      register: workstation_display_uid_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the desktop user id over SSH
+      ansible.builtin.set_fact:
+        workstation_display_uid_rc: "{{ workstation_display_uid_query.rc | default(1) }}"
+        workstation_display_uid: "{{ workstation_display_uid_query.stdout | default('') | trim }}"
+      when: workstation_ssh_ok
+
+    - name: Read the virtual display service state over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'sudo', '-u', 'desktop', 'env',
+             'XDG_RUNTIME_DIR=/run/user/' ~ (workstation_display_uid | string),
+             'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' ~ (workstation_display_uid | string) ~ '/bus',
+             'systemctl', '--user', 'is-active', 'workstation-display.service'] }}
+      register: workstation_display_service_query
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+      failed_when: false
+      changed_when: false
+
+    - name: Record the virtual display service state
+      ansible.builtin.set_fact:
+        workstation_display_service_rc: "{{ workstation_display_service_query.rc | default(1) }}"
+        workstation_display_service_stdout: "{{ workstation_display_service_query.stdout | default('') }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+
+    - name: Read the KScreen outputs over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'sudo', '-u', 'desktop', 'env',
+             'XDG_RUNTIME_DIR=/run/user/' ~ (workstation_display_uid | string),
+             'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' ~ (workstation_display_uid | string) ~ '/bus',
+             'WAYLAND_DISPLAY=wayland-0',
+             'kscreen-doctor', '-o'] }}
+      register: workstation_display_outputs_query
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+      failed_when: false
+      changed_when: false
+
+    - name: Record the KScreen outputs
+      ansible.builtin.set_fact:
+        workstation_display_outputs_rc: "{{ workstation_display_outputs_query.rc | default(1) }}"
+        workstation_display_outputs_stdout: "{{ workstation_display_outputs_query.stdout | default('') }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+
+    - name: Parse the KScreen output names and enabled outputs
+      ansible.builtin.set_fact:
+        workstation_display_output_names: >-
+          {{ workstation_display_outputs_stdout
+             | regex_replace('\x1b\[[0-9;]*m', '')
+             | regex_findall('(?m)^[ \t]*Output:[ \t]+\S+[ \t]+(\S+)') }}
+        workstation_display_enabled_outputs: >-
+          {{ workstation_display_outputs_stdout
+             | regex_replace('\x1b\[[0-9;]*m', '')
+             | regex_findall('(?m)^[ \t]*Output:[ \t]+\S+[ \t]+(\S+)[^\n]*\n[ \t]*enabled[ \t]*\r?$') }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - (workstation_display_outputs_rc | int) == 0
+
+    - name: Record a desktop user id failure reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + ['cannot read desktop user id'] }}
+      when:
+        - workstation_ssh_ok
+        - >-
+          (workstation_display_uid_rc | int) != 0
+          or (workstation_display_uid | length) == 0
+
+    - name: Record an inactive display service reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + ['workstation-display.service is not active'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - >-
+          (workstation_display_service_rc | int) != 0
+          or (workstation_display_service_stdout | trim) != 'active'
+
+    - name: Record an unreadable display outputs reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + ['cannot read display outputs'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - (workstation_display_outputs_rc | int) != 0
+
+    - name: Record a missing virtual output reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + [
+               'output ' ~ workstation_display_output_name ~ ' missing'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - (workstation_display_outputs_rc | int) == 0
+        - workstation_display_output_name not in workstation_display_output_names
+
+    - name: Record a disabled virtual output reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + [
+               'output ' ~ workstation_display_output_name ~ ' is not enabled'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - (workstation_display_outputs_rc | int) == 0
+        - workstation_display_output_name in workstation_display_output_names
+        - workstation_display_output_name not in workstation_display_enabled_outputs
+
+    - name: Record other enabled outputs reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + [
+               'other output(s) enabled: ' ~ (other_outputs | join(', '))
+             ] }}
+      vars:
+        other_outputs: >-
+          {{ workstation_display_enabled_outputs
+             | reject('equalto', workstation_display_output_name)
+             | list }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - (workstation_display_outputs_rc | int) == 0
+        - >-
+          (workstation_display_enabled_outputs
+           | reject('equalto', workstation_display_output_name)
+           | list | length) > 0
+
+    - name: Record the display gate result
+      ansible.builtin.set_fact:
+        workstation_display_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_display_fail_reasons | length) == 0 }}
+        workstation_display_gate_line: >-
+          {{ 'display: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('display: FAIL ('
+                   ~ (workstation_display_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_display_fail_reasons | length) > 0
+                   else 'display: PASS') }}
+
+    - name: Report the display gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_display_gate_line }}"
+
     - name: Collect the failed Workstation gates
       ansible.builtin.set_fact:
         workstation_failed_gates: >-
@@ -591,7 +785,8 @@
              + ([ 'ports' ] if not workstation_ports_ok else [])
              + ([ 'wake-armed' ] if not workstation_wake_armed_ok else [])
              + ([ 'nvidia' ] if not workstation_nvidia_ok else [])
-             + ([ 'desktop-session' ] if not workstation_desktop_session_ok else []) }}
+             + ([ 'desktop-session' ] if not workstation_desktop_session_ok else [])
+             + ([ 'display' ] if not workstation_display_ok else []) }}
 
     - name: Fail when any Workstation gate failed
       ansible.builtin.fail:
