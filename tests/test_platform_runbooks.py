@@ -205,16 +205,16 @@ STOPPED = ' with module "talos_vm" { started = false on_boot = false }'
 # plan was shown or applied. `show -json` answers with the test's recorded plan,
 # REPLACE_JSON for a plan of a replacement, or STATE_JSON without a plan file.
 TOFU_STUB = """#!/usr/bin/env bash
-with=
+override_suffix=
 if [ -f stopped_override.tf ]; then
-  with=" with $(tr -s ' \\n' ' ' < stopped_override.tf | sed 's/ $//')"
+  override_suffix=" with $(tr -s ' \\n' ' ' < stopped_override.tf | sed 's/ $//')"
 fi
-echo "$*$with" >> "$STUB_LOG"
+echo "$*$override_suffix" >> "$STUB_LOG"
 case "$1" in
   plan)
     [ -z "${FAIL_PLAN:-}" ] || exit 1
     for argument in "$@"; do
-      case "$argument" in -out=*) printf '%s\\n' "$*$with" > "${argument#-out=}" ;; esac
+      case "$argument" in -out=*) printf '%s\\n' "$*$override_suffix" > "${argument#-out=}" ;; esac
     done ;;
   show)
     [ -z "${FAIL_SHOW:-}" ] || exit 1
@@ -2261,6 +2261,15 @@ class TalosRebuildTests(RebuildRunner):
             self.log.read_text(encoding="utf-8"),
         )
         self.assert_no_override_left()
+
+    def test_without_the_override_file_nothing_is_planned(self) -> None:
+        (self.repo / "tofu/stopped_override.tf").mkdir()
+        result = self.run_blocks(
+            *self.helpers, "cd tofu", "stopped_nodes plan_changes none"
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("STOP: no override file", result.stdout)
+        self.assertEqual(self.log.read_text(encoding="utf-8"), "")
 
     def test_every_block_of_a_rebuild_runs_in_order(self) -> None:
         record = '#!/usr/bin/env bash\necho "{name} $* in ${{PWD##*/}}" >> "$STUB_LOG"\n'

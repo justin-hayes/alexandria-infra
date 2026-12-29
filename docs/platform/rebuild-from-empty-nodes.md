@@ -21,7 +21,8 @@ checkout. The canonical trusted checkout is
 - The trusted control machine (`192.168.0.100`) and a shell on the Proxmox host
   that does not go through the cluster. Use **one terminal** for the whole
   runbook: later steps use variables and functions set earlier. If it closes,
-  repeat the blocks of step 5 that set variables and define functions.
+  delete `tofu/stopped_override.tf` if it exists, then repeat the blocks of step 5
+  that set variables and define functions.
 - `python3`, `kubectl`, `helm` 3.x (not 4), `ansible-playbook`, and the Ansible
   collections from `ansible/requirements.yml` on the trusted control machine.
 - The Python packages `kubernetes==32.0.1`, `ansible-core==2.19.2`, and
@@ -271,7 +272,8 @@ stopped_nodes() {
   (
     trap 'rm -f stopped_override.tf' EXIT
     printf 'module "talos_vm" {\n  started = false\n  on_boot = false\n}\n' \
-      >stopped_override.tf && "$@"
+      >stopped_override.tf || { echo "STOP: no override file, nothing was run"; exit 1; }
+    "$@"
   )
 }
 ```
@@ -441,8 +443,9 @@ tofu init
 stopped_nodes plan_changes none
 ```
 
-This plan may contain only the three Talos VMs, each as `update` and each only
-to stop it:
+After `STOP`, stop the three `talos-node` VMs on the Proxmox host instead, with
+`qm stop <vmid>`. This plan may contain only the three Talos VMs, each as
+`update` and each only to stop it:
 
 ```bash
 tofu apply "$HOME/.cache/scratch/switch-to-talos/none.plan"

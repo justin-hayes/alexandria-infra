@@ -89,7 +89,8 @@ stopped_nodes() {
   (
     trap 'rm -f stopped_override.tf' EXIT
     printf 'module "talos_vm" {\n  started = false\n  on_boot = false\n}\n' \
-      >stopped_override.tf && "$@"
+      >stopped_override.tf || { echo "STOP: no override file, nothing was run"; exit 1; }
+    "$@"
   )
 }
 ```

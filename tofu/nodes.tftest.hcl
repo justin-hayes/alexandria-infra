@@ -18,7 +18,7 @@ variables {
   ssh_public_key   = "ssh-ed25519 test-only"
 }
 
-run "the_talos_vms_are_the_only_nodes" {
+run "the_nodes_are_three_running_talos_vms" {
   command = plan
 
   assert {
