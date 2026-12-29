@@ -171,8 +171,11 @@ any later certificate change.
    restores that line at boot if it is missing or wrong. A systemd drop-in
    makes nginx wait for `network-online.target`. A changed certificate reloads
    nginx and does not restart Garage.
-4. Verify from dev01 with the name mapped to `192.168.0.16`, using the public
-   CA committed at `ansible/files/postgresql-ca.crt` or the client's copy of it:
+4. Verify from an admitted client with the name mapped to `192.168.0.16`,
+   using the public CA committed at `ansible/files/postgresql-ca.crt` or the
+   client's copy of it. dev01 is admitted until the ADR 0013 §5 retirement;
+   after it, admit dev01 for the check as in step 0 of
+   [K6's test restore](backup-and-recovery.md#test-restore):
 
    ```bash
    openssl s_client -connect s3.infra.justinhayes.me:443 \
@@ -213,8 +216,9 @@ optional `/32` is accepted. It ships one entry, `mouseion`, with four clients:
 `node02` at `192.168.0.11`, and `node03` at `192.168.0.12`, matching
 `talos_nodes` in `ansible/group_vars/all/vars.yml`. The Nodes are clients
 because Pod traffic leaves the cluster with the Node's address (ADR 0013 §1);
-`dev01` stays a client until Compose on it is retired. The playbook generates
-rules equivalent to:
+Mouseion runs on the cluster, and `dev01` stays a client, for the stopped
+Compose way back, until it is retired (ADR 0013 §5); after that the list holds
+only the Nodes. The playbook generates rules equivalent to:
 
 ```bash
 ufw allow from 192.168.0.100 to 192.168.0.16 port 443 proto tcp comment 'dev01'
@@ -234,8 +238,8 @@ Prerequisites and authoritative inputs:
 
 Apply the playbook as in [G4](#g4-tls).
 
-Expected observation: from `dev01` and each Node port 443 answers and port 80
-is closed; an address not listed receives no answer; removing a client from the
+Expected observation: from each listed client (the Nodes, and `dev01` until its
+retirement) port 443 answers and port 80 is closed; an address not listed receives no answer; removing a client from the
 list closes port 443 to it on the next run; and a second run reports
 `changed=0`.
 

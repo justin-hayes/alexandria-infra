@@ -105,8 +105,13 @@ Prerequisites and authoritative inputs:
 
    The playbook installs the certificate and mode-`0600` key and reloads nginx;
    Garage's process ID does not change.
-4. Verify from dev01, using the public CA committed at
-   `ansible/files/postgresql-ca.crt` or the client's copy of it:
+4. Verify from an admitted client, using the public CA committed at
+   `ansible/files/postgresql-ca.crt` or the client's copy of it. dev01 is
+   admitted until the
+   [ADR 0013 §5](../adr/0013-mouseion-runs-on-the-cluster.md) retirement; after
+   it, admit dev01 for the check as in step 0 of
+   [K6's test restore](backup-and-recovery.md#test-restore) and remove it
+   afterwards:
 
    ```bash
    openssl s_client -connect s3.infra.justinhayes.me:443 \
@@ -178,8 +183,43 @@ Prerequisites and authoritative inputs:
 
    It imports the new key and grants it read and write on the app's bucket
    only. The old key stays valid until it is retired.
-3. Move the app to the new key ID and secret in its own configuration and
-   confirm it reads and writes its bucket. Do not retire the old key yet.
+3. Move the app to the new key ID and secret and confirm it reads and writes
+   its bucket. Do not retire the old key yet. For Mouseion:
+
+   1. Refresh the `ExternalSecret` that carries the secret key, and confirm it
+      synced after step 1 (`True` and a later time):
+
+      ```bash
+      kubectl --context alexandria-talos -n mouseion annotate externalsecret \
+        mouseion-object-store force-sync="$(date +%s)" --overwrite
+      kubectl --context alexandria-talos -n mouseion get externalsecret \
+        mouseion-object-store \
+        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.refreshTime}{"\n"}'
+      ```
+
+   2. At once, merge a reviewed `alexandria-platform` pull request that changes
+      `web.objectStore.accessKeyId` in `workloads/mouseion/values.yaml`. The
+      running Pod keeps the old pair until it restarts, and must not restart
+      with the new secret and the old ID. Argo CD syncs the change, which
+      restarts web.
+   3. When the Deployment names the new ID, confirm the rollout, sign in, and
+      open a book and its cover:
+
+      ```bash
+      kubectl --context alexandria-talos -n mouseion get deployment mouseion-web \
+        -o yaml | grep -A1 'name: MOUSEION_S3_ACCESS_KEY_ID'
+      kubectl --context alexandria-talos -n mouseion rollout status \
+        deployment/mouseion-web --timeout=10m
+      ```
+
+   If only the secret changed, restart with
+   `kubectl --context alexandria-talos -n mouseion rollout restart
+   deployment/mouseion-web`.
+
+   Until the [ADR 0013 §5](../adr/0013-mouseion-runs-on-the-cluster.md)
+   retirement, the stopped Compose deployment is the way back and holds its own
+   copy of the pair. Update that host's runtime settings too, or defer the
+   rotation until after the retirement.
 4. Add the old key ID to the app's `retired_access_key_ids` in
    `ansible/group_vars/object_store.yml` and apply the playbook again:
 
