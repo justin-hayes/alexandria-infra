@@ -754,6 +754,7 @@
           Restart=on-failure
           RestartSec=5
           ExecStartPre=/usr/local/bin/workstation-wait-for-display
+          Environment=WORKSTATION_DISPLAY_OUTPUT={{ workstation_display_output_name }}
         owner: desktop
         group: desktop
         mode: "0644"
@@ -795,6 +796,16 @@
         group: desktop
         mode: "0644"
       register: workstation_sunshine_apps_result
+
+    - name: Record the Sunshine credentials digest
+      ansible.builtin.copy:
+        dest: /home/desktop/.config/sunshine/.workstation-credentials-sha256
+        content: "{{ (workstation_sunshine_username ~ ':' ~ vault_workstation_sunshine_password) | hash('sha256') }}"
+        owner: desktop
+        group: desktop
+        mode: "0600"
+      no_log: true
+      register: workstation_sunshine_credentials_digest_result
 
     - name: Set the Sunshine administration credentials
       ansible.builtin.command:
@@ -854,5 +865,6 @@
         - >-
           (workstation_sunshine_config_result is changed)
           or (workstation_sunshine_apps_result is changed)
+          or (workstation_sunshine_credentials_digest_result is changed)
           or (workstation_sunshine_service_state.stdout | default('') | trim) != 'active'
       changed_when: true

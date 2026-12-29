@@ -916,7 +916,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
         )
 
     def write_ssh_stub(self) -> None:
-        desktop_handlers = '''elif command == "id":
+        desktop_handlers = f'''elif command == "id":
     if remote[1:] == ["-u", "desktop"]:
         emit("SSH_STUB_DESKTOP_UID", "1000")
         raise SystemExit(int(os.environ.get("SSH_STUB_DESKTOP_UID_RC", "0")))
@@ -970,7 +970,7 @@ elif command == "sudo":
             )
 elif command == "sunshine":
     if remote[1:] == ["--version"]:
-        emit("SSH_STUB_SUNSHINE_VERSION", "Sunshine version v2026.914.233613\\n")
+        emit("SSH_STUB_SUNSHINE_VERSION", "Sunshine version v{SUNSHINE_VERSION}\\n")
         raise SystemExit(
             int(os.environ.get("SSH_STUB_SUNSHINE_VERSION_RC", "0"))
         )
@@ -3392,6 +3392,7 @@ raise SystemExit(int(os.environ.get("KSCREEN_STUB_RC", "0")))
                 "Restart=on-failure",
                 "RestartSec=5",
                 "ExecStartPre=/usr/local/bin/workstation-wait-for-display",
+                "Environment=WORKSTATION_DISPLAY_OUTPUT={{ workstation_display_output_name }}",
             ],
         )
 
@@ -3439,6 +3440,21 @@ raise SystemExit(int(os.environ.get("KSCREEN_STUB_RC", "0")))
             {"apps": [{"name": "Desktop", "image-path": "desktop.png"}]},
         )
 
+        digest = task_by_name(play, "Record the Sunshine credentials digest")
+        digest_args = digest["ansible.builtin.copy"]
+        self.assertEqual(
+            digest_args["dest"],
+            "/home/desktop/.config/sunshine/.workstation-credentials-sha256",
+        )
+        self.assertEqual(digest_args["owner"], "desktop")
+        self.assertEqual(digest_args["group"], "desktop")
+        self.assertEqual(digest_args["mode"], "0600")
+        digest_content = str(digest_args["content"])
+        self.assertIn("workstation_sunshine_username", digest_content)
+        self.assertIn("vault_workstation_sunshine_password", digest_content)
+        self.assertIn("hash('sha256')", digest_content)
+        self.assertIs(digest["no_log"], True)
+
         credentials = task_by_name(
             play, "Set the Sunshine administration credentials"
         )
@@ -3459,8 +3475,9 @@ raise SystemExit(int(os.environ.get("KSCREEN_STUB_RC", "0")))
             for task in iter_tasks(play_tasks(play))
             if "vault_workstation_sunshine_password" in str(task)
         ]
-        self.assertEqual(secret_tasks, [credentials])
-        self.assertIs(secret_tasks[0].get("no_log"), True)
+        self.assertEqual(secret_tasks, [digest, credentials])
+        for task in secret_tasks:
+            self.assertIs(task.get("no_log"), True)
 
         expected_environment = {
             "XDG_RUNTIME_DIR": "/run/user/{{ workstation_desktop_uid }}",
@@ -3512,6 +3529,7 @@ raise SystemExit(int(os.environ.get("KSCREEN_STUB_RC", "0")))
             "workstation_desktop_bus.stat.exists",
             "workstation_sunshine_config_result",
             "workstation_sunshine_apps_result",
+            "workstation_sunshine_credentials_digest_result",
             "workstation_sunshine_service_state",
         ):
             self.assertIn(token, restart_when)
@@ -3529,6 +3547,7 @@ raise SystemExit(int(os.environ.get("KSCREEN_STUB_RC", "0")))
                 "Enable the Sunshine user service",
                 "Write the Sunshine configuration",
                 "Write the Sunshine applications",
+                "Record the Sunshine credentials digest",
                 "Set the Sunshine administration credentials",
                 "Reload the desktop systemd user manager for Sunshine",
                 "Read whether the Sunshine user service is active",

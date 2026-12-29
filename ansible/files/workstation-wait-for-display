@@ -35,7 +35,11 @@ def output_exists(output_name: str) -> bool:
 
 
 def main(argv: list[str]) -> int:
-    output_name = argv[1] if len(argv) > 1 else "Virtual-workstation"
+    output_name = (
+        argv[1]
+        if len(argv) > 1
+        else os.environ.get("WORKSTATION_DISPLAY_OUTPUT", "Virtual-workstation")
+    )
     timeout_text = os.environ.get(
         "WORKSTATION_WAIT_FOR_DISPLAY_TIMEOUT", "60"
     )
