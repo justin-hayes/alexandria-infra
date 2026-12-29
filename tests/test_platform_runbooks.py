@@ -33,6 +33,7 @@ REQUIRED_RUNBOOKS = (
     "readonly-credential.md",
     "move-mouseion.md",
     "update-talos-nodes.md",
+    "pause-mouseion-updates.md",
 )
 EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md", "argocd-oauth-app.md")
 REQUIRED_SECTIONS = (
@@ -102,6 +103,7 @@ RUNBOOK_REQUIREMENTS = {
     "readonly-credential.md": ("ACCESS-07", "ACCESS-08", "LIFE-11"),
     "move-mouseion.md": ("LIFE-04", "LIFE-05", "LIFE-11"),
     "update-talos-nodes.md": ("LIFE-02", "LIFE-05", "LIFE-10", "LIFE-11"),
+    "pause-mouseion-updates.md": ("LIFE-05", "LIFE-11"),
 }
 EXPECTED_REFERENCES = {
     "scripts/recovery_bundle.py",
