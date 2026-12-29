@@ -64,9 +64,6 @@ A pass/fail verdict that the Bootstrap substrate can safely hand control to the 
 **PlatformReady**:
 A pass/fail verdict that the complete Reconciled platform is healthy and its declared access, security, and recovery boundaries have passed validation.
 
-**MouseionOnboardingReady**:
-A pass/fail verdict that the PlatformReady environment and its declared workload contracts are sufficient to begin deploying Mouseion to the cluster. It does not mean that Mouseion already runs there.
-
 **MouseionReady**:
 A pass/fail verdict that Mouseion is deployed on the Reconciled platform with lifecycle active and serving through the Gateway.
 
