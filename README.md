@@ -97,7 +97,7 @@ In progress:
   Gateway API CRDs, Cilium/Hubble, Argo CD), and the `db01` and `obj01`
   playbooks.
 - `scripts/` — readiness command, Bitwarden authority wizard, recovery bundle,
-  certificate issuance, repository policy checks and ownership helper, CI
+  certificate issuance, certificate limit check, repository policy checks and ownership helper, CI
   result check, and validation runner.
 - `tests/` — credential-free policy, procedure, and playbook tests.
 - `docs/adr/` — accepted decision records.
