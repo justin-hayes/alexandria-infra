@@ -29,6 +29,19 @@ is `/home/justin/Code/alexandria-infra`; every command block starts there.
   [prerequisites](../validation/README.md#mouseionready-prerequisites) first, or
   stop.
 
+Give OpenTofu its Proxmox settings:
+
+```bash
+export PROXMOX_VE_ENDPOINT=...
+export PROXMOX_VE_INSECURE=true
+```
+
+Read the token with a hidden prompt. Paste this line alone:
+
+```bash
+read -rsp 'Proxmox API token: ' PROXMOX_VE_API_TOKEN && export PROXMOX_VE_API_TOKEN; echo
+```
+
 ## Authoritative inputs
 
 - `ansible/group_vars/all/vars.yml`: `talos_version`, `kubernetes_version` and
@@ -232,6 +245,214 @@ cd ..
 Every kubelet also has to restart at least once a year to renew its
 certificates. Any Talos or Kubernetes update does that.
 
+### Grow the Node disks
+
+This grows the disk of each Node from 64 to 96 GiB and its
+`local-path-provisioner` volume from 16 to 48 GiB in place, keeping the existing
+volumes and Mouseion's data (ADR 0015 §§1–3). The Nodes are grown one at a time
+in the order `node03`, `node02`, `node01`; the next Node starts only after
+`BootstrapReady` passes.
+
+1. On the Proxmox host, read the free space on `local-lvm`. Stop below 150 GiB:
+
+   ```bash
+   pvesm status --storage local-lvm
+   ```
+
+2. Read the partitions of each Node. Stop if anything follows
+   `u-local-path-provisioner` in the list:
+
+   ```bash
+   TALOSCONFIG_FILE="$HOME/.config/alexandria/talos/talosconfig"
+   for address in 192.168.0.12 192.168.0.11 192.168.0.10; do
+     echo "$address"
+     talosctl --talosconfig "$TALOSCONFIG_FILE" --nodes "$address" get discoveredvolumes
+   done
+   ```
+
+3. For `node03`, then `node02`, then `node01`, resize its VM, apply the Talos
+   configuration, and restart the Node. The next Node starts only after
+   `BootstrapReady` passes. Restarting `node02` interrupts Mouseion. Restarting
+   `node01` interrupts the Kubernetes API.
+
+   `ansible/playbooks/site.yml --limit localhost` reaches the Nodes through the
+   Talos API, and its `talos.yml` loops over `talos_nodes`: it applies the
+   generated machine configuration to all three Nodes in one run, and is
+   idempotent after the first run. It is run in each Node's block below. The
+   one-at-a-time operations are the disk resize, the restart, and the
+   `BootstrapReady` gate.
+
+   Before the first plan, make the scratch directory for the plan files:
+
+   ```bash
+   install -d -m 0700 "$HOME/.cache/scratch/grow-node-disks"
+   ```
+
+   **`node03`:** Plan its VM. Stop unless the plan updates that one VM in place
+   and destroys or replaces nothing:
+
+   ```bash
+   cd tofu
+   tofu plan -target='module.talos_vm["node03"]' \
+     -out="$HOME/.cache/scratch/grow-node-disks/node03.plan"
+   cd ..
+   ```
+
+   Apply the reviewed plan:
+
+   ```bash
+   cd tofu
+   tofu apply "$HOME/.cache/scratch/grow-node-disks/node03.plan"
+   cd ..
+   ```
+
+   Apply the Talos configuration:
+
+   ```bash
+   cd ansible
+   ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit localhost
+   cd ..
+   ```
+
+   Restart `node03` and request `BootstrapReady`:
+
+   ```bash
+   talosctl --talosconfig "$HOME/.config/alexandria/talos/talosconfig" --nodes 192.168.0.12 reboot --wait
+   python3 scripts/verify_platform.py --verdict BootstrapReady
+   ```
+
+   **`node02`:** Plan its VM. Stop unless the plan updates that one VM in place
+   and destroys or replaces nothing:
+
+   ```bash
+   cd tofu
+   tofu plan -target='module.talos_vm["node02"]' \
+     -out="$HOME/.cache/scratch/grow-node-disks/node02.plan"
+   cd ..
+   ```
+
+   Apply the reviewed plan:
+
+   ```bash
+   cd tofu
+   tofu apply "$HOME/.cache/scratch/grow-node-disks/node02.plan"
+   cd ..
+   ```
+
+   Apply the Talos configuration:
+
+   ```bash
+   cd ansible
+   ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit localhost
+   cd ..
+   ```
+
+   Restart `node02`, which interrupts Mouseion, and request `BootstrapReady`:
+
+   ```bash
+   talosctl --talosconfig "$HOME/.config/alexandria/talos/talosconfig" --nodes 192.168.0.11 reboot --wait
+   python3 scripts/verify_platform.py --verdict BootstrapReady
+   ```
+
+   **`node01`:** Plan its VM. Stop unless the plan updates that one VM in place
+   and destroys or replaces nothing:
+
+   ```bash
+   cd tofu
+   tofu plan -target='module.talos_vm["node01"]' \
+     -out="$HOME/.cache/scratch/grow-node-disks/node01.plan"
+   cd ..
+   ```
+
+   Apply the reviewed plan:
+
+   ```bash
+   cd tofu
+   tofu apply "$HOME/.cache/scratch/grow-node-disks/node01.plan"
+   cd ..
+   ```
+
+   Apply the Talos configuration:
+
+   ```bash
+   cd ansible
+   ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml --limit localhost
+   cd ..
+   ```
+
+   Restart `node01`, which interrupts the Kubernetes API, and request
+   `BootstrapReady`:
+
+   ```bash
+   talosctl --talosconfig "$HOME/.config/alexandria/talos/talosconfig" --nodes 192.168.0.10 reboot --wait
+   python3 scripts/verify_platform.py --verdict BootstrapReady
+   ```
+
+4. After all three Nodes are grown, create and verify a new
+   [recovery bundle](recovery-bundle.md) (`LIFE-08`):
+
+   ```bash
+   export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
+   python3 scripts/recovery_bundle.py create --source-root "$(pwd)"
+   python3 scripts/recovery_bundle.py verify
+   ```
+
+**Expected results.** On each Node,
+`talosctl get volumestatus u-local-path-provisioner` must be `ready` at
+`48 GiB`:
+
+```bash
+TALOSCONFIG_FILE="$HOME/.config/alexandria/talos/talosconfig"
+for address in 192.168.0.12 192.168.0.11 192.168.0.10; do
+  echo "$address"
+  talosctl --talosconfig "$TALOSCONFIG_FILE" --nodes "$address" get volumestatus u-local-path-provisioner
+done
+```
+
+Mouseion's two claims (`mouseion-stanza` and `mouseion-huggingface`) must still
+be bound to the same volumes:
+
+```bash
+kubectl --context alexandria-talos -n mouseion get persistentvolumeclaims \
+  -o custom-columns=NAME:.metadata.name,STATUS:.status.phase,VOLUME:.spec.volumeName
+```
+
+Confirm that OpenTofu has nothing left to do. The plan must show no changes:
+
+```bash
+cd tofu
+tofu plan
+cd ..
+```
+
+Request the verdicts with dated reports:
+
+```bash
+python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
+python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/
+```
+
+Only where the cluster runs Mouseion, and the control machine meets the
+[`MouseionReady` prerequisites](../validation/README.md#mouseionready-prerequisites),
+also request it; otherwise leave it out, or stop if Mouseion must be proven:
+
+```bash
+python3 scripts/verify_platform.py --verdict MouseionReady --report docs/evidence/platform/
+```
+
+If a Node does not grow, its volume is unchanged and it keeps running at
+16 GiB. A disk cannot shrink, so there is no way back to 64 GiB in place. If
+a Node does not start, rebuild it with
+[Rollback or rebuild](#rollback-or-rebuild); its `local-path` data is lost.
+
+Record under `docs/evidence/platform/` the UTC start and end times, the
+repository revision, the order of the Nodes, each plan review and result, the
+site playbook summaries, the volume status on each Node, the check of Mouseion's
+claims, the recovery bundle `verify` result, the final plan result, the three
+verdict report paths, and any failure with the way back taken. Never record
+Vault values, kubeconfig or `talosconfig` contents, keys, tokens, or OpenTofu
+state.
+
 ## Expected results
 
 - `talosctl version --client` names the pinned version.
@@ -283,18 +504,8 @@ verdicts.
 
 A Node whose new Talos image fails to boot returns to the previous one by
 itself. If a Node does not return, rebuild it: replace its VM with OpenTofu. Its
-`local-path` data is lost. Give OpenTofu its Proxmox settings:
-
-```bash
-export PROXMOX_VE_ENDPOINT=...
-export PROXMOX_VE_INSECURE=true
-```
-
-Read the token with a hidden prompt. Paste this line alone:
-
-```bash
-read -rsp 'Proxmox API token: ' PROXMOX_VE_API_TOKEN && export PROXMOX_VE_API_TOKEN; echo
-```
+`local-path` data is lost. Give OpenTofu the Proxmox settings and hidden token
+prompt from [Prerequisites](#prerequisites).
 
 Then replace the VM as in
 [step 5 of the rebuild runbook](rebuild-from-empty-nodes.md#5-replace-the-three-talos-vms),
