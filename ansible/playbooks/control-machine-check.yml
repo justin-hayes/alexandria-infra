@@ -41,6 +41,14 @@
           argv: ["{{ ansible_playbook_python }}", -c, import netaddr]
         - need: argocd
           argv: [argocd, version, --client]
+        - need: tofu
+          argv: [tofu, version]
+        - need: jq
+          argv: [jq, --version]
+        - need: gpg
+          argv: [gpg, --version]
+        - need: tailscale
+          argv: [tailscale, version]
         - need: "talosctl {{ talos_version | default('') }}"
           platform: talos
           argv: [talosctl, version, --client]

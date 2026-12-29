@@ -10,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -27,6 +28,29 @@ def keep_ansible_collections(environment: dict[str, str]) -> None:
         "ANSIBLE_COLLECTIONS_PATH",
         f"{ansible_home}/collections:/usr/share/ansible/collections",
     )
+
+
+PLAY_TASK_SECTIONS = ("pre_tasks", "tasks", "post_tasks")
+TASK_SECTIONS = ("block", "rescue", "always")
+
+
+def tasks_with_ancestors(
+    play: dict,
+) -> Iterator[tuple[dict, list[dict]]]:
+    """Yield each task in a play with its ancestors: the play and enclosing blocks."""
+    for section in PLAY_TASK_SECTIONS:
+        yield from _tasks_in_section(play.get(section) or [], [play])
+
+
+def _tasks_in_section(
+    tasks: list[dict], ancestors: list[dict]
+) -> Iterator[tuple[dict, list[dict]]]:
+    for task in tasks:
+        yield task, ancestors
+        for section in TASK_SECTIONS:
+            yield from _tasks_in_section(
+                task.get(section) or [], [*ancestors, task]
+            )
 
 
 def assert_secret_not_in_output(

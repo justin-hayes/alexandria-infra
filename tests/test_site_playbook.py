@@ -13,7 +13,7 @@ from pathlib import Path
 import jinja2
 import yaml
 
-from playbook_test_support import keep_ansible_collections
+from playbook_test_support import keep_ansible_collections, tasks_with_ancestors
 from test_talos_playbook import KUBECTL_STUB, TALOSCTL_STUB
 
 
@@ -334,6 +334,10 @@ class SiteRunTests(unittest.TestCase):
         )
         self.write_tool("helm", "#!/bin/sh\necho 'v3.19.0+g3d8990f'\n")
         self.write_tool("argocd", "#!/bin/sh\necho 'argocd: v3.6.7'\n")
+        self.write_tool("tofu", "#!/bin/sh\necho 'OpenTofu v1.9.0'\n")
+        self.write_tool("jq", "#!/bin/sh\necho 'jq-1.7.1'\n")
+        self.write_tool("gpg", "#!/bin/sh\necho 'gpg (GnuPG) 2.2.40'\n")
+        self.write_tool("tailscale", "#!/bin/sh\necho '1.76.0'\n")
         self.write_tool(
             "ansible-galaxy",
             f"#!/bin/sh\necho '{collections_json(*ALL_COLLECTIONS)}'\n",
@@ -458,6 +462,10 @@ class ControlMachineCheckTests(unittest.TestCase):
         self.write_tool("kubectl", "Client Version: v1.36.0")
         self.write_tool("helm", "v3.19.0+g3d8990f")
         self.write_tool("argocd", "argocd: v3.6.7")
+        self.write_tool("tofu", "OpenTofu v1.9.0")
+        self.write_tool("jq", "jq-1.7.1")
+        self.write_tool("gpg", "gpg (GnuPG) 2.2.40")
+        self.write_tool("tailscale", "1.76.0")
         self.write_tool("ansible-galaxy", collections_json(*ALL_COLLECTIONS))
         for package in ("kubernetes", "netaddr"):
             (self.packages / f"{package}.py").write_text("", encoding="utf-8")
@@ -630,6 +638,31 @@ class ControlMachineCheckTests(unittest.TestCase):
         (self.bin / "argocd").unlink()
         self.assert_stops("The control machine needs argocd")
 
+    def test_each_missing_required_tool_stops_the_run_and_is_named(self) -> None:
+        tools = {
+            "tofu": "OpenTofu v1.9.0",
+            "jq": "jq-1.7.1",
+            "gpg": "gpg (GnuPG) 2.2.40",
+            "tailscale": "1.76.0",
+        }
+        for tool, output in tools.items():
+            with self.subTest(tool=tool):
+                (self.bin / tool).unlink()
+                try:
+                    self.assert_stops(f"The control machine needs {tool}")
+                finally:
+                    self.write_tool(tool, output)
+
+    def test_missing_required_tools_are_named_together_in_one_run(self) -> None:
+        for tool in ("tofu", "jq", "gpg", "tailscale"):
+            (self.bin / tool).unlink()
+        self.assert_stops(
+            "The control machine needs tofu",
+            "The control machine needs jq",
+            "The control machine needs gpg",
+            "The control machine needs tailscale",
+        )
+
     def test_a_run_without_argocd_and_ansible_utils_names_both(self) -> None:
         (self.bin / "argocd").unlink()
         self.write_collections(*(n for n in ALL_COLLECTIONS if n != "ansible.utils"))
@@ -661,13 +694,6 @@ class ControlMachineCheckTests(unittest.TestCase):
     def test_an_unreadable_collection_list_reports_every_required_collection(
         self,
     ) -> None:
-        required = (
-            "community.general",
-            "kubernetes.core",
-            "ansible.posix",
-            "ansible.utils",
-            "k3s.orchestration",
-        )
         for name, mutate in (
             ("absent", lambda: (self.bin / "ansible-galaxy").unlink()),
             (
@@ -688,7 +714,7 @@ class ControlMachineCheckTests(unittest.TestCase):
                 self.assert_stops(
                     *(
                         f"The control machine needs the Ansible collection {collection}"
-                        for collection in required
+                        for collection in ALL_COLLECTIONS
                     )
                 )
 
@@ -702,18 +728,10 @@ class ControlMachineCheckTests(unittest.TestCase):
             "debugger", "diff", "listen", "async", "poll",
         }
 
-        def module_keys(tasks: list[dict]) -> list[str]:
-            found: list[str] = []
-            for task in tasks:
-                for section in ("block", "rescue", "always"):
-                    found.extend(module_keys(task.get(section, []) or []))
-                found.extend(key for key in task if key not in task_keywords)
-            return found
-
         keys: list[str] = []
         for play in yaml.safe_load(CONTROL.read_text(encoding="utf-8")):
-            for section in ("pre_tasks", "tasks", "post_tasks"):
-                keys.extend(module_keys(play.get(section, []) or []))
+            for task, _ in tasks_with_ancestors(play):
+                keys.extend(key for key in task if key not in task_keywords)
         self.assertTrue(keys, "no tasks found in control-machine-check.yml")
         for key in keys:
             self.assertTrue(
