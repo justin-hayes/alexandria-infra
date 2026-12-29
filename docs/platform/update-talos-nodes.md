@@ -26,12 +26,10 @@ is `/home/justin/Code/alexandria-infra`; every command block starts there.
 - The [read-only credential](readonly-credential.md), which the readiness command
   uses, and `api.github.com` reachable from the control machine.
 - For `PlatformReady`, the git-ignored `tofu/external/terraform.tfvars`.
-- `MouseionOnboardingReady` creates one temporary Pod per Node in `mouseion`. The
-  Pods count against the namespace's quota and pull Mouseion's images on every
-  Node, so this verdict can take many minutes. Let it finish: a run that is
-  killed can leave its Pods, and their share of the quota, behind.
-  [ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md#consequences)
-  names the label that finds them.
+- `MouseionReady` applies only where the cluster runs Mouseion, and needs a
+  control machine that `db01` and `obj01` admit: meet its
+  [prerequisites](../validation/README.md#mouseionready-prerequisites) first, or
+  stop.
 
 ## Authoritative inputs
 
@@ -176,13 +174,20 @@ Do the Talos patch or the Kubernetes patch, then
    cd ..
    ```
 
-3. Request all verdicts with a report:
+3. Request the verdicts with a report:
 
    ```bash
    python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
    python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/
-   python3 scripts/verify_platform.py --verdict MouseionOnboardingReady --report docs/evidence/platform/
    kubectl --context alexandria-talos get nodes -o wide
+   ```
+
+   Only where the cluster runs Mouseion, and the control machine meets the
+   [`MouseionReady` prerequisites](../validation/README.md#mouseionready-prerequisites),
+   also request it; otherwise leave it out, or stop if Mouseion must be proven:
+
+   ```bash
+   python3 scripts/verify_platform.py --verdict MouseionReady --report docs/evidence/platform/
    ```
 
 4. If Ansible Vault or OpenTofu state changed, create and verify a new
@@ -240,7 +245,7 @@ certificates. Any Talos or Kubernetes update does that.
 - The first site playbook run after an update may rewrite configuration. The
   second changes nothing on the Nodes.
 - The storage restart check passes: both files keep their checksums.
-- All three verdicts are granted, and their reports are written under
+- Every verdict that applies is granted, and its report is written under
   `docs/evidence/platform/`.
 - After the yearly renewal, both certificates expire about a year from today.
 

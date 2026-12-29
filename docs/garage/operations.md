@@ -105,14 +105,26 @@ Prerequisites and authoritative inputs:
 
    The playbook installs the certificate and mode-`0600` key and reloads nginx;
    Garage's process ID does not change.
-4. Verify from dev01, using the public CA committed at
-   `ansible/files/postgresql-ca.crt` or the client's copy of it:
+4. Verify from dev01, from the root of this repository, with the public CA
+   committed at `ansible/files/postgresql-ca.crt`. Define the functions in step
+   0 of [K6's test restore](backup-and-recovery.md#test-restore), then:
 
    ```bash
-   openssl s_client -connect s3.infra.justinhayes.me:443 \
-     -CAfile postgresql-ca.crt -verify_hostname s3.infra.justinhayes.me \
-     -verify_return_error </dev/null
+   tls_check() {
+     openssl s_client -connect s3.infra.justinhayes.me:443 \
+       -CAfile ansible/files/postgresql-ca.crt \
+       -verify_hostname s3.infra.justinhayes.me \
+       -verify_return_error </dev/null
+   }
+   with_dev01_admitted tls_check
    ```
+
+   dev01 is admitted until the
+   [ADR 0013 §5](../adr/0013-mouseion-runs-on-the-cluster.md) retirement, and the
+   guard leaves that admission as it is. After it, the guard admits dev01 for
+   the check only, and removes it when the check ends, also when it fails. It
+   must then print that port 443 is closed; after any `STOP`, run
+   `remove_dev01` until it does.
 
    Expected observation: the handshake succeeds, the chain verifies to the
    committed CA (`Verify return code: 0 (ok)`), the hostname matches, and the
@@ -178,8 +190,39 @@ Prerequisites and authoritative inputs:
 
    It imports the new key and grants it read and write on the app's bucket
    only. The old key stays valid until it is retired.
-3. Move the app to the new key ID and secret in its own configuration and
-   confirm it reads and writes its bucket. Do not retire the old key yet.
+3. Move the app to the new key ID and secret and confirm it reads and writes
+   its bucket. Do not retire the old key yet. For Mouseion:
+
+   1. Refresh the `ExternalSecret` that carries the secret key, and confirm it
+      synced after step 1 (`True` and a later time):
+
+      ```bash
+      kubectl --context alexandria-talos -n mouseion annotate externalsecret \
+        mouseion-object-store force-sync="$(date +%s)" --overwrite
+      kubectl --context alexandria-talos -n mouseion get externalsecret \
+        mouseion-object-store \
+        -o jsonpath='{.status.conditions[?(@.type=="Ready")].status} {.status.refreshTime}{"\n"}'
+      ```
+
+   2. At once, merge a reviewed `alexandria-platform` pull request that changes
+      `web.objectStore.accessKeyId` in `workloads/mouseion/values.yaml`. The
+      running Pod keeps the old pair until it restarts, and must not restart
+      with the new secret and the old ID. Argo CD syncs the change, which
+      restarts web.
+   3. When the Deployment names the new ID, confirm the rollout, sign in, and
+      open a book and its cover:
+
+      ```bash
+      kubectl --context alexandria-talos -n mouseion get deployment mouseion-web \
+        -o yaml | grep -A1 'name: MOUSEION_S3_ACCESS_KEY_ID'
+      kubectl --context alexandria-talos -n mouseion rollout status \
+        deployment/mouseion-web --timeout=10m
+      ```
+
+   Until the [ADR 0013 §5](../adr/0013-mouseion-runs-on-the-cluster.md)
+   retirement, the stopped Compose deployment is the way back and holds its own
+   copy of the pair. Update that host's runtime settings too, or defer the
+   rotation until after the retirement.
 4. Add the old key ID to the app's `retired_access_key_ids` in
    `ansible/group_vars/object_store.yml` and apply the playbook again:
 
@@ -198,9 +241,27 @@ and names the app; do not overwrite or reuse an existing key ID. Do not add the
 old ID to `retired_access_key_ids` until every client uses the new pair, or the
 app loses access. Never delete a bucket or object to complete a rotation.
 
-Rollback: before the old ID is retired, restore the old pair in Bitwarden or
-move the app back to it and rerun the playbook; the old key remains valid until
-it is deleted. After the old key is deleted, its secret cannot be restored in
+Rollback: before the old ID is retired, it remains valid in Garage. Put the app
+back on the old key ID and the old secret together; never one without the other.
+For Mouseion:
+
+1. Restore both the old key ID and the old secret in Bitwarden Secrets Manager,
+   under the names of step 1.
+2. Refresh the `ExternalSecret` as in step 3 and confirm it synced after the
+   restore.
+3. If the platform change of step 3 was merged, merge a reviewed
+   `alexandria-platform` pull request that puts the old
+   `web.objectStore.accessKeyId` back in `workloads/mouseion/values.yaml`, at
+   once; Argo CD syncs it, which restarts web. If it was not merged, restart web
+   with `kubectl --context alexandria-talos -n mouseion rollout restart
+   deployment/mouseion-web`. Do not restart web before steps 1 and 2.
+4. Confirm the rollout, sign in, and open a book and its cover.
+5. Rerun the playbook. To remove the unused new pair, add its key ID to
+   `retired_access_key_ids` and apply the playbook again. Before the
+   [ADR 0013 §5](../adr/0013-mouseion-runs-on-the-cluster.md) retirement, set the
+   way-back host's copy of the pair back too.
+
+After the old key is deleted, its secret cannot be restored in
 Garage; start another rotation with a fresh pair. If an app's data is in doubt,
 restore its bucket through the recovery procedure instead of repairing it in
 place.

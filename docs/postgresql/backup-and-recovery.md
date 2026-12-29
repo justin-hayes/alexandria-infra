@@ -109,11 +109,21 @@ Validate before using the result:
 3. Row counts per table match expectations for the target time. Unlogged tables
    are always empty after a restore; Mouseion's `river_leader` is one.
 4. Before any app uses the restored data, that app's own check passes. For
-   Mouseion, that is `check-objects`, a sign-in, opening a book, and a completed
-   background job. Mouseion's files must be restored to the same time: follow
-   [K6](../garage/backup-and-recovery.md#k6-restore-mouseions-files-and-database-together).
+   Mouseion, the files must be restored to the same time, and `check-objects`
+   runs on the restored pair before Mouseion starts
+   ([K6, step 7](../garage/backup-and-recovery.md#restore-the-data)); sign-in, a
+   book and a background job are tested after it starts.
 
-Then choose the path that fits:
+### Move the restored data into live services
+
+These steps only move data. Every app that uses what is being replaced must
+already be stopped, and they start none. For Mouseion,
+[Stop Mouseion](../garage/backup-and-recovery.md#stop-mouseion) first. When
+done, return to the procedure that brought you here: it checks and starts the
+apps. For Mouseion that is
+[K6's real recovery](../garage/backup-and-recovery.md#real-recovery).
+
+Choose the path that fits:
 
 - **One app lost data:** copy its database from the scratch cluster to the live
   server under a temporary name. Other apps are unaffected. Exclude `amcheck`,
@@ -130,7 +140,7 @@ Then choose the path that fits:
   Without `ANALYZE`, the app starts with no planner statistics and its first
   queries can be very slow.
 
-  Stop the app, then swap the names:
+  Swap the names:
 
   ```sql
   BEGIN;
@@ -139,9 +149,9 @@ Then choose the path that fits:
   COMMIT;
   ```
 
-  Run `ansible/playbooks/database.yml` before starting the app. `pg_dump` does
-  not copy the database's own privileges, and the playbook restores them. Drop
-  the damaged copy once the app is healthy.
+  Run `ansible/playbooks/database.yml`. `pg_dump` does not copy the database's
+  own privileges, and the playbook restores them. Drop the damaged copy once the
+  app is healthy.
 - **The whole server is lost:**
   1. Rebuild `db01` through [provisioning](provisioning.md). With the retained
      backup repository, provisioning stops in its restore-ready state: the
@@ -195,13 +205,19 @@ Then choose the path that fits:
      ```
 
      `pg_is_in_recovery()` returns `f`; confirm the
-     [P8](provisioning.md#p8-client-admission) check from dev01 passes, and
+     [P8](provisioning.md#p8-client-admission) check passes, and
      retain sanitized evidence under `docs/evidence/`.
 
 Remove the scratch cluster with `pg_dropcluster --stop 19 scratch` afterwards.
 
 Hard stop: the scratch cluster would take `/srv/pgdata` past 70 percent, or any
 validation step fails.
+
+Every recovery ends with a sanitized verifier report under
+`docs/evidence/platform/` (`LIFE-03`, `LIFE-04`). When Mouseion's database was
+restored, it is the `MouseionReady` report that
+[K6's real recovery](../garage/backup-and-recovery.md#start-mouseion) takes
+after Mouseion starts, from an admitted control machine.
 
 ## B5: recovery exercises
 

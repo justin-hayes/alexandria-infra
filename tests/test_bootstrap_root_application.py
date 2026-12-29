@@ -32,8 +32,9 @@ PROJECTS_TASK = "Read the Argo CD AppProjects during root handoff"
 BOOTSTRAP_HEALTH_TASK = (
     "Wait for the Argo CD root Application to become Healthy at the bootstrap catalog"
 )
-COMPLETE_HEALTH_TASK = (
-    "Wait for the Argo CD root Application to become Healthy at the complete catalog"
+COMPLETE_SYNC_TASK = "Wait for the Argo CD root Application to sync the complete catalog"
+APPLICATIONS_HEALTH_TASK = (
+    "Wait for every catalog Application except Mouseion to become Healthy"
 )
 
 
@@ -144,7 +145,8 @@ def root_application_errors(play: dict, variables: dict) -> list[str]:
             VALIDATE_TASK,
             PROJECTS_TASK,
             BOOTSTRAP_HEALTH_TASK,
-            COMPLETE_HEALTH_TASK,
+            COMPLETE_SYNC_TASK,
+            APPLICATIONS_HEALTH_TASK,
         )
     }
     for name, task in named_tasks.items():
@@ -244,13 +246,18 @@ def root_application_errors(play: dict, variables: dict) -> list[str]:
             errors.append("project wait must run only during bootstrap handoff")
     for label, task, expected_path in (
         ("bootstrap", named_tasks[BOOTSTRAP_HEALTH_TASK], "argocd_root_bootstrap_path"),
-        ("complete", named_tasks[COMPLETE_HEALTH_TASK], "argocd_root_complete_path"),
+        ("complete", named_tasks[COMPLETE_SYNC_TASK], "argocd_root_complete_path"),
     ):
         if task is None:
             continue
         until = str(task.get("until", ""))
-        if "Healthy" not in until:
+        if label == "bootstrap" and "Healthy" not in until:
             errors.append(f"{label} root Application wait must require Healthy status")
+        if label == "complete" and "status.health" in until:
+            errors.append(
+                "complete root Application wait must not require root health, "
+                "which includes Mouseion"
+            )
         for required in (
             "Synced",
             "comparedTo.source.path",
@@ -267,6 +274,15 @@ def root_application_errors(play: dict, variables: dict) -> list[str]:
         if "argocd_root_handoff_needed" not in str(task.get("when", "")):
             errors.append(f"{label} root Application wait must run only during handoff")
 
+    applications = named_tasks[APPLICATIONS_HEALTH_TASK]
+    if applications is not None:
+        until = str(applications.get("until", ""))
+        for required in ("Healthy", "'mouseion'", "argocd_root_application_name"):
+            if required not in until:
+                errors.append(f"catalog Application wait must use {required}")
+        if "argocd_root_handoff_needed" not in str(applications.get("when", "")):
+            errors.append("catalog Application wait must run only during handoff")
+
     if all(named_tasks[name] is not None for name in named_tasks):
         tasks = all_tasks(play)
         index = {task.get("name"): position for position, task in enumerate(tasks)}
@@ -279,7 +295,8 @@ def root_application_errors(play: dict, variables: dict) -> list[str]:
             PROJECTS_TASK,
             BOOTSTRAP_HEALTH_TASK,
             ADVANCE_TASK,
-            COMPLETE_HEALTH_TASK,
+            COMPLETE_SYNC_TASK,
+            APPLICATIONS_HEALTH_TASK,
         )
         positions = [index[name] for name in order]
         if positions != sorted(positions):
@@ -306,6 +323,29 @@ class BootstrapRootApplicationTests(unittest.TestCase):
         self.assertEqual(
             root_application_errors(load_playbook(), load_variables()), []
         )
+
+    def test_catalog_wait_ignores_only_mouseion_health(self) -> None:
+        task = task_by_name(load_playbook(), APPLICATIONS_HEALTH_TASK)
+        expression = jinja2.Environment().compile_expression(task["until"])
+
+        def met(**health: str | None) -> bool:
+            resources = [
+                {
+                    "metadata": {"name": name},
+                    "status": {"health": {"status": status}} if status else {},
+                }
+                for name, status in health.items()
+            ]
+            return expression(
+                argocd_catalog_applications={"resources": resources},
+                argocd_root_application_name=ROOT_NAME,
+            )
+
+        self.assertTrue(met(root="Progressing", gateway="Healthy", mouseion="Progressing"))
+        self.assertTrue(met(root="Healthy", gateway="Healthy"))
+        self.assertFalse(met(gateway="Degraded", mouseion="Healthy"))
+        self.assertFalse(met(gateway="Healthy", access=None))
+        self.assertFalse(met(root="Progressing", mouseion="Healthy"))
 
     def test_missing_unexpected_path_rejection_is_rejected(self) -> None:
         play = copy.deepcopy(load_playbook())

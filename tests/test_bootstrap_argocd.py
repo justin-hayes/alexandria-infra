@@ -25,7 +25,7 @@ ARGOCD_URL = "https://argocd.apps.justinhayes.me"
 OPERATOR_GITHUB_USER_ID = "1644362"
 LABEL_TASK = "Give the Argo CD namespace access to the Gateway"
 COMPLETE_WAIT_TASK = (
-    "Wait for the Argo CD root Application to become Healthy at the complete catalog"
+    "Wait for the Argo CD root Application to sync the complete catalog"
 )
 DEX_EXPIRY = {"idTokens": "8h", "refreshTokens": {"absoluteLifetime": "8h"}}
 DEX_CONFIG = {

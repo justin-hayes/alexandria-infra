@@ -1180,25 +1180,85 @@ class PlatformRunbookTests(unittest.TestCase):
                 "outside the installation returns 404 without recording its name",
             )
 
-    def test_mouseion_verdict_names_its_temporary_pods(self) -> None:
+    def test_mouseion_ready_names_what_it_needs(self) -> None:
+        link = "(../validation/README.md#mouseionready-prerequisites)"
         for name in (
             "switch-to-talos.md",
             "update-talos-nodes.md",
             "rebuild-from-empty-nodes.md",
         ):
-            prerequisites = self.runbook_texts[name].split("## Prerequisites")[1]
-            flat = re.sub(r"\s+", " ", prerequisites.split("\n## ")[0])
+            text = self.runbook_texts[name]
+            prerequisites = text.split("## Prerequisites")[1].split("\n## ")[0]
+            flat = flat_text(prerequisites)
             for expected in (
-                "`MouseionOnboardingReady` creates one temporary Pod per Node",
-                "count against the namespace's quota and pull Mouseion's images",
-                "a run that is killed can leave its Pods, and their share of the "
-                "quota, behind. [ADR 0011]"
-                "(../adr/0011-readiness-may-create-temporary-pods.md#consequences)",
+                "`MouseionReady` applies only where the cluster runs Mouseion",
+                "`db01` and `obj01` admit",
+                link,
             ):
                 self.assertIn(expected, flat, name)
-            self.assertNotIn("gets its gates from", self.runbook_texts[name])
-            self.assertNotIn("until its gates", flat_text(self.runbook_texts[name]))
-            self.assertNotIn("no gates are defined", self.runbook_texts[name])
+            for block in bash_blocks(text):
+                if "--verdict MouseionReady" in block:
+                    self.assertNotIn("--verdict PlatformReady", block, name)
+                    self.assertNotIn("--verdict BootstrapReady", block, name)
+            self.assertNotIn("temporary Pod", flat, name)
+            self.assertNotIn("gets its gates from", text)
+            self.assertNotIn("until its gates", flat_text(text))
+            self.assertNotIn("no gates are defined", text)
+
+        canonical = (ROOT / "docs/validation/README.md").read_text(encoding="utf-8")
+        section = canonical.split("### `MouseionReady` prerequisites")[1].split("\n## ")[0]
+        flat = flat_text(section)
+        for expected in (
+            "web and NLP Pods Running with their data and models, and a 200 from "
+            "the login page",
+            "applies only where the cluster runs Mouseion",
+            "a client that `db01` and `obj01` admit",
+            "from any other machine that is not admitted, stop",
+            "trap remove_admission EXIT",
+            "port 443 is still open",
+        ):
+            self.assertIn(expected, flat)
+
+    def test_rebuild_bound_does_not_wait_for_mouseion(self) -> None:
+        rebuild = self.runbook_texts["rebuild-from-empty-nodes.md"]
+        commands = rebuild.split("## Commands")[1].split("\n## ")[0]
+        before_finish = commands.split("tee ~/.cache/scratch/switch-to-talos/finish")[0]
+        self.assertNotIn("--verdict BootstrapReady", before_finish)
+        self.assertNotIn("--verdict MouseionReady", before_finish)
+        health = [
+            block
+            for block in bash_blocks(before_finish)
+            if "status.health.status" in block
+        ]
+        self.assertEqual(len(health), 1)
+        self.assertIn("(root|mouseion)", health[0])
+        self.assertNotRegex(
+            health[0].replace("\\\n", " "),
+            r"wait applications --all +--for=jsonpath='\{\.status\.health",
+        )
+        flat = flat_text(rebuild)
+        for expected in (
+            "outside the four-hour bound",
+            "Data and Mouseion handoff",
+            "the four-hour bound includes neither Mouseion's health",
+        ):
+            self.assertIn(expected, flat)
+
+    def test_move_way_back_has_an_executable_retry(self) -> None:
+        move = self.runbook_texts["move-mouseion.md"]
+        retry = move.split("### Retry after going back")[1].split("\n## ")[0]
+        flat = flat_text(retry)
+        assert_order(
+            self,
+            flat,
+            "new reviewed activation pull request",
+            "git revert",
+            "gh pr create --draft",
+            "`PlatformReady: granted`",
+            "`MouseionReady: withheld`",
+            "not allowlisted",
+        )
+        self.assertNotIn("repeating the move", flat_text(move))
 
     def test_move_mouseion_runbook_names_the_prepared_pr_and_its_commands(self) -> None:
         move = self.runbook_texts["move-mouseion.md"]
@@ -1285,29 +1345,38 @@ class PlatformRunbookTests(unittest.TestCase):
             "docker compose up -d web nlp",
         )
 
-    def test_move_mouseion_way_back_keeps_project_source_until_deletion_confirmed(
+    def test_move_mouseion_way_back_reverts_without_project_source_steps(
         self,
     ) -> None:
         back = self.runbook_texts["move-mouseion.md"].split("## Rollback or rebuild")[1]
         back = back.split("## Retained evidence")[0]
-        flat = flat_text(back)
-        self.assertIn(
-            'git checkout "$MERGE" -- clusters/homelab/bootstrap/projects.yaml',
+        for absent in (
+            "git checkout",
+            "--amend",
+            "revert-mouseion-project",
+            "projects.yaml",
+            "AppProject",
+            "project source",
+        ):
+            self.assertNotIn(absent, back)
+        assert_order(
+            self,
             back,
+            'git revert --no-edit "$MERGE"',
+            "python3 scripts/validate_repository.py all",
+            "gh pr checks revert-move-mouseion --watch",
+            "gh pr merge revert-move-mouseion --squash",
+            "argocd app confirm-deletion root",
+            "argocd app confirm-deletion mouseion",
         )
-        self.assertIn("Argo CD validates the Application against its project", flat)
-        self.assertLess(
-            back.index("argocd app confirm-deletion mouseion"),
-            back.index("oci://ghcr.io/justin-hayes/mouseion/chart"),
-        )
-        self.assertIn("follow-up", flat)
+        self.assertIn("never merge with conflict markers", flat_text(back))
 
     def test_move_mouseion_way_back_guards_both_paths_and_revalidates(self) -> None:
         move = self.runbook_texts["move-mouseion.md"]
         back = move.split("## Rollback or rebuild")[1].split("## Retained evidence")[0]
         flat = flat_text(back)
         self.assertIn(
-            "If the activation pull request was never merged, skip steps 1, 2 and 5 "
+            "If the activation pull request was never merged, skip steps 1 and 2 "
             "and continue from step 3.",
             flat,
         )
@@ -1331,8 +1400,8 @@ class PlatformRunbookTests(unittest.TestCase):
         for block in validation_blocks:
             for forbidden in ("git push", "gh pr create", "gh pr merge"):
                 self.assertNotIn(forbidden, block)
-        step6 = back[back.index("6. On either path") :]
-        flat_step6 = flat_text(step6)
+        step5 = back[back.index("5. On either path") :]
+        flat_step5 = flat_text(step5)
         for expected in (
             "python3 scripts/validate_repository.py all",
             "python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/",
@@ -1344,10 +1413,21 @@ class PlatformRunbookTests(unittest.TestCase):
             "mouseion-serving",
             "LIFE-03",
         ):
-            self.assertIn(expected, flat_step6)
+            self.assertIn(expected, flat_step5)
+        assert_order(
+            self,
+            flat_step5,
+            "exactly three `FAIL` lines",
+            "before step 9 removed the three entries",
+            "[allowlisted: https://github.com/justin-hayes/alexandria-infra/issues/308]",
+            "after that removal, the same three lines have no allowlist marker",
+            "do not add the entries back",
+            "`MouseionReady` stays withheld",
+        )
+        self.assertNotIn("three allowlisted", flat_step5)
         self.assertLess(
-            flat_step6.index("python3 scripts/validate_repository.py all"),
-            flat_step6.index("PlatformReady --report"),
+            flat_step5.index("python3 scripts/validate_repository.py all"),
+            flat_step5.index("PlatformReady --report"),
         )
         for expected in (
             "point every client back",
@@ -1382,8 +1462,10 @@ class PlatformRunbookTests(unittest.TestCase):
             "seven-day acceptance evidence in `alexandria-infra#311`",
             "second `MouseionReady: granted` verdict at least seven days later",
             "recovered `PlatformReady: granted` and `MouseionReady: withheld` results",
+            "and whether each was allowlisted",
         ):
             self.assertIn(expected, evidence)
+        self.assertNotIn("`mouseion-serving` allowlisted", evidence)
 
     def test_move_mouseion_merge_check_stops_before_ready_and_merge(self) -> None:
         move = self.runbook_texts["move-mouseion.md"]
@@ -1654,7 +1736,7 @@ class SwitchRunbookTests(unittest.TestCase):
             "scripts/issue-readonly-credential.sh",
             "--verdict BootstrapReady --report",
             "--verdict PlatformReady --report",
-            "--verdict MouseionOnboardingReady --report",
+            "--verdict MouseionReady --report",
         )
 
     def test_going_back_selects_none_before_k3s(self) -> None:
@@ -1681,12 +1763,11 @@ SHARED_WITH_THE_SWITCH = (
     ("5", "/dev/tcp/"),
     ("5", "ansible 192.168.0.15"),
     ("6", "playbooks/site.yml --limit localhost"),
-    ("7", "wait applications"),
     ("7", "--gate readonly-credential"),
     ("7", "tailscale status"),
     ("7", "rbac can"),
     ("8", "storage-restart-check.yml"),
-    ("9", "--verdict MouseionOnboardingReady"),
+    ("9", "--verdict MouseionReady"),
     ("9", "osImage"),
     ("9", "plan_changes after"),
     ("9", "export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery\npython3"),
@@ -2121,9 +2202,10 @@ class TalosRebuildTests(RebuildRunner):
             "playbooks/site.yml --limit localhost",
             "scripts/issue-readonly-credential.sh",
             "playbooks/storage-restart-check.yml",
-            "--verdict BootstrapReady --report",
             "--verdict PlatformReady --report",
-            "--verdict MouseionOnboardingReady --report",
+            "tee ~/.cache/scratch/switch-to-talos/finish",
+            "--verdict BootstrapReady --report",
+            "--verdict MouseionReady --report",
             "plan_changes after",
             "recovery_bundle.py create --source-root /home",
         )

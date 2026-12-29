@@ -223,9 +223,8 @@ on the trusted control machine with the
 [read-only credential](../platform/readonly-credential.md)
 (`~/.kube/alexandria-readonly.config`). The gates `repository-scope`,
 `ownership-disjoint`, `tailscale-operator`, `gateway-route`, `readonly-role`,
-`argocd-local-access`, `mouseion-boundary`, `mouseion-active`,
-`mouseion-bindings` and `mouseion-release` need more, so they use the admin
-context of the platform being checked (see `--platform` below) from
+`argocd-local-access`, `mouseion-active` and `mouseion-bindings` need more, so
+they use the admin context of the platform being checked (see `--platform` below) from
 `~/.kube/config`, and mark their output `[admin context <name>]`. With
 `--kubeconfig` or `--context`, every gate uses that instead, except
 `readonly-credential`, which always uses the read-only file. With neither flag, a missing or expired read-only file exits `2` and names
@@ -234,13 +233,10 @@ admin file.
 
 The command reads the cluster with `GET` requests and `SubjectAccessReview`
 creations (which store nothing) and sends the refusal probes of
-`readonly-credential` and the server-side Pod dry runs of `mouseion-boundary` and
-`mouseion-active`, and `mouseion-release` creates and deletes its probe Pods
-([ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md)); its Kubernetes
-adapter refuses any other request, including a refusal probe or dry-run Pod
-without its server-side dry run or with another body, a probe Pod that differs
-from the one the command generates, and a probe Pod deletion without a UID
-precondition. It also reads one file of the public
+`readonly-credential` and the server-side Pod dry runs of `mouseion-active`; its
+Kubernetes adapter refuses any other request, including a refusal probe or
+dry-run Pod without its server-side dry run or with another body, and any other
+Pod creation or deletion. It also reads one file of the public
 `alexandria-platform` repository without a credential and
 sends one `GET` to the GitHub API about the repository credential, queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
@@ -254,7 +250,7 @@ address uses a `tailscale` interface, runs read-only HTTPS/TLS and TCP
 connection probes against the Gateway address `192.168.0.240` including the
 smoke `/dial` requests, makes the two TLS handshakes of `mouseion-bindings`,
 and sends one read-only gRPC-web POST to Argo CD.
-Apart from the probe Pods of `mouseion-release`, it never changes the cluster,
+It never changes the cluster,
 and it never changes the tailnet, either service, or port state; keys,
 OAuth credentials and tokens are never printed or written to reports.
 `--kubeconfig` and `--context` must not be empty.
@@ -296,7 +292,7 @@ python3 scripts/verify_platform.py --platform k3s --gate nodes-ready --gate cili
 ```
 
 Use exactly one of
-`--verdict BootstrapReady|PlatformReady|MouseionOnboardingReady|MouseionReady` or
+`--verdict BootstrapReady|PlatformReady|MouseionReady` or
 one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 `api-reachable`, `nodes-ready`, `gateway-crds`, `coredns-healthy`,
 `cilium-healthy`, `kube-proxy-replaced`, `hubble-relay`,
@@ -469,23 +465,45 @@ installation must belong to the declared App, not be suspended, cover selected
 repositories only, and permit exactly `contents:read` and `metadata:read`. HTTP
 401, 403 or 404 fails the gate; a network or server error is an evaluation
 error.
-`MouseionOnboardingReady` holds every `PlatformReady` gate,
-`mouseion-boundary`, `mouseion-bindings`, `mouseion-inputs` and
-`mouseion-release`. `MouseionReady` holds every `PlatformReady` gate,
-`mouseion-bindings`, `mouseion-inputs`, `mouseion-active`, `mouseion-deployed`
-and `mouseion-serving`; it does not hold `mouseion-boundary` or
-`mouseion-release`.
-`mouseion-active` uses the admin context for the same access reviews and dry
-runs as `mouseion-boundary`, with the same guardrails, except that the Namespace
-lifecycle label must be `active`, it must carry
-`alexandria.io/gateway-access: "true"`, and the check that no Application uses
-the `mouseion` project is left out.
+`MouseionReady` holds every `PlatformReady` gate, `mouseion-bindings`,
+`mouseion-inputs`, `mouseion-active`, `mouseion-deployed` and
+`mouseion-serving`. `MouseionOnboardingReady` was removed after the move; use
+`MouseionReady`.
+`mouseion-active` uses the admin context for access reviews and dry runs, which
+store nothing. Application `argocd/mouseion-boundary` must exist in project
+`platform` with path `components/mouseion-boundary` of the platform repository,
+and the Namespace, `ResourceQuota`, `LimitRange`, ServiceAccount and
+`default-deny` policy must each carry its `argocd.argoproj.io/tracking-id`. The
+gate reads the `mouseion` Namespace and passes only when its tenancy, identity
+and `active` lifecycle labels and its `restricted` `v1.36` Pod Security labels
+are as declared, it carries `alexandria.io/gateway-access: "true"`, it holds
+exactly the declared `ResourceQuota` and `LimitRange`, ServiceAccount `mouseion`
+turns token automount off and names no image pull Secret, and the `default-deny`
+`CiliumNetworkPolicy` denies all ingress and egress. It submits three Pods as
+server-side dry runs: Pod Security must refuse a privileged Pod, the
+`LimitRange` per-container CPU maximum must refuse a container asking for 5
+CPUs, and a `restricted` Pod that names no resources must be admitted with its
+`securityContext` unchanged and the `LimitRange` defaults applied. A refusal by
+another check (quota or validation, for example) fails the gate, and a 403 that
+no admission check explains is an evaluation error. Reports name the check, never
+quote it. `SubjectAccessReview` requests for the ServiceAccount must refuse every
+reviewed read and change in the namespace and cluster-wide; a review that
+refuses with an `evaluationError` is an evaluation error. No `RoleBinding` or
+`ClusterRoleBinding` may name it or its namespace's ServiceAccount group, nor
+`system:serviceaccounts` or `system:authenticated`, except the API server's own
+`ClusterRoleBinding`s `system:basic-user`, `system:discovery`,
+`system:public-info-viewer` and `system:service-account-issuer-discovery`, and
+those only while their `ClusterRole`s grant no more than the self-subject reviews
+and the health, version, API discovery and issuer discovery URLs.
 `mouseion-deployed` uses the read-only credential. Application
 `argocd/mouseion` must exist in project `mouseion` and report `Synced` and
 `Healthy`; claims `mouseion-stanza` and `mouseion-huggingface` must be `Bound`.
-It reads `workloads/mouseion/release.yaml` as `mouseion-release` does: a missing
-file (HTTP 404) fails the gate, while an unavailable or non-200 source other than
-404 is an evaluation error. It requires at least one Running `web` Pod and one
+It reads `workloads/mouseion/release.yaml` from the public `alexandria-platform`
+repository at the root Application's revision, which it takes only while that
+Application is `Synced`, and requires a `sha256` digest for the chart and the
+web, NLP and dictionary images and a version for the chart and the dictionary.
+A missing file (HTTP 404) fails the gate, while an unavailable or non-200 source
+other than 404 is an evaluation error. It requires at least one Running `web` Pod and one
 Running NLP Pod labelled `app.kubernetes.io/name: mouseion` in `mouseion`. Every
 container and initContainer image in those Pods must equal the corresponding
 pinned image, and each must have a matching `.status.containerStatuses` (or, for
@@ -504,33 +522,6 @@ machine's normal system resolver to `192.168.0.240` and sends a
 verified-certificate HTTPS GET for `/login` to `192.168.0.240` on port 443,
 requiring HTTP 200. A resolver mismatch, certificate verification failure,
 failed connection, or any status other than 200 fails the gate.
-`mouseion-boundary` uses the admin context for access reviews and dry runs,
-which store nothing. Application `argocd/mouseion-boundary` must exist in
-project `platform` with path `components/mouseion-boundary` of the platform
-repository, and the Namespace, `ResourceQuota`, `LimitRange`, ServiceAccount and
-`default-deny` policy must each carry its `argocd.argoproj.io/tracking-id`. The
-gate reads the `mouseion` Namespace and passes only when its tenancy, identity
-and `admitted` lifecycle labels and its `restricted` `v1.36` Pod Security labels
-are as declared, it has no `alexandria.io/gateway-access` label, it holds exactly
-the declared `ResourceQuota` and `LimitRange`, ServiceAccount `mouseion` turns
-token automount off and names no image pull Secret, the `default-deny`
-`CiliumNetworkPolicy` denies all ingress and egress, and no Argo CD Application
-in any namespace uses the `mouseion` project. It submits three Pods as
-server-side dry runs: Pod Security must refuse a privileged Pod, the
-`LimitRange` per-container CPU maximum must refuse a container asking for 5
-CPUs, and a `restricted` Pod that names no resources must be admitted with its
-`securityContext` unchanged and the `LimitRange` defaults applied. A refusal by
-another check (quota or validation, for example) fails the gate, and a 403 that
-no admission check explains is an evaluation error. Reports name the check, never
-quote it. `SubjectAccessReview` requests for the ServiceAccount must refuse every
-reviewed read and change in the namespace and cluster-wide; a review that
-refuses with an `evaluationError` is an evaluation error. No `RoleBinding` or
-`ClusterRoleBinding` may name it or its namespace's ServiceAccount group, nor
-`system:serviceaccounts` or `system:authenticated`, except the API server's own
-`ClusterRoleBinding`s `system:basic-user`, `system:discovery`,
-`system:public-info-viewer` and `system:service-account-issuer-discovery`, and
-those only while their `ClusterRole`s grant no more than the self-subject reviews
-and the health, version, API discovery and issuer discovery URLs.
 `mouseion-bindings` uses the admin context because it lists cluster-wide
 policies. `mouseion` must hold exactly these `CiliumNetworkPolicy` objects, each
 allowing exactly this: `default-deny`, which denies all;
@@ -564,50 +555,23 @@ their status, never a Secret. Claims `mouseion-stanza` (10Gi) and
 `mouseion-huggingface` (5Gi) must exist with class `local-path` and access mode
 `ReadWriteOnce`, and neither may be `Lost` or being deleted. A claim stays
 `Pending` until a Pod uses it, so `Pending` passes.
-`mouseion-release` uses the admin context because it creates Pods
-([ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md)). Before it
-creates any, it fails when an Argo CD Application uses the `mouseion` project,
-when any Deployment exists in `mouseion`, or when ServiceAccount `mouseion` is
-missing or names an image pull Secret. It reads
-`workloads/mouseion/release.yaml` from the public `alexandria-platform`
-repository at the root Application's revision, which it takes only while that
-Application is `Synced`, and requires a `sha256` digest for the chart and the
-web, NLP and dictionary images and a version for the chart and the dictionary.
-It then creates one Pod per Node in `mouseion`, under ServiceAccount `mouseion`,
-with no image pull Secret, a `restricted` security context, and the three images
-as image volumes pulled `Always`. A pinned `pause` container mounts all three
-read-only, so a Pod reaches `Running` only when its Node resolved them. A
-server error, or a refusal to create a Pod that is not from Pod Security, the
-quota, the `LimitRange` or validation (authorization included), is an evaluation
-error; those four fail the gate and are named, never quoted. The gate credits a
-Pod only when the cluster's copy has the name and UID that creating it returned,
-its Node, ServiceAccount, security context, the three image volumes and their
-read-only mounts as submitted, one container and no image pull Secret. It waits
-for every Pod to run, letting the kubelet retry `ErrImagePull` and
-`ImagePullBackOff`, and fails on a Node whose Pod does not run within about 15
-minutes. Whatever the outcome, it then deletes each Pod it created, by name with
-a UID precondition, and reads each by name until it is gone; it never deletes by
-label, or a Pod whose creation answered `409`. A failed delete, a Pod that lost
-its `alexandria.io/probe` label, or a removal not confirmed within about two
-minutes fails the gate, naming the Pod. Both time bounds are approximate: they
-are checked between API calls, each with its own request timeout.
+No readiness gate proves an anonymous clean pull (`READY-05`), and only part of
+it has evidence:
 
-The gate works the same on both platforms. The probe Pods meet the `restricted`
-Pod Security profile, so the Namespace's own labels admit them, and so would the
-`baseline` profile that Talos enforces by default on a Namespace without labels.
+- **Chart:** Mouseion's release verification job, `Verify the published chart`,
+  pulls the chart version without registry credentials and checks that its
+  defaults render the released web and NLP digests. The platform repository's
+  render also pulls the pinned chart anonymously and checks its digests.
+- **No registry credential:** `repository-scope`, and a read-only check from the
+  trusted control machine that the Nodes have none configured (for example, no
+  `auths` in the `RegistryConfigs` resource on Talos).
+- **Images:** an anonymous OCI manifest request for each digest shows only that
+  its manifest can be read without credentials, and the release job does not
+  pull the images. An anonymous pull of the exact image digests into an empty
+  image cache is **not proven** by any check or recorded evidence.
 
-The gate proves that each Node can pull the three exact digests with
-`pullPolicy: Always` for a Pod with no pull secret. It does not clear a Node's
-image cache or inspect its containerd configuration, so it is not by itself
-proof of an anonymous clean pull (`READY-05`). The evidence summary recorded
-after reconciliation under `docs/evidence/platform/` also records that the
-platform repository's anonymous chart and image checks passed, that
-`repository-scope` passed, that a read-only check from the trusted control
-machine found no container registry credentials configured on the Nodes (for
-example, no `auth` in `/etc/rancher/k3s/registries.yaml` on k3s, and no `auths`
-in the `RegistryConfigs` resource on Talos), and the result of
-an anonymous OCI manifest request, with its anonymous token, for each of the
-three digests.
+Record what was checked, and what was not, in the evidence summary under
+`docs/evidence/platform/`.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a
@@ -617,18 +581,18 @@ a malformed recorded answer). Error precedence is `2`, then `1`, then `0`.
 Known failures live in `docs/validation/readiness-allowlist.json` as
 `{"BootstrapReady": {"<gate-id>": "<GitHub issue URL>"}}`; empty verdict maps,
 as in
-`{"BootstrapReady": {}, "PlatformReady": {}, "MouseionOnboardingReady": {}, "MouseionReady": {}}`,
+`{"BootstrapReady": {}, "PlatformReady": {}, "MouseionReady": {}}`,
 are valid. Every entry must name
 an existing gate and an issue URL. An allowlisted failure prints its ticket and
 still withholds the verdict; a passing gate that is still allowlisted is itself
 a failure in the console, report and exit status, so un-allowlist gates when
-their tickets land. `MouseionOnboardingReady` and `MouseionReady` also apply
-`PlatformReady`'s entries to the gates they hold from that verdict.
+their tickets land. `MouseionReady` also applies `PlatformReady`'s entries to
+the gates it holds from that verdict.
 
 With `--report <directory>` the command writes a sanitized Markdown report
 named `<UTC compact timestamp>-<verdict or gates>.md` containing the date,
 duration, source revisions, component pins, each gate, and the final verdicts.
-When `mouseion-release` probed a release, or `mouseion-deployed` read its pins,
+When `mouseion-deployed` read the release pins,
 the report also names the `alexandria-platform` revision it read and the chart,
 image and dictionary versions and digests it took from that revision.
 Source revisions include the Infra commit and the reconciled
@@ -658,6 +622,68 @@ HTTP/TLS and TCP port probe answers for passing and failing cases from
 ```bash
 python3 -m unittest discover -s tests -p test_verify_platform.py -v --durations 0
 ```
+
+### `MouseionReady` prerequisites
+
+`MouseionReady` needs Mouseion deployed and serving: web and NLP Pods Running
+with their data and models, and a 200 from the login page. It applies only where
+the cluster runs Mouseion. Its `mouseion-bindings` gate makes TLS handshakes
+from the control machine, so the machine must be a client that `db01` and
+`obj01` admit. Only the trusted control machine, `192.168.0.100`, is admitted
+temporarily here; from any other machine that is not admitted, stop.
+
+It stays a client of `db01` through the read-only login. It is a declared client
+of `obj01` until the [ADR 0013 §5](../adr/0013-mouseion-runs-on-the-cluster.md)
+retirement, so before that request the verdict as usual. After it, admit the
+machine for this request only, from the root of this repository. The block
+passes the changed client list as an extra-vars file outside the repository,
+removes the admission when it exits, also after a failure, and never edits the
+tracked `group_vars`. The playbook asks for the Vault passphrase twice:
+
+```bash
+(
+  set -euo pipefail
+  ADMIT_VARS=$HOME/.cache/mouseion-ready-admission.json
+  mkdir -p "$HOME/.cache"
+  python3 - "$ADMIT_VARS" <<'EOF'
+import json, sys, yaml
+with open("ansible/group_vars/object_store.yml") as handle:
+    apps = yaml.safe_load(handle)["object_store_apps"]
+app = next(app for app in apps if app["name"] == "mouseion")
+if any(c["address"].split("/")[0] == "192.168.0.100" for c in app["clients"]):
+    sys.exit("STOP: the machine is a declared client; request the verdict as usual")
+app["clients"].append({"name": "control", "address": "192.168.0.100"})
+with open(sys.argv[1], "w") as handle:
+    json.dump({"object_store_apps": apps}, handle)
+EOF
+  object_store() {
+    (cd ansible && ansible-playbook -i inventory.yml --ask-vault-pass \
+      playbooks/object-store.yml --limit 192.168.0.16 "$@")
+  }
+  remove_admission() {
+    object_store && rm -f -- "$ADMIT_VARS" ||
+      echo "STOP: the temporary admission may remain; run the removal below"
+  }
+  trap remove_admission EXIT
+  object_store -e "@$ADMIT_VARS"
+  python3 scripts/verify_platform.py --verdict MouseionReady --report docs/evidence/platform/
+)
+```
+
+Then prove the removal. Port 443 of `obj01` must no longer answer this machine:
+
+```bash
+if timeout 10 bash -c '</dev/tcp/192.168.0.16/443' 2>/dev/null; then
+  echo "STOP: port 443 is still open"
+else
+  echo "port 443 is closed"
+fi
+```
+
+After `STOP`, run
+`ansible-playbook -i inventory.yml --ask-vault-pass playbooks/object-store.yml --limit 192.168.0.16`
+from `ansible/`, with no extra-vars file, delete
+`~/.cache/mouseion-ready-admission.json`, and check again.
 
 ## Slow-test optimization (#176)
 

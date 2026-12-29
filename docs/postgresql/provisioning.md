@@ -195,8 +195,10 @@ Bitwarden is authoritative (`DATA-08`). The `mouseion` project holds:
 
 Generate each with `openssl rand -hex 32`, which needs no escaping in a
 connection URL. Ansible reads them with the `mouseion` machine account using
-`no_log: true` and sets the role passwords. dev01's Compose `.env` holds a
-consumed copy of the first until Mouseion runs on the cluster.
+`no_log: true` and sets the role passwords. The cluster consumes the first
+through `ExternalSecret mouseion-database`. Until the ADR 0013 §5 retirement,
+the stopped Compose way back on dev01 holds a copy too (see
+[password rotation](operations.md#password-rotation)).
 
 Hard stop: a key is absent. Never invent a local password.
 
@@ -221,15 +223,17 @@ hostssl mouseion mouseion          192.168.0.11/32 scram-sha-256
 hostssl mouseion mouseion          192.168.0.12/32 scram-sha-256
 ```
 
-Every client uses `postgres.infra.justinhayes.me` (`DATA-05`). On dev01, Compose's
-`extra_hosts` maps it for Mouseion, and `/etc/hosts` maps it for operator tools.
+Every client uses `postgres.infra.justinhayes.me` (`DATA-05`). The platform maps
+it in cluster Pods. On dev01, `/etc/hosts` maps it for operator tools, and the
+stopped Compose way back maps it for itself.
 Docker rewrites container traffic to dev01's address, so any container on dev01
 can reach the port; the password is what separates them. On the Nodes, Pod
 traffic leaves with the Node's address, which is why the Node addresses, not
 Pod addresses, are admitted (ADR 0013 §1). The read-only login stays on dev01;
 only dev01's `mouseion` login admission ends with Compose (ADR 0013 §5).
 
-Expected observation from dev01:
+Expected observation from dev01 (after the ADR 0013 §5 retirement, use
+`user=mouseion_readonly`, the only login dev01 keeps):
 
 ```bash
 psql "host=postgres.infra.justinhayes.me dbname=mouseion user=mouseion sslmode=verify-full sslrootcert=postgresql-ca.crt" -c 'select 1'
