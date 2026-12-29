@@ -954,7 +954,7 @@
         - (workstation_sunshine_apps_rc | int) == 0
         - (workstation_sunshine_apps_stdout | trim | length) > 0
         - >-
-          (workstation_sunshine_app_names | sort)
+          (workstation_sunshine_app_names | map('string') | sort)
           != (['Desktop', 'Steam Big Picture'] | sort)
 
     - name: Record the sunshine gate result

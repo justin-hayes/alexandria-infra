@@ -3984,6 +3984,11 @@ raise SystemExit(0)
                 "0",
                 "sunshine: FAIL (Sunshine applications are not Desktop and Steam Big Picture)",
             ),
+            "non-string app name": (
+                json.dumps({"apps": [{"name": 5}, {"name": "Desktop"}]}),
+                "0",
+                "sunshine: FAIL (Sunshine applications are not Desktop and Steam Big Picture)",
+            ),
             "malformed JSON": (
                 "{not json",
                 "0",
