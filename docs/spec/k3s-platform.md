@@ -6,8 +6,9 @@ Status: decision-complete implementation handoff
 
 Evolve the existing three-Node cluster into a recoverable Bootstrap substrate
 and a Git-reconciled platform based on Cilium/Hubble, Argo CD, Gateway API,
-cert-manager, External Secrets, and Tailscale. The resulting platform must reach
-`MouseionOnboardingReady` without deploying Mouseion or PostgreSQL.
+cert-manager, External Secrets, and Tailscale. The resulting platform runs
+Mouseion and must reach `MouseionReady`. PostgreSQL stays outside the cluster, on
+`db01`.
 
 This document is the normative cross-repository specification. Linked decision
 issues preserve rationale; implementation tickets and acceptance evidence refer
@@ -20,16 +21,17 @@ to the stable requirement IDs defined here.
 - Create and reconcile the `alexandria-platform` Desired-state repository.
 - Provide tailnet-only HTTPS exposure, private DNS, public certificate trust,
   secret delivery, operator access, Workload admission, and recovery procedures.
-- Prepare Mouseion's artifacts and declared Workload boundary for later
-  activation.
+- Prepare Mouseion's artifacts and declared Workload boundary, and run
+  Mouseion on the cluster
+  ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md)).
 - Specify the PostgreSQL infrastructure and recovery contract. Its deployment
   is separate work under [ADR 0004](../adr/0004-shared-postgresql-on-db01.md).
-- Prove `BootstrapReady`, `PlatformReady`, and `MouseionOnboardingReady` with
-  timestamped evidence.
+- Prove `BootstrapReady`, `PlatformReady`, and `MouseionReady` with timestamped
+  evidence.
 
 ## Non-goals
 
-- Deploying Mouseion to the cluster, or deploying PostgreSQL.
+- Deploying PostgreSQL to the cluster.
 - Public application exposure, router changes, or public application A/AAAA
   records.
 - A highly available Kubernetes control plane, database, or site.
@@ -53,9 +55,8 @@ to the stable requirement IDs defined here.
   and recovery credentials.
 - Tailscale grants network reachability, not application identity or
   authorization.
-- Mouseion remains undeployed on the cluster when this specification reaches its
-  destination. PostgreSQL on `db01` has its own lifecycle and may already serve
-  Mouseion on dev01.
+- Mouseion runs on the cluster, managed by Argo CD. PostgreSQL on `db01` has its
+  own lifecycle.
 
 ## Repository ownership
 
@@ -472,13 +473,7 @@ live in [`docs/garage/`](../garage/README.md).
 - **READY-05:** Artifact readiness proves anonymous clean pulls of the exact
   chart version and both image digests and absence of every registry credential
   path.
-- **READY-06:** `MouseionOnboardingReady` requires `PlatformReady`, the admitted
-  Mouseion boundary, exact release metadata, values and secret references,
-  PostgreSQL endpoint and public trust binding, object store endpoint, public
-  trust binding, and key references, declared policy and exposure, and
-  implementation-ready PostgreSQL and object storage procedures. It requires no
-  Mouseion Application on the cluster, so it is removed after the move.
-  `MouseionReady` proves that Mouseion is `active` on the cluster
+- **READY-06:** `MouseionReady` proves that Mouseion is `active` on the cluster
   ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §3). It requires
   `PlatformReady` and the gates `mouseion-bindings`, `mouseion-inputs`,
   `mouseion-active`, `mouseion-deployed`, and `mouseion-serving`.

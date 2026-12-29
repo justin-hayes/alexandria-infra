@@ -51,12 +51,11 @@ checkout. The canonical trusted checkout is
   [read-only credential](readonly-credential.md), which step 8 issues for the
   new cluster.
 - For step 9, the operator with their GitHub account and a web browser.
-- `MouseionOnboardingReady` creates one temporary Pod per Node in `mouseion`. The
-  Pods count against the namespace's quota and pull Mouseion's images on every
-  Node, so this verdict can take many minutes. Let it finish: a run that is
-  killed can leave its Pods, and their share of the quota, behind.
-  [ADR 0011](../adr/0011-readiness-may-create-temporary-pods.md#consequences)
-  names the label that finds them.
+- `MouseionReady` needs Mouseion deployed and serving: web and NLP Pods
+  Running with their data and models, and a 200 from the login page. It applies
+  only where the cluster runs Mouseion. Its `mouseion-bindings` gate makes TLS
+  handshakes from the control machine, so that machine must be a client that
+  `db01` and `obj01` admit. If it is not, admit it for the run first, or stop.
 
 ## Authoritative inputs
 
@@ -555,11 +554,13 @@ namespace and volumes.
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
 python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/
-python3 scripts/verify_platform.py --verdict MouseionOnboardingReady --report docs/evidence/platform/
 date -u +%FT%TZ | tee ~/.cache/scratch/switch-to-talos/finish
+python3 scripts/verify_platform.py --verdict MouseionReady --report docs/evidence/platform/
 ```
 
-All three are `granted`. The reports name the pinned Talos and Kubernetes versions, so record
+Each is `granted`; `MouseionReady` applies only where the cluster runs
+Mouseion, and is requested once Argo CD reports Application `mouseion` Synced
+and Healthy. The finish time comes before it. The reports name the pinned Talos and Kubernetes versions, so record
 what the three Nodes run:
 
 ```bash
@@ -622,8 +623,9 @@ python3 scripts/recovery_bundle.py verify
   operator's ID and refuses user ID `1`.
 - The storage restart check passes.
 - `BootstrapReady` is granted with an empty allowlist, and `PlatformReady` is
-  granted within four hours of `start` (`LIFE-09`). `MouseionOnboardingReady` is
-  granted too. The reports are written under `docs/evidence/platform/`.
+  granted within four hours of `start` (`LIFE-09`). `MouseionReady` is granted
+  too where the cluster runs Mouseion, once Argo CD has synced it and its Pods
+  have their data and models; the four-hour bound does not include it. The reports are written under `docs/evidence/platform/`.
 - The new recovery bundle verifies.
 - No Vault passphrase, bundle passphrase, secret value, private key, token,
   live private address in tracked Git, or decrypted bundle content appears in
