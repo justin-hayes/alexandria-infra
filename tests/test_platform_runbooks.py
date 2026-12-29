@@ -539,7 +539,7 @@ class PlatformRunbookTests(unittest.TestCase):
         rebuild = prerequisites("rebuild-from-empty-nodes.md")
         for package in (
             "kubernetes==32.0.1",
-            "ansible-core==2.19.2",
+            "ansible-core==2.22.1",
         ):
             self.assertIn(package, rebuild)
         self.assertIn(

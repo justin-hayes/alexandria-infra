@@ -10,6 +10,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import jinja2
 import yaml
 
 from playbook_test_support import keep_ansible_collections, tasks_with_ancestors
@@ -33,6 +34,55 @@ def collections_json(*names: str) -> str:
     return json.dumps(
         {"/collections": {name: {"version": "1.0.0"} for name in names}}
     )
+
+
+def load_control_play() -> dict:
+    return yaml.safe_load(CONTROL.read_text(encoding="utf-8"))[0]
+
+
+def control_assertion_task(play: dict) -> dict:
+    return next(
+        task
+        for task, _ in tasks_with_ancestors(play)
+        if isinstance(task.get("ansible.builtin.assert"), dict)
+    )
+
+
+def control_jinja_environment() -> jinja2.Environment:
+    from ansible.plugins.loader import test_loader
+
+    environment = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    environment.tests["version"] = test_loader.get("version").j2_function
+    return environment
+
+
+def assertion_conditions(task: dict) -> list[str]:
+    that = task.get("ansible.builtin.assert", {}).get("that", [])
+    if isinstance(that, str):
+        return [that]
+    return [str(condition) for condition in that]
+
+
+def assertion_passes(play: dict, **variables) -> bool:
+    environment = control_jinja_environment()
+    task = control_assertion_task(play)
+    return all(
+        bool(environment.compile_expression(condition)(**variables))
+        for condition in assertion_conditions(task)
+    )
+
+
+def render_control_fail_message(play: dict, **variables) -> str:
+    environment = control_jinja_environment()
+    task = control_assertion_task(play)
+    context = dict(variables)
+    for key, value in (task.get("vars") or {}).items():
+        template = environment.from_string(str(value))
+        context[key] = template.render(**context)
+    template = environment.from_string(
+        str(task["ansible.builtin.assert"].get("fail_msg", ""))
+    )
+    return template.render(**context)
 
 
 def site_imports() -> list[str]:
@@ -496,6 +546,30 @@ class ControlMachineCheckTests(unittest.TestCase):
                         for collection in ALL_COLLECTIONS
                     )
                 )
+
+    def test_control_machine_check_refuses_ansible_2_21(self) -> None:
+        play = load_control_play()
+        self.assertFalse(
+            assertion_passes(
+                play,
+                control_machine_missing=[],
+                ansible_version={"full": "2.21.0"},
+            )
+        )
+        self.assertTrue(
+            assertion_passes(
+                play,
+                control_machine_missing=[],
+                ansible_version={"full": "2.22.1"},
+            )
+        )
+        message = render_control_fail_message(
+            play,
+            control_machine_missing=[],
+            ansible_version={"full": "2.21.0"},
+        )
+        self.assertIn("2.22.1", message)
+        self.assertIn("2.21.0", message)
 
     def test_control_machine_check_uses_only_ansible_builtin_modules(self) -> None:
         task_keywords = {
