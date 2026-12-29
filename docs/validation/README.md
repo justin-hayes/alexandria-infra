@@ -581,8 +581,10 @@ are valid. Every entry must name
 an existing gate and an issue URL. An allowlisted failure prints its ticket and
 still withholds the verdict; a passing gate that is still allowlisted is itself
 a failure in the console, report and exit status, so un-allowlist gates when
-their tickets land. `MouseionReady` also applies `PlatformReady`'s entries to
-the gates it holds from that verdict.
+their tickets land. The tracked allowlist currently carries one temporary
+`PlatformReady` entry, `grafana-access`, until its live proof lands.
+`MouseionReady` also applies `PlatformReady`'s entries to the gates it holds
+from that verdict.
 
 With `--report <directory>` the command writes a sanitized Markdown report
 named `<UTC compact timestamp>-<verdict or gates>.md` containing the date,
@@ -595,8 +597,9 @@ Source revisions include the Infra commit and the reconciled
 available; otherwise the report says it was not observed. Component pins
 include the substrate versions read from the repository plus platform
 pins observed read-only from Argo CD Applications (cert-manager, External
-Secrets, cert-manager-desec-webhook, and Tailscale Operator chart
-targetRevisions) and Deployments (CoreDNS and agnhost image digests); any pin
+Secrets, cert-manager-desec-webhook, Tailscale Operator, and
+kube-prometheus-stack (`monitoring`) chart targetRevisions) and Deployments
+(CoreDNS and agnhost image digests); any pin
 not observed is reported as `not observed`. Reports never contain Secret
 data, tokens, certificates, kubeconfig, tailnet addresses or names, raw
 backend response text, or raw API objects; passing and failing reports redact

@@ -4072,7 +4072,9 @@ class VerifyPlatformTests(unittest.TestCase):
             allowlist,
             {
                 "BootstrapReady": {},
-                "PlatformReady": {},
+                "PlatformReady": {
+                    "grafana-access": "https://github.com/justin-hayes/alexandria-infra/issues/356"
+                },
                 "MouseionReady": {},
             },
         )
@@ -4816,15 +4818,7 @@ class VerifyPlatformTests(unittest.TestCase):
             "body": "",
         }
         merge_mapping(answers["probe"], serving["probe"])
-        code, output, _ = self.run_command(
-            ["--verdict", "MouseionReady"],
-            answers=answers,
-            allowlist=load_json(ALLOWLIST),
-            root=self.repository_root_with_split_dns_tfvars(
-                f"mouseion-ready-before-move-{next(self.runs)}"
-            ),
-            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
-        )
+        code, output, _ = self.run_mouseion_cluster_ready(answers)
         self.assertEqual(code, 1, output)
         self.assertIn("MouseionReady: withheld", output)
         failures = [line for line in output.splitlines() if line.startswith("FAIL ")]
