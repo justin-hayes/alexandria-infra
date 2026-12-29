@@ -55,13 +55,14 @@ A disk cannot shrink, so there is no way back to 64 GiB in place:
   [existing runbook](../platform/update-talos-nodes.md#rollback-or-rebuild). Its
   `local-path` data is lost.
 
+All three Nodes, grown or rebuilt, are declared with the same disk size and volume
+configuration, so that they stay alike.
+
 ## Consequences
 
 - This supersedes the consequence in ADR 0012 that changing the split later means
   reinstalling the Node. The `local-path` volume can grow without a reinstall.
   Making a disk smaller still means rebuilding the Node.
-- All three Nodes, grown or rebuilt, are declared with the same disk size and
-  volume configuration, so that they stay alike.
 - `local-path` volumes are still not backed up.
 - `CONTEXT.md` gives the disk size of a Node. That entry changes when the Nodes
   have grown.
