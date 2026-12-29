@@ -218,8 +218,9 @@ case "$1" in
       cat "$REPLACE_JSON"
     elif [ "$2" = -json ]; then cat "$PLAN_JSON"; else cat "$plan"; fi ;;
   apply)
-    [ -f "$2" ] && [ -z "${FAIL_APPLY:-}" ] || exit 1
-    echo "applied: $(cat "$2")" >> "$STUB_LOG" ;;
+    plan="${@: -1}"
+    [ -f "$plan" ] && [ -z "${FAIL_APPLY:-}" ] || exit 1
+    echo "applied: $(cat "$plan")" >> "$STUB_LOG" ;;
 esac
 """
 
@@ -1824,7 +1825,10 @@ class ReplacementPlanTests(RebuildRunner):
         self.stub("python3", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
         self.nodes = one_block(self.text, "NODES='node01 node02 node03'")
         self.plan = one_block(self.text, "plan_replacement $NODES")
-        self.apply = one_block(self.text, 'tofu apply "$HOME/.cache/scratch/switch-to-talos/rebuild.plan"')
+        self.apply = one_block(
+            self.text,
+            'tofu apply -parallelism=1 "$HOME/.cache/scratch/switch-to-talos/rebuild.plan"',
+        )
         self.saved = self.scratch / "rebuild.plan"
 
     def review(self, *before: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -1870,10 +1874,67 @@ class ReplacementPlanTests(RebuildRunner):
         self.assertEqual(
             plan,
             "plan -var running_nodes=none "
-            + " ".join(f"-replace={talos(node)}" for node in NODES)
+            + " ".join(
+                f"-replace={talos(node, resource)}"
+                for node in NODES
+                for resource in (
+                    "vm.vm",
+                    "firewall_options.vm",
+                    "firewall_rules.allowed_sources",
+                )
+            )
             + f" -out={self.saved}",
         )
         self.assertEqual(self.scratch.stat().st_mode & 0o777, 0o700)
+
+    def test_only_the_replacement_apply_runs_one_vm_at_a_time(self) -> None:
+        applies = [
+            line.strip()
+            for line in self.text.splitlines()
+            if line.strip().startswith("tofu apply")
+        ]
+        expected = (
+            'tofu apply -parallelism=1 '
+            '"$HOME/.cache/scratch/switch-to-talos/rebuild.plan"'
+        )
+        self.assertIn(expected, applies)
+        self.assertIn(expected, self.apply)
+        for line in applies:
+            if line != expected:
+                self.assertNotIn("-parallelism", line)
+
+        self.scratch.mkdir(parents=True, exist_ok=True)
+        for name in ("rebuild", "talos", "none"):
+            (self.scratch / f"{name}.plan").write_text(f"{name}\n", encoding="utf-8")
+        run = (
+            self.apply,
+            one_block(
+                self.text,
+                'tofu apply "$HOME/.cache/scratch/switch-to-talos/talos.plan"',
+            ),
+            one_block(
+                self.text,
+                'tofu apply "$HOME/.cache/scratch/switch-to-talos/none.plan"',
+            ),
+        )
+        logged = []
+        for block in run:
+            self.log.write_text("", encoding="utf-8")
+            result = self.run_blocks(block)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            logged.extend(
+                line
+                for line in self.log.read_text(encoding="utf-8").splitlines()
+                if line.startswith("apply ")
+            )
+        self.assertEqual(
+            logged,
+            [
+                f"apply -parallelism=1 {self.scratch}/rebuild.plan",
+                f"apply {self.scratch}/talos.plan",
+                f"apply {self.scratch}/none.plan",
+            ],
+        )
 
     def test_a_wrong_or_incomplete_replacement_is_refused(self) -> None:
         good = replacement()
@@ -1927,6 +1988,8 @@ class ReplacementPlanTests(RebuildRunner):
         self.assertEqual(
             plan,
             f"plan -var running_nodes=none -replace={talos('node02')}"
+            f" -replace={talos('node02', 'firewall_options.vm')}"
+            f" -replace={talos('node02', 'firewall_rules.allowed_sources')}"
             f' -target=module.talos_vm["node02"] -out={self.saved}',
         )
         self.log.write_text("", encoding="utf-8")
@@ -2045,7 +2108,7 @@ class ProxmoxCheckTests(RebuildRunner):
         nodes = {k: v for k, v in self.ADDRESSES.items() if k != "db01"}
         self.state(nodes)
         output = self.compared()
-        self.assertIn("every Node VM is in the state", output)
+        self.assertIn("the state matches Proxmox", output)
         self.assertNotIn("STOP", output)
         for name, state in (
             ("an older state knows the old VM", {**nodes, "talos-node02": "902"}),
@@ -2056,20 +2119,166 @@ class ProxmoxCheckTests(RebuildRunner):
                 self.state(state)
                 output = self.compared()
                 self.assertIn("STOP: not in the state: VM ", output)
-                self.assertNotIn("every Node VM", output)
+                self.assertNotIn("the state matches Proxmox", output)
         self.state(nodes)
         for name, state in (("no answer", ""), ("not a state", "{}")):
             with self.subTest(name):
                 self.state_json.write_text(state)
                 output = self.compared()
                 self.assertIn("STOP: the state cannot be read", output)
-                self.assertNotIn("every Node VM", output)
+                self.assertNotIn("the state matches Proxmox", output)
         with self.subTest("qm list fails"):
             self.state(nodes)
             (self.pve / "list").unlink()
             output = self.compared()
             self.assertIn("STOP: qm list shows no VM", output)
-            self.assertNotIn("every Node VM", output)
+            self.assertNotIn("the state matches Proxmox", output)
+
+    def test_the_state_left_by_the_failed_attempt_stops(self) -> None:
+        nodes = {k: v for k, v in self.ADDRESSES.items() if k != "db01"}
+        self.state({**nodes, "talos-node01": "202"})
+        self.list_vms({k: v for k, v in self.ADDRESSES.items() if k != "talos-node01"})
+        output = self.compared()
+        self.assertIn(
+            "STOP: state entries talos-node01 and talos-node02 share VM ID 202 "
+            "(Proxmox VM talos-node02)",
+            output.splitlines(),
+        )
+        self.assertNotIn("the state matches Proxmox", output)
+
+    def test_an_id_belonging_to_another_vm_stops_without_a_duplicate(self) -> None:
+        nodes = {k: v for k, v in self.ADDRESSES.items() if k != "db01"}
+        with self.subTest("a Talos Node"):
+            self.state({
+                k: ("150" if k == "talos-node01" else v)
+                for k, v in nodes.items()
+            })
+            self.list_vms({k: v for k, v in self.ADDRESSES.items() if k != "talos-node01"})
+            output = self.compared()
+            self.assertIn(
+                "STOP: state entry talos-node01 has VM ID 150, which belongs to "
+                "Proxmox VM db01",
+                output.splitlines(),
+            )
+            self.assertNotIn("the state matches Proxmox", output)
+        with self.subTest("db01"):
+            self.state(self.ADDRESSES)
+            self.list_vms({
+                **{k: v for k, v in self.ADDRESSES.items() if k != "db01"},
+                "db01-old": "150",
+            })
+            output = self.compared()
+            self.assertIn(
+                "STOP: state entry db01 has VM ID 150, which belongs to "
+                "Proxmox VM db01-old",
+                output.splitlines(),
+            )
+            self.assertNotIn("the state matches Proxmox", output)
+
+    def test_a_vm_missing_from_proxmox_passes(self) -> None:
+        nodes = {k: v for k, v in self.ADDRESSES.items() if k != "db01"}
+        self.state(nodes)
+        self.list_vms({k: v for k, v in self.ADDRESSES.items() if k != "talos-node02"})
+        output = self.compared()
+        self.assertIn("the state matches Proxmox", output.splitlines())
+        self.assertNotIn("STOP", output)
+
+    def test_a_stale_state_entry_is_repaired_in_order(self) -> None:
+        flat = flat_text(self.text)
+        repair = flat[flat.index("If a state entry points at the wrong VM"):]
+        repair = repair[:repair.index("A new VM's firewall")]
+        block = one_block(self.text, "tofu state rm")
+        for expected in (
+            "cd tofu",
+            "tofu state rm 'module.talos_vm[\"node01\"]'",
+            "cd ..",
+            'recovery_bundle.py create --source-root "$(pwd)"',
+            "recovery_bundle.py verify",
+        ):
+            self.assertIn(expected, block)
+        assert_order(
+            self,
+            repair,
+            "tofu state rm",
+            "recovery_bundle.py create",
+            "recovery_bundle.py verify",
+            "Repeat the comparison",
+        )
+        for expected in (
+            "The stale entry is the one whose name differs from the VM's name",
+            "talos-node01",
+            "talos-node02",
+            "talos-node03",
+            "db01",
+            "obj01",
+            "Never remove the VM",
+            "The older bundle holds the wrong state and must not be restored",
+        ):
+            self.assertIn(expected, repair)
+
+    def test_the_repair_stops_at_the_first_failed_step(self) -> None:
+        block = one_block(self.text, "tofu state rm")
+        self.stub(
+            "tofu",
+            "#!/usr/bin/env bash\n"
+            'echo "tofu $* in ${PWD##*/}" >> "$STUB_LOG"\n'
+            '[ -z "${FAIL_STATE_RM:-}" ] || exit 1\n',
+        )
+        self.stub(
+            "python3",
+            "#!/usr/bin/env bash\n"
+            'echo "python3 $* in ${PWD##*/}" >> "$STUB_LOG"\n'
+            'case " $* " in\n'
+            '  *" create "*) [ -z "${FAIL_CREATE:-}" ] || exit 1 ;;\n'
+            '  *" verify "*) [ -z "${FAIL_VERIFY:-}" ] || exit 1 ;;\n'
+            "esac\n",
+        )
+        state_rm = 'tofu state rm module.talos_vm["node01"] in tofu'
+        create = (
+            f"python3 scripts/recovery_bundle.py create --source-root "
+            f"{self.repo} in repo"
+        )
+        verify = "python3 scripts/recovery_bundle.py verify in repo"
+        for name, env, expected in (
+            ("state rm fails", {"FAIL_STATE_RM": "1"}, [state_rm]),
+            ("bundle create fails", {"FAIL_CREATE": "1"}, [state_rm, create]),
+            (
+                "bundle verify fails",
+                {"FAIL_VERIFY": "1"},
+                [state_rm, create, verify],
+            ),
+        ):
+            with self.subTest(name):
+                self.log.write_text("", encoding="utf-8")
+                result = self.run_blocks(block, **env)
+                self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual(
+                    self.log.read_text(encoding="utf-8").splitlines(), expected
+                )
+
+    def test_wrong_state_stops_do_not_allow_destroying_a_vm(self) -> None:
+        flat = flat_text(self.text)
+        repair = flat[flat.index("If a state entry points at the wrong VM"):]
+        repair = repair[:repair.index("A new VM's firewall")]
+        self.assertIn("repair the state only and do not destroy any VM", repair)
+        self.assertIn("stop and change nothing", repair)
+        destructive = repair.index("qm destroy <vmid>")
+        self.assertLess(repair.index("stop and change nothing"), destructive)
+        self.assertLess(
+            repair.index("Repeat the comparison with Proxmox above."), destructive
+        )
+        family = repair[
+            repair.index("If `qm list` printed `STOP: not in the state: VM ...`") :
+            destructive
+        ]
+        for expected in (
+            "STOP: not in the state: VM ...",
+            "STOP: the state cannot be read",
+            "STOP: qm list shows no VM",
+            "restore the newest bundle",
+            "after confirming no state entry names it",
+        ):
+            self.assertIn(expected, family)
 
     def test_new_vms_are_stopped_and_firewalled_before_they_start(self) -> None:
         result = self.run_blocks(self.check)
@@ -2190,12 +2399,13 @@ class SplitDnsFromARunbookTests(BlockRunner):
 class TalosRebuildTests(RebuildRunner):
     def test_the_rebuild_replaces_the_talos_vms_and_follows_the_switch(self) -> None:
         parts = (
+            "playbooks/control-machine-check.yml",
             "get pv,pvc -A",
             "recovery_bundle.py restore --to",
             "scripts/talos_config.py",
             "STATE_VMS=",
             "plan_replacement $NODES",
-            '--source-root "$(pwd)"',
+            "tofu apply",
             "pvesh",
             "plan_changes talos",
             "ansible 192.168.0.15 -i inventory.yml",
@@ -2211,6 +2421,10 @@ class TalosRebuildTests(RebuildRunner):
         )
         positions = [self.commands.index(part) for part in parts]
         self.assertEqual(positions, sorted(positions), parts)
+        self.assertLess(
+            self.commands.index("playbooks/control-machine-check.yml"),
+            self.commands.index("tee ~/.cache/scratch/switch-to-talos/start"),
+        )
         for gone in ("reset.yml", "k3s_cluster", "Template"):
             self.assertNotIn(gone, self.text)
         flat = re.sub(r"\s+", " ", self.text)
@@ -2316,7 +2530,11 @@ class TalosRebuildTests(RebuildRunner):
         # The last two blocks of the probe step run only when a probe answers.
         probe = self.commands.split("ansible 192.168.0.15")[-1].split("\n### ")[0]
         failure = bash_blocks(probe)
-        blocks = [b for b in bash_blocks(self.commands) if b not in failure]
+        # The repair block runs only after a STOP for a stale state entry.
+        repair = [b for b in bash_blocks(self.commands) if "tofu state rm" in b]
+        blocks = [
+            b for b in bash_blocks(self.commands) if b not in failure and b not in repair
+        ]
         result = self.run_blocks(
             *blocks,
             'echo "ended in ${PWD##*/}"',
@@ -2333,6 +2551,8 @@ class TalosRebuildTests(RebuildRunner):
         self.assertIn("ended in repo", result.stdout)
         log = self.log.read_text(encoding="utf-8")
         for expected in (
+            "ansible-playbook -i inventory.yml --ask-vault-pass"
+            " playbooks/control-machine-check.yml --limit localhost in ansible",
             "ansible-playbook -i inventory.yml --ask-vault-pass playbooks/site.yml"
             " --limit localhost in ansible",
             "python3 scripts/recovery_bundle.py create --source-root",

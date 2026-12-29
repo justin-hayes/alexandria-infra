@@ -1,0 +1,140 @@
+---
+# A missing tool or package would otherwise stop the run after the Nodes have
+# already changed. The Python that runs this playbook also runs the localhost
+# modules and the ansible.utils filters, so the packages must be there. This
+# playbook uses only ansible.builtin modules, so it loads when collections are
+# missing.
+- name: Check the control machine before a Node changes
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    required_collections:
+      - community.general
+      - kubernetes.core
+      - ansible.posix
+      - ansible.utils
+
+  tasks:
+    - name: Require a known platform
+      ansible.builtin.assert:
+        that: cluster_platform | default('') in ['k3s', 'talos']
+        fail_msg: >-
+          cluster_platform must be k3s or talos, not
+          "{{ cluster_platform | default('undefined') }}".
+        quiet: true
+
+    - name: Try the required tools and Python packages
+      ansible.builtin.command:
+        argv: "{{ item.argv }}"
+      loop:
+        - need: kubectl
+          argv: [kubectl, version, --client]
+        # The pinned kubernetes.core does not support Helm 4.
+        - need: Helm 3.x
+          argv: [helm, version, --short]
+          output: '^v3\.'
+        - need: the Python package kubernetes
+          argv: ["{{ ansible_playbook_python }}", -c, import kubernetes]
+        - need: the Python package netaddr
+          argv: ["{{ ansible_playbook_python }}", -c, import netaddr]
+        - need: argocd
+          argv: [argocd, version, --client]
+        - need: tofu
+          argv: [tofu, version]
+        - need: jq
+          argv: [jq, --version]
+        - need: gpg
+          argv: [gpg, --version]
+        - need: tailscale
+          argv: [tailscale, version]
+        - need: "talosctl {{ talos_version | default('') }}"
+          platform: talos
+          argv: [talosctl, version, --client]
+          output: '(?m)^\s*Tag:\s*v{{ talos_version | default("") | regex_escape }}\s*$'
+          shows: 'Tag:'
+      when: item.platform | default(cluster_platform) == cluster_platform
+      loop_control:
+        label: "{{ item.need }}"
+      register: control_machine
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Read the installed Ansible collections
+      ansible.builtin.command:
+        argv: [ansible-galaxy, collection, list, --format, json]
+      register: installed_collections
+      changed_when: false
+      failed_when: false
+      check_mode: false
+
+    - name: Start with an empty installed collection set
+      ansible.builtin.set_fact:
+        installed_collection_names: []
+
+    - name: Read the installed Ansible collection names
+      block:
+        - name: Parse the installed Ansible collections
+          ansible.builtin.set_fact:
+            installed_collection_names: >-
+              {{ (installed_collections.stdout | from_json).values()
+                 | map('dict2items') | flatten
+                 | map(attribute='key') | unique | list }}
+          when: installed_collections.rc | default(1) == 0
+      rescue:
+        - name: Treat an unreadable collection list as no collections
+          ansible.builtin.set_fact:
+            installed_collection_names: []
+
+    - name: Find the missing Ansible collections
+      ansible.builtin.set_fact:
+        missing_collections: >-
+          {{ (required_collections
+              + (['k3s.orchestration'] if cluster_platform == 'k3s' else []))
+             | reject('in', installed_collection_names) | list }}
+
+    - name: Start the list of missing control machine requirements
+      ansible.builtin.set_fact:
+        control_machine_missing: []
+
+    - name: Record every missing tool or Python package
+      ansible.builtin.set_fact:
+        control_machine_missing: >-
+          {{ control_machine_missing + [message] }}
+      loop: "{{ control_machine.results }}"
+      loop_control:
+        label: "{{ item.item.need | default('control machine item') }}"
+      when:
+        - item.skipped is not defined
+        - item.rc != 0 or not (item.stdout is search(item.item.output | default('')))
+      vars:
+        lines: "{{ (item.stdout or item.stderr or item.msg).splitlines() }}"
+        shown: >-
+          {{ (lines | select('search', item.item.shows | default('')) | list
+              or lines) | last | default('no output') }}
+        message: >-
+          The control machine needs {{ item.item.need }}. See the prerequisites
+          in docs/platform/rebuild-from-empty-nodes.md.
+          "{{ item.item.argv | join(' ') }}" gave:
+          {{ shown }}
+
+    - name: Record every missing Ansible collection
+      ansible.builtin.set_fact:
+        control_machine_missing: >-
+          {{ control_machine_missing + [message] }}
+      loop: "{{ missing_collections }}"
+      loop_control:
+        label: "{{ item }}"
+      vars:
+        message: >-
+          The control machine needs the Ansible collection {{ item }}. See the
+          prerequisites in docs/platform/rebuild-from-empty-nodes.md.
+
+    - name: Require every tool, Python package and collection
+      ansible.builtin.assert:
+        that:
+          - control_machine_missing | length == 0
+        fail_msg: "{{ control_machine_missing | join('\n') }}"
+        quiet: true
