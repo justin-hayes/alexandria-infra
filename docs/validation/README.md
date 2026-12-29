@@ -8,7 +8,7 @@ credentials, or deployment authorities.
 The gate performs these checks:
 
 - exact OpenTofu formatting, backend-free initialization, and configuration validation for the `tofu` and `tofu/external` roots and the `tofu/modules/talos-vm` module, and `tofu test` with a mocked provider in the `tofu` root (which set of Node VMs runs);
-- installation of the pinned Ansible collections and syntax checks for the site, control-machine-check, reset, database, object-store, talos, and storage-restart-check playbooks;
+- installation of the pinned Ansible collections and syntax checks for the site, control-machine-check, database, object-store, talos, and storage-restart-check playbooks;
 - installation of the pinned `talosctl` from its GitHub release after checking the Linux amd64 SHA-256, for the Talos configuration tests;
 - a check that every dependency of those collections is itself pinned in `ansible/requirements.yml`, at a compatible version, so that no install needs Ansible Galaxy (locally, a collection left over from an earlier install can hide a missing pin; CI starts clean);
 - a full-history gitleaks scan of every commit reachable from the pull request, including merge-commit diffs and commit messages, with redacted output, allowing only exact known fixture values by value and never by path;
@@ -38,7 +38,7 @@ reuses one connection for all tasks of a run.
 Run the local equivalent from the repository root:
 
 ```bash
-python3 -m pip install kubernetes==32.0.1 ansible-core==2.19.2 netaddr==1.3.0
+python3 -m pip install kubernetes==32.0.1 ansible-core==2.19.2
 ansible-galaxy collection install --no-deps --requirements-file ansible/requirements.yml
 python3 scripts/check_collection_dependencies.py
 gitleaks git . --log-opts="-m HEAD" --redact
@@ -46,7 +46,6 @@ git log --format='%B' HEAD | gitleaks stdin --redact
 python3 scripts/validate_repository.py all
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/site.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/control-machine-check.yml
-ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/reset.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/database.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/object-store.yml
 ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/talos.yml
@@ -225,8 +224,9 @@ on the trusted control machine with the
 (`~/.kube/alexandria-readonly.config`). The gates `repository-scope`,
 `ownership-disjoint`, `tailscale-operator`, `gateway-route`, `readonly-role`,
 `argocd-local-access`, `mouseion-active` and `mouseion-bindings` need more, so
-they use the admin context of the platform being checked (see `--platform` below) from
-`~/.kube/config`, and mark their output `[admin context <name>]`. With
+they use the admin context declared by `kube_context` in
+`ansible/group_vars/all/vars.yml` from `~/.kube/config`, and mark their output
+`[admin context <name>]`. With
 `--kubeconfig` or `--context`, every gate uses that instead, except
 `readonly-credential`, which always uses the read-only file. With neither flag, a missing or expired read-only file exits `2` and names
 `scripts/issue-readonly-credential.sh`; the command never falls back to the
@@ -256,29 +256,19 @@ and it never changes the tailnet, either service, or port state; keys,
 OAuth credentials and tokens are never printed or written to reports.
 `--kubeconfig` and `--context` must not be empty.
 
-`--platform k3s|talos` selects the platform to check; the default is
-`cluster_platform` in `group_vars`, which is `talos`, and any other committed
-value exits `2`.
-Every verdict and gate can be requested on both, with the same credentials, the
-same readiness allowlist and the same observed platform pins. The option also
-selects the admin context, `kube_context_k3s` or `kube_context_talos`;
-`--kubeconfig` and `--context` still override it, and the read-only credential
-is always the one file. The expectations live in one table by platform. Both
-expect 3 Nodes. `k3s` expects Cilium `cluster-pool` IPAM and reports the K3s
-pin. `talos` expects Cilium `kubernetes` IPAM and reports the Talos and
-Kubernetes pins (`talos_version` and `kubernetes_version`) instead of K3s.
+The command checks the Talos Nodes. It expects 3 Nodes and Cilium `kubernetes`
+IPAM, and reports the Talos and Kubernetes pins (`talos_version` and
+`kubernetes_version`) with the substrate pins.
 
-The `node-firewall` gate is part of `BootstrapReady` on both platforms. It
-probes from the trusted control machine, so run it there: the answer it gets is
-the one that machine is allowed, and another host may get a different one. It
-opens TCP connections with a three-second timeout and sends no bytes:
+The `node-firewall` gate is part of `BootstrapReady`. It probes from the trusted
+control machine, so run it there: the answer it gets is the one that machine is
+allowed, and another host may get a different one. It opens TCP connections with
+a three-second timeout and sends no bytes:
 
-| Platform | Node | Must answer | Must not answer |
-| --- | --- | --- | --- |
-| `k3s` | `192.168.0.10` | `22`, `6443` | `2379`, `4240`, `4244`, `5001`, `10250` |
-| `k3s` | `192.168.0.11`, `.12` | `22` | `2379`, `4240`, `4244`, `5001`, `6443`, `10250` |
-| `talos` | `192.168.0.10` | `6443`, `50000` | `2379`, `4240`, `4244`, `10250`, `50001` |
-| `talos` | `192.168.0.11`, `.12` | `50000` | `2379`, `4240`, `4244`, `6443`, `10250`, `50001` |
+| Node | Must answer | Must not answer |
+| --- | --- | --- |
+| `192.168.0.10` | `6443`, `50000` | `2379`, `4240`, `4244`, `10250`, `50001` |
+| `192.168.0.11`, `.12` | `50000` | `2379`, `4240`, `4244`, `6443`, `10250`, `50001` |
 
 Refused and timed-out connections both count as no answer. Every answering
 forbidden port is a failure naming the Node and port, as is every silent required
@@ -289,7 +279,7 @@ fails the gate, which then names it too. UDP `8472` is not probed.
 ```bash
 python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
 python3 scripts/verify_platform.py --gate cilium-healthy
-python3 scripts/verify_platform.py --platform k3s --gate nodes-ready --gate cilium-healthy
+python3 scripts/verify_platform.py --gate nodes-ready --gate cilium-healthy
 ```
 
 Use exactly one of

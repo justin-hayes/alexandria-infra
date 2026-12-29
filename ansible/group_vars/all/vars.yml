@@ -1,12 +1,9 @@
 # Bootstrap substrate pins. These values are consumed by the localhost network
 # play after the platform playbook has established the API server.
 kubeconfig_path: "~/.kube/config"
-# The platform the Nodes run, k3s or talos. The site playbook, the readiness
-# command and the read-only credential script follow it.
-cluster_platform: talos
-kube_context_k3s: k3s-ansible
-kube_context_talos: alexandria-talos
-kube_context: "{{ {'k3s': kube_context_k3s, 'talos': kube_context_talos}[cluster_platform] }}"
+# The kubeconfig context of the Talos cluster. The playbooks, the readiness
+# command and the read-only credential script use it.
+kube_context: alexandria-talos
 talos_version: 1.15.0
 kubernetes_version: 1.36.8
 # The Talos Nodes. scripts/talos_config.py and ansible/playbooks/talos.yml read
@@ -18,11 +15,6 @@ talos_nodes:
 kube_api_endpoint: 192.168.0.10
 lan_cidr: 192.168.0.0/24
 pod_cidr: 10.42.0.0/16
-node_ingress_ports:
-  - { port: 6443, proto: tcp }
-  - { port: 10250, proto: tcp }
-  - { port: 4240, proto: tcp }
-  - { port: 8472, proto: udp }
 cilium_version: 1.20.6
 gateway_api_version: v1.6.3
 gateway_api_base_url: "https://raw.githubusercontent.com/kubernetes-sigs/gateway-api/{{ gateway_api_version }}/config/crd/standard"

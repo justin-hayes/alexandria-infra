@@ -131,18 +131,11 @@ STORAGE_DEPLOYMENT_PATH = (
 )
 STORAGE_CLASSES_PATH = "GET /apis/storage.k8s.io/v1/storageclasses"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
-# The ports each platform's Nodes must and must not answer, by Node address.
+# The ports each Node must and must not answer, by Node address.
 NODE_FIREWALL_TABLE = {
-    "k3s": {
-        "192.168.0.10": ((22, 6443), (2379, 4240, 4244, 5001, 10250)),
-        "192.168.0.11": ((22,), (2379, 4240, 4244, 5001, 6443, 10250)),
-        "192.168.0.12": ((22,), (2379, 4240, 4244, 5001, 6443, 10250)),
-    },
-    "talos": {
-        "192.168.0.10": ((6443, 50000), (2379, 4240, 4244, 10250, 50001)),
-        "192.168.0.11": ((50000,), (2379, 4240, 4244, 6443, 10250, 50001)),
-        "192.168.0.12": ((50000,), (2379, 4240, 4244, 6443, 10250, 50001)),
-    },
+    "192.168.0.10": ((6443, 50000), (2379, 4240, 4244, 10250, 50001)),
+    "192.168.0.11": ((50000,), (2379, 4240, 4244, 6443, 10250, 50001)),
+    "192.168.0.12": ((50000,), (2379, 4240, 4244, 6443, 10250, 50001)),
 }
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -298,8 +291,8 @@ def grpc_web_body(message: bytes, trailers: bytes) -> str:
     return base64.b64encode(frames).decode()
 
 
-def node_firewall_answers(platform: str):
-    return load_json(FIXTURE_DIR / f"node-firewall-{platform}-answers.json")
+def node_firewall_answers():
+    return load_json(FIXTURE_DIR / "node-firewall-talos-answers.json")
 
 
 def passing_answers(now: datetime | None = None):
@@ -331,7 +324,10 @@ def passing_answers(now: datetime | None = None):
     requests["GET /api/v1/namespaces/argocd/secrets"]["body"]["items"][0]["data"][
         "githubAppPrivateKey"
     ] = base64.b64encode(GITHUB_APP_PRIVATE_KEY.encode()).decode()
-    answers["probe"]["http"] = node_firewall_answers("k3s")["probe"]["http"]
+    requests[
+        "GET /api/v1/namespaces/kube-system/configmaps/cilium-config"
+    ]["body"]["data"]["ipam"] = "kubernetes"
+    answers["probe"]["http"] = node_firewall_answers()["probe"]["http"]
     return answers
 
 
@@ -441,7 +437,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("PASS api-reachable", output)
 
     def test_passing_bootstrap_verdict_exits_zero(self) -> None:
-        code, output, _ = self.run_command(["--platform", "k3s", "--verdict", "BootstrapReady"])
+        code, output, _ = self.run_command(["--verdict", "BootstrapReady"])
         self.assertEqual(code, 0, output)
         self.assertIn("BootstrapReady: granted", output)
         for gate in self.verify.BOOTSTRAP_GATES:
@@ -645,7 +641,7 @@ class VerifyPlatformTests(unittest.TestCase):
         ownership.parent.mkdir(parents=True)
         ownership.write_text("{not json", encoding="utf-8")
         code, output, _ = self.run_command(
-            ["--platform", "k3s", "--gate", "ownership-disjoint"],
+            ["--gate", "ownership-disjoint"],
             answers=passing_answers(),
             root=root,
         )
@@ -662,7 +658,7 @@ class VerifyPlatformTests(unittest.TestCase):
         allowlist = {"BootstrapReady": {"coredns-healthy": ISSUE_URL}}
         report_dir = self.tmp / "reports"
         code, output, _ = self.run_command(
-            ["--platform", "k3s", "--verdict", "BootstrapReady"],
+            ["--verdict", "BootstrapReady"],
             answers=answers,
             allowlist=allowlist,
             report=report_dir,
@@ -681,7 +677,7 @@ class VerifyPlatformTests(unittest.TestCase):
         allowlist = {"BootstrapReady": {"api-reachable": ISSUE_URL}}
         report_dir = self.tmp / "stale-reports"
         code, output, _ = self.run_command(
-            ["--platform", "k3s", "--verdict", "BootstrapReady"],
+            ["--verdict", "BootstrapReady"],
             allowlist=allowlist,
             report=report_dir,
         )
@@ -729,7 +725,7 @@ class VerifyPlatformTests(unittest.TestCase):
         report_dir = self.tmp / "reports"
         fixed_now = datetime(2026, 12, 25, 12, 34, 56, tzinfo=timezone.utc)
         code, output, _ = self.run_command(
-            ["--platform", "k3s", "--verdict", "BootstrapReady"],
+            ["--verdict", "BootstrapReady"],
             answers=passing_answers(fixed_now),
             report=report_dir,
             now=fixed_now,
@@ -743,7 +739,8 @@ class VerifyPlatformTests(unittest.TestCase):
             "- Duration:",
             "- Source revisions: alexandria-infra ",
             "; alexandria-platform 93ea104cd3d0822211ce684bd0d913f62076842b",
-            "- Component pin K3s:",
+            "- Component pin Talos:",
+            "- Component pin Kubernetes:",
             "- Component pin Cilium:",
             "- Component pin Gateway API:",
             "- Component pin Argo CD chart: 10.20.14",
@@ -1147,7 +1144,7 @@ class VerifyPlatformTests(unittest.TestCase):
         }
         ownership.write_text(json.dumps(overlap), encoding="utf-8")
         code, output, _ = self.run_command(
-            ["--platform", "k3s", "--gate", "ownership-disjoint"], answers=passing_answers(), root=root
+            ["--gate", "ownership-disjoint"], answers=passing_answers(), root=root
         )
         self.assertEqual(code, 1)
         self.assertIn("resource claims overlap", output)
@@ -1169,7 +1166,7 @@ class VerifyPlatformTests(unittest.TestCase):
             encoding="utf-8",
         )
         code, output, _ = self.run_command(
-            ["--platform", "k3s", "--gate", "ownership-disjoint"],
+            ["--gate", "ownership-disjoint"],
             answers=passing_answers(),
             root=malformed_root,
         )
@@ -2040,22 +2037,21 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertEqual(code, 1, output)
                 self.assertIn(f"FAIL tailscale-operator: {expected}\n", output)
 
-    def test_tailscale_operator_duplicates_on_both_platforms(self) -> None:
+    def test_tailscale_operator_duplicate_results(self) -> None:
         unreadable = self.operator_answers(False, True)
         unreadable["probe"]["tailnet_devices"]["devices"][-2]["tags"] = "bad"
-        for platform in ("k3s", "talos"):
-            for answers, expected_code, result in (
-                (self.operator_answers(False, True), 0, "PASS"),
-                (self.operator_answers(True, True), 1, "FAIL"),
-                (unreadable, 2, "ERROR"),
-            ):
-                with self.subTest(platform=platform, result=result):
-                    code, output, _ = self.run_command(
-                        ["--platform", platform, "--gate", "tailscale-operator"],
-                        answers=answers,
-                    )
-                    self.assertEqual(code, expected_code, output)
-                    self.assertIn(f"{result} tailscale-operator", output)
+        for answers, expected_code, result in (
+            (self.operator_answers(False, True), 0, "PASS"),
+            (self.operator_answers(True, True), 1, "FAIL"),
+            (unreadable, 2, "ERROR"),
+        ):
+            with self.subTest(result=result):
+                code, output, _ = self.run_command(
+                    ["--gate", "tailscale-operator"],
+                    answers=answers,
+                )
+                self.assertEqual(code, expected_code, output)
+                self.assertIn(f"{result} tailscale-operator", output)
 
     def test_tailscale_operator_checks_offline_duplicate(self) -> None:
         for field, value, expected in (
@@ -4482,49 +4478,24 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         return root
 
-    def test_admin_context_follows_the_current_platform(self) -> None:
-        root = self.root_with_variables(
-            cluster_platform="talos",
-            kube_context_k3s="k3s-ansible",
-            kube_context_talos="alexandria-talos",
-        )
+    def test_admin_context_comes_from_kube_context(self) -> None:
+        root = self.root_with_variables(kube_context="alexandria-talos")
         _, output, loaded, _ = self.run_with_kubeconfigs(
             ["--gate", "readonly-role"], readonly=self.readonly_kubeconfig(), root=root
         )
         self.assertEqual(loaded, [("~/.kube/config", "alexandria-talos")], output)
         self.assertIn("[admin context alexandria-talos] ", output)
 
-    def test_missing_platform_or_admin_context_is_an_evaluation_error(self) -> None:
-        contexts = {
-            "kube_context_k3s": "k3s-ansible",
-            "kube_context_talos": "alexandria-talos",
-        }
-        # An unknown platform stops the whole run, a missing context only the
-        # gates that need it.
-        for variables, prefix, message in (
-            ({**contexts, "cluster_platform": "k8s"}, "ERROR: ", "not 'k8s'"),
-            (contexts, "ERROR: ", "cluster_platform must be k3s or talos, not None"),
-            (
-                {"cluster_platform": "k3s"},
-                "ERROR readonly-role",
-                "kube_context_k3s is missing",
-            ),
-            (
-                {"cluster_platform": "talos", "kube_context_k3s": "k3s-ansible"},
-                "ERROR readonly-role",
-                "kube_context_talos is missing",
-            ),
-        ):
-            with self.subTest(variables=variables):
-                code, output, loaded, _ = self.run_with_kubeconfigs(
-                    ["--gate", "readonly-role"],
-                    readonly=self.readonly_kubeconfig(),
-                    root=self.root_with_variables(**variables),
-                )
-                self.assertEqual(code, 2, output)
-                self.assertIn(prefix, output)
-                self.assertIn(message, output)
-                self.assertEqual(loaded, [])
+    def test_missing_admin_context_is_an_evaluation_error(self) -> None:
+        code, output, loaded, _ = self.run_with_kubeconfigs(
+            ["--gate", "readonly-role"],
+            readonly=self.readonly_kubeconfig(),
+            root=self.root_with_variables(),
+        )
+        self.assertEqual(code, 2, output)
+        self.assertIn("ERROR readonly-role", output)
+        self.assertIn("kube_context is missing", output)
+        self.assertEqual(loaded, [])
 
     def test_explicit_flags_apply_to_every_gate_but_readonly_credential(self) -> None:
         readonly = self.readonly_kubeconfig()
@@ -4575,7 +4546,7 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertEqual(loaded, [])
         # With flags, only the gate that needs the file errors.
         code, output, _, _ = self.run_with_kubeconfigs(
-            ["--gate", "readonly-credential", "--context", "k3s-ansible"],
+            ["--gate", "readonly-credential", "--context", "other-context"],
             readonly=missing,
         )
         self.assertEqual(code, 2, output)
@@ -4605,7 +4576,7 @@ class VerifyPlatformTests(unittest.TestCase):
                     self.verify.RecordedCluster, "_recorded", recording
                 ):
                     code, output, _ = self.run_command(
-                        ["--platform", "k3s", "--gate", gate],
+                        ["--gate", gate],
                         answers=answers,
                         root=self.repository_root_with_split_dns_tfvars(f"{verdict}-{gate}"),
                         now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
@@ -4641,7 +4612,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ("PlatformReady", self.build_platform_ready_answers()),
             ("MouseionReady", self.build_mouseion_cluster_ready_answers()),
         ):
-            arguments = ["--platform", "k3s"]
+            arguments: list[str] = []
             for gate in self.verify.VERDICT_GATES[verdict]:
                 if gate not in self.verify.ADMIN_GATES | {"readonly-credential"}:
                     arguments.extend(["--gate", gate])
@@ -6556,7 +6527,7 @@ class VerifyPlatformTests(unittest.TestCase):
             'private_dns_address = "100.64.0.207" # live Service\n'
         )
         code, output, _ = self.run_command(
-            ["--platform", "k3s", "--gate", "split-dns"],
+            ["--gate", "split-dns"],
             answers=answers,
             root=make_root("valid", passing_text),
         )
@@ -6595,7 +6566,7 @@ class VerifyPlatformTests(unittest.TestCase):
         for name, text, expected in error_cases:
             with self.subTest(name=name):
                 code, output, _ = self.run_command(
-                    ["--platform", "k3s", "--gate", "split-dns"],
+                    ["--gate", "split-dns"],
                     answers=answers,
                     root=make_root(name, text),
                 )
@@ -6604,7 +6575,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertIn(expected, output)
 
         code, output, _ = self.run_command(
-            ["--platform", "k3s", "--gate", "split-dns"],
+            ["--gate", "split-dns"],
             answers=answers,
             root=make_root(
                 "mismatch",
@@ -7359,17 +7330,8 @@ class VerifyPlatformTests(unittest.TestCase):
                 a_packet, 0x1234, expected_record_type="AAAA"
             )
 
-    def talos_answers(self):
-        """The passing answers as a Talos cluster gives them: kubernetes IPAM."""
-        answers = passing_answers()
-        answers["requests"][
-            "GET /api/v1/namespaces/kube-system/configmaps/cilium-config"
-        ]["body"]["data"]["ipam"] = "kubernetes"
-        answers["probe"]["http"] = node_firewall_answers("talos")["probe"]["http"]
-        return answers
-
     def two_node_answers(self):
-        answers = self.talos_answers()
+        answers = passing_answers()
         requests = answers["requests"]
         requests["GET /api/v1/nodes"]["body"]["items"].pop()
         for name in ("cilium", "cilium-envoy"):
@@ -7387,20 +7349,14 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         return answers
 
-    def test_talos_bootstrap_verdict_is_granted(self) -> None:
-        code, output, stderr = self.run_command(
-            ["--platform", "talos", "--verdict", "BootstrapReady"],
-            answers=self.talos_answers(),
-        )
-        self.assertEqual(code, 0, output + stderr)
-        self.assertIn("BootstrapReady: granted", output)
-        for gate in self.verify.BOOTSTRAP_GATES:
-            self.assertIn(f"PASS {gate}", output)
-
     def test_talos_rejects_cluster_pool_ipam(self) -> None:
+        answers = passing_answers()
+        answers["requests"][
+            "GET /api/v1/namespaces/kube-system/configmaps/cilium-config"
+        ]["body"]["data"]["ipam"] = "cluster-pool"
         code, output, _ = self.run_command(
-            ["--platform", "talos", "--gate", "cilium-healthy"],
-            answers=passing_answers(),
+            ["--gate", "cilium-healthy"],
+            answers=answers,
         )
         self.assertEqual(code, 1, output)
         self.assertIn("FAIL cilium-healthy", output)
@@ -7415,79 +7371,39 @@ class VerifyPlatformTests(unittest.TestCase):
         ):
             with self.subTest(gate=gate):
                 code, output, _ = self.run_command(
-                    ["--platform", "talos", "--gate", gate],
+                    ["--gate", gate],
                     answers=self.two_node_answers(),
                 )
                 self.assertEqual(code, 1, output)
                 self.assertIn(f"FAIL {gate}", output)
                 self.assertIn(expected, output)
 
-    def test_unreadable_answers_are_evaluation_errors_on_either_platform(
-        self,
-    ) -> None:
-        for platform in ("k3s", "talos"):
-            for gate in (
-                "api-reachable",
-                "nodes-ready",
-                "gateway-crds",
-                "coredns-healthy",
-                "cilium-healthy",
-                "kube-proxy-replaced",
-                "hubble-relay",
-                "legacy-datapath-absent",
-                "cross-node-connectivity",
-            ):
-                with self.subTest(platform=platform, gate=gate):
-                    code, output, _ = self.run_command(
-                        ["--platform", platform, "--gate", gate],
-                        answers=load_json(FIXTURE_DIR / "unreachable-answers.json"),
-                    )
-                    self.assertEqual(code, 2, output)
-                    self.assertIn(f"ERROR {gate}", output)
-
-    def test_platform_default_follows_cluster_platform(self) -> None:
-        for platform, expected_code, expected in (
-            ("talos", 0, "PASS cilium-healthy"),
-            ("k3s", 1, "FAIL cilium-healthy"),
+    def test_unreadable_answers_are_evaluation_errors(self) -> None:
+        for gate in (
+            "api-reachable",
+            "nodes-ready",
+            "gateway-crds",
+            "coredns-healthy",
+            "cilium-healthy",
+            "kube-proxy-replaced",
+            "hubble-relay",
+            "legacy-datapath-absent",
+            "cross-node-connectivity",
         ):
-            with self.subTest(platform=platform):
-                root = self.root_with_variables(
-                    cluster_platform=platform,
-                    cilium_version=str(
-                        yaml.safe_load(
-                            (ROOT / "ansible/group_vars/all/vars.yml").read_text(
-                                encoding="utf-8"
-                            )
-                        )["cilium_version"]
-                    ),
+            with self.subTest(gate=gate):
+                code, output, _ = self.run_command(
+                    ["--gate", gate],
+                    answers=load_json(FIXTURE_DIR / "unreachable-answers.json"),
                 )
-                code, output, stderr = self.run_command(
-                    ["--gate", "cilium-healthy"],
-                    answers=self.talos_answers(),
-                    root=root,
-                )
-                self.assertEqual(code, expected_code, output + stderr)
-                self.assertIn(expected, output)
+                self.assertEqual(code, 2, output)
+                self.assertIn(f"ERROR {gate}", output)
 
-    def test_platform_option_takes_the_admin_context_of_that_platform(self) -> None:
-        root = self.root_with_variables(
-            cluster_platform="k3s",
-            kube_context_k3s="k3s-ansible",
-            kube_context_talos="alexandria-talos",
-        )
-        _, output, loaded, _ = self.run_with_kubeconfigs(
-            ["--platform", "talos", "--gate", "readonly-role"],
-            readonly=self.readonly_kubeconfig(),
-            root=root,
-        )
-        self.assertEqual(loaded, [("~/.kube/config", "alexandria-talos")], output)
-
-    def test_talos_report_replaces_k3s_pin_with_talos_and_kubernetes(self) -> None:
+    def test_report_names_talos_and_kubernetes_pins(self) -> None:
         report_dir = self.tmp / "talos-report"
         fixed_now = datetime(2026, 12, 25, 12, 34, 56, tzinfo=timezone.utc)
         code, output, _ = self.run_command(
-            ["--platform", "talos", "--gate", "api-reachable"],
-            answers=self.talos_answers(),
+            ["--gate", "api-reachable"],
+            answers=passing_answers(),
             report=report_dir,
             now=fixed_now,
         )
@@ -7507,9 +7423,8 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         for name in ("Cilium", "Gateway API", "Argo CD chart", "Argo CD"):
             self.assertIn(f"- Component pin {name}: ", report_text)
-        self.assertNotIn("- Component pin K3s:", report_text)
 
-    def test_mouseion_gates_judge_both_platforms_alike(self) -> None:
+    def test_mouseion_gates_accept_pass_reject_wrong_and_unreadable(self) -> None:
         def answer(key, status, body=None):
             return lambda a: a["requests"].update(
                 {key: {"status": status, "body": body or {}}}
@@ -7561,42 +7476,39 @@ class VerifyPlatformTests(unittest.TestCase):
                 ].update({"malformed": True}),
             ),
         )
-        for platform, (gate, fixture, wrong, message, unreadable) in itertools.product(
-            ("k3s", "talos"), cases
-        ):
+        for gate, fixture, wrong, message, unreadable in cases:
             for change, expected_code, expected in (
                 (lambda a: None, 0, f"PASS {gate}"),
                 (wrong, 1, message),
                 (unreadable, 2, f"ERROR {gate}"),
             ):
-                with self.subTest(platform=platform, gate=gate, code=expected_code):
+                with self.subTest(gate=gate, code=expected_code):
                     answers = load_json(fixture)
                     change(answers)
                     code, output, _ = self.run_command(
-                        ["--platform", platform, "--gate", gate],
+                        ["--gate", gate],
                         answers=answers,
                         now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
                     )
                     self.assertEqual(code, expected_code, output)
                     self.assertIn(expected, output)
 
-    def test_mouseion_gates_take_the_credential_of_the_platform(self) -> None:
+    def test_mouseion_gates_take_admin_or_readonly_credential(self) -> None:
         readonly = self.readonly_kubeconfig()
-        for platform, context in (("k3s", "k3s-ansible"), ("talos", "alexandria-talos")):
-            for gate, expected in (
-                ("mouseion-active", ("~/.kube/config", context)),
-                ("mouseion-bindings", ("~/.kube/config", context)),
-                ("mouseion-inputs", (str(readonly), "alexandria-readonly")),
-                ("mouseion-deployed", (str(readonly), "alexandria-readonly")),
-                ("mouseion-serving", (str(readonly), "alexandria-readonly")),
-            ):
-                with self.subTest(platform=platform, gate=gate):
-                    _, output, loaded, _ = self.run_with_kubeconfigs(
-                        ["--platform", platform, "--gate", gate], readonly=readonly
-                    )
-                    self.assertEqual(loaded, [expected], output)
+        for gate, expected in (
+            ("mouseion-active", ("~/.kube/config", "alexandria-talos")),
+            ("mouseion-bindings", ("~/.kube/config", "alexandria-talos")),
+            ("mouseion-inputs", (str(readonly), "alexandria-readonly")),
+            ("mouseion-deployed", (str(readonly), "alexandria-readonly")),
+            ("mouseion-serving", (str(readonly), "alexandria-readonly")),
+        ):
+            with self.subTest(gate=gate):
+                _, output, loaded, _ = self.run_with_kubeconfigs(
+                    ["--gate", gate], readonly=readonly
+                )
+                self.assertEqual(loaded, [expected], output)
 
-    def test_mouseion_verdict_and_report_on_both_platforms(self) -> None:
+    def test_mouseion_verdict_and_report(self) -> None:
         def withhold(answers):
             answers["requests"][MOUSEION_DATABASE_SECRET_KEY] = {
                 "status": 404,
@@ -7609,127 +7521,101 @@ class VerifyPlatformTests(unittest.TestCase):
                 "body": {},
             }
 
-        for platform, pins, other in (
-            ("k3s", ("K3s",), "Talos"),
-            ("talos", ("Talos", "Kubernetes"), "K3s"),
+        for change, expected_code, result in (
+            (lambda a: None, 0, "granted"),
+            (withhold, 1, "withheld"),
+            (unreadable, 2, "withheld"),
         ):
-            for change, expected_code, result in (
-                (lambda a: None, 0, "granted"),
-                (withhold, 1, "withheld"),
-                (unreadable, 2, "withheld"),
-            ):
-                with self.subTest(platform=platform, code=expected_code):
-                    answers = self.build_mouseion_cluster_ready_answers()
-                    change(answers)
-                    name = f"mouseion-{platform}-{expected_code}"
-                    code, output, _ = self.run_command(
-                        ["--platform", platform, "--verdict", "MouseionReady"],
-                        answers=answers,
-                        report=self.tmp / f"report-{name}",
-                        root=self.repository_root_with_split_dns_tfvars(name),
-                        now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
-                    )
-                    self.assertEqual(code, expected_code, output)
-                    self.assertIn(f"MouseionReady: {result}", output)
-                    [report] = (self.tmp / f"report-{name}").iterdir()
-                    text = report.read_text(encoding="utf-8")
-                    self.assertIn("- Mouseion release probed: ", text)
-                    for pin in pins:
-                        self.assertIn(f"- Component pin {pin}: ", text)
-                    self.assertNotIn(f"- Component pin {other}: ", text)
+            with self.subTest(code=expected_code):
+                answers = self.build_mouseion_cluster_ready_answers()
+                change(answers)
+                name = f"mouseion-{expected_code}"
+                code, output, _ = self.run_command(
+                    ["--verdict", "MouseionReady"],
+                    answers=answers,
+                    report=self.tmp / f"report-{name}",
+                    root=self.repository_root_with_split_dns_tfvars(name),
+                    now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+                )
+                self.assertEqual(code, expected_code, output)
+                self.assertIn(f"MouseionReady: {result}", output)
+                [report] = (self.tmp / f"report-{name}").iterdir()
+                text = report.read_text(encoding="utf-8")
+                self.assertIn("- Mouseion release probed: ", text)
+                for pin in ("Talos", "Kubernetes"):
+                    self.assertIn(f"- Component pin {pin}: ", text)
 
-    def run_node_firewall(self, platform, answers):
-        return self.run_command(
-            ["--platform", platform, "--gate", "node-firewall"], answers=answers
-        )
+    def run_node_firewall(self, answers):
+        return self.run_command(["--gate", "node-firewall"], answers=answers)
 
     def test_node_firewall_passes_when_required_and_forbidden_ports_match(
         self,
     ) -> None:
-        for platform, expected in (
-            (
-                "k3s",
-                "192.168.0.10 answers required 22, 6443; "
-                "192.168.0.11 answers required 22; "
-                "192.168.0.12 answers required 22; "
-                "forbidden ports did not answer",
-            ),
-            (
-                "talos",
-                "192.168.0.10 answers required 6443, 50000; "
-                "192.168.0.11 answers required 50000; "
-                "192.168.0.12 answers required 50000; "
-                "forbidden ports did not answer",
-            ),
-        ):
-            with self.subTest(platform=platform):
-                code, output, stderr = self.run_node_firewall(
-                    platform, node_firewall_answers(platform)
-                )
-                self.assertEqual(code, 0, output + stderr)
-                self.assertIn("PASS node-firewall", output)
-                self.assertIn(expected, output)
+        expected = (
+            "192.168.0.10 answers required 6443, 50000; "
+            "192.168.0.11 answers required 50000; "
+            "192.168.0.12 answers required 50000; "
+            "forbidden ports did not answer"
+        )
+        code, output, stderr = self.run_node_firewall(node_firewall_answers())
+        self.assertEqual(code, 0, output + stderr)
+        self.assertIn("PASS node-firewall", output)
+        self.assertIn(expected, output)
 
     def test_node_firewall_probes_each_tcp_port_with_three_second_timeout(
         self,
     ) -> None:
-        for platform, table in NODE_FIREWALL_TABLE.items():
-            with self.subTest(platform=platform):
-                required_ports = {
-                    (address, port)
-                    for address, (required, _) in table.items()
-                    for port in required
-                }
-                calls: list[tuple[str, int, float | None]] = []
+        table = NODE_FIREWALL_TABLE
+        required_ports = {
+            (address, port)
+            for address, (required, _) in table.items()
+            for port in required
+        }
+        calls: list[tuple[str, int, float | None]] = []
 
-                def tcp_connect(address, port, timeout=None):
-                    calls.append((address, port, timeout))
-                    return (address, port) in required_ports
+        def tcp_connect(address, port, timeout=None):
+            calls.append((address, port, timeout))
+            return (address, port) in required_ports
 
-                context = mock.MagicMock()
-                context.platform = platform
-                context.tcp_connect.side_effect = tcp_connect
-                passed, detail = self.verify.gate_node_firewall(context)
-                self.assertTrue(passed, detail)
-                expected = {
-                    (address, port)
-                    for address, (required, forbidden) in table.items()
-                    for port in (*required, *forbidden)
-                }
-                self.assertEqual(
-                    {(address, port) for address, port, _ in calls}, expected
-                )
-                self.assertTrue(all(timeout == 3.0 for _, _, timeout in calls))
+        context = mock.MagicMock()
+        context.tcp_connect.side_effect = tcp_connect
+        passed, detail = self.verify.gate_node_firewall(context)
+        self.assertTrue(passed, detail)
+        expected = {
+            (address, port)
+            for address, (required, forbidden) in table.items()
+            for port in (*required, *forbidden)
+        }
+        self.assertEqual(
+            {(address, port) for address, port, _ in calls}, expected
+        )
+        self.assertTrue(all(timeout == 3.0 for _, _, timeout in calls))
 
     def test_node_firewall_answering_forbidden_port_fails(self) -> None:
-        for platform, table in NODE_FIREWALL_TABLE.items():
-            for address, (_, forbidden) in table.items():
-                for port in forbidden:
-                    with self.subTest(platform=platform, node=address, port=port):
-                        answers = node_firewall_answers(platform)
-                        answers["probe"]["http"]["tcp"][f"{address}:{port}"] = {
-                            "connected": True
-                        }
-                        code, output, _ = self.run_node_firewall(platform, answers)
-                        self.assertEqual(code, 1, output)
-                        self.assertIn("FAIL node-firewall", output)
-                        self.assertIn(f"{address}: answered forbidden {port}", output)
+        table = NODE_FIREWALL_TABLE
+        for address, (_, forbidden) in table.items():
+            for port in forbidden:
+                with self.subTest(node=address, port=port):
+                    answers = node_firewall_answers()
+                    answers["probe"]["http"]["tcp"][f"{address}:{port}"] = {
+                        "connected": True
+                    }
+                    code, output, _ = self.run_node_firewall(answers)
+                    self.assertEqual(code, 1, output)
+                    self.assertIn("FAIL node-firewall", output)
+                    self.assertIn(f"{address}: answered forbidden {port}", output)
 
     def test_node_firewall_silent_required_port_fails(self) -> None:
         # A Node with one required port cannot lose it without looking off, so
         # only the control plane has cases.
-        for platform, port in (
-            (platform, port)
-            for platform, table in NODE_FIREWALL_TABLE.items()
-            for port in table["192.168.0.10"][0]
-        ):
+        for port in NODE_FIREWALL_TABLE["192.168.0.10"][0]:
             for outcome in ("refused", "timeout"):
-                with self.subTest(platform=platform, port=port, outcome=outcome):
-                    answers = node_firewall_answers(platform)
+                with self.subTest(port=port, outcome=outcome):
+                    answers = node_firewall_answers()
                     answers["probe"]["http"]["tcp"][f"192.168.0.10:{port}"] = {
                         "outcome": outcome
                     }
-                    code, output, _ = self.run_node_firewall(platform, answers)
+                    code, output, _ = self.run_node_firewall(answers)
                     self.assertEqual(code, 1, output)
                     self.assertIn("FAIL node-firewall", output)
                     self.assertIn(
@@ -7737,56 +7623,55 @@ class VerifyPlatformTests(unittest.TestCase):
                     )
 
     def test_node_firewall_node_off_is_evaluation_error(self) -> None:
-        for platform, table in NODE_FIREWALL_TABLE.items():
-            for nodes in (*((address,) for address in table), tuple(table)):
-                with self.subTest(platform=platform, nodes=nodes):
-                    answers = node_firewall_answers(platform)
-                    for address in nodes:
-                        for port in table[address][0]:
-                            answers["probe"]["http"]["tcp"][f"{address}:{port}"] = {
-                                "outcome": "timeout"
-                            }
-                    code, output, _ = self.run_node_firewall(platform, answers)
-                    self.assertEqual(code, 2, output)
-                    self.assertIn("ERROR node-firewall", output)
-                    self.assertIn(
-                        f"no required port answered on Node(s) {', '.join(nodes)}; "
-                        "Node may be off",
-                        output,
-                    )
+        table = NODE_FIREWALL_TABLE
+        for nodes in (*((address,) for address in table), tuple(table)):
+            with self.subTest(nodes=nodes):
+                answers = node_firewall_answers()
+                for address in nodes:
+                    for port in table[address][0]:
+                        answers["probe"]["http"]["tcp"][f"{address}:{port}"] = {
+                            "outcome": "timeout"
+                        }
+                code, output, _ = self.run_node_firewall(answers)
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR node-firewall", output)
+                self.assertIn(
+                    f"no required port answered on Node(s) {', '.join(nodes)}; "
+                    "Node may be off",
+                    output,
+                )
 
     def test_node_firewall_open_port_fails_although_no_required_port_answers(
         self,
     ) -> None:
-        for platform, table in NODE_FIREWALL_TABLE.items():
-            for address, (required, forbidden) in table.items():
-                with self.subTest(platform=platform, node=address):
-                    answers = node_firewall_answers(platform)
-                    tcp = answers["probe"]["http"]["tcp"]
-                    for port in required:
-                        tcp[f"{address}:{port}"] = {"outcome": "timeout"}
-                    tcp[f"{address}:{forbidden[0]}"] = {"connected": True}
-                    code, output, _ = self.run_node_firewall(platform, answers)
-                    self.assertEqual(code, 1, output)
-                    self.assertIn("FAIL node-firewall", output)
-                    self.assertIn(f"answered forbidden {forbidden[0]}", output)
+        table = NODE_FIREWALL_TABLE
+        for address, (required, forbidden) in table.items():
+            with self.subTest(node=address):
+                answers = node_firewall_answers()
+                tcp = answers["probe"]["http"]["tcp"]
+                for port in required:
+                    tcp[f"{address}:{port}"] = {"outcome": "timeout"}
+                tcp[f"{address}:{forbidden[0]}"] = {"connected": True}
+                code, output, _ = self.run_node_firewall(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL node-firewall", output)
+                self.assertIn(f"answered forbidden {forbidden[0]}", output)
 
     def test_node_firewall_open_port_is_not_hidden_by_another_node_off(
         self,
     ) -> None:
-        for platform, table in NODE_FIREWALL_TABLE.items():
-            with self.subTest(platform=platform):
-                answers = node_firewall_answers(platform)
-                tcp = answers["probe"]["http"]["tcp"]
-                for port in table["192.168.0.12"][0]:
-                    tcp[f"192.168.0.12:{port}"] = {"outcome": "timeout"}
-                tcp["192.168.0.11:10250"] = {"connected": True}
-                code, output, _ = self.run_node_firewall(platform, answers)
-                self.assertEqual(code, 1, output)
-                self.assertIn("192.168.0.11: answered forbidden 10250", output)
-                self.assertIn(
-                    "no required port answered on Node(s) 192.168.0.12", output
-                )
+        table = NODE_FIREWALL_TABLE
+        answers = node_firewall_answers()
+        tcp = answers["probe"]["http"]["tcp"]
+        for port in table["192.168.0.12"][0]:
+            tcp[f"192.168.0.12:{port}"] = {"outcome": "timeout"}
+        tcp["192.168.0.11:10250"] = {"connected": True}
+        code, output, _ = self.run_node_firewall(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn("192.168.0.11: answered forbidden 10250", output)
+        self.assertIn(
+            "no required port answered on Node(s) 192.168.0.12", output
+        )
 
     def test_node_addresses_agree_wherever_they_are_declared(self) -> None:
         def read(name: str) -> str:
@@ -7813,55 +7698,45 @@ class VerifyPlatformTests(unittest.TestCase):
         sources = block(main, "talos_firewall_sources = [", "]")
         for address in talos.values():
             self.assertIn(f'"{address}/32"', sources)
-        self.assertEqual(sorted(rules["talos"]), sorted(talos.values()))
-
-        children = yaml.safe_load(read("ansible/inventory.yml"))["all"]["children"]
-        groups = children["k3s_cluster"]["children"]
-        hosts = [host for group in groups.values() for host in group["hosts"]]
-        self.assertEqual(sorted(hosts), sorted(talos.values()))
-        self.assertEqual(sorted(rules["k3s"]), sorted(talos.values()))
+        self.assertEqual(sorted(rules), sorted(talos.values()))
 
     def test_node_firewall_malformed_recorded_answers_exit_two(self) -> None:
-        for platform, required in (("k3s", 22), ("talos", 50000)):
-            cases = (
-                ("missing", lambda tcp: tcp.pop(f"192.168.0.12:{required}")),
-                (
-                    "unknown-outcome",
-                    lambda tcp: tcp.update(
-                        {"192.168.0.10:2379": {"outcome": "garbled"}}
-                    ),
+        required = 50000
+        cases = (
+            ("missing", lambda tcp: tcp.pop(f"192.168.0.12:{required}")),
+            (
+                "unknown-outcome",
+                lambda tcp: tcp.update(
+                    {"192.168.0.10:2379": {"outcome": "garbled"}}
                 ),
-                (
-                    "malformed-connected",
-                    lambda tcp: tcp.update(
-                        {"192.168.0.10:2379": {"connected": "yes"}}
-                    ),
+            ),
+            (
+                "malformed-connected",
+                lambda tcp: tcp.update(
+                    {"192.168.0.10:2379": {"connected": "yes"}}
                 ),
-            )
-            for name, mutate in cases:
-                with self.subTest(platform=platform, name=name):
-                    answers = node_firewall_answers(platform)
-                    mutate(answers["probe"]["http"]["tcp"])
-                    code, output, _ = self.run_node_firewall(platform, answers)
-                    self.assertEqual(code, 2, output)
-                    self.assertIn("ERROR node-firewall", output)
+            ),
+        )
+        for name, mutate in cases:
+            with self.subTest(name=name):
+                answers = node_firewall_answers()
+                mutate(answers["probe"]["http"]["tcp"])
+                code, output, _ = self.run_node_firewall(answers)
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR node-firewall", output)
 
     def test_open_node_port_withholds_bootstrap_verdict(self) -> None:
-        for platform, answers in (
-            ("k3s", passing_answers()),
-            ("talos", self.talos_answers()),
-        ):
-            with self.subTest(platform=platform):
-                answers["probe"]["http"]["tcp"]["192.168.0.11:10250"] = {
-                    "connected": True
-                }
-                code, output, _ = self.run_command(
-                    ["--platform", platform, "--verdict", "BootstrapReady"],
-                    answers=answers,
-                )
-                self.assertEqual(code, 1, output)
-                self.assertIn("FAIL node-firewall", output)
-                self.assertIn("BootstrapReady: withheld", output)
+        answers = passing_answers()
+        answers["probe"]["http"]["tcp"]["192.168.0.11:10250"] = {
+            "connected": True
+        }
+        code, output, _ = self.run_command(
+            ["--verdict", "BootstrapReady"],
+            answers=answers,
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL node-firewall", output)
+        self.assertIn("BootstrapReady: withheld", output)
 
 
 if __name__ == "__main__":

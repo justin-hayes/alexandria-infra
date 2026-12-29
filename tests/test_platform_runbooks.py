@@ -31,7 +31,6 @@ REQUIRED_RUNBOOKS = (
     "private-dns-split.md",
     "tailnet-routing.md",
     "readonly-credential.md",
-    "switch-to-talos.md",
     "move-mouseion.md",
     "update-talos-nodes.md",
 )
@@ -101,7 +100,6 @@ RUNBOOK_REQUIREMENTS = {
         "LIFE-11",
     ),
     "readonly-credential.md": ("ACCESS-07", "ACCESS-08", "LIFE-11"),
-    "switch-to-talos.md": ("LIFE-04", "LIFE-05", "LIFE-08", "LIFE-11"),
     "move-mouseion.md": ("LIFE-04", "LIFE-05", "LIFE-11"),
     "update-talos-nodes.md": ("LIFE-02", "LIFE-05", "LIFE-10", "LIFE-11"),
 }
@@ -189,13 +187,6 @@ def assert_order(test: unittest.TestCase, text: str, *parts: str) -> None:
         test.assertIn(part, text)
         positions.append(text.index(part))
     test.assertEqual(positions, sorted(positions), parts)
-
-
-def node_addresses(module: str) -> set[str]:
-    return {
-        f'module.{module}["{node}"].proxmox_virtual_environment_vm.vm'
-        for node in ("node01", "node02", "node03")
-    }
 
 
 # What the stub adds to a command that ran with the stopped Nodes' override file.
@@ -314,15 +305,13 @@ class PlanChangesTests(BlockRunner):
 
     def setUp(self) -> None:
         super().setUp()
-        text = (DOCS / "switch-to-talos.md").read_text(encoding="utf-8")
+        text = (DOCS / "rebuild-from-empty-nodes.md").read_text(encoding="utf-8")
         self.helper = one_block(text, "plan_changes() {")
         self.scratch = self.home / ".cache/scratch/switch-to-talos"
         self.scratch.mkdir(parents=True, mode=0o700)
 
     def review(self, **env: str) -> subprocess.CompletedProcess[str]:
-        return self.run_blocks(
-            self.helper, "cd tofu", "plan_changes none -var running_nodes=none", **env
-        )
+        return self.run_blocks(self.helper, "cd tofu", "plan_changes none", **env)
 
     def stopped(self, **changed: object) -> dict:
         after = {**self.RUNNING, "started": False, "on_boot": False, **changed}
@@ -395,214 +384,6 @@ class PlanChangesTests(BlockRunner):
         self.assertNotIn("show", self.log.read_text(encoding="utf-8"))
 
 
-class SwitchStepTests(BlockRunner):
-    @classmethod
-    def setUpClass(cls) -> None:
-        text = (DOCS / "switch-to-talos.md").read_text(encoding="utf-8")
-        cls.text = text
-        commands, back = text.split("## Rollback or rebuild")
-        cls.steps = {
-            part.split(".", 1)[0]: part for part in commands.split("\n### ")[1:]
-        }
-        cls.back = dict(enumerate(re.split(r"\n\*\*\d\. ", back)[1:], start=1))
-
-    def test_every_opentofu_step_shows_its_own_plan_and_lists_its_own_set(self) -> None:
-        k3s, talos = node_addresses("vm"), node_addresses("talos_vm")
-        steps = (
-            (self.steps["1"], "before", None, set()),
-            (self.steps["3"], "none", "none", k3s),
-            (self.steps["4"], "talos", None, talos),
-            (self.steps["9"], "after", None, set()),
-            (self.back[1], "back-none", "none", k3s | talos),
-            (self.back[2], "back-k3s", "k3s", k3s),
-            (self.back[3], "back-check", None, set()),
-        )
-        helper = one_block(self.text, "plan_changes() {")
-        scratch = self.home / ".cache/scratch/switch-to-talos"
-        scratch.mkdir(parents=True, mode=0o700)
-        planned = []
-        for section, name, running, allowed in steps:
-            with self.subTest(name):
-                parts = section.split("```")
-                index = next(
-                    index
-                    for index, part in enumerate(parts)
-                    if index % 2 and re.search(r"^plan_changes ", part, re.MULTILINE)
-                )
-                block = parts[index].removeprefix("bash\n")
-                prose = re.sub(r"\s+", " ", parts[index + 1])
-                self.assertIn("may contain only", prose)
-                self.assertIn("Stop otherwise", prose)
-                self.assertEqual(set(re.findall(r"`(module\.[^`]+)`", prose)), allowed)
-                self.assertNotIn("tofu apply", block)
-
-                self.log.write_text("", encoding="utf-8")
-                applies = [b for b in bash_blocks(section) if "tofu apply" in b]
-                result = self.run_blocks(helper, block, *applies)
-                self.assertEqual(result.returncode, 0, result.stderr)
-                self.assertIn("no changes", result.stdout)
-                variable = f"-var running_nodes={running} " if running else ""
-                plan = f"plan {variable}-out={scratch}/{name}.plan"
-                log = self.log.read_text(encoding="utf-8").splitlines()
-                self.assertEqual([x for x in log if x.startswith("plan ")], [plan])
-                self.assertEqual(
-                    [x for x in log if x.startswith("applied:")],
-                    [f"applied: {plan}"] if allowed else [],
-                )
-                planned.append(name)
-        # The rehearsal plans a change of both sets and has its own test.
-        self.assertEqual(
-            sorted([*planned, "rehearsal"]),
-            sorted(re.findall(r"^plan_changes ([\w-]+)", self.text, re.MULTILINE)),
-        )
-        self.assertEqual(self.text.count("tofu plan "), 1, "only plan_changes plans")
-
-    def test_the_switch_plan_is_rehearsed_and_can_never_be_applied(self) -> None:
-        step = self.steps["1"]
-        block = one_block(step, "plan_changes rehearsal")
-        before = one_block(step, "plan_changes before")
-        self.assertLess(self.text.index(before), self.text.index(block))
-        self.assertLess(
-            self.text.index(block), self.text.index("gh pr merge switch/talos-current")
-        )
-
-        scratch = self.home / ".cache/scratch/switch-to-talos"
-        scratch.mkdir(parents=True, mode=0o700)
-        helper = one_block(self.text, "plan_changes() {")
-        result = self.run_blocks(helper, "cd tofu", block)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        log = self.log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(
-            [x for x in log if x.startswith("plan ")],
-            [f"plan -var running_nodes=talos -out={scratch}/rehearsal.plan"],
-        )
-        self.assertFalse((scratch / "rehearsal.plan").exists())
-        for line in self.text.splitlines():
-            if "tofu apply" in line:
-                self.assertNotIn("rehearsal", line)
-
-        prose = re.sub(r"\s+", " ", step.split(block)[1].split("```")[1])
-        self.assertEqual(
-            set(re.findall(r"`(module\.[^`]+)`", prose)),
-            node_addresses("vm") | node_addresses("talos_vm"),
-        )
-        for sentence in (
-            "exactly six lines, each an `update` without `STOP`",
-            "`on_boot=false started=false`",
-            "`on_boot=true started=true`",
-            "After any `STOP`, do not go on",
-            "nothing has changed yet",
-        ):
-            self.assertIn(sentence, prose)
-        intro = re.sub(r"\s+", " ", step.split(block)[0].split("```")[-2])
-        self.assertIn("changes both sets at once and is never applied", intro)
-
-    def test_the_addresses_are_checked_silent_before_the_next_vms_start(self) -> None:
-        self.stub("sudo", '#!/usr/bin/env bash\nexec "$@"\n')
-        self.stub(
-            "ping", '#!/usr/bin/env bash\n[[ " ${ANSWERS:-} " == *" ${@: -1} "* ]]\n'
-        )
-        self.stub(
-            "ip",
-            "#!/usr/bin/env bash\n"
-            'echo "ip $*" >> "$STUB_LOG"\n'
-            'if [ "$2" = show ] && [[ " ${HELD:-} " == *" $4 "* ]]; then\n'
-            "  echo 'dev eth0 lladdr 02:00:00:00:00:01 STALE'\n"
-            "fi\n",
-        )
-        for name, section in (("switch", self.steps["3"]), ("back", self.back[1])):
-            block = one_block(section, "ip neigh")
-            with self.subTest(name):
-                silent = self.run_blocks(block)
-                self.assertNotIn("STOP", silent.stdout)
-                for address in ("192.168.0.10", "192.168.0.11", "192.168.0.12"):
-                    self.assertIn(
-                        f"ip neigh flush to {address}",
-                        self.log.read_text(encoding="utf-8"),
-                    )
-                    for variable in ("ANSWERS", "HELD"):
-                        found = self.run_blocks(block, **{variable: address})
-                        self.assertIn(f"STOP: {address}", found.stdout, variable)
-            flat = re.sub(r"\s+", " ", section)
-            self.assertIn("`qm list` shows all six Node VMs `stopped`", flat, name)
-        flat = re.sub(r"\s+", " ", self.back[1])
-        self.assertIn("each only to stop it (`started=false`, `on_boot=false`)", flat)
-
-    def versions(self, block: str, nodes: str, **env: str) -> str:
-        variables = self.repo / "ansible/group_vars/all/vars.yml"
-        variables.parent.mkdir(parents=True, exist_ok=True)
-        variables.write_text("talos_version: 1.2.3\nkubernetes_version: 4.5.6\n")
-        (self.home / ".cache/scratch/switch-to-talos").mkdir(
-            parents=True, exist_ok=True
-        )
-        self.stub(
-            "kubectl",
-            '#!/usr/bin/env bash\nprintf %s "$NODES"\n[ -z "${FAIL_KUBECTL:-}" ]\n',
-        )
-        return self.run_blocks(block, NODES=nodes, **env).stdout
-
-    def test_the_switch_starts_only_at_the_pinned_kubernetes_version(self) -> None:
-        block = one_block(self.steps["1"], "kubeletVersion")
-        same = "v4.5.6+k3s1\n" * 3
-        self.assertNotIn("STOP", self.versions(block, same))
-        for name, nodes in (
-            ("older", "v4.5.6+k3s1\nv4.5.5+k3s1\nv4.5.6+k3s1\n"),
-            ("longer", "v4.5.60+k3s1\n" * 3),
-            ("two Nodes", "v4.5.6+k3s1\n" * 2),
-            ("no answer", ""),
-        ):
-            with self.subTest(name):
-                self.assertIn("STOP", self.versions(block, nodes))
-
-    def test_the_switch_records_the_versions_that_ran(self) -> None:
-        block = one_block(self.steps["9"], "osImage")
-
-        def nodes(*rows: tuple[str, str]) -> str:
-            return "".join(
-                f"node0{number} {image} {kubelet}\n"
-                for number, (image, kubelet) in enumerate(rows, start=1)
-            )
-
-        good = ("Talos (v1.2.3)", "v4.5.6")
-        output = self.versions(block, nodes(good, good, good))
-        self.assertNotIn("STOP", output)
-        record = self.home / ".cache/scratch/switch-to-talos/versions"
-        self.assertEqual(record.read_text(), nodes(good, good, good))
-        for name, answer in (
-            ("Talos", nodes(good, ("Talos (v1.2.4)", "v4.5.6"), good)),
-            ("Kubernetes", nodes(good, good, ("Talos (v1.2.3)", "v4.5.7"))),
-            ("not Talos", nodes(good, ("Debian GNU/Linux 13", "v4.5.6"), good)),
-            ("two Nodes", nodes(good, good)),
-            ("no answer", ""),
-        ):
-            with self.subTest(name):
-                self.assertIn("STOP", self.versions(block, answer))
-        self.assertIn("versions", self.text.split("## Retained evidence")[1])
-
-    def test_the_proxmox_token_is_read_hidden_and_never_typed_into_a_command(
-        self,
-    ) -> None:
-        for name in (
-            "switch-to-talos.md",
-            "update-talos-nodes.md",
-            "rebuild-from-empty-nodes.md",
-        ):
-            text = (DOCS / name).read_text(encoding="utf-8")
-            with self.subTest(name):
-                block = one_block(text, "PROXMOX_VE_API_TOKEN")
-                self.assertEqual(len(block.strip().splitlines()), 1, "run it alone")
-                self.assertIn("read -rs", block)
-                result = self.run_blocks(
-                    block,
-                    "bash -c 'echo \"length ${#PROXMOX_VE_API_TOKEN}\"'",
-                    stdin="throwaway-token\n",
-                )
-                self.assertIn("length 15", result.stdout)
-                self.assertNotIn("throwaway-token", result.stdout + result.stderr)
-                for command in bash_blocks(text):
-                    self.assertNotIn("PROXMOX_VE_API_TOKEN=", command)
-
-
 def encrypt_vault(home: Path, vault: Path, content: str, passphrase: str) -> None:
     """Encrypt a throwaway Vault. The passphrase and the content reach
     ansible-vault through pipes, so neither is ever stored in clear text."""
@@ -661,12 +442,10 @@ class TalosSecretCheckTests(BlockRunner):
 
     def setUp(self) -> None:
         super().setUp()
-        text = (DOCS / "switch-to-talos.md").read_text(encoding="utf-8")
-        step = text.split("\n### 2.")[1].split("\n### ")[0]
-        self.assertLess(
-            step.index("recovery_bundle.py restore"), step.index("talos_config.py")
-        )
-        self.block = one_block(step, "talos_config.py")
+        text = (DOCS / "rebuild-from-empty-nodes.md").read_text(encoding="utf-8")
+        self.block = one_block(text, "talos_config.py")
+        step = text[: text.index(self.block)]
+        self.assertLess(step.rindex("recovery_bundle.py restore"), len(step))
         (self.repo / "scripts").symlink_to(ROOT / "scripts")
         self.temporary = self.home / "tmp"
         self.scratch = self.home / ".cache/scratch/switch-to-talos"
@@ -761,7 +540,6 @@ class PlatformRunbookTests(unittest.TestCase):
         for package in (
             "kubernetes==32.0.1",
             "ansible-core==2.19.2",
-            "netaddr==1.3.0",
         ):
             self.assertIn(package, rebuild)
         self.assertIn(
@@ -1191,8 +969,7 @@ class PlatformRunbookTests(unittest.TestCase):
     def test_mouseion_ready_names_what_it_needs(self) -> None:
         link = "(../validation/README.md#mouseionready-prerequisites)"
         for name in (
-            "switch-to-talos.md",
-            "update-talos-nodes.md",
+                    "update-talos-nodes.md",
             "rebuild-from-empty-nodes.md",
         ):
             text = self.runbook_texts[name]
@@ -1634,16 +1411,12 @@ class PlatformRunbookTests(unittest.TestCase):
         ):
             self.assertIn(expected, flat)
 
-    def test_move_mouseion_is_linked_beside_going_back(self) -> None:
+    def test_move_mouseion_is_linked_from_rollback_or_rebuild(self) -> None:
         rollback = self.runbook_texts["rollback-or-rebuild.md"]
         paragraphs = re.split(r"\n\s*\n", rollback)
         self.assertTrue(
-            any(
-                "(move-mouseion.md)" in paragraph
-                and "(switch-to-talos.md#going-back)" in paragraph
-                for paragraph in paragraphs
-            ),
-            "rollback-or-rebuild.md must link move-mouseion.md beside Going back",
+            any("(move-mouseion.md)" in paragraph for paragraph in paragraphs),
+            "rollback-or-rebuild.md must link move-mouseion.md",
         )
 
     def test_going_back_after_an_update_restores_every_node_before_the_verdict(
@@ -1721,65 +1494,6 @@ class PlatformRunbookTests(unittest.TestCase):
                 block.index("--verdict BootstrapReady"),
             )
 
-
-class SwitchRunbookTests(unittest.TestCase):
-    NODES = ("node01", "node02", "node03")
-
-    @classmethod
-    def setUpClass(cls) -> None:
-        cls.text = (DOCS / "switch-to-talos.md").read_text(encoding="utf-8")
-        commands = cls.text.split("## Commands")[1].split("## Expected results")[0]
-        cls.switch = commands.split("\n### 3.")[1]
-        cls.back = cls.text.split("## Rollback or rebuild")[1].split(
-            "## Retained evidence"
-        )[0]
-
-    def test_switch_order(self) -> None:
-        assert_order(
-            self,
-            self.switch,
-            "running_nodes=none",
-            "ansible 192.168.0.15 -i inventory.yml",
-            "playbooks/site.yml --limit localhost",
-            "scripts/issue-readonly-credential.sh",
-            "--verdict BootstrapReady --report",
-            "--verdict PlatformReady --report",
-            "--verdict MouseionReady --report",
-        )
-
-    def test_going_back_selects_none_before_k3s(self) -> None:
-        assert_order(
-            self,
-            self.back,
-            "running_nodes=none",
-            "running_nodes=k3s",
-            "git revert",
-            "--limit k3s_cluster,localhost",
-            "scripts/issue-readonly-credential.sh",
-            "--verdict BootstrapReady",
-        )
-
-
-# The rebuild's own blocks that are the switch's: (switch step, text that marks it).
-# The behaviour of the switch's blocks is tested above.
-SHARED_WITH_THE_SWITCH = (
-    ("1", "plan_changes() {"),
-    ("1", "PROXMOX_VE_ENDPOINT"),
-    ("1", "PROXMOX_VE_API_TOKEN"),
-    ("2", "recovery_bundle.py restore"),
-    ("2", "talos_config.py"),
-    ("5", "/dev/tcp/"),
-    ("5", "ansible 192.168.0.15"),
-    ("6", "playbooks/site.yml --limit localhost"),
-    ("7", "--gate readonly-credential"),
-    ("7", "tailscale status"),
-    ("7", "rbac can"),
-    ("8", "storage-restart-check.yml"),
-    ("9", "--verdict MouseionReady"),
-    ("9", "osImage"),
-    ("9", "plan_changes after"),
-    ("9", "export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery\npython3"),
-)
 
 NODES = ("node01", "node02", "node03")
 FIREWALL_SOURCES = (
@@ -2125,7 +1839,7 @@ class ProxmoxCheckTests(RebuildRunner):
         self.assertNotIn("STOP", output)
         for name, state in (
             ("an older state knows the old VM", {**nodes, "talos-node02": "902"}),
-            ("a k3s VM is unknown", {k: v for k, v in nodes.items() if k != "node01"}),
+            ("an old Node VM is unknown", {k: v for k, v in nodes.items() if k != "node01"}),
             ("an empty state", {}),
         ):
             with self.subTest(name):
@@ -2338,7 +2052,7 @@ class ProxmoxCheckTests(RebuildRunner):
 
 
 class SplitDnsFromARunbookTests(BlockRunner):
-    """The section that the switch, going back and the rebuild link to."""
+    """The section that the rebuild links to."""
 
     def setUp(self) -> None:
         super().setUp()
@@ -2371,7 +2085,7 @@ class SplitDnsFromARunbookTests(BlockRunner):
         flat = re.sub(r"\s+", " ", self.section)
         for expected in ("run step 1, then step 2", "`exit` back to your runbook"):
             self.assertIn(expected, flat)
-        for name in ("switch-to-talos.md", "rebuild-from-empty-nodes.md"):
+        for name in ("rebuild-from-empty-nodes.md",):
             runbook = (DOCS / name).read_text(encoding="utf-8")
             self.assertIn(
                 "private-dns-split.md#rebuilt-cluster-or-new-private-dns-address",
@@ -2410,7 +2124,7 @@ class SplitDnsFromARunbookTests(BlockRunner):
 
 
 class TalosRebuildTests(RebuildRunner):
-    def test_the_rebuild_replaces_the_talos_vms_and_follows_the_switch(self) -> None:
+    def test_the_rebuild_replaces_the_talos_vms(self) -> None:
         parts = (
             "playbooks/control-machine-check.yml",
             "get pv,pvc -A",
@@ -2438,25 +2152,13 @@ class TalosRebuildTests(RebuildRunner):
             self.commands.index("playbooks/control-machine-check.yml"),
             self.commands.index("tee ~/.cache/scratch/switch-to-talos/start"),
         )
-        for gone in ("reset.yml", "k3s_cluster", "Template"):
+        for gone in ("reset.yml", "Template"):
             self.assertNotIn(gone, self.text)
         flat = re.sub(r"\s+", " ", self.text)
         self.assertIn(
             "Stop if a claim holds data that cannot be downloaded again", flat
         )
         self.assertIn("pinned Talos image", flat)
-
-    def test_the_shared_blocks_are_the_switch_runbooks(self) -> None:
-        switch = (DOCS / "switch-to-talos.md").read_text(encoding="utf-8")
-        steps = {
-            part.split(".", 1)[0]: part
-            for part in switch.split("## Rollback or rebuild")[0].split("\n### ")[1:]
-        }
-        for step, marker in SHARED_WITH_THE_SWITCH:
-            with self.subTest(marker):
-                self.assertEqual(
-                    one_block(self.text, marker), one_block(steps[step], marker)
-                )
 
     def test_a_bundle_follows_every_apply_also_when_it_fails(self) -> None:
         self.stub("python3", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
@@ -2641,45 +2343,26 @@ class TalosEverydayRunbookTests(BlockRunner):
                     "Never run", text.split("## Hard stops")[1].split("\n## ")[0]
                 )
         rollback = self.read("rollback-or-rebuild.md")
-        outside = re.sub(
-            r"### Give local storage back to k3s.*?## Expected results",
-            "",
-            rollback,
-            flags=re.DOTALL,
-        )
-        self.assertNotIn("k3s", outside)
         self.assertNotIn("reset.yml", rollback)
 
-    def test_the_k3s_sections_stay_apart_from_going_back(self) -> None:
-        rollback = self.read("rollback-or-rebuild.md")
-        self.stub("python3", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
-        for heading in ("local storage", "Metrics Server"):
-            with self.subTest(heading):
-                section = rollback.split(f"### Give {heading} back to k3s")[1]
-                section = re.split(r"\n##+ ", section)[0]
-                top = re.sub(r"\s+", " ", section.split("\n1. ")[0])
-                for expected in (
-                    "#255",
-                    "not part of going back from Talos",
-                    "(switch-to-talos.md#going-back)",
-                    "`cluster_platform` is `k3s`",
-                ):
-                    self.assertIn(expected, top)
-                self.assertNotIn("alexandria-talos", section)
-                self.log.write_text("", encoding="utf-8")
-                self.run_blocks(one_block(section, "verify_platform.py"))
-                self.assertEqual(
-                    self.log.read_text(encoding="utf-8").splitlines(),
-                    [
-                        "scripts/validate_repository.py all",
-                        "scripts/verify_platform.py --verdict BootstrapReady"
-                        " --context k3s-ansible --report docs/evidence/platform/",
-                    ],
+    def test_the_proxmox_token_is_read_hidden_and_never_typed_into_a_command(
+        self,
+    ) -> None:
+        for name in ("update-talos-nodes.md", "rebuild-from-empty-nodes.md"):
+            text = self.read(name)
+            with self.subTest(name):
+                block = one_block(text, "PROXMOX_VE_API_TOKEN")
+                self.assertEqual(len(block.strip().splitlines()), 1, "run it alone")
+                self.assertIn("read -rs", block)
+                result = self.run_blocks(
+                    block,
+                    "bash -c 'echo \"length ${#PROXMOX_VE_API_TOKEN}\"'",
+                    stdin="throwaway-token\n",
                 )
-        self.assertLess(
-            rollback.index("### Check the result"),
-            rollback.index("### Give local storage back to k3s"),
-        )
+                self.assertIn("length 15", result.stdout)
+                self.assertNotIn("throwaway-token", result.stdout + result.stderr)
+                for command in bash_blocks(text):
+                    self.assertNotIn("PROXMOX_VE_API_TOKEN=", command)
 
     def test_a_rebuild_does_not_end_an_old_read_only_credential(self) -> None:
         flat = re.sub(r"\s+", " ", self.read("readonly-credential.md"))
@@ -2694,10 +2377,11 @@ class TalosEverydayRunbookTests(BlockRunner):
         )
         self.assertIn("\n### Once a year\n", self.read("update-talos-nodes.md"))
 
-    def test_the_readme_claims_no_verdict_that_talos_has_not_earned(self) -> None:
+    def test_the_readme_links_the_talos_bootstrap_ready_report(self) -> None:
         flat = re.sub(r"\s+", " ", (ROOT / "README.md").read_text(encoding="utf-8"))
         self.assertNotIn("Argo CD, proven at `BootstrapReady`", flat)
-        self.assertIn("on Talos it is not proven until", flat)
+        self.assertIn("`BootstrapReady` is granted on Talos", flat)
+        self.assertIn("20261228T145243Z-BootstrapReady.md", flat)
 
     def test_a_node_is_inspected_with_talosctl(self) -> None:
         self.stub("talosctl", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
@@ -2744,7 +2428,6 @@ class TalosEverydayRunbookTests(BlockRunner):
         for gone in (
             "playbooks/reset.yml",
             "playbooks/site.yml",
-            "v1.36.8+k3s1",
             "tofu destroy",
         ):
             self.assertNotIn(gone, text)
@@ -2758,7 +2441,7 @@ class TalosEverydayRunbookTests(BlockRunner):
         for name, listed, stops in (
             ("empty host", "", False),
             ("only others", header + "200 db01 running\\n", False),
-            ("k3s Node", header + "101 node01 stopped\\n", True),
+            ("old Node", header + "101 node01 stopped\\n", True),
             ("Talos Node", header + "203 talos-node03 running\\n", True),
         ):
             with self.subTest(name):
@@ -2802,7 +2485,7 @@ class TalosEverydayRunbookTests(BlockRunner):
         [tofu] = re.findall(r'required_version = "([^"]+)"', versions)
         self.assertIn(f"OpenTofu {tofu}", text)
         workflow = (ROOT / ".github/workflows/validate.yml").read_text(encoding="utf-8")
-        for package in ("kubernetes", "ansible-core", "netaddr"):
+        for package in ("kubernetes", "ansible-core"):
             [pin] = set(re.findall(rf"{package}==[0-9.]+", workflow))
             self.assertIn(pin, text)
         self.assertNotIn("terraform (", text)

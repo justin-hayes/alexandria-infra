@@ -7,10 +7,10 @@ routingMode: tunnel
 tunnelProtocol: vxlan
 autoDirectNodeRoutes: false
 ipam:
-  mode: cluster-pool
+  mode: kubernetes
   operator:
     clusterPoolIPv4PodCIDRList:
-      - 10.42.0.0/16
+    - 10.42.0.0/16
     clusterPoolIPv4MaskSize: 24
 enableIPv4: true
 enableIPv6: false
@@ -40,3 +40,25 @@ l2announcements:
   enabled: false
 bpf:
   masquerade: true
+cgroup:
+  autoMount:
+    enabled: false
+  hostRoot: /sys/fs/cgroup
+securityContext:
+  capabilities:
+    cleanCiliumState:
+    - NET_ADMIN
+    - SYS_ADMIN
+    - SYS_RESOURCE
+    ciliumAgent:
+    - CHOWN
+    - KILL
+    - NET_ADMIN
+    - NET_RAW
+    - IPC_LOCK
+    - SYS_ADMIN
+    - SYS_RESOURCE
+    - DAC_OVERRIDE
+    - FOWNER
+    - SETGID
+    - SETUID

@@ -14,8 +14,7 @@ is `/home/justin/Code/alexandria-infra`; every command block starts there.
 
 ## Prerequisites
 
-- The committed `cluster_platform` is `talos`, the three Nodes are Ready, and
-  `BootstrapReady` is granted before you start.
+- The three Nodes are Ready, and `BootstrapReady` is granted before you start.
 - The tools and Python packages of
   [rebuild from empty Nodes](rebuild-from-empty-nodes.md#prerequisites), and
   `talosctl`.

@@ -101,9 +101,8 @@ Choose the action from these observations:
 
 For the Mouseion move from Compose to the cluster and its
 [way back](move-mouseion.md#way-back), follow
-[Move Mouseion](move-mouseion.md). That is separate from going back from Talos
-in [Going back](switch-to-talos.md#going-back), which ended when the old
-VMs were deleted.
+[Move Mouseion](move-mouseion.md). To replace the Nodes, follow
+[rebuild from empty Nodes](rebuild-from-empty-nodes.md).
 
 Roll back a Reconciled platform change in `alexandria-platform` by opening a
 pull request against `main` that reverts the offending commit, running the
@@ -145,107 +144,6 @@ If the hard gate persists after one source-level corrective attempt or 60
 minutes of diagnosis, restore the previous declaration and rerun both gates.
 If the prior declaration still cannot reproduce the previous verdict, stop
 rolling back and use [rebuild from empty Nodes](rebuild-from-empty-nodes.md).
-
-### Give local storage back to k3s
-
-This is #255's own rollback, on k3s. It is not part of going back from Talos,
-which is [Going back](switch-to-talos.md#going-back). It needs a checkout whose
-`cluster_platform` is `k3s` in `ansible/group_vars/all/vars.yml`; stop otherwise.
-
-Argo CD supplies the `local-path` StorageClass, and k3s runs with
-`--disable=local-storage` (`BOOT-03`, `WORKLOAD-07`, ADR 0010 §6). Going back
-takes the Argo CD package out before k3s puts its own copy back, so that two
-provisioners never own one class.
-
-1. Confirm that no volume exists and that every claim is `Pending`. Stop if this
-   shows more: k3s keeps its data in another directory, so existing volumes need
-   their own plan.
-
-   ```bash
-   kubectl --context k3s-ansible get pv,pvc -A
-   ```
-
-2. In `alexandria-platform`, revert the commit that added the
-   `local-path-storage` Application, but keep its two entries in the `platform`
-   project in `clusters/homelab/bootstrap/projects.yaml`: the destination
-   `local-path-storage` and the kind `StorageClass`. Argo CD does not delete a
-   resource that the project no longer permits, so a full revert would leave the
-   StorageClass behind. Merge the pull request.
-3. In Argo CD, confirm the pruning on the `root` Application. Then open the
-   `local-path-storage` Application and confirm its deletion too. `Prune=confirm`
-   asks once for each. Wait until all three answers are `NotFound`:
-
-   ```bash
-   kubectl --context k3s-ansible -n argocd get application local-path-storage
-   kubectl --context k3s-ansible get namespace local-path-storage
-   kubectl --context k3s-ansible get storageclass local-path
-   ```
-
-4. Remove the two project entries in a second `alexandria-platform` pull request.
-5. In this repository, revert the commit that added `--disable=local-storage`.
-   If `storage` has left `docs/validation/readiness-allowlist.json`, put it back
-   with an open issue, because that gate looks for the Argo CD package. Merge,
-   then run the playbook as above, but with `--limit k3s_cluster,localhost --forks=1`.
-6. Confirm that `local-path` is back, as the only default:
-
-   ```bash
-   kubectl --context k3s-ansible get storageclass
-   kubectl --context k3s-ansible -n kube-system get deployment local-path-provisioner
-   ```
-
-7. Run the local and end-to-end gates:
-
-   ```bash
-   python3 scripts/validate_repository.py all
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible \
-     --report docs/evidence/platform/
-   ```
-
-### Give Metrics Server back to k3s
-
-This is #255's own rollback, on k3s. It is not part of going back from Talos,
-which is [Going back](switch-to-talos.md#going-back). It needs a checkout whose
-`cluster_platform` is `k3s` in `ansible/group_vars/all/vars.yml`; stop otherwise.
-
-Argo CD supplies Metrics Server, and k3s runs with `--disable=metrics-server`
-(`BOOT-03`, ADR 0010 §6). Both copies use the same `APIService` and
-ClusterRoles, so going back takes the Argo CD package out before k3s puts its own
-copy back. `kubectl top` does not work in between; nothing else uses metrics.
-
-1. In `alexandria-platform`, revert the commit that added the `metrics-server`
-   Application, but keep the destination `metrics-server` of the `platform`
-   project in `clusters/homelab/bootstrap/projects.yaml`. Argo CD refuses the
-   confirmation in step 2 when the project no longer permits the Application's
-   destination. Merge the pull request.
-2. In Argo CD, confirm the pruning on the `root` Application. Then open the
-   `metrics-server` Application and confirm its deletion too. `Prune=confirm`
-   asks once for each. Wait until all three answers are `NotFound`:
-
-   ```bash
-   kubectl --context k3s-ansible -n argocd get application metrics-server
-   kubectl --context k3s-ansible get namespace metrics-server
-   kubectl --context k3s-ansible get apiservice v1beta1.metrics.k8s.io
-   ```
-
-3. Remove the project destination in a second `alexandria-platform` pull request.
-4. In this repository, revert the commit that added `--disable=metrics-server`.
-   If `metrics` has left `docs/validation/readiness-allowlist.json`, put it back
-   with an open issue, because that gate looks for the Argo CD package. Merge,
-   then run the playbook as above, but with `--limit k3s_cluster,localhost --forks=1`.
-5. Confirm that the bundled copy is back:
-
-   ```bash
-   kubectl --context k3s-ansible -n kube-system get deployment metrics-server
-   kubectl --context k3s-ansible top nodes
-   ```
-
-6. Run the local and end-to-end gates:
-
-   ```bash
-   python3 scripts/validate_repository.py all
-   python3 scripts/verify_platform.py --verdict BootstrapReady --context k3s-ansible \
-     --report docs/evidence/platform/
-   ```
 
 ## Expected results
 
