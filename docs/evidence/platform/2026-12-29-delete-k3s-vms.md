@@ -46,11 +46,9 @@ merged as `c4240d592f679bd7ac1c034f9d0f0b8dea96fe6e`.
 | Check | Result |
 | --- | --- |
 | Second `tofu plan` | no changes, reported by the operator |
+| `qm list` on the Proxmox host, run by the operator | no k3s Node VM; the three Talos VMs, `db01` and `obj01` run, and the Template remains |
 | VMs in the OpenTofu state | three Talos VMs, `db01` and `obj01` |
 | Tagged platform devices visible from the control machine | four, all online, all reported by the Talos cluster |
 | `recovery_bundle.py verify` | passed, reported by the operator |
 | `object-store.yml`, admission and removal | 1 changed and 0 failed, each time |
 | Port 443 of `obj01` from the control machine, afterwards | closed |
-
-`qm list` was not recorded. That the VMs are gone from Proxmox follows from the
-apply and the second plan.
