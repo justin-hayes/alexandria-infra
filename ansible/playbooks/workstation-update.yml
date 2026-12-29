@@ -1,0 +1,201 @@
+---
+# Wake the Workstation, update its packages, build the NVIDIA module for the
+# kernel that starts next, and restart only when the kernel or driver changed.
+# It is never part of the site playbook.
+- name: Wake the Workstation before updating it
+  ansible.builtin.import_playbook: workstation-wake.yml
+
+- name: Update the Workstation
+  hosts: workstation
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../group_vars/workstation.yml
+    - ../group_vars/all/vars.yml
+  vars:
+    workstation_dnf_conf_path: /etc/dnf/dnf.conf
+    workstation_nvidia_loaded_version_path: /sys/module/nvidia/version
+
+  tasks:
+    - name: Check /etc/dnf/dnf.conf exists
+      ansible.builtin.stat:
+        path: "{{ workstation_dnf_conf_path }}"
+      register: workstation_dnf_conf_stat
+
+    - name: Read /etc/dnf/dnf.conf
+      ansible.builtin.slurp:
+        src: "{{ workstation_dnf_conf_path }}"
+      register: workstation_dnf_conf_raw
+      when: workstation_dnf_conf_stat.stat.exists
+
+    - name: Record the /etc/dnf/dnf.conf contents
+      ansible.builtin.set_fact:
+        workstation_dnf_conf_text: >-
+          {{ (workstation_dnf_conf_raw.content | b64decode)
+             if workstation_dnf_conf_stat.stat.exists else '' }}
+
+    - name: Read the current installonly_limit in /etc/dnf/dnf.conf
+      ansible.builtin.set_fact:
+        workstation_dnf_installonly_limit: >-
+          {%- set after_main = (workstation_dnf_conf_text ~ '\n').split('[main]', 1)[1]
+             if '[main]' in workstation_dnf_conf_text else '' -%}
+          {%- set main_text = after_main.split('\n[', 1)[0] -%}
+          {%- set values = main_text
+             | regex_findall('(?m)^\s*installonly_limit\s*=\s*([^#;\s]+)') -%}
+          {{ values | first | default('') }}
+
+    - name: Check whether installonly_limit keeps at least three kernels
+      ansible.builtin.set_fact:
+        workstation_dnf_installonly_limit_ok: >-
+          {{ (workstation_dnf_installonly_limit | trim) is match('^[0-9]+$')
+             and (workstation_dnf_installonly_limit | trim | int) >= 3 }}
+
+    - name: Keep at least three kernels in /etc/dnf/dnf.conf
+      community.general.ini_file:
+        path: "{{ workstation_dnf_conf_path }}"
+        section: main
+        option: installonly_limit
+        value: "3"
+        state: present
+        no_extra_spaces: true
+      when: not (workstation_dnf_installonly_limit_ok | bool)
+
+    - name: Read the running kernel before updating
+      ansible.builtin.command:
+        argv:
+          - uname
+          - -r
+      register: workstation_running_kernel_before_raw
+      changed_when: false
+
+    - name: Record the running kernel before updating
+      ansible.builtin.set_fact:
+        workstation_running_kernel_before: >-
+          {{ workstation_running_kernel_before_raw.stdout | trim }}
+
+    - name: Read the loaded NVIDIA driver version before updating
+      ansible.builtin.slurp:
+        src: "{{ workstation_nvidia_loaded_version_path }}"
+      register: workstation_loaded_driver_version_raw
+      failed_when: false
+
+    - name: Record the loaded NVIDIA driver version before updating
+      ansible.builtin.set_fact:
+        workstation_loaded_driver_version_before: >-
+          {{ (workstation_loaded_driver_version_raw.content | b64decode | trim)
+             if workstation_loaded_driver_version_raw.content is defined else '' }}
+
+    - name: Update all Workstation packages
+      ansible.builtin.dnf:
+        name: "*"
+        state: latest
+        update_cache: true
+
+    - name: Read the kernel that will start next
+      ansible.builtin.command:
+        argv:
+          - grubby
+          - --default-kernel
+      register: workstation_default_kernel
+      changed_when: false
+
+    - name: Record the kernel that will start next
+      ansible.builtin.set_fact:
+        workstation_next_kernel: >-
+          {{ workstation_default_kernel.stdout
+             | trim
+             | regex_replace('^/boot/vmlinuz-', '') }}
+
+    - name: Install kernel-devel for the kernel that starts next
+      ansible.builtin.dnf:
+        name: "kernel-devel-{{ workstation_next_kernel }}"
+        state: present
+
+    - name: Read the installed NVIDIA module for the kernel that starts next
+      ansible.builtin.command:
+        argv:
+          - modinfo
+          - -k
+          - "{{ workstation_next_kernel }}"
+          - -F
+          - version
+          - nvidia
+      register: workstation_nvidia_next_module_version
+      failed_when: false
+      changed_when: false
+
+    - name: Read the installed akmod-nvidia version
+      ansible.builtin.command:
+        argv:
+          - rpm
+          - -q
+          - --qf
+          - "%{VERSION}"
+          - akmod-nvidia
+      register: workstation_akmod_nvidia_version
+      failed_when: false
+      changed_when: false
+
+    - name: Record the installed driver version
+      ansible.builtin.set_fact:
+        workstation_installed_driver_version: "{{ workstation_akmod_nvidia_version.stdout | trim }}"
+
+    - name: Record whether the NVIDIA module must be built for the kernel that starts next
+      ansible.builtin.set_fact:
+        workstation_nvidia_needs_build: >-
+          {{ (workstation_nvidia_next_module_version.rc | int) != 0
+             or ((workstation_nvidia_next_module_version.stdout | trim)
+                 != (workstation_installed_driver_version | trim)) }}
+
+    - name: Build the NVIDIA module for the kernel that starts next
+      ansible.builtin.command:
+        argv:
+          - akmods
+          - --force
+          - --kernels
+          - "{{ workstation_next_kernel }}"
+      when: workstation_nvidia_needs_build
+      failed_when: false
+      changed_when: true
+
+    - name: Re-read the NVIDIA module for the kernel that starts next
+      ansible.builtin.command:
+        argv:
+          - modinfo
+          - -k
+          - "{{ workstation_next_kernel }}"
+          - nvidia
+      register: workstation_nvidia_next_module
+      failed_when: false
+      changed_when: false
+
+    - name: Fail when the NVIDIA module is missing for the kernel that starts next
+      ansible.builtin.fail:
+        msg: "The NVIDIA module was not built for kernel {{ workstation_next_kernel }}"
+      when: (workstation_nvidia_next_module.rc | int) != 0
+
+    - name: Record whether the kernel or the driver changed
+      ansible.builtin.set_fact:
+        workstation_update_restart_required: >-
+          {{ (workstation_running_kernel_before | trim)
+             != (workstation_next_kernel | trim)
+             or (workstation_loaded_driver_version_before | trim)
+                != (workstation_installed_driver_version | trim) }}
+
+    - name: Restart the Workstation when the kernel or the driver changed
+      ansible.builtin.reboot:
+        msg: "Restarting to load the updated kernel or NVIDIA driver"
+      when: workstation_update_restart_required
+
+    - name: Wait for SSH on the Workstation after a restart
+      ansible.builtin.wait_for:
+        host: "{{ workstation_address }}"
+        port: "{{ workstation_ssh_port }}"
+        delay: 2
+        timeout: "{{ workstation_ssh_timeout }}"
+      delegate_to: localhost
+      become: false
+      when: workstation_update_restart_required
+
+- name: Check the Workstation after updating it
+  ansible.builtin.import_playbook: workstation-check.yml
