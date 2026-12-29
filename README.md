@@ -64,10 +64,9 @@ Reconciled platform that Argo CD reconciles.
 Working now:
 
 - The three-Node cluster's Bootstrap substrate is Talos Linux, Kubernetes,
-  Cilium, Gateway API CRDs, and Argo CD. `BootstrapReady` was proven on the
-  [earlier platform](docs/spec/k3s-platform.md) before it; on Talos it is not
-  proven until the switch's dated report is committed under
-  `docs/evidence/platform/`.
+  Cilium, Gateway API CRDs, and Argo CD. `BootstrapReady` is granted on Talos;
+  the [dated report](docs/evidence/platform/20261228T145243Z-BootstrapReady.md)
+  records the switch from the [earlier platform](docs/spec/k3s-platform.md).
 - The Database VM `db01` runs PostgreSQL 19 with encrypted pgBackRest backups
   to the Synology NAS; its recovery drill passed.
 - The Object store VM `obj01` runs Garage with encrypted restic snapshots to

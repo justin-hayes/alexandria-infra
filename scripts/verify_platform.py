@@ -2437,14 +2437,6 @@ class Evaluation:
         # The release mouseion-deployed read, for the report.
         self.mouseion_release: str | None = None
 
-    @property
-    def expected_nodes(self) -> int:
-        return EXPECTED_NODES
-
-    @property
-    def ipam_mode(self) -> str:
-        return IPAM_MODE
-
     def now(self) -> datetime:
         current = self._now if self._now is not None else datetime.now(timezone.utc)
         if current.tzinfo is None:
@@ -2873,7 +2865,7 @@ def gate_api_reachable(context: Evaluation) -> tuple[bool, str]:
 
 def gate_nodes_ready(context: Evaluation) -> tuple[bool, str]:
     nodes = _list_items(context, "/api/v1/nodes", "Nodes")
-    expected = context.expected_nodes
+    expected = EXPECTED_NODES
     if len(nodes) != expected:
         return False, f"expected {expected} Nodes, found {len(nodes)}"
     ready = [node for node in nodes if _has_condition(node, "Ready")]
@@ -3003,7 +2995,7 @@ def gate_storage(context: Evaluation) -> tuple[bool, str]:
 
 def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
     problems: list[str] = []
-    expected_nodes = context.expected_nodes
+    expected_nodes = EXPECTED_NODES
     daemonsets = {
         "cilium": "/apis/apps/v1/namespaces/kube-system/daemonsets/cilium",
         "cilium-envoy": "/apis/apps/v1/namespaces/kube-system/daemonsets/cilium-envoy",
@@ -3033,7 +3025,7 @@ def gate_cilium_healthy(context: Evaluation) -> tuple[bool, str]:
         "kube-proxy-replacement": "true",
         "routing-mode": "tunnel",
         "tunnel-protocol": "vxlan",
-        "ipam": context.ipam_mode,
+        "ipam": IPAM_MODE,
         "enable-l7-proxy": "true",
         "bpf-lb-sock-hostns-only": "true",
         "enable-gateway-api-alpn": "true",
@@ -3112,7 +3104,7 @@ def gate_hubble_relay(context: Evaluation) -> tuple[bool, str]:
             conditions = endpoint.get("conditions")
             if isinstance(conditions, dict) and conditions.get("ready") is True:
                 ready_peers += 1
-    expected_nodes = context.expected_nodes
+    expected_nodes = EXPECTED_NODES
     if ready_peers != expected_nodes:
         problems.append(
             f"hubble-peer has {ready_peers}/{expected_nodes} ready peers"
@@ -3171,7 +3163,7 @@ def _current_cilium_connectivity_problems(context: Evaluation) -> list[str]:
     agents = [
         pod for pod in pods if _labels(pod).get("k8s-app") == "cilium"
     ]
-    expected_nodes = context.expected_nodes
+    expected_nodes = EXPECTED_NODES
     if len(agents) != expected_nodes:
         problems.append(
             f"expected {expected_nodes} Cilium agent Pods, found {len(agents)}"

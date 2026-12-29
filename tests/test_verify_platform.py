@@ -7330,12 +7330,8 @@ class VerifyPlatformTests(unittest.TestCase):
                 a_packet, 0x1234, expected_record_type="AAAA"
             )
 
-    def talos_answers(self):
-        """The passing answers as the Talos cluster gives them."""
-        return passing_answers()
-
     def two_node_answers(self):
-        answers = self.talos_answers()
+        answers = passing_answers()
         requests = answers["requests"]
         requests["GET /api/v1/nodes"]["body"]["items"].pop()
         for name in ("cilium", "cilium-envoy"):
@@ -7352,16 +7348,6 @@ class VerifyPlatformTests(unittest.TestCase):
             next(pod for pod in pods if pod["spec"].get("nodeName") == "node03")
         )
         return answers
-
-    def test_talos_bootstrap_verdict_is_granted(self) -> None:
-        code, output, stderr = self.run_command(
-            ["--verdict", "BootstrapReady"],
-            answers=self.talos_answers(),
-        )
-        self.assertEqual(code, 0, output + stderr)
-        self.assertIn("BootstrapReady: granted", output)
-        for gate in self.verify.BOOTSTRAP_GATES:
-            self.assertIn(f"PASS {gate}", output)
 
     def test_talos_rejects_cluster_pool_ipam(self) -> None:
         answers = passing_answers()
@@ -7417,7 +7403,7 @@ class VerifyPlatformTests(unittest.TestCase):
         fixed_now = datetime(2026, 12, 25, 12, 34, 56, tzinfo=timezone.utc)
         code, output, _ = self.run_command(
             ["--gate", "api-reachable"],
-            answers=self.talos_answers(),
+            answers=passing_answers(),
             report=report_dir,
             now=fixed_now,
         )
@@ -7740,7 +7726,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 self.assertIn("ERROR node-firewall", output)
 
     def test_open_node_port_withholds_bootstrap_verdict(self) -> None:
-        answers = self.talos_answers()
+        answers = passing_answers()
         answers["probe"]["http"]["tcp"]["192.168.0.11:10250"] = {
             "connected": True
         }

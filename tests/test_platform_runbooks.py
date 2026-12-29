@@ -2359,10 +2359,11 @@ class TalosEverydayRunbookTests(BlockRunner):
         )
         self.assertIn("\n### Once a year\n", self.read("update-talos-nodes.md"))
 
-    def test_the_readme_claims_no_verdict_that_talos_has_not_earned(self) -> None:
+    def test_the_readme_links_the_talos_bootstrap_ready_report(self) -> None:
         flat = re.sub(r"\s+", " ", (ROOT / "README.md").read_text(encoding="utf-8"))
         self.assertNotIn("Argo CD, proven at `BootstrapReady`", flat)
-        self.assertIn("on Talos it is not proven until", flat)
+        self.assertIn("`BootstrapReady` is granted on Talos", flat)
+        self.assertIn("20261228T145243Z-BootstrapReady.md", flat)
 
     def test_a_node_is_inspected_with_talosctl(self) -> None:
         self.stub("talosctl", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
