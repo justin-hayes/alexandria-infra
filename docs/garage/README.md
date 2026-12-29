@@ -36,8 +36,8 @@ Mouseion is the first app: one `mouseion` bucket limited to 15 GiB, with no
 expiry rule and the default backup retention. Mouseion runs on the cluster, so
 the three Nodes are its live clients, by exact address (ADR 0013 §1). dev01
 stays an admitted client, for the stopped Compose way back, until the ADR 0013
-§5 retirement. Afterwards dev01 is not a client, except that K6's test restore
-admits it for the length of the test.
+§5 retirement. Afterwards dev01 is not a client, except when K6's test restore,
+or a TLS check, admits it for as long as that takes.
 
 ## Ownership
 

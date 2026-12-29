@@ -110,9 +110,7 @@ private keys or Ansible Vault values.
 Rotate every 180 days and after suspected exposure (`DATA-08`). For Mouseion:
 
 1. Replace `mouseion.database.password` in Bitwarden (project `mouseion`).
-2. Run `ansible/playbooks/database.yml`, which sets the role password. New
-   connections with the old password now fail, so continue at once.
-3. Refresh the `ExternalSecret` and confirm that it synced after step 1:
+2. Refresh the `ExternalSecret` and confirm that it synced after step 1:
 
    ```bash
    kubectl --context alexandria-talos -n mouseion annotate externalsecret \
@@ -123,6 +121,9 @@ Rotate every 180 days and after suspected exposure (`DATA-08`). For Mouseion:
    ```
 
    It prints `True` and a time after step 1; repeat until it does.
+3. At once, run `ansible/playbooks/database.yml`, which sets the role
+   password. The running Pod keeps the old one, so its new connections fail
+   until step 4; a Pod that restarts already reads the new Secret.
 4. Restart the web Deployment and confirm it is healthy:
 
    ```bash

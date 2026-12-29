@@ -353,8 +353,9 @@ Prerequisites and authoritative inputs:
   snapshots, and both health checks are green.
 - `ssh` from dev01 to `justin@192.168.0.15` (`db01`) and `justin@192.168.0.16`
   (`obj01`), with `sudo` that asks for no password.
-- `docker`, `jq`, `openssl`, `python3` with PyYAML, and `ansible-playbook` with
-  the pinned collections on dev01.
+- `docker`, `jq`, `openssl`, `python3` with PyYAML, `ansible-playbook` with
+  the pinned collections, and `kubectl` with the context `alexandria-talos` on
+  dev01.
 - A Mouseion checkout on dev01 that has the release tag being tested, which must
   include `check-objects` and `compose.external-s3.yaml`. The images are pulled
   by digest from the release.
@@ -840,6 +841,9 @@ starts the same Mouseion. Make exactly these edits:
    `test_mouseion_activation_declares_application_route_and_catalog` and
    `test_mouseion_activation_policy_rejects_route_version_project_and_values_file`.
 
+The platform's prose in `README.md` and `docs/packages.md` still describes the
+Application while it is stopped. Leave it: the revert makes it true again.
+
 ```bash
 cd /home/justin/Code/alexandria-platform
 git switch main && git pull --ff-only
@@ -992,8 +996,10 @@ spec:
     - name: tmp
       emptyDir: {}
 EOF
+DEADLINE=$((SECONDS + 3600))
 until PHASE=$(kubectl --context alexandria-talos -n mouseion get pod restore-check \
-  -o jsonpath='{.status.phase}') && [[ "$PHASE" == Succeeded || "$PHASE" == Failed ]]; do
+  -o jsonpath='{.status.phase}') && [[ "$PHASE" == Succeeded || "$PHASE" == Failed ]] ||
+  ((SECONDS >= DEADLINE)); do
   sleep 10
 done
 echo "$PHASE"
@@ -1016,6 +1022,7 @@ git switch -c start-mouseion
 git revert --no-edit \
   "$(gh pr view stop-mouseion --json mergeCommit --jq .mergeCommit.oid)"
 python3 scripts/validate_repository.py all
+python3 -m unittest discover -s tests
 git push -u origin start-mouseion
 gh pr create --base main --title "Start Mouseion after the restore" \
   --body "Reverts the pull request that stopped Mouseion."
