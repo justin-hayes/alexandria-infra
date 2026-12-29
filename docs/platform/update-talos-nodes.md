@@ -409,7 +409,8 @@ for address in 192.168.0.12 192.168.0.11 192.168.0.10; do
 done
 ```
 
-Mouseion's two claims must still be bound to the same volumes:
+Mouseion's two claims (`mouseion-stanza` and `mouseion-huggingface`) must still
+be bound to the same volumes:
 
 ```bash
 kubectl --context alexandria-talos -n mouseion get persistentvolumeclaims \
