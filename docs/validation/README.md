@@ -267,8 +267,8 @@ a three-second timeout and sends no bytes:
 
 | Node | Must answer | Must not answer |
 | --- | --- | --- |
-| `192.168.0.10` | `6443`, `50000` | `2379`, `4240`, `4244`, `10250`, `50001` |
-| `192.168.0.11`, `.12` | `50000` | `2379`, `4240`, `4244`, `6443`, `10250`, `50001` |
+| `192.168.0.10` | `6443`, `50000` | `2379`, `4240`, `4244`, `9100`, `10250`, `50001` |
+| `192.168.0.11`, `.12` | `50000` | `2379`, `4240`, `4244`, `6443`, `9100`, `10250`, `50001` |
 
 Refused and timed-out connections both count as no answer. Every answering
 forbidden port is a failure naming the Node and port, as is every silent required

@@ -133,9 +133,9 @@ STORAGE_CLASSES_PATH = "GET /apis/storage.k8s.io/v1/storageclasses"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 # The ports each Node must and must not answer, by Node address.
 NODE_FIREWALL_TABLE = {
-    "192.168.0.10": ((6443, 50000), (2379, 4240, 4244, 10250, 50001)),
-    "192.168.0.11": ((50000,), (2379, 4240, 4244, 6443, 10250, 50001)),
-    "192.168.0.12": ((50000,), (2379, 4240, 4244, 6443, 10250, 50001)),
+    "192.168.0.10": ((6443, 50000), (2379, 4240, 4244, 9100, 10250, 50001)),
+    "192.168.0.11": ((50000,), (2379, 4240, 4244, 6443, 9100, 10250, 50001)),
+    "192.168.0.12": ((50000,), (2379, 4240, 4244, 6443, 9100, 10250, 50001)),
 }
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -7604,6 +7604,18 @@ class VerifyPlatformTests(unittest.TestCase):
                     self.assertEqual(code, 1, output)
                     self.assertIn("FAIL node-firewall", output)
                     self.assertIn(f"{address}: answered forbidden {port}", output)
+
+    def test_node_firewall_open_node_exporter_port_fails(self) -> None:
+        for address in NODE_FIREWALL_TABLE:
+            with self.subTest(node=address):
+                answers = node_firewall_answers()
+                answers["probe"]["http"]["tcp"][f"{address}:9100"] = {
+                    "connected": True
+                }
+                code, output, _ = self.run_node_firewall(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL node-firewall", output)
+                self.assertIn(f"{address}: answered forbidden 9100", output)
 
     def test_node_firewall_silent_required_port_fails(self) -> None:
         # A Node with one required port cannot lose it without looking off, so
