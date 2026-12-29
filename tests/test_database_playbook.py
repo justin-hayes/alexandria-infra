@@ -1471,7 +1471,7 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             )
 
             harness.stop_nfs_share(server)
-            self._docker("restart", server, timeout=120)
+            harness.restart_container(server, timeout=120)
             self._wait_for_systemd(harness, server)
             self._wait_for_postgres(harness, server)
             after_restart = self._psql_from_client(
@@ -1489,7 +1489,7 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             )
             self.assertEqual(after_restart.stdout.strip(), "1")
 
-            self._docker("stop", server, timeout=120)
+            harness.stop_container(server, timeout=120)
             harness.detach_loop_disk(disk)
             self._docker("start", server, timeout=120)
             self._wait_for_systemd(harness, server)
@@ -2855,7 +2855,7 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 harness.tcp_connect(server, "127.0.0.1", 2049, timeout=1.0),
                 "NFS server must be stopped before the boot-unavailable check",
             )
-            self._docker("restart", server, timeout=120)
+            harness.restart_container(server, timeout=120)
             self._wait_for_systemd(harness, server)
             self._wait_for_postgres(harness, server)
             active = harness.exec_in(
