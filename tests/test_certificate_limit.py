@@ -193,6 +193,8 @@ class CertificateLimitTests(unittest.TestCase):
             ("a bad time", [good, entry(2, HOUR, not_after="soon")]),
             ("a time without a zone", [good, entry(2, HOUR, not_before="2026-12-29T01:00:00")]),
             ("an unknown issuer", [good, entry(2, HOUR, issuer={"caa_domains": None})]),
+            ("a bad issuer", [good, entry(2, HOUR, issuer={"caa_domains": [None]})]),
+            ("no issuer domain", [good, entry(2, HOUR, issuer={"caa_domains": []})]),
         ):
             with self.subTest(name):
                 self.assert_cannot_tell(

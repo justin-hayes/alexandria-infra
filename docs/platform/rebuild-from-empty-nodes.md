@@ -51,7 +51,9 @@ checkout. The canonical trusted checkout is
   gate sends one read-only `GET` there; during a GitHub outage it is an
   evaluation error (exit 2) and no verdict is granted.
 - `openssl`, and `api.certspotter.com` reachable from the control machine, for
-  the certificate check in step 5. It needs no account.
+  the certificate check in step 5. It needs no account. Only a lost cluster that
+  is rebuilt at the certificate limit also needs
+  [`cmctl`](https://cert-manager.io/docs/reference/cmctl/), in step 8.
 - The readiness command runs without `--context` and uses the
   [read-only credential](readonly-credential.md), which step 8 issues for the
   new cluster.
@@ -419,10 +421,11 @@ plan_replacement() {
 }
 ```
 
-Before all three Nodes are replaced, check that Let's Encrypt will issue the
-wildcard certificate again. The certificate is not backed up (`EDGE-08`), so
-each new cluster uses another one, and Let's Encrypt allows five for the same
-names and restores one every 34 hours. Skip this check only in these two cases:
+Before all three Nodes are replaced, check that the limit of Let's Encrypt
+leaves room for the wildcard certificate again. The certificate is not backed up
+(`EDGE-08`), so each new cluster uses another one, and Let's Encrypt allows five
+for the same names and restores one every 34 hours. Skip this check only in
+these two cases:
 
 - **The cluster is lost:** its Gateway no longer serves HTTPS, and it is being
   rebuilt for that reason. A retry after the old VMs were replaced counts as
@@ -441,8 +444,8 @@ Go on only if it exits 0, which prints how many certificates are available and
 no `STOP`. Otherwise the old cluster keeps working, so destroy nothing:
 
 - **Exit 1:** none is available. Wait until the printed UTC time and run the
-  check again. When it passes, start again from step 1, which restarts the clock
-  and restores the newest bundle.
+  check again. When it passes, start again from step 1, which restarts the clock.
+  Step 3 says whether to restore the bundle again.
 - **Exit 2:** it cannot tell. Run the check again later: the free query limit of
   Cert Spotter is hourly. Never count by hand or go on without an answer.
 
@@ -877,7 +880,7 @@ python3 scripts/recovery_bundle.py verify
   [rollback or rebuild](rollback-or-rebuild.md).
 - If the recreated network is ambiguous or a legacy datapath resource appears,
   replace the VMs again from step 5, in the same checkout (`BOOT-07`,
-  `LIFE-06`). Its certificate check applies if the Gateway serves HTTPS.
+  `LIFE-06`). Step 5 says when its certificate check may be skipped.
 - If Argo CD access is needed while Git, DNS, or sign-in is down, use
   [break-glass access](break-glass-argocd-port-forward.md), then
   [return to Git](return-to-git.md). Do not leave a temporary local login.

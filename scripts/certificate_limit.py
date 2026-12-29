@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check that Let's Encrypt will issue the Gateway's wildcard certificate again.
+"""Check the Let's Encrypt limit for the Gateway's wildcard certificate.
 
 Every new cluster requests that certificate, and Let's Encrypt allows five per
 exact set of names, restoring one every 34 hours. The count comes from Cert
@@ -66,7 +66,7 @@ class Issuance:
     not_before: datetime
 
 
-def _time(value: str) -> datetime:
+def _parse_time(value: str) -> datetime:
     parsed = datetime.fromisoformat(value)
     if parsed.tzinfo is None:
         raise ValueError("time without a zone")
@@ -97,7 +97,7 @@ def fetch_page(after: str | None) -> list[Any]:
     return page
 
 
-def _matching(entry: dict[str, Any]) -> Issuance | None:
+def _counted_issuance(entry: dict[str, Any]) -> Issuance | None:
     names = entry["dns_names"]
     if not isinstance(names, list) or not all(isinstance(name, str) for name in names):
         raise ValueError("dns_names is not a list of names")
@@ -106,15 +106,19 @@ def _matching(entry: dict[str, Any]) -> Issuance | None:
     # Null means that Cert Spotter does not know the issuer, so the certificate
     # may count: refuse to guess.
     caa_domains = entry["issuer"]["caa_domains"]
-    if not isinstance(caa_domains, list):
+    if (
+        not isinstance(caa_domains, list)
+        or not caa_domains
+        or not all(isinstance(domain, str) for domain in caa_domains)
+    ):
         raise ValueError("the issuer is unknown")
     if ISSUER_CAA_DOMAIN not in caa_domains:
         return None
     return Issuance(
         Certificate(
-            entry["pubkey_sha256"].lower(), frozenset(names), _time(entry["not_after"])
+            entry["pubkey_sha256"].lower(), frozenset(names), _parse_time(entry["not_after"])
         ),
-        _time(entry["not_before"]),
+        _parse_time(entry["not_before"]),
     )
 
 
@@ -130,7 +134,7 @@ def listed_issuances() -> list[Issuance]:
                 if not isinstance(after, str) or not after or after in seen:
                     raise ValueError("id is missing or repeated")
                 seen.add(after)
-                issuance = _matching(entry)
+                issuance = _counted_issuance(entry)
             except (AttributeError, KeyError, TypeError, ValueError) as error:
                 raise CannotTell(
                     f"Cert Spotter listed a malformed certificate ({error})"
@@ -182,6 +186,10 @@ def availability(starts: list[datetime], now: datetime) -> tuple[int, datetime]:
     `full_at` is when all five are available again. Each certificate moves it 34
     hours later. It is never more than five intervals ahead, because Let's
     Encrypt had one available when it issued the certificate.
+
+    Cert Spotter omits expired certificates. That hides nothing that still counts
+    while every certificate lives longer than the 170 hours in which all five are
+    restored, which holds unless the Issuer requests the short-lived profile.
     """
     full_at = datetime.min.replace(tzinfo=timezone.utc)
     for start in sorted(starts):

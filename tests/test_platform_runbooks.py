@@ -2192,9 +2192,27 @@ class TalosRebuildTests(RebuildRunner):
             " withheld and the four-hour bound is missed",
         ):
             self.assertIn(expected, step)
-        self.assertIn(
+
+    def test_a_lost_cluster_requests_its_certificate_again(self) -> None:
+        for name in ("kubectl", "cmctl"):
+            self.stub(name, f'#!/usr/bin/env bash\necho "{name} $*" >> "$STUB_LOG"\n')
+        step = self.commands.split("\n### 8. ")[1].split("\n### ")[0]
+        result = self.run_blocks(
+            one_block(step, "get certificate wildcard-apps"),
+            one_block(step, "cmctl renew"),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        read, renew = self.log.read_text(encoding="utf-8").splitlines()
+        self.assertTrue(
+            read.startswith(
+                "kubectl --context alexandria-talos -n platform-gateway"
+                " get certificate wildcard-apps -o jsonpath="
+            ),
+            read,
+        )
+        self.assertEqual(
+            renew,
             "cmctl renew --context alexandria-talos -n platform-gateway wildcard-apps",
-            self.commands.split("\n### 8. ")[1].split("\n### ")[0],
         )
 
     def test_a_bundle_follows_every_apply_also_when_it_fails(self) -> None:
