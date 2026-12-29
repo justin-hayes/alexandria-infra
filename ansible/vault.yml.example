@@ -16,3 +16,5 @@ vault_bitwarden_mouseion_machine_account_token: "replace-with-bitwarden-mouseion
 vault_argocd_repository_app_private_key: "replace-with-github-app-private-key"
 vault_talos_secrets: "replace-with-talos-secrets"
 vault_workstation_disk_id: "replace-with-workstation-disk-id"
+vault_workstation_mac: "00:00:5E:00:53:01"
+# vault_workstation_timezone: "Etc/UTC"

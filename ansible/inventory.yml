@@ -15,3 +15,7 @@ all:
             192.168.0.16:   # obj01
       vars:
         ansible_user: justin
+    workstation:
+      hosts:
+        192.168.0.19:   # workstation01
+          ansible_user: justin
