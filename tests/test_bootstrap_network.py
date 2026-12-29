@@ -408,6 +408,36 @@ class BootstrapNetworkTests(unittest.TestCase):
         errors = connectivity_cleanup_errors(play)
         self.assertIn("the removal task must set wait: true", errors)
 
+    def test_connectivity_namespace_removal_that_hides_a_failure_is_rejected(
+        self,
+    ) -> None:
+        def task_hides_failure(play: dict) -> None:
+            task = task_by_name(play, CONNECTIVITY_CLEANUP)
+            task["failed_when"] = False
+
+        def enclosing_block_hides_failure(play: dict) -> None:
+            chain = task_chain_with_ancestors(
+                play.get("tasks", []), CONNECTIVITY_CLEANUP
+            )
+            self.assertGreater(len(chain), 1)
+            chain[0]["ignore_errors"] = True
+
+        for mutate, expected in (
+            (
+                task_hides_failure,
+                "the removal task must not set failed_when",
+            ),
+            (
+                enclosing_block_hides_failure,
+                "an enclosing block of the removal task must not set "
+                "ignore_errors",
+            ),
+        ):
+            with self.subTest(mutate=mutate.__name__):
+                play = copy.deepcopy(load_playbook())
+                mutate(play)
+                self.assertIn(expected, connectivity_cleanup_errors(play))
+
     def test_missing_socket_lb_setting_is_rejected(self) -> None:
         play = copy.deepcopy(load_playbook())
         play.get("vars", {}).get("cilium_values", {}).pop("socketLB", None)
