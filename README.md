@@ -72,12 +72,8 @@ Working now:
 - The Object store VM `obj01` runs Garage with encrypted restic snapshots to
   the Synology NAS; its recovery drill passed.
 - Mouseion runs on the cluster against its App database on `db01` and its App
-  bucket on `obj01`. On `dev01`, the Compose `web` and `nlp` services are stopped
-  and kept as the way back; the Compose Tailscale sidecar still runs until
-  Compose is retired ([#311](https://github.com/justin-hayes/alexandria-infra/issues/311)).
-  Until then `dev01` also keeps its `mouseion` database login and App bucket
-  admission, for the way back (ADR 0013 §1, §5). Its read-only database login
-  stays after retirement.
+  bucket on `obj01`. Compose on `dev01` is retired; `dev01` keeps only the
+  read-only database login (ADR 0013 §5).
 - Bitwarden Secrets Manager is the runtime secret authority; see the
   [Bitwarden runtime authority runbook](docs/bitwarden/runtime-authority.md).
 
@@ -85,7 +81,6 @@ In progress:
 
 - Private HTTPS for cluster applications: [#186](https://github.com/justin-hayes/alexandria-infra/issues/186).
 - Safe operator access to Argo CD and the cluster: [#187](https://github.com/justin-hayes/alexandria-infra/issues/187).
-- Accepting Mouseion on the cluster and retiring Compose: [#311](https://github.com/justin-hayes/alexandria-infra/issues/311).
 
 ## Repositories
 

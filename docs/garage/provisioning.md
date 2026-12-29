@@ -219,17 +219,14 @@ ADR 0007 §3). Access to a bucket is decided by its key, not the client address.
 
 `object_store_apps` in `ansible/group_vars/object_store.yml` lists each app and
 its `clients`, each an entry with `name` and an exact IPv4 `address`; an
-optional `/32` is accepted. It ships one entry, `mouseion`, with four clients:
-`dev01` at `192.168.0.100`, and the three Nodes `node01` at `192.168.0.10`,
-`node02` at `192.168.0.11`, and `node03` at `192.168.0.12`, matching
+optional `/32` is accepted. It ships one entry, `mouseion`, with three clients:
+the Nodes `node01` at `192.168.0.10`, `node02` at `192.168.0.11`, and `node03` at `192.168.0.12`, matching
 `talos_nodes` in `ansible/group_vars/all/vars.yml`. The Nodes are clients
-because Pod traffic leaves the cluster with the Node's address (ADR 0013 §1);
-Mouseion runs on the cluster, and `dev01` stays a client, for the stopped
-Compose way back, until it is retired (ADR 0013 §5); after that the list holds
-only the Nodes. The playbook generates rules equivalent to:
+because Pod traffic leaves the cluster with the Node's address (ADR 0013 §1).
+`dev01` is not a client since Compose there was retired (ADR 0013 §5).
+The playbook generates rules equivalent to:
 
 ```bash
-ufw allow from 192.168.0.100 to 192.168.0.16 port 443 proto tcp comment 'dev01'
 ufw allow from 192.168.0.10 to 192.168.0.16 port 443 proto tcp comment 'node01'
 ufw allow from 192.168.0.11 to 192.168.0.16 port 443 proto tcp comment 'node02'
 ufw allow from 192.168.0.12 to 192.168.0.16 port 443 proto tcp comment 'node03'
@@ -246,10 +243,9 @@ Prerequisites and authoritative inputs:
 
 Apply the playbook as in [G4](#g4-tls).
 
-Expected observation: from each listed client (the Nodes, and `dev01` until its
-retirement) port 443 answers and port 80 is closed; an address not listed receives no answer; removing a client from the
-list closes port 443 to it on the next run; and a second run reports
-`changed=0`.
+Expected observation: from each Node port 443 answers and port 80 is closed; an
+address not listed receives no answer; removing a client from the list closes
+port 443 to it on the next run; and a second run reports `changed=0`.
 
 From each Node, the S3 endpoint answers with the `mouseion` app key over
 verified TLS. Talos Nodes have no shell or SSH, so run the check with the pinned

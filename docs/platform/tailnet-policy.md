@@ -121,8 +121,8 @@ Devices tagged `tag:alexandria-platform` get automatic approval for the route
    ```
 
    Then, from a phone on mobile data and from a computer, both on the tailnet,
-   open an SSH session to the trusted control machine and open Mouseion at its
-   `ts.net` address.
+   open an SSH session to the trusted control machine and open Mouseion at
+   `https://mouseion.apps.justinhayes.me`.
 
 6. Create the Operator's OAuth client. The policy must be applied first, or the
    tag does not exist. In the admin console, open

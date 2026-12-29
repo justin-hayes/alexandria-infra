@@ -26,10 +26,9 @@ than 15 minutes of committed-data loss for up to 20 GiB of live data, while
 Synology and the required hosted authorities remain available (`DATA-02`).
 
 Mouseion runs on the cluster, so the three Nodes are the live clients of the
-`mouseion` login (`DATA-04`, ADR 0013 §1). dev01 keeps its `mouseion` login
-until the ADR 0013 §5 retirement of its stopped Compose deployment, and keeps
-the read-only login afterwards. Garage and development or test databases are out
-of scope.
+`mouseion` login (`DATA-04`, ADR 0013 §1). dev01 has only the
+read-only login since Compose there was retired (ADR 0013 §5). Garage and
+development or test databases are out of scope.
 
 Mouseion's database holds only references to its book files and covers. The files
 live on `obj01`, which has its own backups: see [`docs/garage/`](../garage/README.md).
@@ -52,7 +51,7 @@ Each authority owns exactly one surface. Overlap is a hard validation failure.
 ## Topology
 
 ```text
-dev01 192.168.0.100 (stopped Compose way back; mouseion login until ADR 0013 §5)
+dev01 192.168.0.100 (mouseion_readonly login only)
 node01 192.168.0.10, node02 192.168.0.11, node03 192.168.0.12 (live Mouseion)
    |  postgres.infra.justinhayes.me:5432, sslmode=verify-full
    v
@@ -63,9 +62,8 @@ db01 192.168.0.15
 
 Admission is by exact address. The Nodes are clients of the `mouseion` login
 only; Pod traffic leaves with the Node's address, which is why the Node
-addresses are admitted. dev01's `mouseion` login is admitted until its Compose
-deployment is retired, and dev01 keeps the read-only login (`DATA-04`,
-ADR 0013 §1, §5). After the retirement, dev01 has only the read-only login.
+addresses are admitted. dev01 has only the read-only login (`DATA-04`,
+ADR 0013 §1, §5).
 
 ## Requirement traceability
 
