@@ -468,11 +468,14 @@ plan_changes talos
 ```
 
 This plan may contain only the Talos VMs of those Nodes, each as `update` with
-`on_boot=true started=true`. Stop otherwise.
+`on_boot=true started=true`. Stop otherwise. Apply, and make a new recovery bundle
+at once (`LIFE-08`), also when the apply failed part way:
 
 ```bash
 tofu apply "$HOME/.cache/scratch/switch-to-talos/talos.plan"
 cd ..
+RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py create --source-root "$(pwd)" &&
+  RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py verify
 ```
 
 ### 6. Probe the firewall from db01
@@ -518,7 +521,12 @@ to stop it:
 ```bash
 tofu apply "$HOME/.cache/scratch/switch-to-talos/none.plan"
 cd ..
+RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py create --source-root "$(pwd)" &&
+  RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery python3 scripts/recovery_bundle.py verify
 ```
+
+The last commands make a new recovery bundle (`LIFE-08`), also when the apply
+failed part way.
 
 ### 7. Configure the Nodes
 
