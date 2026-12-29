@@ -2458,7 +2458,31 @@ class TalosRebuildTests(RebuildRunner):
                     one_block(self.text, marker), one_block(steps[step], marker)
                 )
 
+    def test_a_bundle_follows_every_apply_also_when_it_fails(self) -> None:
+        self.stub("python3", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
+        self.scratch.mkdir(parents=True, mode=0o700)
+        applies = [b for b in bash_blocks(self.commands) if "tofu apply" in b]
+        self.assertEqual(len(applies), 3)
+        for name in ("rebuild", "talos", "none"):
+            (self.scratch / f"{name}.plan").write_text(f"{name}\n", encoding="utf-8")
+        for block in applies:
+            for env in ({}, {"FAIL_APPLY": "1"}):
+                with self.subTest(block, **env):
+                    self.log.write_text("", encoding="utf-8")
+                    result = self.run_blocks("cd tofu", block, **env)
+                    log = self.log.read_text(encoding="utf-8").splitlines()
+                    self.assertEqual(result.returncode, 0, result.stderr)
+                    self.assertTrue(log[0].startswith("apply "), log)
+                    self.assertEqual(
+                        [x for x in log if x.startswith("scripts/")],
+                        [
+                            f"scripts/recovery_bundle.py create --source-root {self.repo}",
+                            "scripts/recovery_bundle.py verify",
+                        ],
+                    )
+
     def test_a_probe_that_answers_stops_the_talos_vms(self) -> None:
+        self.stub("python3", "#!/usr/bin/env bash\n")
         probe = self.commands.split("ansible 192.168.0.15")[-1].split("\n### ")[0]
         flat = re.sub(r"\s+", " ", probe)
         self.assertIn("If one answers, stop", flat)
