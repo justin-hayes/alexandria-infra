@@ -241,6 +241,64 @@
         state: disabled
       loop: "{{ workstation_stale_rich_rules }}"
 
+    # Put the Workstation to sleep after the configured idle period.
+    - name: Create the Workstation idle sleep configuration directory
+      ansible.builtin.file:
+        path: /etc/workstation
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the Workstation idle sleep program
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-idle-sleep.py"
+        dest: /usr/local/bin/workstation-idle-sleep
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write the Workstation idle sleep configuration
+      ansible.builtin.copy:
+        dest: /etc/workstation/idle-sleep.conf
+        content: |
+          WORKSTATION_IDLE_MINUTES={{ workstation_idle_minutes }}
+          WORKSTATION_IDLE_ACTION={{ workstation_idle_action }}
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the Workstation idle sleep service
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-idle-sleep.service"
+        dest: /etc/systemd/system/workstation-idle-sleep.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: workstation_idle_sleep_service_unit
+
+    - name: Install the Workstation idle sleep timer
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-idle-sleep.timer"
+        dest: /etc/systemd/system/workstation-idle-sleep.timer
+        owner: root
+        group: root
+        mode: "0644"
+      register: workstation_idle_sleep_timer_unit
+
+    - name: Reload systemd for the Workstation idle sleep timer
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: >-
+        workstation_idle_sleep_service_unit is changed
+        or workstation_idle_sleep_timer_unit is changed
+
+    - name: Enable and start the Workstation idle sleep timer
+      ansible.builtin.systemd_service:
+        name: workstation-idle-sleep.timer
+        enabled: true
+        state: started
+
     # Install RPM Fusion from Fedora's packaged signing keys, then the NVIDIA
     # driver for the running kernel and the kernel that starts next.
     - name: Install distribution-gpg-keys

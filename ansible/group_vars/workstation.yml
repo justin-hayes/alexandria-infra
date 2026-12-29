@@ -37,3 +37,5 @@ workstation_sunshine_version: "2026.914.233613"
 workstation_sunshine_rpm_url: "https://github.com/SunshineStream/Sunshine/releases/download/v{{ workstation_sunshine_version }}/Sunshine-{{ workstation_sunshine_version }}-1.fc{{ workstation_fedora_release }}.x86_64.rpm"
 workstation_sunshine_rpm_sha256: "a46b83e8c8e6c8fc2e0601464b43e9c3fd2f67907a23b537ea64ff58ba4fadf3"
 workstation_sunshine_username: "sunshine"
+workstation_idle_minutes: 30
+workstation_idle_action: suspend

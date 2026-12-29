@@ -974,6 +974,208 @@
       ansible.builtin.debug:
         msg: "{{ workstation_sunshine_gate_line }}"
 
+    # Gate idle-sleep: the idle sleep timer is active and its last run
+    # succeeded less than two minutes ago.
+    - name: Start the idle sleep query results as failed
+      ansible.builtin.set_fact:
+        workstation_idle_timer_rc: 1
+        workstation_idle_timer_stdout: ""
+        workstation_idle_service_rc: 1
+        workstation_idle_service_stdout: ""
+        workstation_idle_uptime_rc: 1
+        workstation_idle_uptime_stdout: ""
+        workstation_idle_service_result: ""
+        workstation_idle_service_status: ""
+        workstation_idle_service_exit_timestamp: ""
+        workstation_idle_uptime_seconds: ""
+        workstation_idle_fail_reasons: []
+
+    - name: Read the idle sleep timer state over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'systemctl', 'is-active', 'workstation-idle-sleep.timer'] }}
+      register: workstation_idle_timer_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the idle sleep timer state
+      ansible.builtin.set_fact:
+        workstation_idle_timer_rc: "{{ workstation_idle_timer_query.rc | default(1) }}"
+        workstation_idle_timer_stdout: "{{ workstation_idle_timer_query.stdout | default('') | trim }}"
+      when: workstation_ssh_ok
+
+    - name: Read the idle sleep service status over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'systemctl', 'show', 'workstation-idle-sleep.service',
+             '-p', 'Result', '-p', 'ExecMainStatus',
+             '-p', 'ExecMainExitTimestampMonotonic'] }}
+      register: workstation_idle_service_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the idle sleep service status
+      ansible.builtin.set_fact:
+        workstation_idle_service_rc: "{{ workstation_idle_service_query.rc | default(1) }}"
+        workstation_idle_service_stdout: "{{ workstation_idle_service_query.stdout | default('') }}"
+      when: workstation_ssh_ok
+
+    - name: Read the system uptime over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'cut', "-d' '", '-f1', '/proc/uptime'] }}
+      register: workstation_idle_uptime_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the system uptime
+      ansible.builtin.set_fact:
+        workstation_idle_uptime_rc: "{{ workstation_idle_uptime_query.rc | default(1) }}"
+        workstation_idle_uptime_stdout: "{{ workstation_idle_uptime_query.stdout | default('') | trim }}"
+      when: workstation_ssh_ok
+
+    - name: Parse the idle sleep service status
+      ansible.builtin.set_fact:
+        workstation_idle_service_result: >-
+          {{ (workstation_idle_service_stdout
+              | regex_findall('(?m)^Result=(.*)$') | first | default('')) | trim }}
+        workstation_idle_service_status: >-
+          {{ (workstation_idle_service_stdout
+              | regex_findall('(?m)^ExecMainStatus=(.*)$') | first | default('')) | trim }}
+        workstation_idle_service_exit_timestamp: >-
+          {{ (workstation_idle_service_stdout
+              | regex_findall('(?m)^ExecMainExitTimestampMonotonic=(.*)$')
+              | first | default('')) | trim }}
+        workstation_idle_uptime_seconds: >-
+          {{ workstation_idle_uptime_stdout
+             | regex_findall('^[0-9]+(?:\.[0-9]+)?') | first | default('') }}
+      when: workstation_ssh_ok
+
+    - name: Record an inactive idle sleep timer reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'workstation-idle-sleep.timer is not active'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - >-
+          (workstation_idle_timer_rc | int) != 0
+          or workstation_idle_timer_stdout != 'active'
+
+    - name: Record an unreadable idle sleep service reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'cannot read idle sleep service status'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) != 0
+
+    - name: Record an unsuccessful idle sleep service result reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'idle sleep service result is not success'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) == 0
+        - workstation_idle_service_result != 'success'
+
+    - name: Record a non-zero idle sleep exit status reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'idle sleep service exit status is not 0'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) == 0
+        - >-
+          workstation_idle_service_status is not match('^[0-9]+$')
+          or (workstation_idle_service_status | int) != 0
+
+    - name: Record an unreadable idle sleep exit time reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'cannot read idle sleep service exit time'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) == 0
+        - workstation_idle_service_exit_timestamp is not match('^[0-9]+$')
+
+    - name: Record a never-run idle sleep service reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'idle sleep service has not run yet'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) == 0
+        - workstation_idle_service_exit_timestamp is match('^[0-9]+$')
+        - (workstation_idle_service_exit_timestamp | int) <= 0
+
+    - name: Record an unreadable system uptime reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'cannot read system uptime'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - >-
+          (workstation_idle_uptime_rc | int) != 0
+          or workstation_idle_uptime_seconds is not match('^[0-9]+(\.[0-9]+)?$')
+
+    - name: Record a stale idle sleep run reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'idle sleep service did not run in the last two minutes'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) == 0
+        - workstation_idle_service_exit_timestamp is match('^[0-9]+$')
+        - (workstation_idle_service_exit_timestamp | int) > 0
+        - (workstation_idle_uptime_rc | int) == 0
+        - workstation_idle_uptime_seconds is match('^[0-9]+(\.[0-9]+)?$')
+        - >-
+          (workstation_idle_uptime_seconds | float)
+          - ((workstation_idle_service_exit_timestamp | int) / 1000000.0)
+          >= 120
+
+    - name: Record the idle-sleep gate result
+      ansible.builtin.set_fact:
+        workstation_idle_sleep_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_idle_fail_reasons | length) == 0 }}
+        workstation_idle_sleep_gate_line: >-
+          {{ 'idle-sleep: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('idle-sleep: FAIL ('
+                   ~ (workstation_idle_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_idle_fail_reasons | length) > 0
+                   else 'idle-sleep: PASS') }}
+
+    - name: Report the idle-sleep gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_idle_sleep_gate_line }}"
+
     - name: Collect the failed Workstation gates
       ansible.builtin.set_fact:
         workstation_failed_gates: >-
@@ -983,7 +1185,8 @@
              + ([ 'nvidia' ] if not workstation_nvidia_ok else [])
              + ([ 'desktop-session' ] if not workstation_desktop_session_ok else [])
              + ([ 'display' ] if not workstation_display_ok else [])
-             + ([ 'sunshine' ] if not workstation_sunshine_ok else []) }}
+             + ([ 'sunshine' ] if not workstation_sunshine_ok else [])
+             + ([ 'idle-sleep' ] if not workstation_idle_sleep_ok else []) }}
 
     - name: Fail when any Workstation gate failed
       ansible.builtin.fail:

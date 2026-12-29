@@ -51,7 +51,7 @@ SYNTAX_CHECK_COMMANDS = (
 )
 TEST_MAC = "02:00:00:00:00:01"
 GATE_LINE_PATTERN = re.compile(
-    r'"msg": "((?:ssh|ports|wake-armed|nvidia|desktop-session|display|sunshine): '
+    r'"msg": "((?:ssh|ports|wake-armed|nvidia|desktop-session|display|idle-sleep|sunshine): '
     r'(?:PASS|FAIL \([^"]*\)))"'
 )
 DISPLAY_HELPER = ROOT / "ansible/files/workstation-display-configure"
@@ -211,6 +211,25 @@ elif command == "systemctl":
         raise SystemExit(
             int(os.environ.get("SSH_STUB_NVIDIA_SERVICES_RC", "0"))
         )
+    if remote[1:] == ["is-active", "workstation-idle-sleep.timer"]:
+        emit("SSH_STUB_IDLE_TIMER", "active")
+        raise SystemExit(int(os.environ.get("SSH_STUB_IDLE_TIMER_RC", "0")))
+    if remote[1:] == [
+        "show",
+        "workstation-idle-sleep.service",
+        "-p",
+        "Result",
+        "-p",
+        "ExecMainStatus",
+        "-p",
+        "ExecMainExitTimestampMonotonic",
+    ]:
+        emit(
+            "SSH_STUB_IDLE_SERVICE",
+            "Result=success\\nExecMainStatus=0\\n"
+            "ExecMainExitTimestampMonotonic=0\\n",
+        )
+        raise SystemExit(int(os.environ.get("SSH_STUB_IDLE_SERVICE_RC", "0")))
 
 sys.stderr.write(f"stub ssh: unexpected command {remote!r}\\n")
 raise SystemExit(2)
@@ -948,6 +967,10 @@ elif command == "loginctl":
 elif command == "pgrep":
     if remote[1:] == ["-u", "desktop", "-x", "kwin_wayland"]:
         raise SystemExit(int(os.environ.get("SSH_STUB_PGREP_RC", "0")))
+elif command == "cut":
+    if remote[1:] == ["-d' '", "-f1", "/proc/uptime"]:
+        emit("SSH_STUB_IDLE_UPTIME", "")
+        raise SystemExit(int(os.environ.get("SSH_STUB_IDLE_UPTIME_RC", "0")))
 elif command == "sudo":
     if len(remote) >= 4 and remote[1:4] == ["-u", "desktop", "env"]:
         rest = remote[4:]
@@ -2002,6 +2025,7 @@ raise SystemExit(0)
             task_index(play, "Report the desktop-session gate"),
             task_index(play, "Report the display gate"),
             task_index(play, "Report the sunshine gate"),
+            task_index(play, "Report the idle-sleep gate"),
         ]
         self.assertEqual(reports, sorted(reports))
         fail = task_by_name(play, "Fail when any Workstation gate failed")
@@ -2032,6 +2056,12 @@ raise SystemExit(0)
         desktop_pgrep_rc: str = "0",
         desktop_uid: str = "1000",
         desktop_uid_rc: str = "0",
+        idle_timer: str = "active",
+        idle_timer_rc: str = "0",
+        idle_service: str | None = None,
+        idle_service_rc: str = "0",
+        idle_uptime: str | None = None,
+        idle_uptime_rc: str = "0",
         display_service: str = "active",
         display_service_rc: str = "0",
         display_outputs: str = DISPLAY_OUTPUTS_OK,
@@ -2043,6 +2073,20 @@ raise SystemExit(0)
         ssh_fail: bool = False,
     ) -> dict[str, str]:
         self.write_ssh_stub()
+        idle_uptime_seconds = (
+            Path("/proc/uptime").read_text(encoding="utf-8").split()[0]
+        )
+        if idle_service is None:
+            idle_timestamp = max(
+                1, int((float(idle_uptime_seconds) - 30) * 1_000_000)
+            )
+            idle_service = (
+                "Result=success\n"
+                "ExecMainStatus=0\n"
+                f"ExecMainExitTimestampMonotonic={idle_timestamp}\n"
+            )
+        if idle_uptime is None:
+            idle_uptime = f"{idle_uptime_seconds} 0.00\n"
         environment = {
             "SSH_STUB_LOG": str(self.ssh_log),
             "SSH_STUB_RICH_RULES": rich_rules,
@@ -2064,6 +2108,12 @@ raise SystemExit(0)
             "SSH_STUB_PGREP_RC": desktop_pgrep_rc,
             "SSH_STUB_DESKTOP_UID": desktop_uid,
             "SSH_STUB_DESKTOP_UID_RC": desktop_uid_rc,
+            "SSH_STUB_IDLE_TIMER": idle_timer,
+            "SSH_STUB_IDLE_TIMER_RC": idle_timer_rc,
+            "SSH_STUB_IDLE_SERVICE": idle_service,
+            "SSH_STUB_IDLE_SERVICE_RC": idle_service_rc,
+            "SSH_STUB_IDLE_UPTIME": idle_uptime,
+            "SSH_STUB_IDLE_UPTIME_RC": idle_uptime_rc,
             "SSH_STUB_DISPLAY_SERVICE": display_service,
             "SSH_STUB_DISPLAY_SERVICE_RC": display_service_rc,
             "SSH_STUB_DISPLAY_OUTPUTS": display_outputs,
@@ -2122,6 +2172,7 @@ raise SystemExit(0)
                 "desktop-session: PASS",
                 "display: PASS",
                 "sunshine: PASS",
+                "idle-sleep: PASS",
             ],
         )
         self.assertRegex(result.stdout, r"localhost\s+:.*changed=0")
@@ -2155,11 +2206,12 @@ raise SystemExit(0)
                 "desktop-session: FAIL (no SSH)",
                 "display: FAIL (no SSH)",
                 "sunshine: FAIL (no SSH)",
+                "idle-sleep: FAIL (no SSH)",
             ],
         )
         self.assertIn(
             "Workstation check failed: ssh, ports, wake-armed, nvidia, "
-            "desktop-session, display, sunshine",
+            "desktop-session, display, sunshine, idle-sleep",
             output,
         )
 
@@ -2184,6 +2236,7 @@ raise SystemExit(0)
         self.assertEqual(gates[4], "desktop-session: PASS")
         self.assertEqual(gates[5], "display: PASS")
         self.assertEqual(gates[6], "sunshine: PASS")
+        self.assertEqual(gates[7], "idle-sleep: PASS")
         self.assertIn("Workstation check failed: ports", output)
 
     def test_open_unlisted_port_fails_ports(self) -> None:
@@ -2212,6 +2265,7 @@ raise SystemExit(0)
                 "desktop-session: PASS",
                 "display: PASS",
                 "sunshine: PASS",
+                "idle-sleep: PASS",
             ],
         )
 
@@ -2234,6 +2288,7 @@ raise SystemExit(0)
         self.assertEqual(gates[4], "desktop-session: PASS")
         self.assertEqual(gates[5], "display: PASS")
         self.assertEqual(gates[6], "sunshine: PASS")
+        self.assertEqual(gates[7], "idle-sleep: PASS")
 
     def test_firewall_lists_must_equal_the_allowed_lan_rich_rules(self) -> None:
         allowed = listening_tcp_socket()
@@ -2267,6 +2322,7 @@ raise SystemExit(0)
                 self.assertEqual(gates[4], "desktop-session: PASS")
                 self.assertEqual(gates[5], "display: PASS")
                 self.assertEqual(gates[6], "sunshine: PASS")
+                self.assertEqual(gates[7], "idle-sleep: PASS")
 
     def test_wake_armed_gate_reports_failure_and_reason(self) -> None:
         allowed = listening_tcp_socket()
@@ -2303,6 +2359,7 @@ raise SystemExit(0)
                         "desktop-session: PASS",
                         "display: PASS",
                         "sunshine: PASS",
+                        "idle-sleep: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: wake-armed", output)
@@ -2358,6 +2415,7 @@ raise SystemExit(0)
                         "desktop-session: PASS",
                         "display: PASS",
                         "sunshine: PASS",
+                        "idle-sleep: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: nvidia", output)
@@ -2390,6 +2448,146 @@ raise SystemExit(0)
         )
         result = task_by_name(play, "Record the nvidia gate result")
         self.assertIn("workstation_gpu_name", str(result))
+
+    def test_idle_sleep_gate_uses_the_ssh_commands(self) -> None:
+        play = yaml.safe_load(CHECK.read_text(encoding="utf-8"))[0]
+        timer = task_by_name(play, "Read the idle sleep timer state over SSH")
+        self.assertIn(
+            "'systemctl', 'is-active', 'workstation-idle-sleep.timer'",
+            str(timer["ansible.builtin.command"]["argv"]),
+        )
+        service = task_by_name(
+            play, "Read the idle sleep service status over SSH"
+        )
+        service_argv = str(service["ansible.builtin.command"]["argv"])
+        for token in (
+            "'systemctl'",
+            "'show'",
+            "'workstation-idle-sleep.service'",
+            "'-p'",
+            "'Result'",
+            "'ExecMainStatus'",
+            "'ExecMainExitTimestampMonotonic'",
+        ):
+            self.assertIn(token, service_argv)
+        uptime = task_by_name(play, "Read the system uptime over SSH")
+        self.assertIn(
+            "'/proc/uptime'",
+            str(uptime["ansible.builtin.command"]["argv"]),
+        )
+        result = task_by_name(play, "Record the idle-sleep gate result")
+        self.assertIn(
+            "workstation_idle_sleep_ok", result["ansible.builtin.set_fact"]
+        )
+
+    def test_idle_sleep_gate_passes_and_reports_failures(self) -> None:
+        allowed = listening_tcp_socket()
+        self.addCleanup(allowed.close)
+        allowed_port = allowed.getsockname()[1]
+        forbidden_port = closed_tcp_port()
+        rich_rules = rich_rule_for(allowed_port) + "\n"
+        uptime_text = Path("/proc/uptime").read_text(encoding="utf-8").split()[0]
+        recent_timestamp = max(
+            1, int((float(uptime_text) - 30) * 1_000_000)
+        )
+
+        cases = {
+            "timer inactive": (
+                {"idle_timer": "inactive\n", "idle_timer_rc": "3"},
+                "idle-sleep: FAIL (workstation-idle-sleep.timer is not active)",
+            ),
+            "service unreadable": (
+                {"idle_service_rc": "1"},
+                "idle-sleep: FAIL (cannot read idle sleep service status)",
+            ),
+            "result not success": (
+                {
+                    "idle_service": (
+                        "Result=exit-code\nExecMainStatus=0\n"
+                        f"ExecMainExitTimestampMonotonic={recent_timestamp}\n"
+                    )
+                },
+                "idle-sleep: FAIL (idle sleep service result is not success)",
+            ),
+            "exit status not zero": (
+                {
+                    "idle_service": (
+                        "Result=success\nExecMainStatus=1\n"
+                        f"ExecMainExitTimestampMonotonic={recent_timestamp}\n"
+                    )
+                },
+                "idle-sleep: FAIL (idle sleep service exit status is not 0)",
+            ),
+            "never run": (
+                {
+                    "idle_service": (
+                        "Result=success\nExecMainStatus=0\n"
+                        "ExecMainExitTimestampMonotonic=0\n"
+                    )
+                },
+                "idle-sleep: FAIL (idle sleep service has not run yet)",
+            ),
+            "exit time unreadable": (
+                {
+                    "idle_service": (
+                        "Result=success\nExecMainStatus=0\n"
+                    )
+                },
+                "idle-sleep: FAIL (cannot read idle sleep service exit time)",
+            ),
+            "run too old": (
+                {
+                    "idle_service": (
+                        "Result=success\nExecMainStatus=0\n"
+                        "ExecMainExitTimestampMonotonic=800000000\n"
+                    ),
+                    "idle_uptime": "1000.00 0.00\n",
+                },
+                "idle-sleep: FAIL (idle sleep service did not run in the last two minutes)",
+            ),
+            "exactly two minutes old": (
+                {
+                    "idle_service": (
+                        "Result=success\nExecMainStatus=0\n"
+                        "ExecMainExitTimestampMonotonic=880000000\n"
+                    ),
+                    "idle_uptime": "1000.00 0.00\n",
+                },
+                "idle-sleep: FAIL (idle sleep service did not run in the last two minutes)",
+            ),
+            "uptime unreadable": (
+                {"idle_uptime_rc": "1"},
+                "idle-sleep: FAIL (cannot read system uptime)",
+            ),
+            "uptime malformed": (
+                {"idle_uptime": "not-a-number\n"},
+                "idle-sleep: FAIL (cannot read system uptime)",
+            ),
+        }
+        for label, (settings, expected_line) in cases.items():
+            with self.subTest(case=label):
+                result, gates = self.run_check(
+                    allowed_port,
+                    [forbidden_port],
+                    rich_rules=rich_rules,
+                    **settings,
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertEqual(
+                    gates,
+                    [
+                        "ssh: PASS",
+                        "ports: PASS",
+                        "wake-armed: PASS",
+                        "nvidia: PASS",
+                        "desktop-session: PASS",
+                        "display: PASS",
+                        "sunshine: PASS",
+                        expected_line,
+                    ],
+                )
+                self.assertIn("Workstation check failed: idle-sleep", output)
 
     def test_workstation_files_reference_only_workstation_vault_variables(self) -> None:
         scan_files: list[Path] = []
@@ -2874,6 +3072,7 @@ raise SystemExit(2)
                 "desktop-session: PASS",
                 "display: PASS",
                 "sunshine: PASS",
+                "idle-sleep: PASS",
             ],
         )
         calls = self.ssh_calls()
@@ -2970,6 +3169,7 @@ raise SystemExit(2)
                         expected_line,
                         "display: PASS",
                         "sunshine: PASS",
+                        "idle-sleep: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: desktop-session", output)
@@ -3047,6 +3247,7 @@ raise SystemExit(2)
                 "desktop-session: PASS",
                 "display: PASS",
                 "sunshine: PASS",
+                "idle-sleep: PASS",
             ],
         )
         calls = self.ssh_calls()
@@ -3084,7 +3285,10 @@ raise SystemExit(2)
         )
         colored_stdout = colored_result.stdout + colored_result.stderr
         self.assertEqual(colored_result.returncode, 0, colored_stdout)
-        self.assertEqual(colored_gates[-2:], ["display: PASS", "sunshine: PASS"])
+        self.assertEqual(
+            colored_gates[-3:],
+            ["display: PASS", "sunshine: PASS", "idle-sleep: PASS"],
+        )
 
         cases = {
             "service inactive": (
@@ -3151,6 +3355,7 @@ raise SystemExit(2)
                         "desktop-session: PASS",
                         expected_line,
                         sunshine_line,
+                        "idle-sleep: PASS",
                     ],
                 )
                 if label == "desktop user id unreadable":
@@ -3832,6 +4037,7 @@ raise SystemExit(0)
                 "desktop-session: PASS",
                 "display: PASS",
                 "sunshine: PASS",
+                "idle-sleep: PASS",
             ],
         )
         calls = self.ssh_calls()
@@ -3881,6 +4087,7 @@ raise SystemExit(0)
                         "desktop-session: PASS",
                         "display: PASS",
                         expected_line,
+                        "idle-sleep: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: sunshine", output)
@@ -3913,7 +4120,9 @@ raise SystemExit(0)
         result, gates = run_with_apps(SUNSHINE_APPS_OK)
         output = result.stdout + result.stderr
         self.assertEqual(result.returncode, 0, output)
-        self.assertEqual(gates[-1], "sunshine: PASS")
+        self.assertEqual(
+            gates[-2:], ["sunshine: PASS", "idle-sleep: PASS"]
+        )
         self.assertTrue(
             any(
                 "sudo" in call
@@ -3945,7 +4154,9 @@ raise SystemExit(0)
         )
         result, gates = run_with_apps(swapped)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
-        self.assertEqual(gates[-1], "sunshine: PASS")
+        self.assertEqual(
+            gates[-2:], ["sunshine: PASS", "idle-sleep: PASS"]
+        )
 
         cases = {
             "missing Steam Big Picture": (
@@ -4010,7 +4221,9 @@ raise SystemExit(0)
                 result, gates = run_with_apps(apps_output, apps_rc)
                 output = result.stdout + result.stderr
                 self.assertNotEqual(result.returncode, 0, output)
-                self.assertEqual(gates[-1], expected_line)
+                self.assertEqual(
+                    gates[-2:], [expected_line, "idle-sleep: PASS"]
+                )
                 self.assertIn("Workstation check failed: sunshine", output)
 
 
