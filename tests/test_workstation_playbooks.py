@@ -779,6 +779,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
             ["akmods", "--force", "--kernels", "{{ workstation_next_kernel }}"],
         )
         self.assertEqual(build["when"], "workstation_nvidia_needs_build")
+        self.assertIs(build["failed_when"], False)
         self.assertIs(build["changed_when"], True)
         recheck = task_by_name(
             play, "Re-read the NVIDIA module for the kernel that starts next"
@@ -839,6 +840,24 @@ class WorkstationPlaybookTests(unittest.TestCase):
         output = result.stdout + result.stderr
         self.assertNotEqual(result.returncode, 0, output)
         self.assertIn("testkernel-9", output)
+        self.assertIn(
+            "The NVIDIA module was not built for kernel testkernel-9", output
+        )
+        self.assertIn(
+            ["akmods", "--force", "--kernels", "testkernel-9"], calls
+        )
+        self.assertNotIn("reboot", [call[0] for call in calls])
+
+    def test_config_playbook_fails_naming_the_kernel_when_akmods_fails(self) -> None:
+        result, calls = self.run_nvidia_subset(
+            self.work / "absent-nvidia-module",
+            STUB_MODINFO_VERSION="",
+            STUB_MODINFO_VERSION_AFTER_BUILD="",
+            STUB_AKMODS_RC="1",
+            STUB_AKMODS_SUCCEEDS="0",
+        )
+        output = result.stdout + result.stderr
+        self.assertNotEqual(result.returncode, 0, output)
         self.assertIn(
             "The NVIDIA module was not built for kernel testkernel-9", output
         )
