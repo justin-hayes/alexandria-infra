@@ -212,17 +212,36 @@ _NFS_EXPORTS = f"{NFS_EXPORT_ROOT} *(rw,sync,no_subtree_check,no_root_squash,ins
 # and Docker then cannot remove the container. So unmount while the server still
 # runs; if that fails, abort the outstanding requests, and as a last resort shut
 # the NFS client down. Stop nfsd last: its kernel threads outlive the container.
-_NFS_TEARDOWN_SCRIPT = """\
-import os, signal, subprocess, sys
+# Mount and superblock discovery is shared with the restart/stop guard; the
+# mountinfo path differs on purpose because teardown inspects its own namespace
+# while the guard inspects PID 1.
+_NFS_DISCOVERY_SCRIPT = """\
 from pathlib import Path
 
-def mounts():
+def nfs_mounts(path):
     found = []
-    for line in Path("/proc/self/mountinfo").read_text().splitlines():
+    for line in Path(path).read_text().splitlines():
         left, _, right = line.partition(" - ")
         if right.split()[0] in ("nfs", "nfs4"):
             found.append(left.split()[4])
     return found
+
+def nfs_superblocks():
+    # One MAJOR:MINOR directory per NFS superblock of this network namespace.
+    # It also lists mounts already detached from the tree but still in use.
+    return sorted(
+        entry.as_posix()
+        for entry in Path("/sys/fs/nfs").glob("*:*")
+        if entry.is_dir()
+    )
+
+"""
+_NFS_TEARDOWN_SCRIPT = (
+    "import os, signal, subprocess, sys\n\n"
+    + _NFS_DISCOVERY_SCRIPT
+    + """\
+def mounts():
+    return nfs_mounts("/proc/self/mountinfo")
 
 def run(*command, timeout):
     process = subprocess.Popen(
@@ -256,9 +275,8 @@ def kill_holders(targets):
                 break
 
 def client_controls():
-    # One MAJOR:MINOR directory per NFS superblock of this network namespace. It
-    # also lists mounts already detached from the tree but still in use.
-    return list(Path("/sys/fs/nfs").glob("*:*/shutdown"))
+    controls = [Path(block) / "shutdown" for block in nfs_superblocks()]
+    return [control for control in controls if control.exists()]
 
 clean = all([run("umount", target, timeout=10) for target in reversed(mounts())])
 if not clean or mounts() or client_controls():
@@ -285,26 +303,21 @@ if threads.exists() and int(threads.read_text()):
 if mounts():
     sys.exit("NFS mounts remain: " + ", ".join(mounts()))
 """
+)
 # Reports any NFS mount or detached superblock still held by a container.
 # restart_container and stop_container refuse while either exists, because
 # restarting or stopping can wedge the container so Docker can no longer remove
 # it. The probe never unmounts: a test chooses when its share goes away.
-_NFS_MOUNT_PROBE_SCRIPT = """\
-import json
-from pathlib import Path
-
-mounts = []
-for line in Path("/proc/1/mountinfo").read_text().splitlines():
-    left, _, right = line.partition(" - ")
-    if right.split()[0] in ("nfs", "nfs4"):
-        mounts.append(left.split()[4])
-
-superblocks = sorted(
-    control.parent.as_posix()
-    for control in Path("/sys/fs/nfs").glob("*:*/shutdown")
-)
-print(json.dumps({"mounts": mounts, "superblocks": superblocks}))
+_NFS_MOUNT_PROBE_SCRIPT = (
+    "import json\n\n"
+    + _NFS_DISCOVERY_SCRIPT
+    + """\
+print(json.dumps({
+    "mounts": nfs_mounts("/proc/1/mountinfo"),
+    "superblocks": nfs_superblocks(),
+}))
 """
+)
 # The harness writes its throwaway public key here. It is outside the users' home
 # directories, so it works for any remote user and leaves no trace in them.
 _SSH_AUTHORIZED_KEYS = "/etc/ssh/harness_authorized_keys"
@@ -1563,6 +1576,15 @@ class DockerHarness:
     def _refuse_while_nfs_held(self, action: str, container: str) -> None:
         if container not in self._containers:
             raise RuntimeError(f"container {container!r} is not a container in this harness")
+        running = _run(
+            ["docker", "inspect", "--format", "{{.State.Running}}", container], timeout=30
+        )
+        if running.returncode != 0:
+            raise RuntimeError(
+                f"could not inspect container {container}: {_output(running)}"
+            )
+        if running.stdout.strip() != "true":
+            return
         result = self.exec_in(
             container,
             ["python3", "-c", _NFS_MOUNT_PROBE_SCRIPT],
@@ -1570,14 +1592,12 @@ class DockerHarness:
         )
         try:
             state = json.loads(result.stdout)
+            if not isinstance(state, dict):
+                raise ValueError("expected a JSON object")
         except (TypeError, ValueError) as error:
             raise RuntimeError(
                 f"could not inspect NFS mounts in {container}: {result.stdout.strip()!r}"
             ) from error
-        if not isinstance(state, dict):
-            raise RuntimeError(
-                f"could not inspect NFS mounts in {container}: {result.stdout.strip()!r}"
-            )
         remaining: list[str] = []
         mounts = state.get("mounts") or []
         superblocks = state.get("superblocks") or []

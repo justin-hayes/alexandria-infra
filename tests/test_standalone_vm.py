@@ -398,6 +398,18 @@ class StandaloneVMBaselineTests(_DockerCommandTestCase):
         cls.addClassCleanup(cls.image.close)
         cls.image.build()
 
+    def _mount_backup_share(self, harness: DockerHarness, server: str) -> None:
+        address, path = harness.start_nfs_share(server)
+        harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                "mkdir -p /srv/pgbackrest && "
+                f"mount -t nfs4 -o vers=4.1,hard,noatime {address}:{path} /srv/pgbackrest",
+            ],
+        )
+
     def test_baseline_firewall_and_second_run_with_no_changes(self) -> None:
         harness = DockerHarness(image=self.image.name)
         with harness:
@@ -504,14 +516,12 @@ class StandaloneVMBaselineTests(_DockerCommandTestCase):
         harness = DockerHarness(image=self.image.name)
         with harness:
             server = harness.start_server()
-            address, path = harness.start_nfs_share(server)
+            self._mount_backup_share(harness, server)
             harness.exec_in(
                 server,
                 [
                     "sh",
                     "-c",
-                    "mkdir -p /srv/pgbackrest && "
-                    f"mount -t nfs4 -o vers=4.1,hard,noatime {address}:{path} /srv/pgbackrest && "
                     "mkdir /srv/pgbackrest/repo && sync /srv/pgbackrest/repo",
                 ],
             )
@@ -535,16 +545,7 @@ class StandaloneVMBaselineTests(_DockerCommandTestCase):
         harness = DockerHarness(image=self.image.name)
         with harness:
             server = harness.start_server()
-            address, path = harness.start_nfs_share(server)
-            harness.exec_in(
-                server,
-                [
-                    "sh",
-                    "-c",
-                    "mkdir -p /srv/pgbackrest && "
-                    f"mount -t nfs4 -o vers=4.1,hard,noatime {address}:{path} /srv/pgbackrest",
-                ],
-            )
+            self._mount_backup_share(harness, server)
             started_at = self._docker(
                 "inspect", "--format", "{{.State.StartedAt}}", server
             ).stdout.strip()
@@ -567,6 +568,10 @@ class StandaloneVMBaselineTests(_DockerCommandTestCase):
                 )
             harness.stop_nfs_share(server)
             harness.restart_container(server, timeout=120)
+            restarted_at = self._docker(
+                "inspect", "--format", "{{.State.StartedAt}}", server
+            ).stdout.strip()
+            self.assertNotEqual(restarted_at, started_at)
             self.assertEqual(
                 self._docker(
                     "inspect", "--format", "{{.State.Running}}", server
