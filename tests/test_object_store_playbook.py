@@ -999,7 +999,7 @@ print(len(body))
             )
 
             harness.stop_nfs_share(server)
-            self._docker("restart", server, timeout=120)
+            harness.restart_container(server, timeout=120)
             self._wait_for_systemd(harness, server)
             self._wait_for_garage(harness, server)
             self._wait_for_nginx(harness, server)
@@ -1375,7 +1375,7 @@ print(len(body))
             self.assertEqual(body, OBJECT_PAYLOAD)
 
             harness.stop_nfs_share(server)
-            self._docker("restart", server, timeout=120)
+            harness.restart_container(server, timeout=120)
             self._wait_for_systemd(harness, server)
             self._wait_for_garage(harness, server)
             after_restart = self._s3_object(
@@ -1383,7 +1383,7 @@ print(len(body))
             )
             self.assertEqual(after_restart, OBJECT_PAYLOAD)
 
-            self._docker("stop", server, timeout=120)
+            harness.stop_container(server, timeout=120)
             harness.detach_loop_disk(disk)
             self._docker("start", server, timeout=120)
             self._wait_for_systemd(harness, server)
@@ -3310,7 +3310,7 @@ exec @REAL@ "$@"
                 "an unmounted share must receive no files on the system disk",
             )
 
-            self._docker("restart", server, timeout=120)
+            harness.restart_container(server, timeout=120)
             self._wait_for_systemd(harness, server)
             self._wait_for_garage(harness, server)
             self._wait_for_nginx(harness, server)
