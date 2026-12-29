@@ -1,6 +1,6 @@
 # Talos Nodes get 64 GiB disks
 
-**Status: accepted.**
+**Status: partly superseded by [ADR 0015](0015-grow-node-disks.md).** It replaces the sizes in §1 and §2, and the consequence that changing the split later means reinstalling the Node. The rest of this record stands.
 
 [ADR 0010](0010-move-nodes-to-talos.md) §4 gives the Talos **Nodes** the sizes of
 the k3s Nodes: 4 cores, 8 GiB of memory, and a 32 GiB disk. On Talos that disk is
