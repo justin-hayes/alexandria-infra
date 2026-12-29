@@ -531,6 +531,8 @@
             api_version: v1
             kind: Namespace
             name: cilium-test
+            wait: true
+            wait_timeout: 300
 
     - name: Read the bootstrap verification marker
       kubernetes.core.k8s_info:
