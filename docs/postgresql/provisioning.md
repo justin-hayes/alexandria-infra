@@ -196,8 +196,7 @@ Bitwarden is authoritative (`DATA-08`). The `mouseion` project holds:
 Generate each with `openssl rand -hex 32`, which needs no escaping in a
 connection URL. Ansible reads them with the `mouseion` machine account using
 `no_log: true` and sets the role passwords. The cluster consumes the first
-through `ExternalSecret mouseion-database`. Until the ADR 0013 §5 retirement,
-the stopped Compose way back on dev01 holds a copy too (see
+through `ExternalSecret mouseion-database` (see
 [password rotation](operations.md#password-rotation)).
 
 Hard stop: a key is absent. Never invent a local password.
@@ -205,8 +204,9 @@ Hard stop: a key is absent. Never invent a local password.
 ## P8: client admission
 
 Admission is one firewall rule per exact client address and one `pg_hba.conf`
-line per address, database, and login tuple (`DATA-04`). dev01 has both logins;
-the three Nodes have the `mouseion` login only (ADR 0013 §1):
+line per address, database, and login tuple (`DATA-04`). dev01 has the
+`mouseion_readonly` login only (ADR 0013 §5), and the three Nodes have the
+`mouseion` login only (ADR 0013 §1):
 
 ```bash
 ufw allow from 192.168.0.100 to 192.168.0.15 port 5432 proto tcp comment 'dev01'
@@ -216,7 +216,6 @@ ufw allow from 192.168.0.12 to 192.168.0.15 port 5432 proto tcp comment 'node03'
 ```
 
 ```conf
-hostssl mouseion mouseion          192.168.0.100/32 scram-sha-256
 hostssl mouseion mouseion_readonly 192.168.0.100/32 scram-sha-256
 hostssl mouseion mouseion          192.168.0.10/32 scram-sha-256
 hostssl mouseion mouseion          192.168.0.11/32 scram-sha-256
@@ -224,19 +223,17 @@ hostssl mouseion mouseion          192.168.0.12/32 scram-sha-256
 ```
 
 Every client uses `postgres.infra.justinhayes.me` (`DATA-05`). The platform maps
-it in cluster Pods. On dev01, `/etc/hosts` maps it for operator tools, and the
-stopped Compose way back maps it for itself.
+it in cluster Pods. On dev01, `/etc/hosts` maps it for operator tools.
 Docker rewrites container traffic to dev01's address, so any container on dev01
 can reach the port; the password is what separates them. On the Nodes, Pod
 traffic leaves with the Node's address, which is why the Node addresses, not
-Pod addresses, are admitted (ADR 0013 §1). The read-only login stays on dev01;
-only dev01's `mouseion` login admission ends with Compose (ADR 0013 §5).
+Pod addresses, are admitted (ADR 0013 §1). dev01's `mouseion` login
+admission ended with Compose (ADR 0013 §5).
 
-Expected observation from dev01 (after the ADR 0013 §5 retirement, use
-`user=mouseion_readonly`, the only login dev01 keeps):
+Expected observation from dev01; the same command with `user=mouseion` is refused:
 
 ```bash
-psql "host=postgres.infra.justinhayes.me dbname=mouseion user=mouseion sslmode=verify-full sslrootcert=postgresql-ca.crt" -c 'select 1'
+psql "host=postgres.infra.justinhayes.me dbname=mouseion user=mouseion_readonly sslmode=verify-full sslrootcert=postgresql-ca.crt" -c 'select 1'
 ```
 
 From each Node, the same check succeeds with the `mouseion` login over

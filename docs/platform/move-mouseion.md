@@ -8,6 +8,10 @@ once, during the move, from start to finish. It covers `LIFE-04`, `LIFE-05`, and
 together, the way back is Compose while both use the same schema, and the outage
 limit is 60 minutes.
 
+The move is finished and accepted, and Compose there is retired (ADR 0013 §5), so
+the way back below can no longer be used. After that, recover with
+[K6](../garage/backup-and-recovery.md#k6-restore-mouseions-files-and-database-together).
+
 The Compose stack keeps serving readers until its `web` and `nlp` services stop.
 Its `tailscale` sidecar stays in place. The cluster takes over after the prepared
 pull request is merged. The outage runs from stopping Compose `web` and `nlp`

@@ -75,7 +75,7 @@ CHECK_SUCCESS_FILE = "/var/lib/alexandria/object-store-check-success"
 # runs on 2026-12-26 with one test at a time. Running four at a time makes each
 # test slower, but only their relative length matters.
 TEST_SECONDS = {
-    "ObjectStoreClientConfigurationTests.test_mouseion_admits_dev01_and_nodes": 1,
+    "ObjectStoreClientConfigurationTests.test_mouseion_client_list_holds_only_nodes": 1,
     "ObjectStorePlaybookTests.test_expiry_rule_follows_changes_and_removal": 185,
     "ObjectStorePlaybookTests.test_expiry_rule_is_added_and_a_hand_set_rule_removed": 185,
     "ObjectStorePlaybookTests.test_key_rotation": 160,
@@ -456,7 +456,7 @@ class _ObjectStorePlaybookTestSupport(PlaybookTestSupport):
 class ObjectStoreClientConfigurationTests(unittest.TestCase):
     """Check the real group variables without Docker."""
 
-    def test_mouseion_admits_dev01_and_nodes(self) -> None:
+    def test_mouseion_client_list_holds_only_nodes(self) -> None:
         node_variables = yaml.safe_load(
             (ROOT / "ansible/group_vars/all/vars.yml").read_text(encoding="utf-8")
         )
@@ -483,7 +483,7 @@ class ObjectStoreClientConfigurationTests(unittest.TestCase):
             len(clients),
             "each client entry must have a unique name",
         )
-        self.assertEqual(clients, {"dev01": "192.168.0.100", **nodes})
+        self.assertEqual(clients, nodes)
 
 
 class ObjectStorePlaybookTests(_ObjectStorePlaybookTestSupport, unittest.TestCase):
