@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import os
 import re
 import shutil
@@ -18,9 +19,24 @@ from test_talos_playbook import KUBECTL_STUB, TALOSCTL_STUB
 
 ROOT = Path(__file__).parents[1]
 SITE = ROOT / "ansible/playbooks/site.yml"
+CONTROL = ROOT / "ansible/playbooks/control-machine-check.yml"
 K3S = ROOT / "ansible/playbooks/k3s.yml"
 PLAYBOOKS = ROOT / "ansible/playbooks"
 VARS = ROOT / "ansible/group_vars/all/vars.yml"
+
+ALL_COLLECTIONS = (
+    "community.general",
+    "kubernetes.core",
+    "ansible.posix",
+    "ansible.utils",
+    "k3s.orchestration",
+)
+
+
+def collections_json(*names: str) -> str:
+    return json.dumps(
+        {"/collections": {name: {"version": "1.0.0"} for name in names}}
+    )
 
 
 def site_imports(platform: str | None = None) -> list[str]:
@@ -66,6 +82,7 @@ class SitePlaybookTests(unittest.TestCase):
                 self.assertEqual(
                     site_imports(platform),
                     [
+                        "control-machine-check.yml",
                         f"{platform}.yml",
                         "bootstrap-network.yml",
                         "bootstrap-credentials.yml",
@@ -88,6 +105,10 @@ class SitePlaybookTests(unittest.TestCase):
 
     def test_k3s_path_never_names_the_talos_api(self) -> None:
         for name in site_imports("k3s"):
+            # The shared control check names talosctl for Talos only.
+            # SiteRunTests.test_k3s_run_never_calls_talosctl proves it never runs it.
+            if name == "control-machine-check.yml":
+                continue
             text = (PLAYBOOKS / name).read_text(encoding="utf-8")
             self.assertNotIn("talosctl", text, name)
             self.assertNotIn("50000", text, name)
@@ -177,8 +198,10 @@ class SitePlaybookTests(unittest.TestCase):
 
     def test_control_machine_check_is_the_first_play(self) -> None:
         first = yaml.safe_load(SITE.read_text(encoding="utf-8"))[0]
-        self.assertEqual(first.get("hosts"), "localhost")
-        self.assertIn("control machine", first["name"])
+        self.assertEqual(
+            first.get("ansible.builtin.import_playbook"),
+            "control-machine-check.yml",
+        )
         self.assertNotIn("tags", first, "--tags node-firewall must skip the check")
 
 
@@ -310,6 +333,11 @@ class SiteRunTests(unittest.TestCase):
             "ssh", f"#!/bin/sh\necho \"$@\" >> '{self.contacts}'\nexit 255\n"
         )
         self.write_tool("helm", "#!/bin/sh\necho 'v3.19.0+g3d8990f'\n")
+        self.write_tool("argocd", "#!/bin/sh\necho 'argocd: v3.6.7'\n")
+        self.write_tool(
+            "ansible-galaxy",
+            f"#!/bin/sh\necho '{collections_json(*ALL_COLLECTIONS)}'\n",
+        )
         self.write_tool("talosctl", TALOSCTL_STUB)
         self.write_tool("talos-kubectl", KUBECTL_STUB)
         self.write_tool(
@@ -412,7 +440,7 @@ class SiteRunTests(unittest.TestCase):
 
 
 class ControlMachineCheckTests(unittest.TestCase):
-    """Run the first play of site.yml with stub tools, then a stand-in Node play."""
+    """Run control-machine-check.yml with stub tools, then a stand-in Node play."""
 
     NODE_REACHED = "stand-in-node-play-ran"
 
@@ -429,8 +457,13 @@ class ControlMachineCheckTests(unittest.TestCase):
             (self.bin / tool).symlink_to(shutil.which(tool))
         self.write_tool("kubectl", "Client Version: v1.36.0")
         self.write_tool("helm", "v3.19.0+g3d8990f")
+        self.write_tool("argocd", "argocd: v3.6.7")
+        self.write_tool("ansible-galaxy", collections_json(*ALL_COLLECTIONS))
         for package in ("kubernetes", "netaddr"):
             (self.packages / f"{package}.py").write_text("", encoding="utf-8")
+
+    def write_collections(self, *names: str) -> None:
+        self.write_tool("ansible-galaxy", collections_json(*names))
 
     def write_tool(self, name: str, output: str, exit_code: int = 0) -> None:
         tool = self.bin / name
@@ -448,7 +481,7 @@ class ControlMachineCheckTests(unittest.TestCase):
 
     def run_check(self, *extra_vars: str) -> subprocess.CompletedProcess[str]:
         plays = [
-            yaml.safe_load(SITE.read_text(encoding="utf-8"))[0],
+            yaml.safe_load(CONTROL.read_text(encoding="utf-8"))[0],
             {
                 "name": "Stand in for the first Node play",
                 "hosts": "node",
@@ -456,7 +489,7 @@ class ControlMachineCheckTests(unittest.TestCase):
                 "tasks": [{"ansible.builtin.debug": {"msg": self.NODE_REACHED}}],
             },
         ]
-        playbook = self.work / "site.yml"
+        playbook = self.work / "control-machine-check.yml"
         playbook.write_text(yaml.safe_dump(plays, sort_keys=False), encoding="utf-8")
         arguments = ["-i", "node,", str(playbook)]
         for assignment in (
@@ -559,6 +592,134 @@ class ControlMachineCheckTests(unittest.TestCase):
             "The control machine needs the Python package netaddr",
             "No module named 'netaddr'",
         )
+
+    def test_each_missing_collection_stops_the_run_and_is_named(self) -> None:
+        for platform in ("k3s", "talos"):
+            for collection in (
+                "community.general",
+                "kubernetes.core",
+                "ansible.posix",
+                "ansible.utils",
+            ):
+                with self.subTest(platform=platform, collection=collection):
+                    self.write_collections(
+                        *(n for n in ALL_COLLECTIONS if n != collection)
+                    )
+                    if platform == "talos":
+                        self.write_talosctl("v1.15.0")
+                    self.assert_stops(
+                        f"The control machine needs the Ansible collection {collection}",
+                        extra_vars=(f"cluster_platform={platform}",),
+                    )
+
+    def test_k3s_orchestration_is_needed_only_on_k3s(self) -> None:
+        self.write_collections(
+            *(n for n in ALL_COLLECTIONS if n != "k3s.orchestration")
+        )
+        self.assert_stops(
+            "The control machine needs the Ansible collection k3s.orchestration",
+            extra_vars=("cluster_platform=k3s",),
+        )
+        self.write_talosctl("v1.15.0")
+        result = self.run_check("cluster_platform=talos")
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn(self.NODE_REACHED, output)
+
+    def test_missing_argocd_stops_the_run_and_is_named(self) -> None:
+        (self.bin / "argocd").unlink()
+        self.assert_stops("The control machine needs argocd")
+
+    def test_a_run_without_argocd_and_ansible_utils_names_both(self) -> None:
+        (self.bin / "argocd").unlink()
+        self.write_collections(*(n for n in ALL_COLLECTIONS if n != "ansible.utils"))
+        self.assert_stops(
+            "The control machine needs argocd",
+            "The control machine needs the Ansible collection ansible.utils",
+        )
+
+    def test_a_collection_in_any_path_counts(self) -> None:
+        output = json.dumps(
+            {
+                "/first": {"community.general": {"version": "1"}},
+                "/second": {
+                    "kubernetes.core": {"version": "1"},
+                    "ansible.posix": {"version": "1"},
+                },
+                "/third": {
+                    "ansible.utils": {"version": "1"},
+                    "k3s.orchestration": {"version": "1"},
+                },
+            }
+        )
+        self.write_tool("ansible-galaxy", output)
+        result = self.run_check()
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertIn(self.NODE_REACHED, output)
+
+    def test_an_unreadable_collection_list_reports_every_required_collection(
+        self,
+    ) -> None:
+        required = (
+            "community.general",
+            "kubernetes.core",
+            "ansible.posix",
+            "ansible.utils",
+            "k3s.orchestration",
+        )
+        for name, mutate in (
+            ("absent", lambda: (self.bin / "ansible-galaxy").unlink()),
+            (
+                "failing",
+                lambda: self.write_tool(
+                    "ansible-galaxy",
+                    collections_json(*ALL_COLLECTIONS),
+                    exit_code=1,
+                ),
+            ),
+            ("invalid JSON", lambda: self.write_tool("ansible-galaxy", "not json")),
+        ):
+            with self.subTest(name):
+                self.write_tool(
+                    "ansible-galaxy", collections_json(*ALL_COLLECTIONS)
+                )
+                mutate()
+                self.assert_stops(
+                    *(
+                        f"The control machine needs the Ansible collection {collection}"
+                        for collection in required
+                    )
+                )
+
+    def test_control_machine_check_uses_only_ansible_builtin_modules(self) -> None:
+        task_keywords = {
+            "name", "when", "loop", "loop_control", "register", "changed_when",
+            "failed_when", "check_mode", "vars", "ignore_errors", "tags",
+            "become", "notify", "args", "environment", "delegate_to", "run_once",
+            "until", "retries", "delay", "no_log", "block", "rescue", "always",
+            "connection", "throttle", "any_errors_fatal", "ignore_unreachable",
+            "debugger", "diff", "listen", "async", "poll",
+        }
+
+        def module_keys(tasks: list[dict]) -> list[str]:
+            found: list[str] = []
+            for task in tasks:
+                for section in ("block", "rescue", "always"):
+                    found.extend(module_keys(task.get(section, []) or []))
+                found.extend(key for key in task if key not in task_keywords)
+            return found
+
+        keys: list[str] = []
+        for play in yaml.safe_load(CONTROL.read_text(encoding="utf-8")):
+            for section in ("pre_tasks", "tasks", "post_tasks"):
+                keys.extend(module_keys(play.get(section, []) or []))
+        self.assertTrue(keys, "no tasks found in control-machine-check.yml")
+        for key in keys:
+            self.assertTrue(
+                key.startswith("ansible.builtin."),
+                f"control-machine-check.yml uses non-builtin module {key}",
+            )
 
 
 if __name__ == "__main__":

@@ -25,9 +25,12 @@ checkout. The canonical trusted checkout is
 - `python3`, `kubectl`, `helm` 3.x (not 4), `ansible-playbook`, and the Ansible
   collections from `ansible/requirements.yml` on the trusted control machine.
 - The Python packages `kubernetes==32.0.1`, `ansible-core==2.19.2`, and
-  `netaddr==1.3.0`, all in the Python that runs `ansible-playbook`. The first
-  play of `site.yml` checks for the tools, `kubernetes`, and `netaddr`, and
-  stops before it changes a Node.
+  `netaddr==1.3.0`, all in the Python that runs `ansible-playbook`. The
+  control-machine check that step 1 runs and `site.yml` includes first checks
+  for `kubectl`, Helm 3.x, the Python packages `kubernetes` and `netaddr`,
+  `talosctl` on Talos only, `argocd`, and the required Ansible collections on
+  both platforms (k3s also requires `k3s.orchestration`), and stops before it
+  changes a Node.
 - `talosctl` at the `talos_version` in `ansible/group_vars/all/vars.yml`,
   OpenTofu 1.13.13, `jq`, `gpg`, `tailscale` and `argocd`.
 - The Proxmox API endpoint and token, for the `tofu` commands. The token's
@@ -88,7 +91,19 @@ From step 3 on, most blocks are those of the
 [switch to Talos](switch-to-talos.md), so their scratch directory is
 `~/.cache/scratch/switch-to-talos`.
 
-### 1. Start the clock and check the share
+### 1. Check the control machine, start the clock and check the share
+
+First check the control machine, before the clock starts. The check uses only
+committed values, so it works before the bundle is restored, when the checkout
+has no Vault file:
+
+```bash
+cd ansible
+ansible-playbook -i inventory.yml --ask-vault-pass playbooks/control-machine-check.yml --limit localhost
+cd ..
+```
+
+It must end with `failed=0`. Otherwise install what it names and run it again.
 
 The output of `findmnt` must show `192.168.0.189:/volume1/alexandria-recovery`
 at `/srv/alexandria-recovery`. Stop if it does not:
