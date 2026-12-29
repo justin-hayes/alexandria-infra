@@ -903,8 +903,28 @@ class WorkstationPlaybookTests(unittest.TestCase):
         )
 
     def write_ssh_stub(self) -> None:
+        desktop_handlers = '''elif command == "loginctl":
+    if remote[1:] == ["list-sessions", "--json=short"]:
+        emit("SSH_STUB_LOGINCTL_SESSIONS", "[]")
+        raise SystemExit(
+            int(os.environ.get("SSH_STUB_LOGINCTL_SESSIONS_RC", "0"))
+        )
+    if len(remote) >= 3 and remote[1] == "show-session":
+        session_key = "SSH_STUB_SESSION_" + remote[2].replace("-", "_").upper()
+        emit(session_key, "")
+        raise SystemExit(int(os.environ.get(session_key + "_RC", "0")))
+elif command == "pgrep":
+    if remote[1:] == ["-u", "desktop", "-x", "kwin_wayland"]:
+        raise SystemExit(int(os.environ.get("SSH_STUB_PGREP_RC", "0")))
+'''
+        stub_source = SSH_STUB.replace(
+            'sys.stderr.write(f"stub ssh: unexpected command {remote!r}\\n")',
+            desktop_handlers
+            + 'sys.stderr.write(f"stub ssh: unexpected command {remote!r}\\n")',
+            1,
+        )
         stub = self.bin / "ssh"
-        stub.write_text(SSH_STUB, encoding="utf-8")
+        stub.write_text(stub_source, encoding="utf-8")
         stub.chmod(0o755)
 
     def ssh_calls(self) -> list[list[str]]:
@@ -917,7 +937,18 @@ class WorkstationPlaybookTests(unittest.TestCase):
         ]
 
     def gate_lines(self, output: str) -> list[str]:
-        return GATE_LINE_PATTERN.findall(output)
+        matches = [
+            (match.start(), match.group(1))
+            for match in GATE_LINE_PATTERN.finditer(output)
+        ]
+        matches.extend(
+            (match.start(), match.group(1))
+            for match in re.finditer(
+                r'"msg": "(desktop-session: (?:PASS|FAIL \([^"]*\)))"',
+                output,
+            )
+        )
+        return [line for _, line in sorted(matches)]
 
     def write_workstation_stubs(self) -> None:
         for name in ("grubby", "rpm", "modinfo", "akmods", "reboot"):
@@ -1538,6 +1569,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
             task_index(play, "Report the ports gate"),
             task_index(play, "Report the wake-armed gate"),
             task_index(play, "Report the nvidia gate"),
+            task_index(play, "Report the desktop-session gate"),
         ]
         self.assertEqual(reports, sorted(reports))
         fail = task_by_name(play, "Fail when any Workstation gate failed")
@@ -1559,10 +1591,17 @@ class WorkstationPlaybookTests(unittest.TestCase):
         nvidia_smi_rc: str = "0",
         nvidia_services: str = NVIDIA_SERVICES_OK,
         nvidia_services_rc: str = "0",
+        desktop_sessions: str = '[{"session": "1", "user": "desktop"}]',
+        desktop_session_properties: str = (
+            "Name=desktop\nType=wayland\nSeat=seat0\nState=active\n"
+        ),
+        desktop_session_overrides: dict[str, str] | None = None,
+        desktop_sessions_rc: str = "0",
+        desktop_pgrep_rc: str = "0",
         ssh_fail: bool = False,
     ) -> dict[str, str]:
         self.write_ssh_stub()
-        return {
+        environment = {
             "SSH_STUB_LOG": str(self.ssh_log),
             "SSH_STUB_RICH_RULES": rich_rules,
             "SSH_STUB_SERVICES": services,
@@ -1577,8 +1616,17 @@ class WorkstationPlaybookTests(unittest.TestCase):
             "SSH_STUB_NVIDIA_SMI_RC": nvidia_smi_rc,
             "SSH_STUB_NVIDIA_SERVICES": nvidia_services,
             "SSH_STUB_NVIDIA_SERVICES_RC": nvidia_services_rc,
+            "SSH_STUB_LOGINCTL_SESSIONS": desktop_sessions,
+            "SSH_STUB_LOGINCTL_SESSIONS_RC": desktop_sessions_rc,
+            "SSH_STUB_SESSION_1": desktop_session_properties,
+            "SSH_STUB_PGREP_RC": desktop_pgrep_rc,
             "SSH_STUB_FAIL": "1" if ssh_fail else "0",
         }
+        for session, properties in (desktop_session_overrides or {}).items():
+            environment[
+                "SSH_STUB_SESSION_" + session.replace("-", "_").upper()
+            ] = properties
+        return environment
 
     def run_check(
         self,
@@ -1614,7 +1662,13 @@ class WorkstationPlaybookTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, output)
         self.assertEqual(
             gates,
-            ["ssh: PASS", "ports: PASS", "wake-armed: PASS", "nvidia: PASS"],
+            [
+                "ssh: PASS",
+                "ports: PASS",
+                "wake-armed: PASS",
+                "nvidia: PASS",
+                "desktop-session: PASS",
+            ],
         )
         self.assertRegex(result.stdout, r"localhost\s+:.*changed=0")
         calls = self.ssh_calls()
@@ -1644,10 +1698,12 @@ class WorkstationPlaybookTests(unittest.TestCase):
                 "ports: FAIL (no SSH)",
                 "wake-armed: FAIL (no SSH)",
                 "nvidia: FAIL (no SSH)",
+                "desktop-session: FAIL (no SSH)",
             ],
         )
         self.assertIn(
-            "Workstation check failed: ssh, ports, wake-armed, nvidia", output
+            "Workstation check failed: ssh, ports, wake-armed, nvidia, desktop-session",
+            output,
         )
 
     def test_failed_ports_gate_is_named_and_wake_gate_still_runs(self) -> None:
@@ -1668,6 +1724,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
         self.assertEqual(gates[1], f"ports: FAIL (forbidden port(s) open: {open_forbidden})")
         self.assertEqual(gates[2], "wake-armed: PASS")
         self.assertEqual(gates[3], "nvidia: PASS")
+        self.assertEqual(gates[4], "desktop-session: PASS")
         self.assertIn("Workstation check failed: ports", output)
 
     def test_open_unlisted_port_fails_ports(self) -> None:
@@ -1693,6 +1750,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
                 f"ports: FAIL (forbidden port(s) open: {unlisted_port})",
                 "wake-armed: PASS",
                 "nvidia: PASS",
+                "desktop-session: PASS",
             ],
         )
 
@@ -1712,6 +1770,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
         )
         self.assertEqual(gates[2], "wake-armed: PASS")
         self.assertEqual(gates[3], "nvidia: PASS")
+        self.assertEqual(gates[4], "desktop-session: PASS")
 
     def test_firewall_lists_must_equal_the_allowed_lan_rich_rules(self) -> None:
         allowed = listening_tcp_socket()
@@ -1742,6 +1801,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
                 self.assertIn("ports: FAIL (firewall rules differ", gates[1])
                 self.assertEqual(gates[2], "wake-armed: PASS")
                 self.assertEqual(gates[3], "nvidia: PASS")
+                self.assertEqual(gates[4], "desktop-session: PASS")
 
     def test_wake_armed_gate_reports_failure_and_reason(self) -> None:
         allowed = listening_tcp_socket()
@@ -1770,7 +1830,13 @@ class WorkstationPlaybookTests(unittest.TestCase):
                 self.assertNotEqual(result.returncode, 0, output)
                 self.assertEqual(
                     gates,
-                    ["ssh: PASS", "ports: PASS", reason, "nvidia: PASS"],
+                    [
+                        "ssh: PASS",
+                        "ports: PASS",
+                        reason,
+                        "nvidia: PASS",
+                        "desktop-session: PASS",
+                    ],
                 )
                 self.assertIn("Workstation check failed: wake-armed", output)
 
@@ -1822,6 +1888,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
                         "ports: PASS",
                         "wake-armed: PASS",
                         f"nvidia: FAIL ({reason})",
+                        "desktop-session: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: nvidia", output)
@@ -1922,6 +1989,515 @@ class WorkstationPlaybookTests(unittest.TestCase):
         for command in SYNTAX_CHECK_COMMANDS:
             self.assertIn(command, validate_job)
             self.assertIn(command, doc_lines)
+
+    def test_config_playbook_creates_the_desktop_account(self) -> None:
+        play = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))[1]
+        packages = task_by_name(play, "Install the KDE Plasma desktop packages")
+        self.assertEqual(
+            packages["ansible.builtin.dnf"],
+            {
+                "name": ["@kde-desktop-environment", "plasma-login-manager"],
+                "state": "present",
+            },
+        )
+        account = task_by_name(play, "Create the desktop account")
+        account_args = account["ansible.builtin.user"]
+        self.assertEqual(account_args["name"], "desktop")
+        self.assertIs(account_args["password_lock"], True)
+        self.assertEqual(account_args["groups"], ["input"])
+        self.assertIs(account_args["append"], False)
+        self.assertIs(account_args["create_home"], True)
+        self.assertEqual(account_args["shell"], "/bin/bash")
+        self.assertEqual(account_args["home"], "/home/desktop")
+        self.assertEqual(account_args["state"], "present")
+        self.assertNotIn("wheel", str(account_args))
+        self.assertNotIn("sudo", str(account_args))
+        self.assertNotIn("password", account_args)
+
+        sudoers = task_by_name(
+            play, "Remove any sudoers entry for the desktop account"
+        )
+        self.assertEqual(
+            sudoers["ansible.builtin.file"],
+            {"path": "/etc/sudoers.d/desktop", "state": "absent"},
+        )
+        sudo_tasks = [
+            task
+            for task in iter_tasks(play_tasks(play))
+            if "/etc/sudoers.d/desktop" in str(task)
+        ]
+        self.assertEqual(sudo_tasks, [sudoers])
+
+        read_linger = task_by_name(
+            play, "Read whether lingering is enabled for the desktop account"
+        )
+        self.assertEqual(
+            read_linger["ansible.builtin.command"]["argv"],
+            ["loginctl", "show-user", "desktop", "-p", "Linger", "--value"],
+        )
+        self.assertIs(read_linger["failed_when"], False)
+        self.assertIs(read_linger["changed_when"], False)
+        disable_linger = task_by_name(
+            play, "Disable lingering for the desktop account"
+        )
+        self.assertEqual(
+            disable_linger["ansible.builtin.command"]["argv"],
+            ["loginctl", "disable-linger", "desktop"],
+        )
+        self.assertIn("workstation_desktop_linger.stdout", str(disable_linger["when"]))
+        self.assertIn("!= 'no'", str(disable_linger["when"]))
+        self.assertIs(disable_linger["changed_when"], True)
+
+        order = [
+            task_index(play, name)
+            for name in (
+                "Install the KDE Plasma desktop packages",
+                "Create the desktop account",
+                "Remove any sudoers entry for the desktop account",
+                "Read whether lingering is enabled for the desktop account",
+                "Disable lingering for the desktop account",
+                "Create the desktop configuration directory",
+            )
+        ]
+        self.assertEqual(order, sorted(order))
+
+    def test_config_playbook_configures_plasmalogin_and_kde_keys(self) -> None:
+        play = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))[1]
+        config_dir = task_by_name(play, "Create the desktop configuration directory")
+        self.assertEqual(
+            config_dir["ansible.builtin.file"],
+            {
+                "path": "/home/desktop/.config",
+                "state": "directory",
+                "owner": "desktop",
+                "group": "desktop",
+                "mode": "0755",
+            },
+        )
+
+        expected_keys = {
+            ("/home/desktop/.config/kscreenlockerrc", "Daemon", "Autolock"): "false",
+            ("/home/desktop/.config/kscreenlockerrc", "Daemon", "LockOnResume"): "false",
+            (
+                "/home/desktop/.config/powerdevilrc",
+                "AC][Display",
+                "TurnOffDisplayWhenIdle",
+            ): "false",
+            (
+                "/home/desktop/.config/powerdevilrc",
+                "AC][Display",
+                "DimDisplayWhenIdle",
+            ): "false",
+            (
+                "/home/desktop/.config/powerdevilrc",
+                "AC][SuspendAndShutdown",
+                "AutoSuspendAction",
+            ): "0",
+            ("/home/desktop/.config/kwalletrc", "Wallet", "Enabled"): "false",
+        }
+        ini_tasks = [
+            task
+            for task in iter_tasks(play_tasks(play))
+            if "community.general.ini_file" in task
+        ]
+        self.assertEqual(len(ini_tasks), 6)
+        actual_keys = {}
+        rendered_sections = set()
+        for task in ini_tasks:
+            args = task["community.general.ini_file"]
+            self.assertIs(args["no_extra_spaces"], True)
+            self.assertIs(args["create"], True)
+            self.assertEqual(args["owner"], "desktop")
+            self.assertEqual(args["group"], "desktop")
+            self.assertEqual(args["mode"], "0644")
+            actual_keys[(args["path"], args["section"], args["option"])] = args["value"]
+            rendered_sections.add("[" + args["section"] + "]")
+        self.assertEqual(actual_keys, expected_keys)
+        self.assertEqual(
+            sorted(rendered_sections),
+            ["[AC][Display]", "[AC][SuspendAndShutdown]", "[Daemon]", "[Wallet]"],
+        )
+        for task in iter_tasks(play_tasks(play)):
+            for module in (
+                "ansible.builtin.copy",
+                "ansible.builtin.template",
+                "ansible.builtin.lineinfile",
+            ):
+                if module in task:
+                    self.assertNotRegex(
+                        str(task[module]),
+                        r"kscreenlockerrc|powerdevilrc|kwalletrc",
+                        str(task.get("name")),
+                    )
+
+        plm_dir = task_by_name(
+            play, "Create the Plasma Login Manager configuration directory"
+        )
+        self.assertEqual(
+            plm_dir["ansible.builtin.file"],
+            {
+                "path": "/etc/plasmalogin.conf.d",
+                "state": "directory",
+                "owner": "root",
+                "group": "root",
+                "mode": "0755",
+            },
+        )
+        autologin = task_by_name(
+            play, "Write the Plasma Login Manager autologin configuration"
+        )
+        copy_args = autologin["ansible.builtin.copy"]
+        self.assertEqual(
+            copy_args["dest"],
+            "/etc/plasmalogin.conf.d/workstation-autologin.conf",
+        )
+        self.assertEqual(copy_args["owner"], "root")
+        self.assertEqual(copy_args["group"], "root")
+        self.assertEqual(copy_args["mode"], "0644")
+        self.assertEqual(
+            [line.strip() for line in copy_args["content"].splitlines() if line.strip()],
+            [
+                "[Autologin]",
+                "User=desktop",
+                "Session=plasma.desktop",
+                "Relogin=true",
+            ],
+        )
+
+        sddm_check = task_by_name(play, "Check whether SDDM is installed")
+        self.assertEqual(
+            sddm_check["ansible.builtin.command"]["argv"],
+            ["systemctl", "cat", "sddm.service"],
+        )
+        self.assertIs(sddm_check["failed_when"], False)
+        self.assertIs(sddm_check["changed_when"], False)
+        sddm_stop = task_by_name(play, "Stop and disable SDDM when it is installed")
+        self.assertEqual(
+            sddm_stop["ansible.builtin.systemd_service"],
+            {"name": "sddm.service", "state": "stopped", "enabled": False},
+        )
+        self.assertIn("workstation_sddm_unit.rc", str(sddm_stop["when"]))
+
+        alias = task_by_name(play, "Read the display manager alias")
+        self.assertEqual(
+            alias["ansible.builtin.stat"]["path"],
+            "/etc/systemd/system/display-manager.service",
+        )
+        enable_alias = task_by_name(
+            play, "Point the display manager alias at Plasma Login Manager"
+        )
+        self.assertEqual(
+            enable_alias["ansible.builtin.command"]["argv"],
+            ["systemctl", "enable", "--force", "plasmalogin.service"],
+        )
+        self.assertIn(
+            "workstation_display_manager_alias", str(enable_alias["when"])
+        )
+        self.assertIn("plasmalogin.service", str(enable_alias["when"]))
+        self.assertIs(enable_alias["changed_when"], True)
+        plasmalogin = task_by_name(play, "Enable and start Plasma Login Manager")
+        self.assertEqual(
+            plasmalogin["ansible.builtin.systemd_service"],
+            {"name": "plasmalogin.service", "enabled": True, "state": "started"},
+        )
+
+        get_default = task_by_name(play, "Read the default systemd target")
+        self.assertEqual(
+            get_default["ansible.builtin.command"]["argv"],
+            ["systemctl", "get-default"],
+        )
+        self.assertIs(get_default["changed_when"], False)
+        set_default = task_by_name(
+            play, "Set the default systemd target to graphical.target"
+        )
+        self.assertEqual(
+            set_default["ansible.builtin.command"]["argv"],
+            ["systemctl", "set-default", "graphical.target"],
+        )
+        self.assertIn("graphical.target", str(set_default["when"]))
+        self.assertIs(set_default["changed_when"], True)
+
+        order = [
+            task_index(play, name)
+            for name in (
+                "Create the desktop configuration directory",
+                "Disable screen locking in kscreenlockerrc",
+                "Keep the screen unlocked on resume in kscreenlockerrc",
+                "Keep the display on when idle in powerdevilrc",
+                "Disable display dimming when idle in powerdevilrc",
+                "Disable automatic suspend in powerdevilrc",
+                "Disable KWallet in kwalletrc",
+                "Create the Plasma Login Manager configuration directory",
+                "Write the Plasma Login Manager autologin configuration",
+                "Check whether SDDM is installed",
+                "Stop and disable SDDM when it is installed",
+                "Read the display manager alias",
+                "Point the display manager alias at Plasma Login Manager",
+                "Enable and start Plasma Login Manager",
+                "Read the default systemd target",
+                "Set the default systemd target to graphical.target",
+            )
+        ]
+        self.assertEqual(order, sorted(order))
+
+    def test_config_playbook_desktop_commands_are_conditional_and_idempotent(
+        self,
+    ) -> None:
+        play = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))[1]
+        for task in iter_tasks(play_tasks(play)):
+            self.assertNotIn("ansible.builtin.shell", task, task.get("name"))
+            if "ansible.builtin.command" in task:
+                if task.get("changed_when") is True:
+                    self.assertIn("when", task, task.get("name"))
+                else:
+                    self.assertIs(task.get("changed_when"), False, task.get("name"))
+
+        stub_source = '''#!/usr/bin/env python3
+import json
+import os
+import sys
+from pathlib import Path
+
+program = Path(sys.argv[0]).name
+args = sys.argv[1:]
+with open(os.environ["DESKTOP_STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps([program, *args]) + "\\n")
+
+if program == "loginctl" and args == ["show-user", "desktop", "-p", "Linger", "--value"]:
+    sys.stdout.write(os.environ.get("STUB_LINGER", "no") + "\\n")
+    raise SystemExit(0)
+if program == "loginctl" and args == ["disable-linger", "desktop"]:
+    raise SystemExit(0)
+if program == "systemctl" and args == ["get-default"]:
+    sys.stdout.write(os.environ.get("STUB_TARGET", "graphical.target") + "\\n")
+    raise SystemExit(0)
+if program == "systemctl" and args == ["set-default", "graphical.target"]:
+    raise SystemExit(0)
+sys.stderr.write(f"stub {program}: unexpected arguments {args!r}\\n")
+raise SystemExit(2)
+'''
+        for name in ("loginctl", "systemctl"):
+            stub = self.bin / name
+            stub.write_text(stub_source, encoding="utf-8")
+            stub.chmod(0o755)
+
+        names = (
+            "Read whether lingering is enabled for the desktop account",
+            "Disable lingering for the desktop account",
+            "Read the default systemd target",
+            "Set the default systemd target to graphical.target",
+        )
+        tasks = [copy.deepcopy(task_by_name(play, name)) for name in names]
+        directory = self.work / "desktop-subsets"
+        directory.mkdir()
+        playbook = directory / "desktop.yml"
+        playbook.write_text(
+            yaml.safe_dump(
+                [
+                    {
+                        "hosts": "localhost",
+                        "connection": "local",
+                        "gather_facts": False,
+                        "tasks": tasks,
+                    }
+                ],
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        log = directory / "calls.jsonl"
+
+        first = self.run_playbook(
+            playbook,
+            environment_extra={
+                "DESKTOP_STUB_LOG": str(log),
+                "STUB_LINGER": "yes",
+                "STUB_TARGET": "multi-user.target",
+            },
+        )
+        first_output = first.stdout + first.stderr
+        self.assertEqual(first.returncode, 0, first_output)
+        self.assertRegex(first_output, r"changed=2")
+        first_calls = [
+            json.loads(line)
+            for line in log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertIn(["loginctl", "disable-linger", "desktop"], first_calls)
+        self.assertIn(["systemctl", "set-default", "graphical.target"], first_calls)
+
+        log.write_text("", encoding="utf-8")
+        second = self.run_playbook(
+            playbook,
+            environment_extra={
+                "DESKTOP_STUB_LOG": str(log),
+                "STUB_LINGER": "no",
+                "STUB_TARGET": "graphical.target",
+            },
+        )
+        second_output = second.stdout + second.stderr
+        self.assertEqual(second.returncode, 0, second_output)
+        self.assertRegex(second_output, r"changed=0")
+        self.assertRegex(second_output, r"failed=0")
+        second_calls = [
+            json.loads(line)
+            for line in log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertNotIn(["loginctl", "disable-linger", "desktop"], second_calls)
+        self.assertNotIn(
+            ["systemctl", "set-default", "graphical.target"], second_calls
+        )
+
+    def test_desktop_session_gate_passes_and_reports_failures(self) -> None:
+        play = yaml.safe_load(CHECK.read_text(encoding="utf-8"))[0]
+        list_sessions = task_by_name(play, "Read the loginctl sessions over SSH")
+        self.assertIn(
+            "'loginctl', 'list-sessions', '--json=short'",
+            str(list_sessions["ansible.builtin.command"]["argv"]),
+        )
+        show_session = task_by_name(
+            play, "Read each login session's properties over SSH"
+        )
+        self.assertIn(
+            "'loginctl', 'show-session', item, '-p', 'Name', '-p', 'Type', "
+            "'-p', 'Seat', '-p', 'State'",
+            str(show_session["ansible.builtin.command"]["argv"]),
+        )
+        pgrep = task_by_name(
+            play, "Read whether kwin_wayland runs as desktop over SSH"
+        )
+        self.assertIn(
+            "'pgrep', '-u', 'desktop', '-x', 'kwin_wayland'",
+            str(pgrep["ansible.builtin.command"]["argv"]),
+        )
+
+        allowed = listening_tcp_socket()
+        self.addCleanup(allowed.close)
+        allowed_port = allowed.getsockname()[1]
+        forbidden_port = closed_tcp_port()
+        rich_rules = rich_rule_for(allowed_port) + "\n"
+
+        result, gates = self.run_check(
+            allowed_port,
+            [forbidden_port],
+            rich_rules=rich_rules,
+            desktop_sessions=(
+                '[{"session": "1", "user": "justin"}, '
+                '{"session": "2", "user": "desktop"}]'
+            ),
+            desktop_session_overrides={
+                "1": "Name=justin\nType=tty\nSeat=seat0\nState=active\n",
+                "2": "Name=desktop\nType=wayland\nSeat=seat0\nState=active\n",
+            },
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(
+            gates,
+            [
+                "ssh: PASS",
+                "ports: PASS",
+                "wake-armed: PASS",
+                "nvidia: PASS",
+                "desktop-session: PASS",
+            ],
+        )
+        calls = self.ssh_calls()
+        self.assertTrue(
+            any(
+                "loginctl" in call
+                and "list-sessions" in call
+                and "--json=short" in call
+                for call in calls
+            )
+        )
+        self.assertTrue(
+            any("loginctl" in call and "show-session" in call and "1" in call for call in calls)
+        )
+        self.assertTrue(
+            any("loginctl" in call and "show-session" in call and "2" in call for call in calls)
+        )
+        self.assertTrue(
+            any(
+                "pgrep" in call
+                and "desktop" in call
+                and "kwin_wayland" in call
+                for call in calls
+            )
+        )
+
+        cases = {
+            "no session": (
+                {"desktop_sessions": "[]"},
+                "desktop-session: FAIL (no desktop session)",
+            ),
+            "transaction fails": (
+                {"desktop_sessions_rc": "1"},
+                "desktop-session: FAIL (cannot read sessions)",
+            ),
+            "malformed session list": (
+                {"desktop_sessions": "not json"},
+                "desktop-session: FAIL (cannot read sessions)",
+            ),
+            "wrong user": (
+                {
+                    "desktop_session_properties": (
+                        "Name=justin\nType=wayland\nSeat=seat0\nState=active\n"
+                    )
+                },
+                "desktop-session: FAIL (no desktop session)",
+            ),
+            "wrong type": (
+                {
+                    "desktop_session_properties": (
+                        "Name=desktop\nType=x11\nSeat=seat0\nState=active\n"
+                    )
+                },
+                "desktop-session: FAIL (desktop session is not Wayland)",
+            ),
+            "wrong seat": (
+                {
+                    "desktop_session_properties": (
+                        "Name=desktop\nType=wayland\nSeat=seat1\nState=active\n"
+                    )
+                },
+                "desktop-session: FAIL (desktop session is not on seat0)",
+            ),
+            "inactive": (
+                {
+                    "desktop_session_properties": (
+                        "Name=desktop\nType=wayland\nSeat=seat0\nState=online\n"
+                    )
+                },
+                "desktop-session: FAIL (desktop session is not active)",
+            ),
+            "kwin_wayland not running": (
+                {"desktop_pgrep_rc": "1"},
+                "desktop-session: FAIL (kwin_wayland is not running as desktop)",
+            ),
+        }
+        for label, (settings, expected_line) in cases.items():
+            with self.subTest(case=label):
+                result, gates = self.run_check(
+                    allowed_port,
+                    [forbidden_port],
+                    rich_rules=rich_rules,
+                    **settings,
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertEqual(
+                    gates,
+                    [
+                        "ssh: PASS",
+                        "ports: PASS",
+                        "wake-armed: PASS",
+                        "nvidia: PASS",
+                        expected_line,
+                    ],
+                )
+                self.assertIn("Workstation check failed: desktop-session", output)
 
 
 if __name__ == "__main__":

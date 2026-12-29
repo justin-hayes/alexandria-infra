@@ -370,3 +370,208 @@
       ansible.builtin.reboot:
         msg: "Restarting to load the NVIDIA driver"
       when: not workstation_nvidia_module_loaded.stat.exists
+
+    # Install KDE Plasma, create the locked desktop account, and start Plasma
+    # Login Manager with an automatic Wayland session at boot.
+    - name: Install the KDE Plasma desktop packages
+      ansible.builtin.dnf:
+        name:
+          - "@kde-desktop-environment"
+          - plasma-login-manager
+        state: present
+
+    - name: Create the desktop account
+      ansible.builtin.user:
+        name: desktop
+        password_lock: true
+        groups:
+          - input
+        append: false
+        create_home: true
+        shell: /bin/bash
+        home: /home/desktop
+        state: present
+
+    - name: Remove any sudoers entry for the desktop account
+      ansible.builtin.file:
+        path: /etc/sudoers.d/desktop
+        state: absent
+
+    - name: Read whether lingering is enabled for the desktop account
+      ansible.builtin.command:
+        argv:
+          - loginctl
+          - show-user
+          - desktop
+          - -p
+          - Linger
+          - --value
+      register: workstation_desktop_linger
+      failed_when: false
+      changed_when: false
+
+    - name: Disable lingering for the desktop account
+      ansible.builtin.command:
+        argv:
+          - loginctl
+          - disable-linger
+          - desktop
+      when: (workstation_desktop_linger.stdout | trim) != 'no'
+      changed_when: true
+
+    - name: Create the desktop configuration directory
+      ansible.builtin.file:
+        path: /home/desktop/.config
+        state: directory
+        owner: desktop
+        group: desktop
+        mode: "0755"
+
+    - name: Disable screen locking in kscreenlockerrc
+      community.general.ini_file:
+        path: /home/desktop/.config/kscreenlockerrc
+        section: Daemon
+        option: Autolock
+        value: "false"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Keep the screen unlocked on resume in kscreenlockerrc
+      community.general.ini_file:
+        path: /home/desktop/.config/kscreenlockerrc
+        section: Daemon
+        option: LockOnResume
+        value: "false"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Keep the display on when idle in powerdevilrc
+      community.general.ini_file:
+        path: /home/desktop/.config/powerdevilrc
+        section: AC][Display
+        option: TurnOffDisplayWhenIdle
+        value: "false"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Disable display dimming when idle in powerdevilrc
+      community.general.ini_file:
+        path: /home/desktop/.config/powerdevilrc
+        section: AC][Display
+        option: DimDisplayWhenIdle
+        value: "false"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Disable automatic suspend in powerdevilrc
+      community.general.ini_file:
+        path: /home/desktop/.config/powerdevilrc
+        section: AC][SuspendAndShutdown
+        option: AutoSuspendAction
+        value: "0"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Disable KWallet in kwalletrc
+      community.general.ini_file:
+        path: /home/desktop/.config/kwalletrc
+        section: Wallet
+        option: Enabled
+        value: "false"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Create the Plasma Login Manager configuration directory
+      ansible.builtin.file:
+        path: /etc/plasmalogin.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write the Plasma Login Manager autologin configuration
+      ansible.builtin.copy:
+        dest: /etc/plasmalogin.conf.d/workstation-autologin.conf
+        content: |
+          [Autologin]
+          User=desktop
+          Session=plasma.desktop
+          Relogin=true
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Check whether SDDM is installed
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - cat
+          - sddm.service
+      register: workstation_sddm_unit
+      failed_when: false
+      changed_when: false
+
+    - name: Stop and disable SDDM when it is installed
+      ansible.builtin.systemd_service:
+        name: sddm.service
+        state: stopped
+        enabled: false
+      when: (workstation_sddm_unit.rc | default(1)) == 0
+
+    - name: Read the display manager alias
+      ansible.builtin.stat:
+        path: /etc/systemd/system/display-manager.service
+      register: workstation_display_manager_alias
+
+    - name: Point the display manager alias at Plasma Login Manager
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - enable
+          - --force
+          - plasmalogin.service
+      when: >-
+        not ('plasmalogin.service' in
+             (workstation_display_manager_alias.stat.lnk_source | default('')))
+      changed_when: true
+
+    - name: Enable and start Plasma Login Manager
+      ansible.builtin.systemd_service:
+        name: plasmalogin.service
+        enabled: true
+        state: started
+
+    - name: Read the default systemd target
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - get-default
+      register: workstation_default_target
+      changed_when: false
+
+    - name: Set the default systemd target to graphical.target
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - set-default
+          - graphical.target
+      when: (workstation_default_target.stdout | trim) != 'graphical.target'
+      changed_when: true
