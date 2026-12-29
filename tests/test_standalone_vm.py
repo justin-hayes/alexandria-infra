@@ -531,6 +531,50 @@ class StandaloneVMBaselineTests(_DockerCommandTestCase):
             )
         self.assertEqual(harness.remaining_resources(), [])
 
+    def test_restart_and_stop_refuse_a_container_with_an_nfs_mount(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            address, path = harness.start_nfs_share(server)
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /srv/pgbackrest && "
+                    f"mount -t nfs4 -o vers=4.1,hard,noatime {address}:{path} /srv/pgbackrest",
+                ],
+            )
+            started_at = self._docker(
+                "inspect", "--format", "{{.State.StartedAt}}", server
+            ).stdout.strip()
+            for action in (harness.restart_container, harness.stop_container):
+                with self.assertRaises(RuntimeError) as caught:
+                    action(server)
+                self.assertIn("/srv/pgbackrest", str(caught.exception))
+                self.assertIn("stop_nfs_share", str(caught.exception))
+                self.assertEqual(
+                    self._docker(
+                        "inspect", "--format", "{{.State.Running}}", server
+                    ).stdout.strip(),
+                    "true",
+                )
+                self.assertEqual(
+                    self._docker(
+                        "inspect", "--format", "{{.State.StartedAt}}", server
+                    ).stdout.strip(),
+                    started_at,
+                )
+            harness.stop_nfs_share(server)
+            harness.restart_container(server, timeout=120)
+            self.assertEqual(
+                self._docker(
+                    "inspect", "--format", "{{.State.Running}}", server
+                ).stdout.strip(),
+                "true",
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
     def test_server_leaves_the_host_console_alone(self) -> None:
         harness = DockerHarness(image=self.image.name)
         with harness:
