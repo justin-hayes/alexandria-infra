@@ -21,7 +21,8 @@ it, go back; hard stops go to the Way back immediately.
 ## Prerequisites
 
 - The trusted control machine, which is also the Compose host, with:
-  - a clean `/home/justin/Code/alexandria-infra` checkout on `main`, `python3`,
+  - a clean `/home/justin/Code/alexandria-infra` checkout on `main`, `python3`
+    with the `kubernetes==32.0.1` package that `verify_platform.py` needs,
     `kubectl`, `curl`, `git`, `gh` signed in, `docker` with the live Compose
     project, `psql`, `jq`, and `argocd` if the CLI is used;
   - the existing private git-ignored `tofu/external/terraform.tfvars` in the
@@ -245,9 +246,11 @@ marked ready to merge, stop before stopping Compose; do not merge it.
 
 Identify the last change to Mouseion from the database, before choosing the
 restore point. The `.env` file is sourced without printing it; the first query
-takes the newest timestamp in any Mouseion table, which is after the last object
-write because Mouseion writes an object before committing the database reference
-to it ([Garage test restore](../garage/backup-and-recovery.md#test-restore)):
+takes the newest timestamp that is not in the future in any Mouseion table. It
+ignores future times, such as when a session expires, and the job queue's own
+heartbeat tables, which change every few minutes. The result is after the last
+object write because Mouseion writes an object before committing the database
+reference to it ([Garage test restore](../garage/backup-and-recovery.md#test-restore)):
 
 ```bash
 cd /home/justin/Code/mouseion
@@ -258,14 +261,17 @@ cd /home/justin/Code/mouseion
   PGPASSWORD="$MOUSEION_DB_PASSWORD" PGTZ=UTC psql \
     "host=$MOUSEION_DB_HOST port=5432 dbname=mouseion user=mouseion sslmode=verify-full sslrootcert=$MOUSEION_DB_CA_FILE" \
     -Atqc "SELECT max((xpath('/row/m/text()', query_to_xml(
-      format('SELECT max(%I) AS m FROM %I.%I', column_name, table_schema, table_name),
+      format('SELECT max(%1\$I) FILTER (WHERE %1\$I <= now()) AS m FROM %2\$I.%3\$I',
+        column_name, table_schema, table_name),
       false, true, '')))[1]::text::timestamptz)
       FROM information_schema.columns c
       JOIN information_schema.tables t USING (table_schema, table_name)
       WHERE c.table_schema = 'public'
         AND t.table_type = 'BASE TABLE'
         AND c.data_type = 'timestamp with time zone'
-        AND c.column_name LIKE '%\_at'" \
+        AND c.column_name LIKE '%\_at'
+        AND c.table_name NOT IN ('river_client', 'river_client_queue',
+          'river_leader', 'river_queue')" \
     -c 'SELECT version, dirty FROM schema_migrations' \
     -c 'SELECT archived_count, last_archived_time, failed_count, last_failed_time FROM pg_stat_archiver'
 )
@@ -396,12 +402,13 @@ Then confirm the new address serves before declaring the outage over:
 ```bash
 REMAINING=$(( $(date -u -d "$(cat ~/.cache/scratch/move-mouseion/deadline)" +%s) - $(date -u +%s) ))
 [ "$REMAINING" -gt 0 ]
-curl --max-time "$REMAINING" -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://mouseion.apps.justinhayes.me/ &&
+curl --max-time "$REMAINING" -sS -o /dev/null -w '%{http_code} %{ssl_verify_result}\n' https://mouseion.apps.justinhayes.me/login &&
   date -u +%FT%TZ | tee ~/.cache/scratch/move-mouseion/restored
 ```
 
-The curl line prints a 2xx or 3xx HTTP status and certificate verification
-result `0`; `000`, a 5xx status, an untrusted certificate or a timeout before
+The curl line prints `200 0`: the sign-in page loads and the certificate
+verification result is `0`. Do not test `/`, which answers a signed-out `curl`
+with 401. `000`, a 5xx status, an untrusted certificate or a timeout before
 the deadline goes to the Way back. The outage ends at the recorded `restored`
 time, when the web Pod is Ready and the new address serves; the remaining checks
 below run after service restoration and do not extend the outage. Record the

@@ -1443,6 +1443,8 @@ class PlatformRunbookTests(unittest.TestCase):
             "Identify the last change to Mouseion",
             "query_to_xml",
             "information_schema.columns",
+            "<= now()",
+            "NOT IN ('river_client'",
             "schema_migrations",
             "pg_stat_archiver",
             "at or after the last change",
