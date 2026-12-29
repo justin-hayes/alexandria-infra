@@ -628,16 +628,11 @@ is made before acceptance. Go back if a check fails and one source-level
 corrective attempt or the 60-minute budget from stopping Compose, whichever comes
 first, does not solve it (`LIFE-05`).
 
-If the activation pull request was never merged, skip steps 1, 2 and 5 and
+If the activation pull request was never merged, skip steps 1 and 2 and
 continue from step 3. On either path, do step 3 before starting Compose and do
-step 6 before declaring recovery complete.
+step 5 before declaring recovery complete.
 
-1. Revert the activation pull request in `alexandria-platform`, but keep the
-   `mouseion` AppProject source permission while Application `mouseion` is still
-   live. Argo CD validates the Application against its project when it confirms
-   the Application's deletion, so removing the project's
-   `ghcr.io/justin-hayes/mouseion` source first would make the confirmation
-   fail, as in [the Metrics Server rollback](rollback-or-rebuild.md#give-metrics-server-back-to-k3s).
+1. Revert the activation pull request in `alexandria-platform`:
 
    ```bash
    cd /home/justin/Code/alexandria-platform
@@ -646,25 +641,22 @@ step 6 before declaring recovery complete.
    git switch -c revert-move-mouseion
    MERGE=$(gh pr view 68 --repo justin-hayes/alexandria-platform --json mergeCommit --jq .mergeCommit.oid)
    git revert --no-edit "$MERGE"
-   git checkout "$MERGE" -- clusters/homelab/bootstrap/projects.yaml
-   git commit --amend --no-edit
    python3 scripts/validate_repository.py all
    ```
 
-   The checkout and amend revert the Application, route and namespace labels
-   while leaving the `mouseion` project's `sourceRepos` entry
-   `ghcr.io/justin-hayes/mouseion` in place. `validate_repository.py all` must
-   exit 0 before pushing. If `git revert` reports a conflict, resolve it in the
-   revert pull request by restoring the declaration from before the activation
-   while keeping that project source permission and later unrelated changes;
-   never merge with conflict markers, and never edit live resources instead.
+   The revert removes the Application, route and namespace labels.
+   `validate_repository.py all` must exit 0 before pushing. If `git revert`
+   reports a conflict, resolve it in the revert pull request by restoring the
+   declaration from before the activation while keeping later unrelated
+   changes; never merge with conflict markers, and never edit live resources
+   instead.
 
    Push, open the pull request, and wait for its checks:
 
    ```bash
    cd /home/justin/Code/alexandria-platform
    git push -u origin revert-move-mouseion
-   gh pr create --base main --title "Go back to Compose Mouseion" --body "Reverts the Mouseion activation merged in #68 except the mouseion project source permission, which stays until Application mouseion deletion is confirmed."
+   gh pr create --base main --title "Go back to Compose Mouseion" --body "Reverts the Mouseion activation merged in #68."
    gh pr checks revert-move-mouseion --watch
    ```
 
@@ -689,8 +681,7 @@ step 6 before declaring recovery complete.
    argocd app confirm-deletion mouseion
    ```
 
-   The `mouseion` project source kept in step 1 lets the second confirmation
-   pass. Wait for the Application to disappear:
+   Wait for the Application to disappear:
 
    ```bash
    cd /home/justin/Code/alexandria-infra
@@ -752,47 +743,7 @@ step 6 before declaring recovery complete.
    `https://mouseion.apps.justinhayes.me`; change every client back before
    declaring recovery complete.
 
-5. Only if step 1 ran, remove the temporary `mouseion` project source permission
-   in a follow-up `alexandria-platform` pull request now that the Application is
-   gone. In `clusters/homelab/bootstrap/projects.yaml`, change the `mouseion`
-   project's `sourceRepos` entry `ghcr.io/justin-hayes/mouseion` back to
-   `oci://ghcr.io/justin-hayes/mouseion/chart` and restore its pre-activation
-   description:
-
-   ```bash
-   cd /home/justin/Code/alexandria-platform
-   git switch main
-   git pull --ff-only
-   git switch -c revert-mouseion-project
-   ```
-
-   Edit that file, then validate in the same checkout:
-
-   ```bash
-   cd /home/justin/Code/alexandria-platform
-   python3 scripts/validate_repository.py all
-   ```
-
-   `validate_repository.py all` must exit 0 before pushing. Push, open the
-   follow-up pull request, wait for its checks, and merge it:
-
-   ```bash
-   cd /home/justin/Code/alexandria-platform
-   git push -u origin revert-mouseion-project
-   gh pr create --base main --title "Restore the mouseion AppProject source" --body "Removes the temporary mouseion project source permission kept for the Application deletion confirmation."
-   gh pr checks revert-mouseion-project --watch
-   ```
-
-   All checks pass before merging; if a check fails, stop and fix it. Only then:
-
-   ```bash
-   cd /home/justin/Code/alexandria-platform
-   gh pr merge revert-mouseion-project --squash
-   git switch main
-   git pull --ff-only
-   ```
-
-6. On either path, rerun local validation and the applicable readiness gates
+5. On either path, rerun local validation and the applicable readiness gates
    before declaring recovery complete:
 
    ```bash
@@ -806,12 +757,21 @@ step 6 before declaring recovery complete.
 
    `validate_repository.py all` exits 0; `PlatformReady` ends with
    `PlatformReady: granted` and exits 0; `MouseionReady` ends with
-   `MouseionReady: withheld` and exits 1, with exactly the three allowlisted
-   `FAIL` lines `mouseion-active`, `mouseion-deployed` and `mouseion-serving`.
-   Any other result stops: fix the declaration and repeat this step before
-   declaring recovery complete. The two `--report` outputs are the `LIFE-03`
-   sanitized recovery reports; commit them and the failed-move evidence as
-   described in the next section.
+   `MouseionReady: withheld` and exits 1, with exactly three `FAIL` lines:
+   `mouseion-active`, `mouseion-deployed` and `mouseion-serving`. Whether they
+   carry an allowlist marker depends on when the move is undone:
+
+   - before step 9 removed the three entries from
+     `docs/validation/readiness-allowlist.json`, each line ends
+     `[allowlisted: https://github.com/justin-hayes/alexandria-infra/issues/308]`;
+   - after that removal, the same three lines have no allowlist marker. This is
+     expected while Mouseion is on Compose: do not add the entries back.
+
+   Either way `MouseionReady` stays withheld until Mouseion is deployed and
+   serving on the cluster again, by repeating the move. Any other result stops:
+   fix the declaration and repeat this step before declaring recovery complete.
+   The two `--report` outputs are the `LIFE-03` sanitized recovery reports;
+   commit them and the failed-move evidence as described in the next section.
 
 Record a failed move as evidence as in the next section; the move ticket stays
 open.
@@ -836,9 +796,10 @@ refusal; the address changes and browser sign-ins; the move-day removal of the
 three allowlist entries and the `MouseionReady: granted` result with the empty
 allowlist; every hard gate; and, for a failed move, the reason and the way-back
 results, including the local validation, the recovered `PlatformReady: granted`
-and `MouseionReady: withheld` results (`mouseion-active`, `mouseion-deployed`
-and `mouseion-serving` allowlisted), client-address restoration and the
-committed sanitized recovery reports. The seven-day acceptance evidence in
+and `MouseionReady: withheld` results (the three failing gates
+`mouseion-active`, `mouseion-deployed` and `mouseion-serving`, and whether each
+was allowlisted), client-address restoration and the committed sanitized
+recovery reports. The seven-day acceptance evidence in
 `alexandria-infra#311` records both the move-day `MouseionReady: granted` verdict
 and the second `MouseionReady: granted` verdict at least seven days later. If a
 generated verifier report is committed,

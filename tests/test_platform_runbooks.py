@@ -1286,29 +1286,38 @@ class PlatformRunbookTests(unittest.TestCase):
             "docker compose up -d web nlp",
         )
 
-    def test_move_mouseion_way_back_keeps_project_source_until_deletion_confirmed(
+    def test_move_mouseion_way_back_reverts_without_project_source_steps(
         self,
     ) -> None:
         back = self.runbook_texts["move-mouseion.md"].split("## Rollback or rebuild")[1]
         back = back.split("## Retained evidence")[0]
-        flat = flat_text(back)
-        self.assertIn(
-            'git checkout "$MERGE" -- clusters/homelab/bootstrap/projects.yaml',
+        for absent in (
+            "git checkout",
+            "--amend",
+            "revert-mouseion-project",
+            "projects.yaml",
+            "AppProject",
+            "project source",
+        ):
+            self.assertNotIn(absent, back)
+        assert_order(
+            self,
             back,
+            'git revert --no-edit "$MERGE"',
+            "python3 scripts/validate_repository.py all",
+            "gh pr checks revert-move-mouseion --watch",
+            "gh pr merge revert-move-mouseion --squash",
+            "argocd app confirm-deletion root",
+            "argocd app confirm-deletion mouseion",
         )
-        self.assertIn("Argo CD validates the Application against its project", flat)
-        self.assertLess(
-            back.index("argocd app confirm-deletion mouseion"),
-            back.index("oci://ghcr.io/justin-hayes/mouseion/chart"),
-        )
-        self.assertIn("follow-up", flat)
+        self.assertIn("never merge with conflict markers", flat_text(back))
 
     def test_move_mouseion_way_back_guards_both_paths_and_revalidates(self) -> None:
         move = self.runbook_texts["move-mouseion.md"]
         back = move.split("## Rollback or rebuild")[1].split("## Retained evidence")[0]
         flat = flat_text(back)
         self.assertIn(
-            "If the activation pull request was never merged, skip steps 1, 2 and 5 "
+            "If the activation pull request was never merged, skip steps 1 and 2 "
             "and continue from step 3.",
             flat,
         )
@@ -1332,8 +1341,8 @@ class PlatformRunbookTests(unittest.TestCase):
         for block in validation_blocks:
             for forbidden in ("git push", "gh pr create", "gh pr merge"):
                 self.assertNotIn(forbidden, block)
-        step6 = back[back.index("6. On either path") :]
-        flat_step6 = flat_text(step6)
+        step5 = back[back.index("5. On either path") :]
+        flat_step5 = flat_text(step5)
         for expected in (
             "python3 scripts/validate_repository.py all",
             "python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/",
@@ -1345,10 +1354,21 @@ class PlatformRunbookTests(unittest.TestCase):
             "mouseion-serving",
             "LIFE-03",
         ):
-            self.assertIn(expected, flat_step6)
+            self.assertIn(expected, flat_step5)
+        assert_order(
+            self,
+            flat_step5,
+            "exactly three `FAIL` lines",
+            "before step 9 removed the three entries",
+            "[allowlisted: https://github.com/justin-hayes/alexandria-infra/issues/308]",
+            "after that removal, the same three lines have no allowlist marker",
+            "do not add the entries back",
+            "`MouseionReady` stays withheld",
+        )
+        self.assertNotIn("three allowlisted", flat_step5)
         self.assertLess(
-            flat_step6.index("python3 scripts/validate_repository.py all"),
-            flat_step6.index("PlatformReady --report"),
+            flat_step5.index("python3 scripts/validate_repository.py all"),
+            flat_step5.index("PlatformReady --report"),
         )
         for expected in (
             "point every client back",
@@ -1383,8 +1403,10 @@ class PlatformRunbookTests(unittest.TestCase):
             "seven-day acceptance evidence in `alexandria-infra#311`",
             "second `MouseionReady: granted` verdict at least seven days later",
             "recovered `PlatformReady: granted` and `MouseionReady: withheld` results",
+            "and whether each was allowlisted",
         ):
             self.assertIn(expected, evidence)
+        self.assertNotIn("`mouseion-serving` allowlisted", evidence)
 
     def test_move_mouseion_merge_check_stops_before_ready_and_merge(self) -> None:
         move = self.runbook_texts["move-mouseion.md"]
