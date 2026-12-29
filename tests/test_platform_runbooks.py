@@ -218,8 +218,9 @@ case "$1" in
       cat "$REPLACE_JSON"
     elif [ "$2" = -json ]; then cat "$PLAN_JSON"; else cat "$plan"; fi ;;
   apply)
-    [ -f "$2" ] && [ -z "${FAIL_APPLY:-}" ] || exit 1
-    echo "applied: $(cat "$2")" >> "$STUB_LOG" ;;
+    plan="${@: -1}"
+    [ -f "$plan" ] && [ -z "${FAIL_APPLY:-}" ] || exit 1
+    echo "applied: $(cat "$plan")" >> "$STUB_LOG" ;;
 esac
 """
 
@@ -1824,7 +1825,10 @@ class ReplacementPlanTests(RebuildRunner):
         self.stub("python3", '#!/usr/bin/env bash\necho "$*" >> "$STUB_LOG"\n')
         self.nodes = one_block(self.text, "NODES='node01 node02 node03'")
         self.plan = one_block(self.text, "plan_replacement $NODES")
-        self.apply = one_block(self.text, 'tofu apply "$HOME/.cache/scratch/switch-to-talos/rebuild.plan"')
+        self.apply = one_block(
+            self.text,
+            'tofu apply -parallelism=1 "$HOME/.cache/scratch/switch-to-talos/rebuild.plan"',
+        )
         self.saved = self.scratch / "rebuild.plan"
 
     def review(self, *before: str, **env: str) -> subprocess.CompletedProcess[str]:
@@ -1870,10 +1874,34 @@ class ReplacementPlanTests(RebuildRunner):
         self.assertEqual(
             plan,
             "plan -var running_nodes=none "
-            + " ".join(f"-replace={talos(node)}" for node in NODES)
+            + " ".join(
+                f"-replace={talos(node, resource)}"
+                for node in NODES
+                for resource in (
+                    "vm.vm",
+                    "firewall_options.vm",
+                    "firewall_rules.allowed_sources",
+                )
+            )
             + f" -out={self.saved}",
         )
         self.assertEqual(self.scratch.stat().st_mode & 0o777, 0o700)
+
+    def test_only_the_replacement_apply_runs_one_vm_at_a_time(self) -> None:
+        applies = [
+            line.strip()
+            for line in self.text.splitlines()
+            if line.strip().startswith("tofu apply")
+        ]
+        expected = (
+            'tofu apply -parallelism=1 '
+            '"$HOME/.cache/scratch/switch-to-talos/rebuild.plan"'
+        )
+        self.assertEqual(len(applies), 3)
+        self.assertEqual(
+            [line for line in applies if "-parallelism" in line], [expected]
+        )
+        self.assertIn(expected, self.apply)
 
     def test_a_wrong_or_incomplete_replacement_is_refused(self) -> None:
         good = replacement()
@@ -1927,6 +1955,8 @@ class ReplacementPlanTests(RebuildRunner):
         self.assertEqual(
             plan,
             f"plan -var running_nodes=none -replace={talos('node02')}"
+            f" -replace={talos('node02', 'firewall_options.vm')}"
+            f" -replace={talos('node02', 'firewall_rules.allowed_sources')}"
             f' -target=module.talos_vm["node02"] -out={self.saved}',
         )
         self.log.write_text("", encoding="utf-8")
