@@ -7815,18 +7815,11 @@ class VerifyPlatformTests(unittest.TestCase):
             self.assertIn(f'"{address}/32"', sources)
         self.assertEqual(sorted(rules["talos"]), sorted(talos.values()))
 
-        k3s = dict(
-            re.findall(
-                entry.replace("{field}", "ipv4"),
-                block(read("tofu/variables.tf"), 'variable "nodes"', "\n}\n"),
-            )
-        )
-        self.assertEqual(sorted(k3s), sorted(talos))
         children = yaml.safe_load(read("ansible/inventory.yml"))["all"]["children"]
         groups = children["k3s_cluster"]["children"]
         hosts = [host for group in groups.values() for host in group["hosts"]]
-        self.assertEqual(sorted(hosts), sorted(k3s.values()))
-        self.assertEqual(sorted(rules["k3s"]), sorted(k3s.values()))
+        self.assertEqual(sorted(hosts), sorted(talos.values()))
+        self.assertEqual(sorted(rules["k3s"]), sorted(talos.values()))
 
     def test_node_firewall_malformed_recorded_answers_exit_two(self) -> None:
         for platform, required in (("k3s", 22), ("talos", 50000)):

@@ -1,8 +1,8 @@
 output "nodes" {
   value = {
-    for k, v in module.vm : k => {
-      name = v.vm_name
-      ip   = var.nodes[k].ipv4
+    for k, v in local.talos_nodes : k => {
+      name = v.name
+      ip   = split("/", v.address)[0]
     }
   }
 }

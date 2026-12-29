@@ -198,16 +198,23 @@ def node_addresses(module: str) -> set[str]:
     }
 
 
+# What the stub adds to a command that ran with the stopped Nodes' override file.
+STOPPED = ' with module "talos_vm" { started = false on_boot = false }'
+
 # A plan file holds the arguments it was planned with, so a test can tell which
 # plan was shown or applied. `show -json` answers with the test's recorded plan,
 # REPLACE_JSON for a plan of a replacement, or STATE_JSON without a plan file.
 TOFU_STUB = """#!/usr/bin/env bash
-echo "$*" >> "$STUB_LOG"
+with=
+if [ -f stopped_override.tf ]; then
+  with=" with $(tr -s ' \\n' ' ' < stopped_override.tf | sed 's/ $//')"
+fi
+echo "$*$with" >> "$STUB_LOG"
 case "$1" in
   plan)
     [ -z "${FAIL_PLAN:-}" ] || exit 1
     for argument in "$@"; do
-      case "$argument" in -out=*) printf '%s\\n' "$*" > "${argument#-out=}" ;; esac
+      case "$argument" in -out=*) printf '%s\\n' "$*$with" > "${argument#-out=}" ;; esac
     done ;;
   show)
     [ -z "${FAIL_SHOW:-}" ] || exit 1
@@ -1814,8 +1821,12 @@ class RebuildRunner(BlockRunner):
         self.scratch = self.home / ".cache/scratch/switch-to-talos"
         self.helpers = (
             one_block(self.text, "plan_changes() {"),
+            one_block(self.text, "stopped_nodes() {"),
             one_block(self.text, "plan_replacement() {"),
         )
+
+    def assert_no_override_left(self) -> None:
+        self.assertEqual(list(self.repo.rglob("stopped_override.tf")), [])
 
 
 class ReplacementPlanTests(RebuildRunner):
@@ -1869,10 +1880,11 @@ class ReplacementPlanTests(RebuildRunner):
         ]
         self.assertEqual(
             plan,
-            "plan -var running_nodes=none "
+            "plan "
             + " ".join(f"-replace={talos(node)}" for node in NODES)
-            + f" -out={self.saved}",
+            + f" -out={self.saved}{STOPPED}",
         )
+        self.assert_no_override_left()
         self.assertEqual(self.scratch.stat().st_mode & 0o777, 0o700)
 
     def test_a_wrong_or_incomplete_replacement_is_refused(self) -> None:
@@ -1911,6 +1923,7 @@ class ReplacementPlanTests(RebuildRunner):
                 self.scratch.mkdir(parents=True, exist_ok=True)
                 self.saved.write_text("old\n", encoding="utf-8")
                 self.assert_refused(self.review(**env))
+                self.assert_no_override_left()
 
     def test_one_node_is_replaced_with_the_others_out_of_the_plan(self) -> None:
         update = (DOCS / "update-talos-nodes.md").read_text(encoding="utf-8")
@@ -1926,8 +1939,8 @@ class ReplacementPlanTests(RebuildRunner):
         ]
         self.assertEqual(
             plan,
-            f"plan -var running_nodes=none -replace={talos('node02')}"
-            f' -target=module.talos_vm["node02"] -out={self.saved}',
+            f"plan -replace={talos('node02')}"
+            f' -target=module.talos_vm["node02"] -out={self.saved}{STOPPED}',
         )
         self.log.write_text("", encoding="utf-8")
         self.set_plan()
@@ -1937,7 +1950,7 @@ class ReplacementPlanTests(RebuildRunner):
             self.log.read_text(encoding="utf-8").splitlines(),
         )
 
-        # Without the target, `none` stops the other two: refused.
+        # Without the target, the override stops the other two: refused.
         stop = change(talos("node01"), {"started": True}, {"started": False, "on_boot": False})
         self.set_plan(*replacement(("node02",)), stop)
         self.assert_refused(self.review(one, "TARGET=()"))
@@ -2238,15 +2251,16 @@ class TalosRebuildTests(RebuildRunner):
         self.assertIn("Never configure a Node that the LAN can reach", flat)
         self.scratch.mkdir(parents=True, mode=0o700)
         result = self.run_blocks(
-            one_block(self.text, "plan_changes() {"),
-            one_block(probe, "running_nodes=none"),
+            *self.helpers,
+            one_block(probe, "stopped_nodes plan_changes none"),
             one_block(probe, "none.plan\""),
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(
-            f"applied: plan -var running_nodes=none -out={self.scratch}/none.plan",
+            f"applied: plan -out={self.scratch}/none.plan{STOPPED}",
             self.log.read_text(encoding="utf-8"),
         )
+        self.assert_no_override_left()
 
     def test_every_block_of_a_rebuild_runs_in_order(self) -> None:
         record = '#!/usr/bin/env bash\necho "{name} $* in ${{PWD##*/}}" >> "$STUB_LOG"\n'
@@ -2339,7 +2353,10 @@ class TalosRebuildTests(RebuildRunner):
             "issue-readonly  in repo",
         ):
             self.assertIn(expected, log)
-        self.assertIn("applied: plan -var running_nodes=none -replace=", log)
+        [replaced] = [x for x in log.splitlines() if x.startswith("applied: plan -replace=")]
+        self.assertTrue(replaced.endswith(STOPPED), replaced)
+        self.assertIn(f"applied: plan -out={self.scratch}/talos.plan\n", log)
+        self.assert_no_override_left()
         self.assertIn("replaces exactly what was asked", result.stdout)
         self.assertEqual(result.stdout.count(": stopped and firewalled"), 3)
         self.assertEqual(list((self.repo / "tofu").glob("*.plan")), [])
@@ -2481,8 +2498,7 @@ class TalosEverydayRunbookTests(BlockRunner):
 
     def test_the_build_spec_creates_vms_only_on_an_empty_host(self) -> None:
         text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
-        for link in ("switch-to-talos.md", "rebuild-from-empty-nodes.md"):
-            self.assertIn(f"(../platform/{link})", text)
+        self.assertIn("(../platform/rebuild-from-empty-nodes.md)", text)
         self.assertLess(text.index("qm list"), text.index("tofu apply"))
         check = one_block(text, "qm list")
         header = "VMID NAME STATUS\\n"
@@ -2502,11 +2518,16 @@ class TalosEverydayRunbookTests(BlockRunner):
         self.assertIn("STOP", result.stdout)
         self.assertNotIn("no Node VM exists", result.stdout)
 
-        self.run_blocks(one_block(text, "tofu apply"), stdin="throwaway-token\n")
+        helper = one_block(text, "stopped_nodes() {")
+        self.assertEqual(
+            helper, one_block(self.read("rebuild-from-empty-nodes.md"), "stopped_nodes() {")
+        )
+        self.run_blocks(helper, one_block(text, "tofu apply"), stdin="throwaway-token\n")
         self.assertEqual(
             self.log.read_text(encoding="utf-8").splitlines(),
-            ["init", "apply -var running_nodes=none"],
+            ["init", f"apply{STOPPED}"],
         )
+        self.assertFalse((self.repo / "tofu/stopped_override.tf").exists())
 
     def test_a_lost_host_keeps_the_new_state_and_joins_the_rebuild(self) -> None:
         text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
@@ -2621,6 +2642,7 @@ class LostHostTests(BlockRunner):
                 result = self.run_blocks(
                     self.block("recovery_bundle.py restore"),
                     'echo "STATE: $(ls tofu/*.tfstate* 2>/dev/null)"',
+                    self.block("stopped_nodes() {"),
                     self.block("tofu apply"),
                     self.block("recovery_bundle.py create"),
                     stdin="throwaway-token\n",

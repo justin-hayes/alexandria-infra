@@ -65,8 +65,8 @@ checkout. The canonical trusted checkout is
   state and variable file from both `tofu/` and `tofu/external/`, the manifest,
   and `recovery/non-secret-inputs.json`.
 - `tofu/main.tf`: the Talos VMs are `module.talos_vm[...]`, and the pinned Talos
-  image is `proxmox_download_file.talos_image`. The `running_nodes` default in
-  `tofu/variables.tf` is `talos`.
+  image is `proxmox_download_file.talos_image`. The committed configuration
+  always runs the Talos VMs.
 - `ansible/inventory.yml` and `ansible/group_vars/all/vars.yml`: the pinned
   substrate values (the Talos and Kubernetes pins, Cilium `1.20.6`, Gateway API
   `v1.6.3`, Argo CD chart `10.20.14` and `v3.6.7`, context `alexandria-talos`).
@@ -262,7 +262,22 @@ holds an older one. A `talos-node` VM that an interrupted apply of this rebuild
 left behind holds nothing: remove it with `qm destroy <vmid>`.
 
 A new VM's firewall is set only after the VM exists, so the replacements are
-created stopped, with `running_nodes=none`. Name the Nodes to replace:
+created stopped. The committed configuration always starts the Nodes. Define
+`stopped_nodes`, which runs one command in `tofu/` with a temporary override file
+that stops them, and removes the file afterwards:
+
+```bash
+stopped_nodes() {
+  (
+    trap 'rm -f stopped_override.tf' EXIT
+    printf 'module "talos_vm" {\n  started = false\n  on_boot = false\n}\n' \
+      >stopped_override.tf && "$@"
+  )
+}
+```
+
+If the terminal closes while it runs, delete `tofu/stopped_override.tf` before
+any other plan; `git status --short` lists it. Name the Nodes to replace:
 
 ```bash
 NODES='node01 node02 node03'
@@ -283,7 +298,7 @@ plan_replacement() {
       replace+=("-replace=module.talos_vm[\"$node\"].proxmox_virtual_environment_vm.vm")
     done
     [ "$#" -gt 0 ] && install -d -m 0700 "${plan%/*}" && rm -f "$plan" &&
-      tofu plan -var running_nodes=none "${replace[@]}" "${TARGET[@]}" -out="$plan" &&
+      stopped_nodes tofu plan "${replace[@]}" "${TARGET[@]}" -out="$plan" &&
       tofu show -json "$plan" | jq -er '
         if .format_version == null then error("not a plan") else . end
         | ["delete,create", "create,delete", "create"] as $new
@@ -374,7 +389,7 @@ PY
 ```
 
 Each VM is `stopped and firewalled`. After `STOP`, start none. Then start them
-with the committed value, `talos`, with no `-var` and no `-target`:
+with the committed configuration, without `stopped_nodes` and with no `-target`:
 
 ```bash
 cd tofu
@@ -423,7 +438,7 @@ Node that the LAN can reach. Stop the Talos VMs at once:
 ```bash
 cd tofu
 tofu init
-plan_changes none -var running_nodes=none
+stopped_nodes plan_changes none
 ```
 
 This plan may contain only the three Talos VMs, each as `update` and each only
@@ -675,8 +690,7 @@ python3 scripts/recovery_bundle.py verify
   step does not list, above all one that changes `db01` or `obj01`. Never start a
   new VM that the Proxmox check has not passed.
 - A `db01` probe that answers. Never configure a Node that the LAN can reach.
-- Never run `playbooks/site.yml` without `--limit localhost`, and never start a
-  k3s VM beside the Talos VMs: two machines would claim one address.
+- Never run `playbooks/site.yml` without `--limit localhost`.
 - Any forbidden legacy datapath resource after the rebuild: Traefik, ServiceLB,
   Flannel, or kube-proxy. This is ambiguous datapath state (`BOOT-07`); replace
   the VMs again rather than editing the live datapath.
