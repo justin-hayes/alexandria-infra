@@ -16,8 +16,6 @@ object_store_apps:
     access_key_id_key: mouseion.object-store.access-key-id
     secret_access_key_key: mouseion.object-store.secret-access-key
     clients:
-      - name: dev01
-        address: 192.168.0.100
       - name: node01
         address: 192.168.0.10
       - name: node02

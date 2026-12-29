@@ -83,7 +83,7 @@ resource "tailscale_acl" "tailnet" {
         {
           src    = var.tailnet_operator_login
           proto  = "tcp"
-          accept = ["dev01:22", "mouseion:443"]
+          accept = ["dev01:22"]
         },
       ],
       [
