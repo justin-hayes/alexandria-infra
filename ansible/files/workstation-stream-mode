@@ -1,0 +1,64 @@
+#!/usr/bin/env python3
+"""Set the KDE virtual output to a Sunshine client's mode and scale."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import sys
+
+WHOLE_POSITIVE = re.compile(r"^[0-9]+$")
+
+
+def positive_whole(name: str) -> int | None:
+    raw = os.environ.get(name)
+    if raw is None:
+        return None
+    text = raw.strip()
+    if not WHOLE_POSITIVE.fullmatch(text):
+        return None
+    value = int(text)
+    if value <= 0:
+        return None
+    return value
+
+
+def main() -> int:
+    width = positive_whole("SUNSHINE_CLIENT_WIDTH")
+    height = positive_whole("SUNSHINE_CLIENT_HEIGHT")
+    fps = positive_whole("SUNSHINE_CLIENT_FPS")
+    if width is None or height is None or fps is None:
+        print(
+            "SUNSHINE_CLIENT_WIDTH, SUNSHINE_CLIENT_HEIGHT and "
+            "SUNSHINE_CLIENT_FPS must be whole positive numbers",
+            file=sys.stderr,
+        )
+        return 2
+    output = os.environ.get("WORKSTATION_DISPLAY_OUTPUT", "Virtual-workstation")
+    scale = 2 if height >= 1600 else 1
+    commands = [
+        f"output.{output}.addCustomMode.{width}.{height}.{fps * 1000}.full",
+        f"output.{output}.mode.{width}x{height}@{fps}",
+        f"output.{output}.scale.{scale}",
+    ]
+    for command in commands:
+        try:
+            result = subprocess.run(
+                ["kscreen-doctor", command],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+        except OSError as error:
+            print(f"could not run kscreen-doctor: {error}", file=sys.stderr)
+            return 1
+        if result.returncode != 0:
+            if result.stderr:
+                print(result.stderr, end="", file=sys.stderr)
+            return result.returncode
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

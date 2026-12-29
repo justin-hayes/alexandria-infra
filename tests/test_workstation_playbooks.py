@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import hashlib
 import json
 import os
 import re
@@ -50,10 +51,15 @@ SYNTAX_CHECK_COMMANDS = (
 )
 TEST_MAC = "02:00:00:00:00:01"
 GATE_LINE_PATTERN = re.compile(
-    r'"msg": "((?:ssh|ports|wake-armed|nvidia|desktop-session|display): '
+    r'"msg": "((?:ssh|ports|wake-armed|nvidia|desktop-session|display|sunshine): '
     r'(?:PASS|FAIL \([^"]*\)))"'
 )
 DISPLAY_HELPER = ROOT / "ansible/files/workstation-display-configure"
+SUNSHINE_WAIT_HELPER = ROOT / "ansible/files/workstation-wait-for-display"
+SUNSHINE_STREAM_MODE = ROOT / "ansible/files/workstation-stream-mode"
+SUNSHINE_VERSION = "2026.914.233613"
+SUNSHINE_VERSION_OUTPUT = f"Sunshine version v{SUNSHINE_VERSION}\n"
+SUNSHINE_PASSWORD_SENTINEL = "test-sunshine-admin-password-sentinel"
 DISPLAY_OUTPUTS_OK = (
     "Output: 1 Virtual-workstation 01234567-89ab-cdef-0123-456789abcdef\n"
     "\tenabled\n"
@@ -910,7 +916,7 @@ class WorkstationPlaybookTests(unittest.TestCase):
         )
 
     def write_ssh_stub(self) -> None:
-        desktop_handlers = '''elif command == "id":
+        desktop_handlers = f'''elif command == "id":
     if remote[1:] == ["-u", "desktop"]:
         emit("SSH_STUB_DESKTOP_UID", "1000")
         raise SystemExit(int(os.environ.get("SSH_STUB_DESKTOP_UID_RC", "0")))
@@ -944,6 +950,16 @@ elif command == "sudo":
             raise SystemExit(
                 int(os.environ.get("SSH_STUB_DISPLAY_SERVICE_RC", "0"))
             )
+        if subcommand == [
+            "systemctl",
+            "--user",
+            "is-active",
+            "app-dev.lizardbyte.app.Sunshine.service",
+        ]:
+            emit("SSH_STUB_SUNSHINE_SERVICE", "active")
+            raise SystemExit(
+                int(os.environ.get("SSH_STUB_SUNSHINE_SERVICE_RC", "0"))
+            )
         if subcommand == ["kscreen-doctor", "-o"]:
             emit(
                 "SSH_STUB_DISPLAY_OUTPUTS",
@@ -952,6 +968,12 @@ elif command == "sudo":
             raise SystemExit(
                 int(os.environ.get("SSH_STUB_DISPLAY_OUTPUTS_RC", "0"))
             )
+elif command == "sunshine":
+    if remote[1:] == ["--version"]:
+        emit("SSH_STUB_SUNSHINE_VERSION", "Sunshine version v{SUNSHINE_VERSION}\\n")
+        raise SystemExit(
+            int(os.environ.get("SSH_STUB_SUNSHINE_VERSION_RC", "0"))
+        )
 '''
         stub_source = SSH_STUB.replace(
             'sys.stderr.write(f"stub ssh: unexpected command {remote!r}\\n")',
@@ -1072,7 +1094,17 @@ elif command == "sudo":
         self.assertEqual(variables["workstation_ssh_port"], 22)
         self.assertEqual(variables["workstation_ssh_timeout"], 180)
         self.assertEqual(variables["workstation_ssh_user"], "justin")
-        self.assertEqual(variables["workstation_allowed_ports"], ["22/tcp"])
+        self.assertEqual(
+            variables["workstation_allowed_ports"],
+            [
+                "22/tcp",
+                "47984/tcp",
+                "47989/tcp",
+                "48010/tcp",
+                "47998-48000/udp",
+            ],
+        )
+        self.assertNotIn("47990/tcp", variables["workstation_allowed_ports"])
         self.assertEqual(
             variables["workstation_forbidden_tcp_ports"],
             [111, 631, 3389, 5900, 47990],
@@ -1081,8 +1113,34 @@ elif command == "sudo":
         self.assertEqual(
             variables["workstation_display_output_name"], "Virtual-workstation"
         )
+        self.assertEqual(
+            variables["workstation_sunshine_version"], SUNSHINE_VERSION
+        )
+        self.assertEqual(
+            variables["workstation_sunshine_rpm_url"],
+            "https://github.com/SunshineStream/Sunshine/releases/download/"
+            "v{{ workstation_sunshine_version }}/"
+            "Sunshine-{{ workstation_sunshine_version }}-"
+            "1.fc{{ workstation_fedora_release }}.x86_64.rpm",
+        )
+        self.assertEqual(
+            variables["workstation_sunshine_rpm_sha256"],
+            "a46b83e8c8e6c8fc2e0601464b43e9c3fd2f67907a23b537ea64ff58ba4fadf3",
+        )
+        self.assertEqual(variables["workstation_sunshine_username"], "sunshine")
+        tcp_ports = [
+            int(item.split("/")[0])
+            for item in variables["workstation_allowed_ports"]
+            if re.fullmatch(r"[0-9]+/tcp", item)
+        ]
+        self.assertEqual(tcp_ports, [22, 47984, 47989, 48010])
         vault_example = VAULT_EXAMPLE.read_text(encoding="utf-8")
         self.assertIn('vault_workstation_mac: "00:00:5E:00:53:01"', vault_example)
+        self.assertIn(
+            'vault_workstation_sunshine_password: '
+            '"replace-with-workstation-sunshine-password"',
+            vault_example,
+        )
         self.assertIn('# vault_workstation_timezone: "Etc/UTC"', vault_example)
 
     def test_site_playbook_and_its_imports_never_target_workstation(self) -> None:
@@ -1918,6 +1976,7 @@ raise SystemExit(0)
             task_index(play, "Report the nvidia gate"),
             task_index(play, "Report the desktop-session gate"),
             task_index(play, "Report the display gate"),
+            task_index(play, "Report the sunshine gate"),
         ]
         self.assertEqual(reports, sorted(reports))
         fail = task_by_name(play, "Fail when any Workstation gate failed")
@@ -1952,6 +2011,10 @@ raise SystemExit(0)
         display_service_rc: str = "0",
         display_outputs: str = DISPLAY_OUTPUTS_OK,
         display_outputs_rc: str = "0",
+        sunshine_service: str = "active",
+        sunshine_service_rc: str = "0",
+        sunshine_version: str = SUNSHINE_VERSION_OUTPUT,
+        sunshine_version_rc: str = "0",
         ssh_fail: bool = False,
     ) -> dict[str, str]:
         self.write_ssh_stub()
@@ -1980,6 +2043,10 @@ raise SystemExit(0)
             "SSH_STUB_DISPLAY_SERVICE_RC": display_service_rc,
             "SSH_STUB_DISPLAY_OUTPUTS": display_outputs,
             "SSH_STUB_DISPLAY_OUTPUTS_RC": display_outputs_rc,
+            "SSH_STUB_SUNSHINE_SERVICE": sunshine_service,
+            "SSH_STUB_SUNSHINE_SERVICE_RC": sunshine_service_rc,
+            "SSH_STUB_SUNSHINE_VERSION": sunshine_version,
+            "SSH_STUB_SUNSHINE_VERSION_RC": sunshine_version_rc,
             "SSH_STUB_FAIL": "1" if ssh_fail else "0",
         }
         for session, properties in (desktop_session_overrides or {}).items():
@@ -2029,6 +2096,7 @@ raise SystemExit(0)
                 "nvidia: PASS",
                 "desktop-session: PASS",
                 "display: PASS",
+                "sunshine: PASS",
             ],
         )
         self.assertRegex(result.stdout, r"localhost\s+:.*changed=0")
@@ -2061,10 +2129,12 @@ raise SystemExit(0)
                 "nvidia: FAIL (no SSH)",
                 "desktop-session: FAIL (no SSH)",
                 "display: FAIL (no SSH)",
+                "sunshine: FAIL (no SSH)",
             ],
         )
         self.assertIn(
-            "Workstation check failed: ssh, ports, wake-armed, nvidia, desktop-session, display",
+            "Workstation check failed: ssh, ports, wake-armed, nvidia, "
+            "desktop-session, display, sunshine",
             output,
         )
 
@@ -2088,6 +2158,7 @@ raise SystemExit(0)
         self.assertEqual(gates[3], "nvidia: PASS")
         self.assertEqual(gates[4], "desktop-session: PASS")
         self.assertEqual(gates[5], "display: PASS")
+        self.assertEqual(gates[6], "sunshine: PASS")
         self.assertIn("Workstation check failed: ports", output)
 
     def test_open_unlisted_port_fails_ports(self) -> None:
@@ -2115,6 +2186,7 @@ raise SystemExit(0)
                 "nvidia: PASS",
                 "desktop-session: PASS",
                 "display: PASS",
+                "sunshine: PASS",
             ],
         )
 
@@ -2136,6 +2208,7 @@ raise SystemExit(0)
         self.assertEqual(gates[3], "nvidia: PASS")
         self.assertEqual(gates[4], "desktop-session: PASS")
         self.assertEqual(gates[5], "display: PASS")
+        self.assertEqual(gates[6], "sunshine: PASS")
 
     def test_firewall_lists_must_equal_the_allowed_lan_rich_rules(self) -> None:
         allowed = listening_tcp_socket()
@@ -2168,6 +2241,7 @@ raise SystemExit(0)
                 self.assertEqual(gates[3], "nvidia: PASS")
                 self.assertEqual(gates[4], "desktop-session: PASS")
                 self.assertEqual(gates[5], "display: PASS")
+                self.assertEqual(gates[6], "sunshine: PASS")
 
     def test_wake_armed_gate_reports_failure_and_reason(self) -> None:
         allowed = listening_tcp_socket()
@@ -2203,6 +2277,7 @@ raise SystemExit(0)
                         "nvidia: PASS",
                         "desktop-session: PASS",
                         "display: PASS",
+                        "sunshine: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: wake-armed", output)
@@ -2257,6 +2332,7 @@ raise SystemExit(0)
                         f"nvidia: FAIL ({reason})",
                         "desktop-session: PASS",
                         "display: PASS",
+                        "sunshine: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: nvidia", output)
@@ -2315,6 +2391,8 @@ raise SystemExit(0)
         self.assertIn(CONFIG, unique_files)
         self.assertIn(CHECK, unique_files)
         self.assertIn(GROUP_VARS, unique_files)
+        self.assertIn(SUNSHINE_WAIT_HELPER, unique_files)
+        self.assertIn(SUNSHINE_STREAM_MODE, unique_files)
 
         forbidden_patterns = (
             r"group_vars/all/vault",
@@ -2770,6 +2848,7 @@ raise SystemExit(2)
                 "nvidia: PASS",
                 "desktop-session: PASS",
                 "display: PASS",
+                "sunshine: PASS",
             ],
         )
         calls = self.ssh_calls()
@@ -2865,6 +2944,7 @@ raise SystemExit(2)
                         "nvidia: PASS",
                         expected_line,
                         "display: PASS",
+                        "sunshine: PASS",
                     ],
                 )
                 self.assertIn("Workstation check failed: desktop-session", output)
@@ -2941,6 +3021,7 @@ raise SystemExit(2)
                 "nvidia: PASS",
                 "desktop-session: PASS",
                 "display: PASS",
+                "sunshine: PASS",
             ],
         )
         calls = self.ssh_calls()
@@ -2978,7 +3059,7 @@ raise SystemExit(2)
         )
         colored_stdout = colored_result.stdout + colored_result.stderr
         self.assertEqual(colored_result.returncode, 0, colored_stdout)
-        self.assertEqual(colored_gates[-1], "display: PASS")
+        self.assertEqual(colored_gates[-2:], ["display: PASS", "sunshine: PASS"])
 
         cases = {
             "service inactive": (
@@ -3030,6 +3111,11 @@ raise SystemExit(2)
                 )
                 output = result.stdout + result.stderr
                 self.assertNotEqual(result.returncode, 0, output)
+                sunshine_line = (
+                    "sunshine: FAIL (cannot read desktop user id)"
+                    if label == "desktop user id unreadable"
+                    else "sunshine: PASS"
+                )
                 self.assertEqual(
                     gates,
                     [
@@ -3039,9 +3125,621 @@ raise SystemExit(2)
                         "nvidia: PASS",
                         "desktop-session: PASS",
                         expected_line,
+                        sunshine_line,
                     ],
                 )
-                self.assertIn("Workstation check failed: display", output)
+                if label == "desktop user id unreadable":
+                    self.assertIn(
+                        "Workstation check failed: display, sunshine", output
+                    )
+                else:
+                    self.assertIn("Workstation check failed: display", output)
+
+    def test_stream_mode_script_sets_mode_and_scale(self) -> None:
+        stub_source = '''#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+with open(os.environ["KSCREEN_STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(json.dumps(args) + "\\n")
+raise SystemExit(int(os.environ.get("KSCREEN_STUB_RC", "0")))
+'''
+        stub = self.bin / "kscreen-doctor"
+        stub.write_text(stub_source, encoding="utf-8")
+        stub.chmod(0o755)
+        valid_cases = (
+            (
+                "1920x1080",
+                {"SUNSHINE_CLIENT_WIDTH": "1920", "SUNSHINE_CLIENT_HEIGHT": "1080", "SUNSHINE_CLIENT_FPS": "60"},
+                [
+                    ["output.Virtual-workstation.addCustomMode.1920.1080.60000.full"],
+                    ["output.Virtual-workstation.mode.1920x1080@60"],
+                    ["output.Virtual-workstation.scale.1"],
+                ],
+            ),
+            (
+                "2560x1600",
+                {"SUNSHINE_CLIENT_WIDTH": "2560", "SUNSHINE_CLIENT_HEIGHT": "1600", "SUNSHINE_CLIENT_FPS": "60"},
+                [
+                    ["output.Virtual-workstation.addCustomMode.2560.1600.60000.full"],
+                    ["output.Virtual-workstation.mode.2560x1600@60"],
+                    ["output.Virtual-workstation.scale.2"],
+                ],
+            ),
+            (
+                "3440x1440",
+                {"SUNSHINE_CLIENT_WIDTH": "3440", "SUNSHINE_CLIENT_HEIGHT": "1440", "SUNSHINE_CLIENT_FPS": "60"},
+                [
+                    ["output.Virtual-workstation.addCustomMode.3440.1440.60000.full"],
+                    ["output.Virtual-workstation.mode.3440x1440@60"],
+                    ["output.Virtual-workstation.scale.1"],
+                ],
+            ),
+        )
+        invalid_cases = (
+            ("empty width", {"SUNSHINE_CLIENT_WIDTH": "", "SUNSHINE_CLIENT_HEIGHT": "1080", "SUNSHINE_CLIENT_FPS": "60"}),
+            ("non-numeric height", {"SUNSHINE_CLIENT_WIDTH": "1920", "SUNSHINE_CLIENT_HEIGHT": "abc", "SUNSHINE_CLIENT_FPS": "60"}),
+            ("zero width", {"SUNSHINE_CLIENT_WIDTH": "0", "SUNSHINE_CLIENT_HEIGHT": "1080", "SUNSHINE_CLIENT_FPS": "60"}),
+            ("negative height", {"SUNSHINE_CLIENT_WIDTH": "1920", "SUNSHINE_CLIENT_HEIGHT": "-1080", "SUNSHINE_CLIENT_FPS": "60"}),
+            ("decimal width", {"SUNSHINE_CLIENT_WIDTH": "1920.5", "SUNSHINE_CLIENT_HEIGHT": "1080", "SUNSHINE_CLIENT_FPS": "60"}),
+            ("decimal fps", {"SUNSHINE_CLIENT_WIDTH": "1920", "SUNSHINE_CLIENT_HEIGHT": "1080", "SUNSHINE_CLIENT_FPS": "59.94"}),
+            ("missing fps", {"SUNSHINE_CLIENT_WIDTH": "1920", "SUNSHINE_CLIENT_HEIGHT": "1080"}),
+        )
+        cases = [
+            (label, values, 0, expected)
+            for label, values, expected in valid_cases
+        ] + [
+            (label, values, 2, [])
+            for label, values in invalid_cases
+        ]
+        for label, values, expected_rc, expected_calls in cases:
+            with self.subTest(case=label):
+                case_dir = self.work / "stream-mode-cases" / label.replace(" ", "-")
+                case_dir.mkdir(parents=True, exist_ok=True)
+                log = case_dir / "calls.jsonl"
+                environment = os.environ.copy()
+                for name in (
+                    "SUNSHINE_CLIENT_WIDTH",
+                    "SUNSHINE_CLIENT_HEIGHT",
+                    "SUNSHINE_CLIENT_FPS",
+                    "WORKSTATION_DISPLAY_OUTPUT",
+                ):
+                    environment.pop(name, None)
+                environment.update(values)
+                environment.update(
+                    {
+                        "PATH": f"{self.bin}{os.pathsep}{environment.get('PATH', '')}",
+                        "KSCREEN_STUB_LOG": str(log),
+                    }
+                )
+                result = subprocess.run(
+                    [sys.executable, str(SUNSHINE_STREAM_MODE)],
+                    env=environment,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(result.returncode, expected_rc, result.stderr)
+                calls = []
+                if log.exists():
+                    calls = [
+                        json.loads(line)
+                        for line in log.read_text(encoding="utf-8").splitlines()
+                        if line.strip()
+                    ]
+                self.assertEqual(calls, expected_calls)
+                if expected_rc:
+                    self.assertFalse(log.exists())
+
+    def test_wait_for_display_helper_waits_for_the_virtual_output(self) -> None:
+        stub_source = '''#!/usr/bin/env python3
+import os
+import sys
+
+sys.stdout.write(os.environ.get("KSCREEN_STUB_OUTPUTS", ""))
+raise SystemExit(int(os.environ.get("KSCREEN_STUB_RC", "0")))
+'''
+        stub = self.bin / "kscreen-doctor"
+        stub.write_text(stub_source, encoding="utf-8")
+        stub.chmod(0o755)
+        base_environment = os.environ.copy()
+        base_environment.update(
+            {
+                "PATH": f"{self.bin}{os.pathsep}{base_environment.get('PATH', '')}",
+            }
+        )
+        success_environment = base_environment.copy()
+        success_environment.update(
+            {
+                "KSCREEN_STUB_OUTPUTS": DISPLAY_OUTPUTS_OK,
+                "WORKSTATION_WAIT_FOR_DISPLAY_TIMEOUT": "5",
+            }
+        )
+        success = subprocess.run(
+            [sys.executable, str(SUNSHINE_WAIT_HELPER)],
+            env=success_environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertEqual(success.returncode, 0, success.stderr)
+
+        timeout_environment = base_environment.copy()
+        timeout_environment.update(
+            {
+                "KSCREEN_STUB_OUTPUTS": "Output: 1 HDMI-A-1 uuid\n\tenabled\n",
+                "WORKSTATION_WAIT_FOR_DISPLAY_TIMEOUT": "0",
+            }
+        )
+        timeout = subprocess.run(
+            [sys.executable, str(SUNSHINE_WAIT_HELPER)],
+            env=timeout_environment,
+            capture_output=True,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+        self.assertNotEqual(timeout.returncode, 0)
+        self.assertIn("did not appear", timeout.stderr)
+
+    def test_config_playbook_installs_and_configures_sunshine(self) -> None:
+        play = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))[1]
+        download = task_by_name(play, "Download the pinned Sunshine RPM")
+        self.assertEqual(
+            download["ansible.builtin.get_url"],
+            {
+                "url": "{{ workstation_sunshine_rpm_url }}",
+                "dest": "/var/tmp/Sunshine-{{ workstation_sunshine_version }}-1.fc{{ workstation_fedora_release }}.x86_64.rpm",
+                "checksum": "sha256:{{ workstation_sunshine_rpm_sha256 }}",
+                "owner": "root",
+                "group": "root",
+                "mode": "0644",
+            },
+        )
+        install = task_by_name(play, "Install the Sunshine RPM")
+        self.assertEqual(
+            install["ansible.builtin.dnf"],
+            {
+                "name": "/var/tmp/Sunshine-{{ workstation_sunshine_version }}-1.fc{{ workstation_fedora_release }}.x86_64.rpm",
+                "state": "present",
+                "disable_gpg_check": True,
+            },
+        )
+        self.assertLess(
+            task_index(play, "Download the pinned Sunshine RPM"),
+            task_index(play, "Install the Sunshine RPM"),
+        )
+
+        for task_name, source_name, dest in (
+            (
+                "Install the Sunshine wait-for-display helper",
+                "workstation-wait-for-display",
+                "/usr/local/bin/workstation-wait-for-display",
+            ),
+            (
+                "Install the Sunshine stream mode script",
+                "workstation-stream-mode",
+                "/usr/local/bin/workstation-stream-mode",
+            ),
+        ):
+            task = task_by_name(play, task_name)
+            self.assertEqual(
+                task["ansible.builtin.copy"],
+                {
+                    "src": f"{{{{ playbook_dir }}}}/../files/{source_name}",
+                    "dest": dest,
+                    "owner": "root",
+                    "group": "root",
+                    "mode": "0755",
+                },
+            )
+        self.assertTrue(SUNSHINE_WAIT_HELPER.is_file())
+        self.assertTrue(SUNSHINE_STREAM_MODE.is_file())
+        self.assertTrue(os.access(SUNSHINE_WAIT_HELPER, os.X_OK))
+        self.assertTrue(os.access(SUNSHINE_STREAM_MODE, os.X_OK))
+        wait_source = SUNSHINE_WAIT_HELPER.read_text(encoding="utf-8")
+        for token in ("kscreen-doctor", "Virtual-workstation", '"60"'):
+            self.assertIn(token, wait_source)
+        mode_source = SUNSHINE_STREAM_MODE.read_text(encoding="utf-8")
+        for token in (
+            "SUNSHINE_CLIENT_WIDTH",
+            "SUNSHINE_CLIENT_HEIGHT",
+            "SUNSHINE_CLIENT_FPS",
+            "addCustomMode",
+            "scale",
+        ):
+            self.assertIn(token, mode_source)
+
+        directories = task_by_name(play, "Create the Sunshine user directories")
+        self.assertEqual(
+            directories["ansible.builtin.file"],
+            {
+                "path": "{{ item }}",
+                "state": "directory",
+                "owner": "desktop",
+                "group": "desktop",
+                "mode": "0755",
+            },
+        )
+        self.assertEqual(
+            directories["loop"],
+            [
+                "/home/desktop/.config/systemd/user/app-dev.lizardbyte.app.Sunshine.service.d",
+                "/home/desktop/.config/sunshine",
+            ],
+        )
+
+        dropin = task_by_name(play, "Write the Sunshine user service drop-in")
+        dropin_args = dropin["ansible.builtin.copy"]
+        self.assertEqual(
+            dropin_args["dest"],
+            "/home/desktop/.config/systemd/user/app-dev.lizardbyte.app.Sunshine.service.d/workstation.conf",
+        )
+        self.assertEqual(dropin_args["owner"], "desktop")
+        self.assertEqual(dropin_args["group"], "desktop")
+        self.assertEqual(dropin_args["mode"], "0644")
+        self.assertEqual(
+            [line.strip() for line in dropin_args["content"].splitlines() if line.strip()],
+            [
+                "[Unit]",
+                "After=workstation-display.service",
+                "Wants=workstation-display.service",
+                "[Service]",
+                "Restart=on-failure",
+                "RestartSec=5",
+                "ExecStartPre=/usr/local/bin/workstation-wait-for-display",
+                "Environment=WORKSTATION_DISPLAY_OUTPUT={{ workstation_display_output_name }}",
+            ],
+        )
+
+        enable = task_by_name(play, "Enable the Sunshine user service")
+        self.assertEqual(
+            enable["ansible.builtin.file"],
+            {
+                "src": "/usr/lib/systemd/user/app-dev.lizardbyte.app.Sunshine.service",
+                "dest": "/home/desktop/.config/systemd/user/graphical-session.target.wants/app-dev.lizardbyte.app.Sunshine.service",
+                "state": "link",
+                "owner": "desktop",
+                "group": "desktop",
+            },
+        )
+
+        config = task_by_name(play, "Write the Sunshine configuration")
+        config_args = config["ansible.builtin.copy"]
+        self.assertEqual(
+            config_args["dest"], "/home/desktop/.config/sunshine/sunshine.conf"
+        )
+        self.assertEqual(config_args["owner"], "desktop")
+        self.assertEqual(config_args["group"], "desktop")
+        self.assertEqual(config_args["mode"], "0644")
+        self.assertEqual(
+            [line.strip() for line in config_args["content"].splitlines() if line.strip()],
+            [
+                "capture = kwin",
+                "encoder = nvenc",
+                "output_name = {{ workstation_display_output_name }}",
+                'global_prep_cmd = [{"do":"/usr/local/bin/workstation-stream-mode","undo":""}]',
+            ],
+        )
+
+        apps = task_by_name(play, "Write the Sunshine applications")
+        apps_args = apps["ansible.builtin.copy"]
+        self.assertEqual(
+            apps_args["dest"], "/home/desktop/.config/sunshine/apps.json"
+        )
+        self.assertEqual(apps_args["owner"], "desktop")
+        self.assertEqual(apps_args["group"], "desktop")
+        self.assertEqual(apps_args["mode"], "0644")
+        apps_data = json.loads(apps_args["content"])
+        self.assertEqual(
+            apps_data,
+            {"apps": [{"name": "Desktop", "image-path": "desktop.png"}]},
+        )
+
+        digest = task_by_name(play, "Record the Sunshine credentials digest")
+        digest_args = digest["ansible.builtin.copy"]
+        self.assertEqual(
+            digest_args["dest"],
+            "/home/desktop/.config/sunshine/.workstation-credentials-sha256",
+        )
+        self.assertEqual(digest_args["owner"], "desktop")
+        self.assertEqual(digest_args["group"], "desktop")
+        self.assertEqual(digest_args["mode"], "0600")
+        digest_content = str(digest_args["content"])
+        self.assertIn("workstation_sunshine_username", digest_content)
+        self.assertIn("vault_workstation_sunshine_password", digest_content)
+        self.assertIn("hash('sha256')", digest_content)
+        self.assertIs(digest["no_log"], True)
+
+        credentials = task_by_name(
+            play, "Set the Sunshine administration credentials"
+        )
+        self.assertEqual(
+            credentials["ansible.builtin.command"]["argv"],
+            [
+                "sunshine",
+                "--creds",
+                "{{ workstation_sunshine_username }}",
+                "{{ vault_workstation_sunshine_password }}",
+            ],
+        )
+        self.assertEqual(credentials["become_user"], "desktop")
+        self.assertIs(credentials["no_log"], True)
+        self.assertIs(credentials["changed_when"], False)
+        secret_tasks = [
+            task
+            for task in iter_tasks(play_tasks(play))
+            if "vault_workstation_sunshine_password" in str(task)
+        ]
+        self.assertEqual(secret_tasks, [digest, credentials])
+        for task in secret_tasks:
+            self.assertIs(task.get("no_log"), True)
+
+        expected_environment = {
+            "XDG_RUNTIME_DIR": "/run/user/{{ workstation_desktop_uid }}",
+            "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/{{ workstation_desktop_uid }}/bus",
+        }
+        reload = task_by_name(
+            play, "Reload the desktop systemd user manager for Sunshine"
+        )
+        self.assertEqual(
+            reload["ansible.builtin.command"]["argv"],
+            ["systemctl", "--user", "daemon-reload"],
+        )
+        self.assertEqual(reload["become_user"], "desktop")
+        self.assertEqual(reload["environment"], expected_environment)
+        self.assertIs(reload["changed_when"], False)
+        self.assertIn("workstation_desktop_bus.stat.exists", str(reload["when"]))
+
+        read_active = task_by_name(
+            play, "Read whether the Sunshine user service is active"
+        )
+        self.assertEqual(
+            read_active["ansible.builtin.command"]["argv"],
+            [
+                "systemctl",
+                "--user",
+                "is-active",
+                "app-dev.lizardbyte.app.Sunshine.service",
+            ],
+        )
+        self.assertEqual(read_active["become_user"], "desktop")
+        self.assertEqual(read_active["environment"], expected_environment)
+        self.assertIs(read_active["failed_when"], False)
+        self.assertIs(read_active["changed_when"], False)
+        self.assertIn(
+            "workstation_desktop_bus.stat.exists", str(read_active["when"])
+        )
+
+        restart = task_by_name(play, "Start or restart the Sunshine user service")
+        restart_argv = restart["ansible.builtin.command"]["argv"]
+        self.assertEqual(restart_argv[0:2], ["systemctl", "--user"])
+        self.assertEqual(restart_argv[3], "app-dev.lizardbyte.app.Sunshine.service")
+        self.assertIn("start", str(restart_argv[2]))
+        self.assertIn("restart", str(restart_argv[2]))
+        self.assertEqual(restart["become_user"], "desktop")
+        self.assertEqual(restart["environment"], expected_environment)
+        self.assertIs(restart["changed_when"], True)
+        restart_when = str(restart["when"])
+        for token in (
+            "workstation_desktop_bus.stat.exists",
+            "workstation_sunshine_config_result",
+            "workstation_sunshine_apps_result",
+            "workstation_sunshine_credentials_digest_result",
+            "workstation_sunshine_service_state",
+        ):
+            self.assertIn(token, restart_when)
+
+        order = [
+            task_index(play, name)
+            for name in (
+                "Start the virtual display user service",
+                "Download the pinned Sunshine RPM",
+                "Install the Sunshine RPM",
+                "Install the Sunshine wait-for-display helper",
+                "Install the Sunshine stream mode script",
+                "Create the Sunshine user directories",
+                "Write the Sunshine user service drop-in",
+                "Enable the Sunshine user service",
+                "Write the Sunshine configuration",
+                "Write the Sunshine applications",
+                "Record the Sunshine credentials digest",
+                "Set the Sunshine administration credentials",
+                "Reload the desktop systemd user manager for Sunshine",
+                "Read whether the Sunshine user service is active",
+                "Start or restart the Sunshine user service",
+            )
+        ]
+        self.assertEqual(order, sorted(order))
+
+    def test_sunshine_administration_password_is_not_in_playbook_output(self) -> None:
+        play = yaml.safe_load(CONFIG.read_text(encoding="utf-8"))[1]
+        task = copy.deepcopy(
+            task_by_name(play, "Set the Sunshine administration credentials")
+        )
+        task.pop("become_user", None)
+        directory = self.work / "sunshine-credentials"
+        directory.mkdir()
+        playbook = directory / "credentials.yml"
+        playbook.write_text(
+            yaml.safe_dump(
+                [
+                    {
+                        "hosts": "localhost",
+                        "connection": "local",
+                        "gather_facts": False,
+                        "tasks": [task],
+                    }
+                ],
+                sort_keys=False,
+            ),
+            encoding="utf-8",
+        )
+        stub = self.bin / "sunshine"
+        stub.write_text(
+            '''#!/usr/bin/env python3
+import hashlib
+import json
+import os
+import sys
+
+with open(os.environ["SUNSHINE_STUB_LOG"], "a", encoding="utf-8") as handle:
+    handle.write(
+        json.dumps(
+            [hashlib.sha256(arg.encode()).hexdigest() for arg in sys.argv[1:]]
+        )
+        + "\\n"
+    )
+raise SystemExit(0)
+''',
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        log = directory / "calls.jsonl"
+        result = self.run_playbook(
+            playbook,
+            extra={
+                "workstation_sunshine_username": "sunshine",
+                "vault_workstation_sunshine_password": SUNSHINE_PASSWORD_SENTINEL,
+            },
+            environment_extra={"SUNSHINE_STUB_LOG": str(log)},
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, "sunshine credentials task failed")
+        assert_secret_not_in_output(self, SUNSHINE_PASSWORD_SENTINEL, output)
+        calls = [
+            json.loads(line)
+            for line in log.read_text(encoding="utf-8").splitlines()
+            if line.strip()
+        ]
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(
+            calls[0],
+            [
+                hashlib.sha256(b"--creds").hexdigest(),
+                hashlib.sha256(b"sunshine").hexdigest(),
+                hashlib.sha256(SUNSHINE_PASSWORD_SENTINEL.encode()).hexdigest(),
+            ],
+        )
+
+    def test_sunshine_gate_uses_the_ssh_commands(self) -> None:
+        play = yaml.safe_load(CHECK.read_text(encoding="utf-8"))[0]
+        service = task_by_name(
+            play, "Read the Sunshine user service state over SSH"
+        )
+        service_argv = str(service["ansible.builtin.command"]["argv"])
+        for token in (
+            "workstation_ssh_options",
+            "'sudo'",
+            "'-u'",
+            "'desktop'",
+            "'env'",
+            "XDG_RUNTIME_DIR=/run/user/",
+            "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/",
+            "'systemctl'",
+            "'--user'",
+            "'is-active'",
+            "'app-dev.lizardbyte.app.Sunshine.service'",
+        ):
+            self.assertIn(token, service_argv)
+        version = task_by_name(play, "Read the Sunshine version over SSH")
+        version_argv = str(version["ansible.builtin.command"]["argv"])
+        for token in (
+            "workstation_ssh_options",
+            "'sunshine'",
+            "'--version'",
+        ):
+            self.assertIn(token, version_argv)
+        mismatch = task_by_name(
+            play, "Record a Sunshine version mismatch reason"
+        )
+        self.assertIn(
+            "workstation_sunshine_version",
+            str(mismatch["ansible.builtin.set_fact"]),
+        )
+        result = task_by_name(play, "Record the sunshine gate result")
+        self.assertIn(
+            "workstation_sunshine_ok", result["ansible.builtin.set_fact"]
+        )
+
+    def test_sunshine_gate_passes_and_reports_failures(self) -> None:
+        allowed = listening_tcp_socket()
+        self.addCleanup(allowed.close)
+        allowed_port = allowed.getsockname()[1]
+        forbidden_port = closed_tcp_port()
+        rich_rules = rich_rule_for(allowed_port) + "\n"
+
+        result, gates = self.run_check(
+            allowed_port, [forbidden_port], rich_rules=rich_rules
+        )
+        output = result.stdout + result.stderr
+        self.assertEqual(result.returncode, 0, output)
+        self.assertEqual(
+            gates,
+            [
+                "ssh: PASS",
+                "ports: PASS",
+                "wake-armed: PASS",
+                "nvidia: PASS",
+                "desktop-session: PASS",
+                "display: PASS",
+                "sunshine: PASS",
+            ],
+        )
+        calls = self.ssh_calls()
+        self.assertTrue(
+            any(
+                "systemctl" in call
+                and "is-active" in call
+                and "app-dev.lizardbyte.app.Sunshine.service" in call
+                for call in calls
+            )
+        )
+        self.assertTrue(
+            any("sunshine" in call and "--version" in call for call in calls)
+        )
+
+        cases = {
+            "service inactive": (
+                {"sunshine_service": "inactive\n", "sunshine_service_rc": "3"},
+                "sunshine: FAIL (Sunshine service is not active)",
+            ),
+            "version unreadable": (
+                {"sunshine_version": "", "sunshine_version_rc": "1"},
+                "sunshine: FAIL (cannot read Sunshine version)",
+            ),
+            "version mismatch": (
+                {"sunshine_version": "Sunshine version v1.0\n"},
+                f"sunshine: FAIL (Sunshine version does not match {SUNSHINE_VERSION})",
+            ),
+        }
+        for label, (settings, expected_line) in cases.items():
+            with self.subTest(case=label):
+                result, gates = self.run_check(
+                    allowed_port,
+                    [forbidden_port],
+                    rich_rules=rich_rules,
+                    **settings,
+                )
+                output = result.stdout + result.stderr
+                self.assertNotEqual(result.returncode, 0, output)
+                self.assertEqual(
+                    gates,
+                    [
+                        "ssh: PASS",
+                        "ports: PASS",
+                        "wake-armed: PASS",
+                        "nvidia: PASS",
+                        "desktop-session: PASS",
+                        "display: PASS",
+                        expected_line,
+                    ],
+                )
+                self.assertIn("Workstation check failed: sunshine", output)
 
 
 if __name__ == "__main__":

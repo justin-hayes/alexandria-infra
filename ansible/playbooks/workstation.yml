@@ -696,3 +696,175 @@
         - workstation_desktop_bus.stat.exists
         - (workstation_display_service_state.stdout | trim) != 'active'
       changed_when: true
+
+    # Install Sunshine pinned by version and checksum, run it as the desktop
+    # user's service after the virtual display exists, and write its settings
+    # on every run.
+    - name: Download the pinned Sunshine RPM
+      ansible.builtin.get_url:
+        url: "{{ workstation_sunshine_rpm_url }}"
+        dest: "/var/tmp/Sunshine-{{ workstation_sunshine_version }}-1.fc{{ workstation_fedora_release }}.x86_64.rpm"
+        checksum: "sha256:{{ workstation_sunshine_rpm_sha256 }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the Sunshine RPM
+      ansible.builtin.dnf:
+        name: "/var/tmp/Sunshine-{{ workstation_sunshine_version }}-1.fc{{ workstation_fedora_release }}.x86_64.rpm"
+        state: present
+        disable_gpg_check: true
+
+    - name: Install the Sunshine wait-for-display helper
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-wait-for-display"
+        dest: /usr/local/bin/workstation-wait-for-display
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the Sunshine stream mode script
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-stream-mode"
+        dest: /usr/local/bin/workstation-stream-mode
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create the Sunshine user directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: desktop
+        group: desktop
+        mode: "0755"
+      loop:
+        - /home/desktop/.config/systemd/user/app-dev.lizardbyte.app.Sunshine.service.d
+        - /home/desktop/.config/sunshine
+
+    - name: Write the Sunshine user service drop-in
+      ansible.builtin.copy:
+        dest: /home/desktop/.config/systemd/user/app-dev.lizardbyte.app.Sunshine.service.d/workstation.conf
+        content: |
+          [Unit]
+          After=workstation-display.service
+          Wants=workstation-display.service
+
+          [Service]
+          Restart=on-failure
+          RestartSec=5
+          ExecStartPre=/usr/local/bin/workstation-wait-for-display
+          Environment=WORKSTATION_DISPLAY_OUTPUT={{ workstation_display_output_name }}
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Enable the Sunshine user service
+      ansible.builtin.file:
+        src: /usr/lib/systemd/user/app-dev.lizardbyte.app.Sunshine.service
+        dest: /home/desktop/.config/systemd/user/graphical-session.target.wants/app-dev.lizardbyte.app.Sunshine.service
+        state: link
+        owner: desktop
+        group: desktop
+
+    - name: Write the Sunshine configuration
+      ansible.builtin.copy:
+        dest: /home/desktop/.config/sunshine/sunshine.conf
+        content: |
+          capture = kwin
+          encoder = nvenc
+          output_name = {{ workstation_display_output_name }}
+          global_prep_cmd = [{"do":"/usr/local/bin/workstation-stream-mode","undo":""}]
+        owner: desktop
+        group: desktop
+        mode: "0644"
+      register: workstation_sunshine_config_result
+
+    - name: Write the Sunshine applications
+      ansible.builtin.copy:
+        dest: /home/desktop/.config/sunshine/apps.json
+        content: |
+          {
+            "apps": [
+              {
+                "name": "Desktop",
+                "image-path": "desktop.png"
+              }
+            ]
+          }
+        owner: desktop
+        group: desktop
+        mode: "0644"
+      register: workstation_sunshine_apps_result
+
+    - name: Record the Sunshine credentials digest
+      ansible.builtin.copy:
+        dest: /home/desktop/.config/sunshine/.workstation-credentials-sha256
+        content: "{{ (workstation_sunshine_username ~ ':' ~ vault_workstation_sunshine_password) | hash('sha256') }}"
+        owner: desktop
+        group: desktop
+        mode: "0600"
+      no_log: true
+      register: workstation_sunshine_credentials_digest_result
+
+    - name: Set the Sunshine administration credentials
+      ansible.builtin.command:
+        argv:
+          - sunshine
+          - --creds
+          - "{{ workstation_sunshine_username }}"
+          - "{{ vault_workstation_sunshine_password }}"
+      become_user: desktop
+      environment:
+        HOME: /home/desktop
+      no_log: true
+      changed_when: false
+
+    - name: Reload the desktop systemd user manager for Sunshine
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - daemon-reload
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      when: workstation_desktop_bus.stat.exists
+      changed_when: false
+
+    - name: Read whether the Sunshine user service is active
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - is-active
+          - app-dev.lizardbyte.app.Sunshine.service
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      register: workstation_sunshine_service_state
+      failed_when: false
+      changed_when: false
+      when: workstation_desktop_bus.stat.exists
+
+    - name: Start or restart the Sunshine user service
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - "{{ 'start' if (workstation_sunshine_service_state.stdout | default('') | trim) != 'active' else 'restart' }}"
+          - app-dev.lizardbyte.app.Sunshine.service
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      when:
+        - workstation_desktop_bus.stat.exists
+        - >-
+          (workstation_sunshine_config_result is changed)
+          or (workstation_sunshine_apps_result is changed)
+          or (workstation_sunshine_credentials_digest_result is changed)
+          or (workstation_sunshine_service_state.stdout | default('') | trim) != 'active'
+      changed_when: true
