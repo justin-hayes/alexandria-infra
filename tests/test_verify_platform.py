@@ -5805,6 +5805,15 @@ class VerifyPlatformTests(unittest.TestCase):
                 "has no trigger.on-mouseion-failed",
             ),
             (
+                "external secret maps another key",
+                lambda a: a["requests"][MOUSEION_ALERT_EXTERNAL_SECRET_KEY][
+                    "body"
+                ]["spec"]["data"][0]["remoteRef"].update(
+                    key="argocd.notifications.other"
+                ),
+                "must map healthchecks-url from argocd.notifications.healthchecks_url",
+            ),
+            (
                 "missing subscription",
                 lambda a: data(a).pop("subscriptions"),
                 "has no subscriptions",

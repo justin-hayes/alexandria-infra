@@ -3784,7 +3784,7 @@ def _check_store_and_canary(
 
 def _check_synced_secret(
     context: Evaluation, problems: list[str], namespace: str, name: str
-) -> None:
+) -> dict[str, Any] | None:
     """Judge a sync by the ExternalSecret's status; the Secret is never read."""
     label = f"ExternalSecret {namespace}/{name}"
     secret = _get_json(
@@ -3794,18 +3794,19 @@ def _check_synced_secret(
     )
     if secret is None:
         problems.append(f"{label} missing")
-        return
+        return None
     if not _has_condition(secret, "Ready"):
         problems.append(f"{label} is not Ready")
     refresh_time = _parse_rfc3339(_status(secret).get("refreshTime"))
     if refresh_time is None:
         problems.append(f"{label} has no valid refreshTime")
-        return
+        return secret
     age = context.now() - refresh_time
     if age < timedelta(0):
         problems.append(f"{label} refreshTime is in the future")
     elif age > timedelta(hours=2):
         problems.append(f"{label} last synced more than 2 hours ago")
+    return secret
 
 
 def gate_store_platform(context: Evaluation) -> tuple[bool, str]:
@@ -6595,8 +6596,10 @@ def _notifications_configmap_problems(
             required = ["app.metadata.name", "mouseion"]
             if trigger_name == "on-mouseion-failed":
                 required.extend(["Degraded", "operationState", "Error", "Failed"])
-                if not any(
-                    guard in when for guard in ("?.", "!= nil", "!= null")
+                if not re.search(
+                    r"(?:\?\.\s*operationState"
+                    r"|operationState\s*(?:\?\.|!=\s*(?:nil|null)))",
+                    when,
                 ):
                     problems.append(
                         f"{label} {key} must guard a missing operationState"
@@ -6748,11 +6751,32 @@ def _notifications_controller_problems(
         problems.append(f"{label} does not run with {expected}{suffix}")
 
 
+def _healthchecks_secret_data_problems(secret: dict[str, Any]) -> list[str]:
+    label = f"ExternalSecret argocd/{ARGOCD_NOTIFICATIONS_HEALTHCHECKS}"
+    data = _spec(secret).get("data")
+    mapping_ok = isinstance(data, list) and any(
+        isinstance(entry, dict)
+        and entry.get("secretKey") == "healthchecks-url"
+        and isinstance(entry.get("remoteRef"), dict)
+        and entry["remoteRef"].get("key")
+        == "argocd.notifications.healthchecks_url"
+        for entry in data
+    )
+    if mapping_ok:
+        return []
+    return [
+        f"{label} must map healthchecks-url from "
+        "argocd.notifications.healthchecks_url"
+    ]
+
+
 def gate_mouseion_alert(context: Evaluation) -> tuple[bool, str]:
     problems: list[str] = []
-    _check_synced_secret(
+    external_secret = _check_synced_secret(
         context, problems, "argocd", ARGOCD_NOTIFICATIONS_HEALTHCHECKS
     )
+    if external_secret is not None:
+        problems.extend(_healthchecks_secret_data_problems(external_secret))
     problems.extend(_notifications_configmap_problems(context))
     _notifications_controller_problems(context, problems)
     if problems:

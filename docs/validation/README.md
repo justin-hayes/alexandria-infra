@@ -548,7 +548,8 @@ their status, never a Secret. Claims `mouseion-stanza` (10Gi) and
 `Pending` until a Pod uses it, so `Pending` passes.
 `mouseion-alert` uses the read-only credential, reads no Secret and sends
 nothing. ExternalSecret `argocd/argocd-notifications-healthchecks` must report
-`Ready` with a refresh within the last two hours; ConfigMap
+`Ready` with a refresh within the last two hours and map `healthchecks-url` from
+`argocd.notifications.healthchecks_url`; ConfigMap
 `argocd-notifications-cm` must hold the `service.webhook.healthchecks` service,
 the `on-mouseion-failed` and `on-mouseion-deployed` triggers, the templates they
 send (the failed template posting to `/fail` and the deployed template to the
