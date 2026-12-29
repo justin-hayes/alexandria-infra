@@ -5688,6 +5688,19 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("FAIL mouseion-deployed", output)
         self.assertIn("is not in alexandria-platform", output)
 
+        for message, change in (
+            ("is not YAML", lambda body: "{"),
+            ("no sha256 digest for web", lambda b: b.replace("sha256:e4", "v2")),
+            ("no version for chart", lambda b: b.replace("2.1.0", "latest")),
+        ):
+            with self.subTest(message=message):
+                answers = load_json(MOUSEION_DEPLOYED_FIXTURE)
+                [entry] = answers["probe"]["release"].values()
+                entry["body"] = change(entry["body"])
+                code, output, _ = self.run_mouseion_deployed(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn(message, output)
+
         answers = load_json(MOUSEION_DEPLOYED_FIXTURE)
         answers["requests"][ROOT_KEY]["body"]["status"]["sync"].update(
             status="OutOfSync"
