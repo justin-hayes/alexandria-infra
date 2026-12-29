@@ -14,3 +14,16 @@ workstation_kickstart_server_port: 8080
 workstation_kickstart_directory: "{{ lookup('env', 'HOME') }}/.cache/workstation-kickstart"
 workstation_kickstart_file: "{{ workstation_kickstart_directory }}/{{ workstation_hostname }}.ks"
 workstation_ssh_public_key_path: "{{ lookup('env', 'HOME') }}/.ssh/id_ed25519.pub"
+workstation_timezone: "{{ vault_workstation_timezone | default('Etc/UTC') }}"
+workstation_wake_broadcast: 192.168.0.255
+workstation_wake_port: 9
+workstation_ssh_port: 22
+workstation_ssh_timeout: 180
+workstation_allowed_ports:
+  - "22/tcp"
+workstation_forbidden_tcp_ports:
+  - 111
+  - 631
+  - 3389
+  - 5900
+  - 47990

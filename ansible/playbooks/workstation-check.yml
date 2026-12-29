@@ -1,0 +1,301 @@
+---
+# Read-only check of the Workstation from the trusted control machine.
+# It never wakes or changes the machine. Each gate prints one report line and
+# every gate runs even when an earlier gate fails.
+- name: Check the Workstation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../group_vars/workstation.yml
+    - ../group_vars/all/vars.yml
+
+  vars:
+    workstation_ssh_target: "{{ workstation_ssh_user }}@{{ workstation_address }}"
+    workstation_ssh_options:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - ConnectTimeout=5
+      - -o
+      - StrictHostKeyChecking=no
+      - -o
+      - UserKnownHostsFile=/dev/null
+    workstation_tcp_probe_timeout: 3
+
+  tasks:
+    # Gate ssh: the trusted control machine can log in.
+    - name: Check SSH access to the Workstation
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'true'] }}"
+      register: workstation_ssh_check
+      failed_when: false
+      changed_when: false
+
+    - name: Record the SSH gate result
+      ansible.builtin.set_fact:
+        workstation_ssh_ok: "{{ (workstation_ssh_check.rc | default(1)) == 0 }}"
+        workstation_ssh_gate_line: >-
+          {{ 'ssh: PASS' if (workstation_ssh_check.rc | default(1)) == 0
+             else 'ssh: FAIL (cannot log in)' }}
+
+    - name: Report the SSH gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_ssh_gate_line }}"
+
+    # Gate ports: firewall rules equal the allowed list, and the port probes
+    # from the trusted control machine answer or stay silent as required.
+    - name: Initialize the expected LAN firewall rich rules
+      ansible.builtin.set_fact:
+        workstation_expected_rich_rules: []
+
+    - name: Compute the expected LAN firewall rich rules
+      ansible.builtin.set_fact:
+        workstation_expected_rich_rules: >-
+          {{ workstation_expected_rich_rules + [rich_rule] }}
+      loop: "{{ workstation_allowed_ports }}"
+      vars:
+        rich_rule: >-
+          rule family="ipv4" source address="{{ lan_cidr }}"
+          port port="{{ item.split('/')[0] }}" protocol="{{ item.split('/')[1] }}" accept
+
+    - name: Start the firewall query results as failed
+      ansible.builtin.set_fact:
+        workstation_firewall_rich_rules_query_rc: 1
+        workstation_firewall_rich_rules_query_stdout: ""
+        workstation_firewall_services_query_rc: 1
+        workstation_firewall_services_query_stdout: ""
+        workstation_firewall_ports_query_rc: 1
+        workstation_firewall_ports_query_stdout: ""
+
+    - name: Read the default zone firewalld rich rules over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'firewall-cmd', '--list-rich-rules'] }}"
+      register: workstation_firewall_rich_rules_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Read the default zone firewalld services over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'firewall-cmd', '--list-services'] }}"
+      register: workstation_firewall_services_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Read the default zone firewalld ports over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'firewall-cmd', '--list-ports'] }}"
+      register: workstation_firewall_ports_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the firewalld query results
+      ansible.builtin.set_fact:
+        workstation_firewall_rich_rules_query_rc: >-
+          {{ workstation_firewall_rich_rules_query.rc | default(1) }}
+        workstation_firewall_rich_rules_query_stdout: >-
+          {{ workstation_firewall_rich_rules_query.stdout | default('') }}
+        workstation_firewall_services_query_rc: >-
+          {{ workstation_firewall_services_query.rc | default(1) }}
+        workstation_firewall_services_query_stdout: >-
+          {{ workstation_firewall_services_query.stdout | default('') }}
+        workstation_firewall_ports_query_rc: >-
+          {{ workstation_firewall_ports_query.rc | default(1) }}
+        workstation_firewall_ports_query_stdout: >-
+          {{ workstation_firewall_ports_query.stdout | default('') }}
+      when: workstation_ssh_ok
+
+    - name: Probe the allowed TCP ports from the control machine
+      ansible.builtin.wait_for:
+        host: "{{ workstation_address }}"
+        port: "{{ item | int }}"
+        timeout: "{{ workstation_tcp_probe_timeout | int }}"
+        state: started
+      loop: >-
+        {{ workstation_allowed_ports
+           | select('match', '^[0-9]+/tcp$')
+           | map('regex_replace', '/tcp$', '')
+           | map('int') | list }}
+      register: workstation_allowed_port_probes
+      failed_when: false
+      changed_when: false
+
+    - name: Probe the forbidden TCP ports from the control machine
+      ansible.builtin.wait_for:
+        host: "{{ workstation_address }}"
+        port: "{{ item | int }}"
+        timeout: "{{ workstation_tcp_probe_timeout | int }}"
+        state: started
+      loop: "{{ workstation_forbidden_tcp_ports }}"
+      register: workstation_forbidden_port_probes
+      failed_when: false
+      changed_when: false
+
+    - name: Record the local TCP probe failures
+      ansible.builtin.set_fact:
+        workstation_closed_allowed_ports: >-
+          {{ workstation_allowed_port_probes.results
+             | selectattr('msg', 'defined')
+             | map(attribute='item') | list }}
+        workstation_open_forbidden_ports: >-
+          {{ workstation_forbidden_port_probes.results
+             | rejectattr('msg', 'defined')
+             | map(attribute='item') | list }}
+
+    - name: Compare the Workstation firewall with the allowed list
+      ansible.builtin.set_fact:
+        workstation_firewall_query_ok: >-
+          {{ (workstation_firewall_rich_rules_query_rc | int) == 0
+             and (workstation_firewall_services_query_rc | int) == 0
+             and (workstation_firewall_ports_query_rc | int) == 0 }}
+        workstation_firewall_matches: >-
+          {{ (workstation_firewall_rich_rules_query_rc | int) == 0
+             and (workstation_firewall_services_query_rc | int) == 0
+             and (workstation_firewall_ports_query_rc | int) == 0
+             and ((workstation_firewall_rich_rules_query_stdout.splitlines()
+                   | map('trim') | reject('equalto', '') | sort)
+                  == (workstation_expected_rich_rules | sort))
+             and (workstation_firewall_services_query_stdout.split() | length) == 0
+             and (workstation_firewall_ports_query_stdout.split() | length) == 0 }}
+
+    - name: Start the ports gate failure reasons
+      ansible.builtin.set_fact:
+        workstation_ports_fail_reasons: []
+
+    - name: Record a firewall failure reason
+      ansible.builtin.set_fact:
+        workstation_ports_fail_reasons: >-
+          {{ workstation_ports_fail_reasons + [firewall_reason] }}
+      vars:
+        firewall_reason: >-
+          {{ 'firewall query failed' if not workstation_firewall_query_ok
+             else 'firewall rules differ from the allowed list' }}
+      when:
+        - workstation_ssh_ok
+        - not workstation_firewall_matches
+
+    - name: Record closed allowed ports
+      ansible.builtin.set_fact:
+        workstation_ports_fail_reasons: >-
+          {{ workstation_ports_fail_reasons + [
+               'allowed port(s) closed: '
+               ~ (workstation_closed_allowed_ports | join(', '))
+             ] }}
+      when: (workstation_closed_allowed_ports | length) > 0
+
+    - name: Record open forbidden ports
+      ansible.builtin.set_fact:
+        workstation_ports_fail_reasons: >-
+          {{ workstation_ports_fail_reasons + [
+               'forbidden port(s) open: '
+               ~ (workstation_open_forbidden_ports | map('string') | join(', '))
+             ] }}
+      when: (workstation_open_forbidden_ports | length) > 0
+
+    - name: Record the ports gate result
+      ansible.builtin.set_fact:
+        workstation_ports_ok: >-
+          {{ workstation_ssh_ok and workstation_firewall_matches
+             and (workstation_closed_allowed_ports | length) == 0
+             and (workstation_open_forbidden_ports | length) == 0 }}
+        workstation_ports_gate_line: >-
+          {{ 'ports: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('ports: FAIL ('
+                   ~ (workstation_ports_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_ports_fail_reasons | length) > 0
+                   else 'ports: PASS') }}
+
+    - name: Report the ports gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_ports_gate_line }}"
+
+    # Gate wake-armed: the active wired device reports Wake-on: g.
+    - name: Start the Wake-on-LAN query results as failed
+      ansible.builtin.set_fact:
+        workstation_nmcli_rc: 1
+        workstation_wired_device: ""
+        workstation_ethtool_rc: 1
+        workstation_ethtool_stdout: ""
+
+    - name: Read the network device status over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'nmcli', '-t', '-f', 'DEVICE,TYPE,STATE', 'device', 'status'] }}"
+      register: workstation_wired_device_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the network device status
+      ansible.builtin.set_fact:
+        workstation_nmcli_rc: "{{ workstation_wired_device_query.rc | default(1) }}"
+        workstation_wired_device: >-
+          {{ (workstation_wired_device_query.stdout | default('')).splitlines()
+             | map('trim')
+             | select('match', '^[^:]+:ethernet:connected$')
+             | map('regex_replace', ':ethernet:connected$', '')
+             | list | first | default('', true) }}
+      when: workstation_ssh_ok
+
+    - name: Read the Wake-on-LAN setting over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'ethtool', workstation_wired_device] }}"
+      register: workstation_ethtool_query
+      when:
+        - workstation_ssh_ok
+        - (workstation_nmcli_rc | int) == 0
+        - (workstation_wired_device | length) > 0
+      failed_when: false
+      changed_when: false
+
+    - name: Record the Wake-on-LAN setting
+      ansible.builtin.set_fact:
+        workstation_ethtool_rc: "{{ workstation_ethtool_query.rc | default(1) }}"
+        workstation_ethtool_stdout: "{{ workstation_ethtool_query.stdout | default('') }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_nmcli_rc | int) == 0
+        - (workstation_wired_device | length) > 0
+
+    - name: Record the wake-armed gate result
+      ansible.builtin.set_fact:
+        workstation_wake_armed_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_nmcli_rc | int) == 0
+             and (workstation_wired_device | length) > 0
+             and (workstation_ethtool_rc | int) == 0
+             and 'Wake-on: g' in workstation_ethtool_stdout }}
+        workstation_wake_armed_gate_line: >-
+          {%- if not workstation_ssh_ok -%}
+          wake-armed: FAIL (no SSH)
+          {%- elif (workstation_nmcli_rc | int) != 0 -%}
+          wake-armed: FAIL (cannot read network devices)
+          {%- elif (workstation_wired_device | length) == 0 -%}
+          wake-armed: FAIL (no active wired device)
+          {%- elif (workstation_ethtool_rc | int) != 0 -%}
+          wake-armed: FAIL (ethtool failed)
+          {%- elif 'Wake-on: g' not in workstation_ethtool_stdout -%}
+          wake-armed: FAIL (Wake-on not armed)
+          {%- else -%}
+          wake-armed: PASS
+          {%- endif -%}
+
+    - name: Report the wake-armed gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_wake_armed_gate_line }}"
+
+    - name: Collect the failed Workstation gates
+      ansible.builtin.set_fact:
+        workstation_failed_gates: >-
+          {{ ([ 'ssh' ] if not workstation_ssh_ok else [])
+             + ([ 'ports' ] if not workstation_ports_ok else [])
+             + ([ 'wake-armed' ] if not workstation_wake_armed_ok else []) }}
+
+    - name: Fail when any Workstation gate failed
+      ansible.builtin.fail:
+        msg: "Workstation check failed: {{ workstation_failed_gates | join(', ') }}"
+      when: (workstation_failed_gates | length) > 0
