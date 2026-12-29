@@ -937,11 +937,18 @@ elif command == "pgrep":
         ]
 
     def gate_lines(self, output: str) -> list[str]:
-        return re.findall(
-            r'"msg": "((?:ssh|ports|wake-armed|nvidia|desktop-session): '
-            r'(?:PASS|FAIL \([^"]*\)))"',
-            output,
+        matches = [
+            (match.start(), match.group(1))
+            for match in GATE_LINE_PATTERN.finditer(output)
+        ]
+        matches.extend(
+            (match.start(), match.group(1))
+            for match in re.finditer(
+                r'"msg": "(desktop-session: (?:PASS|FAIL \([^"]*\)))"',
+                output,
+            )
         )
+        return [line for _, line in sorted(matches)]
 
     def write_workstation_stubs(self) -> None:
         for name in ("grubby", "rpm", "modinfo", "akmods", "reboot"):
@@ -2028,6 +2035,7 @@ elif command == "pgrep":
             read_linger["ansible.builtin.command"]["argv"],
             ["loginctl", "show-user", "desktop", "-p", "Linger", "--value"],
         )
+        self.assertIs(read_linger["failed_when"], False)
         self.assertIs(read_linger["changed_when"], False)
         disable_linger = task_by_name(
             play, "Disable lingering for the desktop account"
@@ -2426,6 +2434,10 @@ raise SystemExit(2)
             ),
             "transaction fails": (
                 {"desktop_sessions_rc": "1"},
+                "desktop-session: FAIL (cannot read sessions)",
+            ),
+            "malformed session list": (
+                {"desktop_sessions": "not json"},
                 "desktop-session: FAIL (cannot read sessions)",
             ),
             "wrong user": (

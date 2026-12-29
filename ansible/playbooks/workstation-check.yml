@@ -444,14 +444,20 @@
       when: workstation_ssh_ok
 
     - name: Parse the loginctl session identifiers
-      ansible.builtin.set_fact:
-        workstation_desktop_session_ids: >-
-          {{ (workstation_desktop_sessions_stdout | from_json)
-             | map(attribute='session') | map('string') | list }}
       when:
         - workstation_ssh_ok
         - (workstation_desktop_sessions_rc | int) == 0
         - (workstation_desktop_sessions_stdout | trim | length) > 0
+      block:
+        - name: Parse the loginctl sessions JSON
+          ansible.builtin.set_fact:
+            workstation_desktop_session_ids: >-
+              {{ (workstation_desktop_sessions_stdout | from_json)
+                 | map(attribute='session') | map('string') | list }}
+      rescue:
+        - name: Record an unreadable loginctl session list
+          ansible.builtin.set_fact:
+            workstation_desktop_sessions_rc: 1
 
     - name: Read each login session's properties over SSH
       ansible.builtin.command:

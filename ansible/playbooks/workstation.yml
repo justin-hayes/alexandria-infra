@@ -407,6 +407,7 @@
           - Linger
           - --value
       register: workstation_desktop_linger
+      failed_when: false
       changed_when: false
 
     - name: Disable lingering for the desktop account
