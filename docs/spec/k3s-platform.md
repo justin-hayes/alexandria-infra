@@ -344,10 +344,9 @@ to the stable requirement IDs defined here.
 - **DATA-04:** PostgreSQL listens only on loopback and `192.168.0.15` and
   requires `hostssl`, SCRAM-SHA-256, and `sslmode=verify-full`. The firewall and
   `pg_hba.conf` admit exact client addresses to exact databases. The clients
-  of Mouseion's login are the three Nodes (`192.168.0.10` to `192.168.0.12`) and,
-  until Compose there is retired, dev01 (`192.168.0.100`)
+  of Mouseion's login are the three Nodes (`192.168.0.10` to `192.168.0.12`)
   ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §1, §5).
-  The read-only login is admitted from dev01 only.
+  The read-only login is admitted from dev01 (`192.168.0.100`) only.
 - **DATA-05:** Every client uses the stable name
   `postgres.infra.justinhayes.me`. It has no public DNS record; each client
   environment maps it to an address. The Reconciled platform owns the in-cluster
@@ -363,9 +362,8 @@ to the stable requirement IDs defined here.
 - **DATA-08:** Bitwarden is authoritative for database passwords. Ansible fetches
   them transiently to reconcile roles. ESO delivers Mouseion's password to the
   cluster from the same value
-  ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §2). dev01 holds a
-  consumed copy in Compose's `.env` only until Compose there is retired
-  (ADR 0013 §5).
+  ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §2). dev01 holds
+  no copy (ADR 0013 §5).
 - **DATA-09:** Backups use encrypted pgBackRest to a dedicated Synology NFS share
   with a 100 GiB quota, five-minute archive timeout, weekly full and daily
   differential backups, four complete chains, and eight weekly encrypted logical
@@ -392,7 +390,7 @@ and `READY-06` live in [`docs/postgresql/`](../postgresql/README.md).
 | `OBJ-02` | Verified restore within eight hours, at most 15 minutes of lost files (§7) |
 | `OBJ-03` | VM ownership, deletion protection, guarded data disk (§1) |
 | `OBJ-04` | Pinned Garage version, replication factor 1, flushed writes (§4) |
-| `OBJ-05` | `s3.infra.justinhayes.me`, verified TLS, exact client addresses (§3); the three Nodes, and dev01 until Compose there is retired, are clients of the `mouseion` bucket ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §1, §5) |
+| `OBJ-05` | `s3.infra.justinhayes.me`, verified TLS, exact client addresses (§3); only the three Nodes are clients of the `mouseion` bucket ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §1, §5) |
 | `OBJ-06` | One bucket, key, and size limit per app, with Bitwarden as key authority (§2) |
 | `OBJ-07` | Optional expiry per app, which the app's key cannot change (§2) |
 | `OBJ-08` | Encrypted snapshots of every bucket every 15 minutes (§5) |

@@ -90,7 +90,7 @@ TEST_SECONDS = {
     "test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere": 43,
     "test_missing_backup_share_and_cipher_variables_are_named": 29,
     "test_missing_certificate_vault_variables_are_named": 6,
-    "test_client_admission_lists_dev01_and_nodes": 1,
+    "test_client_admission_gives_dev01_only_the_readonly_login": 1,
 }
 DEFAULT_TEST_SECONDS = 120
 
@@ -149,9 +149,9 @@ def load_tests(
 
 
 class DatabaseClientGroupVarsTests(unittest.TestCase):
-    """The real group variables admit dev01 and the three Nodes."""
+    """The real group variables admit the three Nodes, and dev01 read-only."""
 
-    def test_client_admission_lists_dev01_and_nodes(self) -> None:
+    def test_client_admission_gives_dev01_only_the_readonly_login(self) -> None:
         database_vars = yaml.safe_load(
             (ROOT / "ansible/group_vars/database.yml").read_text(encoding="utf-8")
         )
@@ -175,12 +175,7 @@ class DatabaseClientGroupVarsTests(unittest.TestCase):
         )
         self.assertEqual(
             mouseion,
-            sorted(
-                [
-                    ("dev01", "192.168.0.100", "mouseion"),
-                    *((name, address, "mouseion") for name, address in nodes.items()),
-                ]
-            ),
+            sorted((name, address, "mouseion") for name, address in nodes.items()),
         )
         readonly = sorted(
             (client["name"], client["address"], client["database"])
