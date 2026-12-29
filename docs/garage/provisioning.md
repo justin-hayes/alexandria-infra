@@ -171,17 +171,25 @@ any later certificate change.
    restores that line at boot if it is missing or wrong. A systemd drop-in
    makes nginx wait for `network-online.target`. A changed certificate reloads
    nginx and does not restart Garage.
-4. Verify from an admitted client with the name mapped to `192.168.0.16`,
-   using the public CA committed at `ansible/files/postgresql-ca.crt` or the
-   client's copy of it. dev01 is admitted until the ADR 0013 §5 retirement;
-   after it, admit dev01 for the check as in step 0 of
-   [K6's test restore](backup-and-recovery.md#test-restore):
+4. Verify from dev01, from the root of this repository, with the name mapped
+   to `192.168.0.16` and the public CA committed at
+   `ansible/files/postgresql-ca.crt`. Define the functions in step 0 of
+   [K6's test restore](backup-and-recovery.md#test-restore), then:
 
    ```bash
-   openssl s_client -connect s3.infra.justinhayes.me:443 \
-     -CAfile postgresql-ca.crt -verify_hostname s3.infra.justinhayes.me \
-     -verify_return_error </dev/null
+   tls_check() {
+     openssl s_client -connect s3.infra.justinhayes.me:443 \
+       -CAfile ansible/files/postgresql-ca.crt \
+       -verify_hostname s3.infra.justinhayes.me \
+       -verify_return_error </dev/null
+   }
+   with_dev01_admitted tls_check
    ```
+
+   dev01 is admitted until the ADR 0013 §5 retirement, and the guard leaves that
+   admission as it is. After it, the guard admits dev01 for the check only, and
+   removes it when the check ends, also when it fails. It must then print that
+   port 443 is closed; after any `STOP`, run `remove_dev01` until it does.
 
    Expected observation: the handshake succeeds, the chain verifies to the
    committed CA (`Verify return code: 0 (ok)`), the hostname matches, and the

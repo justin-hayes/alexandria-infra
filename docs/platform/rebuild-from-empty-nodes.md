@@ -51,11 +51,10 @@ checkout. The canonical trusted checkout is
   [read-only credential](readonly-credential.md), which step 8 issues for the
   new cluster.
 - For step 9, the operator with their GitHub account and a web browser.
-- `MouseionReady` needs Mouseion deployed and serving: web and NLP Pods
-  Running with their data and models, and a 200 from the login page. It applies
-  only where the cluster runs Mouseion. Its `mouseion-bindings` gate makes TLS
-  handshakes from the control machine, so that machine must be a client that
-  `db01` and `obj01` admit. If it is not, admit it for the run first, or stop.
+- `MouseionReady` applies only where the cluster runs Mouseion, and needs a
+  control machine that `db01` and `obj01` admit: meet its
+  [prerequisites](../validation/README.md#mouseionready-prerequisites) first, or
+  stop.
 
 ## Authoritative inputs
 
@@ -464,18 +463,29 @@ the kubelet certificates. That is expected.
 
 ### 8. Catalog, credential, and addresses
 
-Wait until every Application is Synced and Healthy. The list grows while Argo CD
-works through the catalog, so repeat until the last command shows no other
-state:
+Wait until every Application is Synced, and every one except `mouseion` and
+`root` is Healthy. `root`'s health includes `mouseion`'s, and Mouseion is not
+part of `PlatformReady` (see the handoff below). The list grows while Argo CD
+works through the catalog, so repeat until the last listing shows no other state:
 
 ```bash
 kubectl --context alexandria-talos -n argocd wait applications --all \
-  --for=jsonpath='{.status.health.status}'=Healthy --timeout=20m
-kubectl --context alexandria-talos -n argocd wait applications --all \
   --for=jsonpath='{.status.sync.status}'=Synced --timeout=20m
+kubectl --context alexandria-talos -n argocd get applications -o name |
+  grep -vxE 'application\.argoproj\.io/(root|mouseion)' |
+  xargs kubectl --context alexandria-talos -n argocd wait \
+    --for=jsonpath='{.status.health.status}'=Healthy --timeout=20m
 kubectl --context alexandria-talos -n argocd get applications
 kubectl --context alexandria-talos top nodes
 ```
+
+**Data and Mouseion handoff.** The rebuild does not change `db01` or `obj01`, so
+Mouseion's data is still there. Argo CD syncs Mouseion, which downloads its
+models into new volumes; that and its health are outside the four-hour bound, so
+do not wait for them here. If its data must be restored, that is a separate
+recovery
+([Garage backup and recovery](../garage/backup-and-recovery.md#k6-restore-mouseions-files-and-database-together)),
+also outside the bound.
 
 `top nodes` lists `node01`, `node02` and `node03`. Then issue the read-only
 credential for the new cluster. It replaces the file left from the old one:
@@ -552,15 +562,29 @@ namespace and volumes.
 ### 11. Verdicts, finish time, and a new bundle
 
 ```bash
-python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
 python3 scripts/verify_platform.py --verdict PlatformReady --report docs/evidence/platform/
 date -u +%FT%TZ | tee ~/.cache/scratch/switch-to-talos/finish
+```
+
+It is `granted`, and the finish time ends the four-hour bound. The
+`root-handoff` gate of `BootstrapReady` needs `root` Healthy, which includes
+Mouseion's health. Where the cluster runs Mouseion, wait until Argo CD reports
+Application `mouseion` Synced and Healthy first:
+
+```bash
+python3 scripts/verify_platform.py --verdict BootstrapReady --report docs/evidence/platform/
+```
+
+It is `granted`. Only where the cluster runs Mouseion, and the control machine
+meets the
+[`MouseionReady` prerequisites](../validation/README.md#mouseionready-prerequisites),
+also request it; otherwise skip it, or stop if Mouseion must be proven:
+
+```bash
 python3 scripts/verify_platform.py --verdict MouseionReady --report docs/evidence/platform/
 ```
 
-Each is `granted`; `MouseionReady` applies only where the cluster runs
-Mouseion, and is requested once Argo CD reports Application `mouseion` Synced
-and Healthy. The finish time comes before it. The reports name the pinned Talos and Kubernetes versions, so record
+It is `granted`. The reports name the pinned Talos and Kubernetes versions, so record
 what the three Nodes run:
 
 ```bash
@@ -622,10 +646,11 @@ python3 scripts/recovery_bundle.py verify
 - The operator's browser and CLI sign-in work, and the policy allows the
   operator's ID and refuses user ID `1`.
 - The storage restart check passes.
-- `BootstrapReady` is granted with an empty allowlist, and `PlatformReady` is
-  granted within four hours of `start` (`LIFE-09`). `MouseionReady` is granted
-  too where the cluster runs Mouseion, once Argo CD has synced it and its Pods
-  have their data and models; the four-hour bound does not include it. The reports are written under `docs/evidence/platform/`.
+- `PlatformReady` is granted within four hours of `start` (`LIFE-09`).
+  `BootstrapReady` is granted with an empty allowlist, and `MouseionReady` too
+  where the cluster runs Mouseion, once its Pods have their data and models; the
+  four-hour bound includes neither Mouseion's health nor these two. The reports
+  are written under `docs/evidence/platform/`.
 - The new recovery bundle verifies.
 - No Vault passphrase, bundle passphrase, secret value, private key, token,
   live private address in tracked Git, or decrypted bundle content appears in

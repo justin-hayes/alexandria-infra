@@ -117,7 +117,7 @@ class SitePlaybookTests(unittest.TestCase):
             ROOT / "ansible/playbooks/bootstrap-argocd.yml"
         ).read_text(encoding="utf-8")
         self.assertIn(
-            "Wait for the Argo CD root Application to become Healthy at the complete catalog",
+            "Wait for the Argo CD root Application to sync the complete catalog",
             argocd_text,
         )
         self.assertIn("argocd_root_complete_path", argocd_text)

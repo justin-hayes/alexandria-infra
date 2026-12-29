@@ -555,14 +555,23 @@ their status, never a Secret. Claims `mouseion-stanza` (10Gi) and
 `mouseion-huggingface` (5Gi) must exist with class `local-path` and access mode
 `ReadWriteOnce`, and neither may be `Lost` or being deleted. A claim stays
 `Pending` until a Pod uses it, so `Pending` passes.
-No readiness gate proves an anonymous clean pull (`READY-05`). That proof comes
-from release verification, recorded in the evidence summary under
-`docs/evidence/platform/`: the platform repository's anonymous chart and image
-checks, `repository-scope`, a read-only check from the trusted control machine
-that found no container registry credentials configured on the Nodes (for
-example, no `auths` in the `RegistryConfigs` resource on Talos), and the result
-of an anonymous OCI manifest request, with its anonymous token, for each of the
-three image digests.
+No readiness gate proves an anonymous clean pull (`READY-05`), and only part of
+it has evidence:
+
+- **Chart:** Mouseion's release verification job, `Verify the published chart`,
+  pulls the chart version without registry credentials and checks that its
+  defaults render the released web and NLP digests. The platform repository's
+  render also pulls the pinned chart anonymously and checks its digests.
+- **No registry credential:** `repository-scope`, and a read-only check from the
+  trusted control machine that the Nodes have none configured (for example, no
+  `auths` in the `RegistryConfigs` resource on Talos).
+- **Images:** an anonymous OCI manifest request for each digest shows only that
+  its manifest can be read without credentials, and the release job does not
+  pull the images. An anonymous pull of the exact image digests into an empty
+  image cache is **not proven** by any check or recorded evidence.
+
+Record what was checked, and what was not, in the evidence summary under
+`docs/evidence/platform/`.
 
 The command exits `0` when everything requested passes, `1` when a gate fails,
 a passing gate is still allowlisted, or a verdict is withheld, and `2` when a
@@ -613,6 +622,68 @@ HTTP/TLS and TCP port probe answers for passing and failing cases from
 ```bash
 python3 -m unittest discover -s tests -p test_verify_platform.py -v --durations 0
 ```
+
+### `MouseionReady` prerequisites
+
+`MouseionReady` needs Mouseion deployed and serving: web and NLP Pods Running
+with their data and models, and a 200 from the login page. It applies only where
+the cluster runs Mouseion. Its `mouseion-bindings` gate makes TLS handshakes
+from the control machine, so the machine must be a client that `db01` and
+`obj01` admit. Only the trusted control machine, `192.168.0.100`, is admitted
+temporarily here; from any other machine that is not admitted, stop.
+
+It stays a client of `db01` through the read-only login. It is a declared client
+of `obj01` until the [ADR 0013 §5](../adr/0013-mouseion-runs-on-the-cluster.md)
+retirement, so before that request the verdict as usual. After it, admit the
+machine for this request only, from the root of this repository. The block
+passes the changed client list as an extra-vars file outside the repository,
+removes the admission when it exits, also after a failure, and never edits the
+tracked `group_vars`. The playbook asks for the Vault passphrase twice:
+
+```bash
+(
+  set -euo pipefail
+  ADMIT_VARS=$HOME/.cache/mouseion-ready-admission.json
+  mkdir -p "$HOME/.cache"
+  python3 - "$ADMIT_VARS" <<'EOF'
+import json, sys, yaml
+with open("ansible/group_vars/object_store.yml") as handle:
+    apps = yaml.safe_load(handle)["object_store_apps"]
+app = next(app for app in apps if app["name"] == "mouseion")
+if any(c["address"].split("/")[0] == "192.168.0.100" for c in app["clients"]):
+    sys.exit("STOP: the machine is a declared client; request the verdict as usual")
+app["clients"].append({"name": "control", "address": "192.168.0.100"})
+with open(sys.argv[1], "w") as handle:
+    json.dump({"object_store_apps": apps}, handle)
+EOF
+  object_store() {
+    (cd ansible && ansible-playbook -i inventory.yml --ask-vault-pass \
+      playbooks/object-store.yml --limit 192.168.0.16 "$@")
+  }
+  remove_admission() {
+    object_store && rm -f -- "$ADMIT_VARS" ||
+      echo "STOP: the temporary admission may remain; run the removal below"
+  }
+  trap remove_admission EXIT
+  object_store -e "@$ADMIT_VARS"
+  python3 scripts/verify_platform.py --verdict MouseionReady --report docs/evidence/platform/
+)
+```
+
+Then prove the removal. Port 443 of `obj01` must no longer answer this machine:
+
+```bash
+if timeout 10 bash -c '</dev/tcp/192.168.0.16/443' 2>/dev/null; then
+  echo "STOP: port 443 is still open"
+else
+  echo "port 443 is closed"
+fi
+```
+
+After `STOP`, run
+`ansible-playbook -i inventory.yml --ask-vault-pass playbooks/object-store.yml --limit 192.168.0.16`
+from `ansible/`, with no extra-vars file, delete
+`~/.cache/mouseion-ready-admission.json`, and check again.
 
 ## Slow-test optimization (#176)
 

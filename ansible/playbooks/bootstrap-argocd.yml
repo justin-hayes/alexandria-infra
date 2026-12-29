@@ -846,7 +846,7 @@
               path: "{{ argocd_root_complete_path }}"
       when: argocd_root_handoff_needed | bool
 
-    - name: Wait for the Argo CD root Application to become Healthy at the complete catalog
+    - name: Wait for the Argo CD root Application to sync the complete catalog
       kubernetes.core.k8s_info:
         kubeconfig: "{{ kubeconfig_path }}"
         context: "{{ kube_context }}"
@@ -859,13 +859,35 @@
         (argocd_root_complete_status.resources | length == 1) and
         (argocd_root_complete_status.resources[0].spec.source.path | default('')) == argocd_root_complete_path and
         (argocd_root_complete_status.resources[0].status.sync.status | default('')) == 'Synced' and
-        (argocd_root_complete_status.resources[0].status.health.status | default('')) == 'Healthy' and
         (argocd_root_complete_status.resources[0].status.sync.comparedTo.source.path | default('')) == argocd_root_complete_path and
         (argocd_root_complete_status.resources[0].status.sync.comparedTo.source.repoURL | default('')) == argocd_repository_url and
         (argocd_root_complete_status.resources[0].status.sync.comparedTo.source.targetRevision | default('')) == argocd_root_target_branch and
         (argocd_root_complete_status.resources[0].status.sync.comparedTo.destination.server | default('')) == argocd_root_destination_server and
         (argocd_root_complete_status.resources[0].status.sync.comparedTo.destination.namespace | default('')) == argocd_namespace
       # On empty Nodes the whole catalog installs here: allow 20 minutes.
+      retries: 240
+      delay: 5
+      when: argocd_root_handoff_needed | bool
+
+    # The root's health includes every child's. Mouseion waits for its models to
+    # download and for its data, which must not hold up PlatformReady (LIFE-09),
+    # so wait for every other Application instead.
+    - name: Wait for every catalog Application except Mouseion to become Healthy
+      kubernetes.core.k8s_info:
+        kubeconfig: "{{ kubeconfig_path }}"
+        context: "{{ kube_context }}"
+        api_version: argoproj.io/v1alpha1
+        kind: Application
+        namespace: "{{ argocd_namespace }}"
+      register: argocd_catalog_applications
+      until: >-
+        (argocd_catalog_applications.resources
+         | rejectattr('metadata.name', 'in', [argocd_root_application_name, 'mouseion'])
+         | list | length > 0) and
+        (argocd_catalog_applications.resources
+         | rejectattr('metadata.name', 'in', [argocd_root_application_name, 'mouseion'])
+         | map(attribute='status.health.status', default='')
+         | reject('equalto', 'Healthy') | list | length == 0)
       retries: 240
       delay: 5
       when: argocd_root_handoff_needed | bool
