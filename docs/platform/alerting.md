@@ -231,9 +231,13 @@ check Up. Every ping helper call leaves no value in shell history.
 ### Activate the values in the cluster
 
 Do this after the `monitoring` Application exists and its `ExternalSecret` has
-been created. Force a refresh, wait for it to report Ready, restart Alertmanager
-so it cannot keep the previous configuration in memory, and confirm the
-materialized Secret has only the expected key:
+been created. On a new cluster, allow Argo CD to finish syncing the `monitoring`
+Application and wait for `statefulset/alertmanager-monitoring-alertmanager` to
+exist before restarting it. If a sync attempt fails while its Pods are still
+starting, refresh the Application and retry; that does not mean the Bitwarden
+values are wrong. Force a refresh, wait for the ExternalSecret to report Ready,
+restart Alertmanager so it cannot keep the previous configuration in memory, and
+confirm the materialized Secret has only the expected key:
 
 ```bash
 kubectl --context alexandria-talos -n monitoring annotate externalsecret alertmanager-config \
