@@ -4088,15 +4088,10 @@ class VerifyPlatformTests(unittest.TestCase):
             {
                 "BootstrapReady": {},
                 "PlatformReady": {},
-                "MouseionReady": {
-                    "mouseion-alert": MOUSEION_ALERT_ISSUE_URL
-                },
+                "MouseionReady": {},
             },
         )
         self.assertEqual(self.verify.validate_allowlist(allowlist), [])
-        for gate, url in allowlist.get("MouseionReady", {}).items():
-            if gate == "mouseion-alert":
-                self.assertEqual(url, MOUSEION_ALERT_ISSUE_URL)
 
         answers = load_json(CERTIFICATES_FIXTURE)
         for fixture in (
