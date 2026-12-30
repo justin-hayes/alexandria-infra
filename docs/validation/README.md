@@ -581,8 +581,7 @@ are valid. Every entry must name
 an existing gate and an issue URL. An allowlisted failure prints its ticket and
 still withholds the verdict; a passing gate that is still allowlisted is itself
 a failure in the console, report and exit status, so un-allowlist gates when
-their tickets land. The tracked allowlist currently carries one temporary
-`PlatformReady` entry, `grafana-access`, until its live proof lands.
+their tickets land. The tracked allowlist is currently empty.
 `MouseionReady` also applies `PlatformReady`'s entries to the gates it holds
 from that verdict.
 
