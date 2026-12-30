@@ -552,14 +552,20 @@ their status, never a Secret. Claims `mouseion-stanza` (10Gi) and
 `Pending` until a Pod uses it, so `Pending` passes.
 `mouseion-alert` uses the read-only credential, reads no Secret and sends
 nothing. ExternalSecret `argocd/argocd-notifications-healthchecks` must report
-`Ready` with a refresh within the last two hours and map `healthchecks-url` from
+`Ready` with a refresh within the last two hours, target
+`argocd-notifications-healthchecks` from ClusterSecretStore
+`bitwarden-platform`, and map `healthchecks-url` from
 `argocd.notifications.healthchecks_url`; ConfigMap
-`argocd-notifications-cm` must hold the `service.webhook.healthchecks` service,
-the `on-mouseion-failed` and `on-mouseion-deployed` triggers, the templates they
-send (the failed template posting to `/fail` and the deployed template to the
-service address itself), and one global subscription to both triggers with no
-`oncePer`; and Deployment `argocd-notifications-controller` must be available
-and run with `--secret-name=argocd-notifications-healthchecks`.
+`argocd-notifications-cm` must hold the `service.webhook.healthchecks` service
+with url `$healthchecks-url` only, the `on-mouseion-failed` and
+`on-mouseion-deployed` triggers declaring the Mouseion-only failure
+(Degraded or operation Error/Failed, taking precedence) and Synced+Healthy
+success (with no failed operation) conditions, the templates they send (both
+method POST; the failed template posting to `/fail` and the deployed template to
+the service address itself), and one global subscription to both triggers with
+no `oncePer`; and the rolled-out, available Deployment
+`argocd-notifications-controller` must run its `notifications-controller`
+container with `--secret-name=argocd-notifications-healthchecks`.
 No readiness gate proves an anonymous clean pull (`READY-05`), and only part of
 it has evidence:
 

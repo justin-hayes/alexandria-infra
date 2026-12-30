@@ -5818,22 +5818,57 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("PASS mouseion-alert", output)
         self.assertNotIn("mouseion-alert", self.verify.ADMIN_GATES)
 
+    def test_mouseion_alert_ignores_a_sidecar_secret_flag(self) -> None:
+        answers = load_json(MOUSEION_ALERT_FIXTURE)
+        containers = answers["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"][
+            "spec"
+        ]["template"]["spec"]["containers"]
+        containers.append(
+            {
+                "name": "sidecar",
+                "args": ["--secret-name=argocd-notifications-other"],
+            }
+        )
+        code, output, _ = self.run_mouseion_alert(answers)
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS mouseion-alert", output)
+
+    def test_mouseion_alert_failure_does_not_echo_live_arguments(self) -> None:
+        answers = load_json(MOUSEION_ALERT_FIXTURE)
+        answers["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"]["spec"][
+            "template"
+        ]["spec"]["containers"][0]["args"][-1] = (
+            "--secret-name=argocd-notifications-secret-live"
+        )
+        code, output, _ = self.run_mouseion_alert(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn(
+            "does not run with --secret-name=argocd-notifications-healthchecks",
+            output,
+        )
+        self.assertNotIn("argocd-notifications-secret-live", output)
+
     def test_mouseion_alert_fails_when_any_part_is_missing_or_wrong(self) -> None:
         def data(answers):
             return answers["requests"][MOUSEION_ALERT_CONFIGMAP_KEY]["body"][
                 "data"
             ]
 
-        def mutate_trigger(change):
+        def external_secret(answers):
+            return answers["requests"][MOUSEION_ALERT_EXTERNAL_SECRET_KEY][
+                "body"
+            ]
+
+        def deployment(answers):
+            return answers["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"]
+
+        def mutate_trigger(trigger_name, change):
             def mutate(answers):
                 values = data(answers)
-                conditions = yaml.safe_load(
-                    values["trigger.on-mouseion-failed"]
-                )
+                key = f"trigger.{trigger_name}"
+                conditions = yaml.safe_load(values[key])
                 change(conditions[0])
-                values["trigger.on-mouseion-failed"] = yaml.safe_dump(
-                    conditions
-                )
+                values[key] = yaml.safe_dump(conditions)
 
             return mutate
 
@@ -5862,18 +5897,70 @@ class VerifyPlatformTests(unittest.TestCase):
                 "app.status.operationState.phase in ['Error', 'Failed']"
             )
 
+        def appended_always_false(trigger):
+            trigger["when"] = f"{trigger['when']} and false"
+
+        def reversed_app_name(trigger):
+            trigger["when"] = trigger["when"].replace(
+                "app.metadata.name == 'mouseion'",
+                "'mouseion' == app.metadata.name",
+            )
+
+        def wrong_app_name(trigger):
+            trigger["when"] = trigger["when"].replace(
+                "'mouseion'", "'other'", 1
+            )
+
+        def missing_operation_exclusion(trigger):
+            trigger["when"] = trigger["when"].replace(
+                " and app.status?.operationState?.phase != 'Error'"
+                " and app.status?.operationState?.phase != 'Failed'",
+                "",
+            )
+
+        def missing_failed_health(trigger):
+            trigger["when"] = (
+                "app.metadata.name == 'mouseion' and "
+                "(app.status?.operationState?.phase == 'Error' or "
+                "app.status?.operationState?.phase == 'Failed')"
+            )
+
+        def unguarded_deployed_status(trigger):
+            trigger["when"] = trigger["when"].replace(
+                "app.status?.sync?.status", "app.status.sync.status"
+            )
+
         def wrong_failed_path(template):
             template["webhook"]["healthchecks"]["path"] = "/"
 
         def deployed_posts_to_path(template):
             template["webhook"]["healthchecks"]["path"] = "/"
 
+        def remove_template_method(template):
+            del template["webhook"]["healthchecks"]["method"]
+
+        def get_template_method(template):
+            template["webhook"]["healthchecks"]["method"] = "GET"
+
+        def move_secret_flag_to_sidecar(answers):
+            containers = deployment(answers)["spec"]["template"]["spec"][
+                "containers"
+            ]
+            args = containers[0]["args"]
+            secret_arg = next(
+                arg for arg in args if arg.startswith("--secret-name")
+            )
+            containers[0]["args"] = [
+                arg for arg in args if not arg.startswith("--secret-name")
+            ]
+            containers.append({"name": "sidecar", "args": [secret_arg]})
+
         cases = (
             (
                 "external secret not ready",
-                lambda a: a["requests"][MOUSEION_ALERT_EXTERNAL_SECRET_KEY][
-                    "body"
-                ]["status"]["conditions"][0].update(status="False"),
+                lambda a: external_secret(a)["status"]["conditions"][0].update(
+                    status="False"
+                ),
                 "ExternalSecret argocd/argocd-notifications-healthchecks is not Ready",
             ),
             (
@@ -5883,12 +5970,38 @@ class VerifyPlatformTests(unittest.TestCase):
             ),
             (
                 "external secret maps another key",
-                lambda a: a["requests"][MOUSEION_ALERT_EXTERNAL_SECRET_KEY][
-                    "body"
-                ]["spec"]["data"][0]["remoteRef"].update(
-                    key="argocd.notifications.other"
-                ),
+                lambda a: external_secret(a)["spec"]["data"][0][
+                    "remoteRef"
+                ].update(key="argocd.notifications.other"),
                 "must map healthchecks-url from argocd.notifications.healthchecks_url",
+            ),
+            (
+                "external secret target name",
+                lambda a: external_secret(a)["spec"]["target"].update(
+                    name="argocd-notifications-other"
+                ),
+                "must set target.name to argocd-notifications-healthchecks",
+            ),
+            (
+                "external secret target type",
+                lambda a: external_secret(a)["spec"].update(
+                    target="argocd-notifications-healthchecks"
+                ),
+                "must set target.name to argocd-notifications-healthchecks",
+            ),
+            (
+                "external secret store name",
+                lambda a: external_secret(a)["spec"]["secretStoreRef"].update(
+                    name="bitwarden-other"
+                ),
+                "must use ClusterSecretStore bitwarden-platform",
+            ),
+            (
+                "external secret store kind",
+                lambda a: external_secret(a)["spec"]["secretStoreRef"].update(
+                    kind="SecretStore"
+                ),
+                "must use ClusterSecretStore bitwarden-platform",
             ),
             (
                 "missing subscription",
@@ -5908,35 +6021,134 @@ class VerifyPlatformTests(unittest.TestCase):
                 "must set url to $healthchecks-url",
             ),
             (
+                "service address with credentials",
+                lambda a: data(a).__setitem__(
+                    "service.webhook.healthchecks",
+                    "url: https://user:pass" + "@healthchecks.example\n",
+                ),
+                "must set url to $healthchecks-url",
+            ),
+            (
+                "service adds credentials",
+                lambda a: data(a).__setitem__(
+                    "service.webhook.healthchecks",
+                    "url: $healthchecks-url\nusername: user\n",
+                ),
+                "must set only url to $healthchecks-url",
+            ),
+            (
                 "missing template",
                 lambda a: data(a).pop("template.mouseion-deployed"),
                 "has no template.mouseion-deployed",
             ),
             (
                 "another secret name",
-                lambda a: a["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"][
-                    "spec"
-                ]["template"]["spec"]["containers"][0]["args"].__setitem__(
+                lambda a: deployment(a)["spec"]["template"]["spec"][
+                    "containers"
+                ][0]["args"].__setitem__(
                     -1, "--secret-name=argocd-notifications-other"
                 ),
                 "does not run with --secret-name=argocd-notifications-healthchecks",
             ),
             (
+                "secret flag only on sidecar",
+                move_secret_flag_to_sidecar,
+                "does not run with --secret-name=argocd-notifications-healthchecks",
+            ),
+            (
+                "controller container missing",
+                lambda a: deployment(a)["spec"]["template"]["spec"][
+                    "containers"
+                ][0].update(name="other"),
+                "has no notifications-controller container",
+            ),
+            (
                 "controller not available",
-                lambda a: a["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"][
-                    "status"
-                ].update(readyReplicas=0, availableReplicas=0, conditions=[]),
+                lambda a: deployment(a)["status"].update(
+                    readyReplicas=0, availableReplicas=0, conditions=[]
+                ),
                 "deployment/argocd/argocd-notifications-controller is not available",
             ),
             (
+                "old rollout generation",
+                lambda a: deployment(a)["status"].update(observedGeneration=2),
+                "deployment/argocd/argocd-notifications-controller is not rolled out to its current revision",
+            ),
+            (
+                "old rollout updated replicas",
+                lambda a: deployment(a)["status"].update(updatedReplicas=0),
+                "deployment/argocd/argocd-notifications-controller is not rolled out to its current revision",
+            ),
+            (
                 "unguarded operation state",
-                mutate_trigger(without_optional_chaining),
-                "must guard a missing operationState",
+                mutate_trigger("on-mouseion-failed", without_optional_chaining),
+                "when must be the declared Mouseion failure condition",
+            ),
+            (
+                "failed trigger appended false",
+                mutate_trigger("on-mouseion-failed", appended_always_false),
+                "when must be the declared Mouseion failure condition",
+            ),
+            (
+                "failed trigger reversed app name",
+                mutate_trigger("on-mouseion-failed", reversed_app_name),
+                "when must be the declared Mouseion failure condition",
+            ),
+            (
+                "failed trigger wrong app name",
+                mutate_trigger("on-mouseion-failed", wrong_app_name),
+                "when must be the declared Mouseion failure condition",
+            ),
+            (
+                "failed trigger missing health",
+                mutate_trigger("on-mouseion-failed", missing_failed_health),
+                "when must be the declared Mouseion failure condition",
+            ),
+            (
+                "deployed trigger appended false",
+                mutate_trigger(
+                    "on-mouseion-deployed", appended_always_false
+                ),
+                "when must be the declared Mouseion success condition",
+            ),
+            (
+                "deployed trigger missing operation exclusion",
+                mutate_trigger(
+                    "on-mouseion-deployed", missing_operation_exclusion
+                ),
+                "when must be the declared Mouseion success condition",
+            ),
+            (
+                "deployed trigger unguarded status",
+                mutate_trigger(
+                    "on-mouseion-deployed", unguarded_deployed_status
+                ),
+                "when must be the declared Mouseion success condition",
             ),
             (
                 "wrong failed path",
                 mutate_template("mouseion-failed", wrong_failed_path),
                 "must post to path /fail",
+            ),
+            (
+                "failed template without method",
+                mutate_template("mouseion-failed", remove_template_method),
+                "must use method POST",
+            ),
+            (
+                "failed template GET",
+                mutate_template("mouseion-failed", get_template_method),
+                "must use method POST",
+            ),
+            (
+                "deployed template without method",
+                mutate_template("mouseion-deployed", remove_template_method),
+                "must use method POST",
+            ),
+            (
+                "deployed template GET",
+                mutate_template("mouseion-deployed", get_template_method),
+                "must use method POST",
             ),
             (
                 "deployed posts to a path",
@@ -5969,11 +6181,95 @@ class VerifyPlatformTests(unittest.TestCase):
                 "must trigger both",
             ),
             (
+                "subscription null recipient",
+                mutate_subscription(
+                    lambda entries: entries[0].update(
+                        recipients=["healthchecks", None]
+                    )
+                ),
+                "must have recipients [healthchecks]",
+            ),
+            (
                 "two subscriptions",
                 mutate_subscription(
                     lambda entries: entries.append(copy.deepcopy(entries[0]))
                 ),
                 "must have exactly one global subscription",
+            ),
+            (
+                "empty service",
+                lambda a: data(a).__setitem__("service.webhook.healthchecks", ""),
+                "service.webhook.healthchecks is empty",
+            ),
+            (
+                "null service",
+                lambda a: data(a).__setitem__(
+                    "service.webhook.healthchecks", "null\n"
+                ),
+                "service.webhook.healthchecks is empty",
+            ),
+            (
+                "wrong-type service",
+                lambda a: data(a).__setitem__(
+                    "service.webhook.healthchecks",
+                    "- url: $healthchecks-url\n",
+                ),
+                "service.webhook.healthchecks is malformed",
+            ),
+            (
+                "empty trigger",
+                lambda a: data(a).__setitem__(
+                    "trigger.on-mouseion-failed", "   \n"
+                ),
+                "trigger.on-mouseion-failed is empty",
+            ),
+            (
+                "null trigger",
+                lambda a: data(a).__setitem__(
+                    "trigger.on-mouseion-failed", "null\n"
+                ),
+                "trigger.on-mouseion-failed is empty",
+            ),
+            (
+                "wrong-type trigger",
+                lambda a: data(a).__setitem__(
+                    "trigger.on-mouseion-failed", "{}\n"
+                ),
+                "trigger.on-mouseion-failed must define one condition",
+            ),
+            (
+                "empty template",
+                lambda a: data(a).__setitem__("template.mouseion-failed", ""),
+                "template.mouseion-failed is empty",
+            ),
+            (
+                "null template",
+                lambda a: data(a).__setitem__(
+                    "template.mouseion-failed", "null\n"
+                ),
+                "template.mouseion-failed is empty",
+            ),
+            (
+                "wrong-type template",
+                lambda a: data(a).__setitem__(
+                    "template.mouseion-failed", "- x\n"
+                ),
+                "template.mouseion-failed is malformed",
+            ),
+            (
+                "empty subscription",
+                lambda a: data(a).__setitem__("subscriptions", ""),
+                "subscriptions is empty",
+            ),
+            (
+                "null subscription",
+                lambda a: data(a).__setitem__("subscriptions", "null\n"),
+                "subscriptions is empty",
+            ),
+            (
+                "wrong-type subscription",
+                lambda a: data(a).__setitem__("subscriptions", "sub: true\n"),
+                "subscriptions must be a non-empty list",
             ),
         )
         for name, mutate, message in cases:

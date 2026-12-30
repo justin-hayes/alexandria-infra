@@ -244,7 +244,11 @@ ARGOCD_INITIAL_ADMIN_PATH = (
 ARGOCD_NOTIFICATIONS_HEALTHCHECKS = "argocd-notifications-healthchecks"
 ARGOCD_NOTIFICATIONS_CONFIGMAP = "argocd-notifications-cm"
 ARGOCD_NOTIFICATIONS_DEPLOYMENT = "argocd-notifications-controller"
+ARGOCD_NOTIFICATIONS_CONTAINER = "notifications-controller"
 ARGOCD_NOTIFICATIONS_WEBHOOK = "healthchecks"
+ARGOCD_NOTIFICATIONS_STORE_NAME = "bitwarden-platform"
+ARGOCD_NOTIFICATIONS_STORE_KIND = "ClusterSecretStore"
+ARGOCD_NOTIFICATIONS_REMOTE_KEY = "argocd.notifications.healthchecks_url"
 ARGOCD_NOTIFICATIONS_TRIGGERS = (
     "on-mouseion-failed",
     "on-mouseion-deployed",
@@ -259,6 +263,63 @@ ARGOCD_NOTIFICATIONS_TEMPLATES = (
 ARGOCD_NOTIFICATIONS_TRIGGER_SENDS = {
     "on-mouseion-failed": "mouseion-failed",
     "on-mouseion-deployed": "mouseion-deployed",
+}
+# The canonical trigger expressions the playbook declares (ADR 0017 §4):
+# failure wins over success, and every optional status segment is guarded.
+ARGOCD_NOTIFICATIONS_TRIGGER_CONDITIONS = {
+    "on-mouseion-failed": (
+        "and",
+        frozenset(
+            {
+                ("cmp", "app.metadata.name", "==", "mouseion"),
+                (
+                    "or",
+                    frozenset(
+                        {
+                            (
+                                "cmp",
+                                "app.status?.health?.status",
+                                "==",
+                                "Degraded",
+                            ),
+                            (
+                                "cmp",
+                                "app.status?.operationState?.phase",
+                                "==",
+                                "Error",
+                            ),
+                            (
+                                "cmp",
+                                "app.status?.operationState?.phase",
+                                "==",
+                                "Failed",
+                            ),
+                        }
+                    ),
+                ),
+            }
+        ),
+    ),
+    "on-mouseion-deployed": (
+        "and",
+        frozenset(
+            {
+                ("cmp", "app.metadata.name", "==", "mouseion"),
+                ("cmp", "app.status?.sync?.status", "==", "Synced"),
+                ("cmp", "app.status?.health?.status", "==", "Healthy"),
+                ("cmp", "app.status?.operationState?.phase", "!=", "Error"),
+                ("cmp", "app.status?.operationState?.phase", "!=", "Failed"),
+            }
+        ),
+    ),
+}
+ARGOCD_NOTIFICATIONS_TRIGGER_DESCRIPTIONS = {
+    "on-mouseion-failed": "the declared Mouseion failure condition "
+    "(app.metadata.name == 'mouseion' and health Degraded or operation phase "
+    "Error/Failed, guarding absent status fields)",
+    "on-mouseion-deployed": "the declared Mouseion success condition "
+    "(app.metadata.name == 'mouseion' and Synced and Healthy with operation "
+    "not Error/Failed, guarding absent status fields)",
 }
 # How old the root Application's last reconciliation may be for the repository
 # connection to count as live.
@@ -6586,21 +6647,184 @@ def _local_account_problems(context: Evaluation) -> list[str]:
     return problems
 
 
+_NOTIFICATIONS_MISSING = object()
+
+_TRIGGER_TOKEN = re.compile(
+    r"""
+    \s*(?:
+        (?P<lparen>\()
+      | (?P<rparen>\))
+      | (?P<lbracket>\[)
+      | (?P<rbracket>\])
+      | (?P<comma>,)
+      | (?P<op>==|!=)
+      | (?P<string>'[^']*'|"[^"]*")
+      | (?P<path>[A-Za-z_][A-Za-z0-9_]*(?:\??\.[A-Za-z_][A-Za-z0-9_]*)*)
+    )
+    """,
+    re.VERBOSE,
+)
+
+
+class _TriggerConditionParser:
+    def __init__(self, tokens: list[tuple[str, str]]) -> None:
+        self.tokens = tokens
+        self.index = 0
+
+    def parse(self) -> Any:
+        if not self.tokens:
+            raise ValueError("empty condition")
+        node = self._parse_or()
+        if self.index != len(self.tokens):
+            raise ValueError("trailing tokens")
+        return node
+
+    def _peek(self) -> tuple[str | None, str | None]:
+        if self.index < len(self.tokens):
+            return self.tokens[self.index]
+        return None, None
+
+    def _take(self, kind: str | None = None, text: str | None = None) -> tuple[str, str]:
+        token_kind, token_text = self._peek()
+        if token_kind is None:
+            raise ValueError("unexpected end of condition")
+        if kind is not None and token_kind != kind:
+            raise ValueError("unexpected token")
+        if text is not None and token_text != text:
+            raise ValueError("unexpected word")
+        self.index += 1
+        assert token_text is not None
+        return token_kind, token_text
+
+    def _is_word(self, word: str) -> bool:
+        token_kind, token_text = self._peek()
+        return token_kind == "path" and token_text == word
+
+    def _parse_or(self) -> Any:
+        terms = [self._parse_and()]
+        while self._is_word("or"):
+            self._take("path", "or")
+            terms.append(self._parse_and())
+        if len(terms) == 1:
+            return terms[0]
+        return ("or", terms)
+
+    def _parse_and(self) -> Any:
+        terms = [self._parse_atom()]
+        while self._is_word("and"):
+            self._take("path", "and")
+            terms.append(self._parse_atom())
+        if len(terms) == 1:
+            return terms[0]
+        return ("and", terms)
+
+    def _parse_atom(self) -> Any:
+        token_kind, _ = self._peek()
+        if token_kind == "lparen":
+            self._take("lparen")
+            node = self._parse_or()
+            self._take("rparen")
+            return node
+        path = self._take("path")[1]
+        if path in {"and", "or", "not", "in", "true", "false", "nil", "null"}:
+            raise ValueError("keyword where a path is required")
+        next_kind, next_text = self._peek()
+        if next_kind == "op":
+            self._take("op")
+            literal = self._take("string")[1]
+            return ("cmp", path, next_text, literal[1:-1])
+        if self._is_word("in"):
+            self._take("path", "in")
+            return ("in", path, False, self._parse_values())
+        if self._is_word("not"):
+            self._take("path", "not")
+            self._take("path", "in")
+            return ("in", path, True, self._parse_values())
+        raise ValueError("expected comparison or membership")
+
+    def _parse_values(self) -> list[str]:
+        self._take("lbracket")
+        values = [self._take("string")[1][1:-1]]
+        while self._peek()[0] == "comma":
+            self._take("comma")
+            values.append(self._take("string")[1][1:-1])
+        self._take("rbracket")
+        return values
+
+
+def _canonical_trigger_node(node: Any) -> Any:
+    kind = node[0]
+    if kind == "cmp":
+        return node
+    if kind == "in":
+        _, path, negate, values = node
+        operator = "!=" if negate else "=="
+        terms = frozenset(
+            ("cmp", path, operator, value) for value in values
+        )
+        if len(terms) == 1:
+            return next(iter(terms))
+        return ("and" if negate else "or", terms)
+    collected: list[Any] = []
+    for child in node[1]:
+        canonical = _canonical_trigger_node(child)
+        if (
+            isinstance(canonical, tuple)
+            and canonical[0] == kind
+            and isinstance(canonical[1], frozenset)
+        ):
+            collected.extend(canonical[1])
+        else:
+            collected.append(canonical)
+    unique = frozenset(collected)
+    if len(unique) == 1:
+        return next(iter(unique))
+    return (kind, unique)
+
+
+def _canonical_trigger_condition(expression: str) -> Any:
+    tokens: list[tuple[str, str]] = []
+    position = 0
+    stripped = expression.strip()
+    while position < len(stripped):
+        match = _TRIGGER_TOKEN.match(stripped, position)
+        if match is None:
+            raise ValueError("unsupported token")
+        kind = match.lastgroup
+        assert kind is not None
+        tokens.append((kind, match.group(kind)))
+        position = match.end()
+    return _canonical_trigger_node(_TriggerConditionParser(tokens).parse())
+
+
 def _notifications_document(
     data: dict[str, Any],
     key: str,
     problems: list[str],
     label: str,
 ) -> Any:
-    value = data.get(key)
-    if not isinstance(value, str):
+    if key not in data:
         problems.append(f"{label} has no {key}")
-        return None
+        return _NOTIFICATIONS_MISSING
+    value = data[key]
+    if value is None:
+        problems.append(f"{label} {key} is empty")
+        return _NOTIFICATIONS_MISSING
+    if not isinstance(value, str):
+        problems.append(f"{label} {key} is malformed")
+        return _NOTIFICATIONS_MISSING
+    if not value.strip():
+        problems.append(f"{label} {key} is empty")
+        return _NOTIFICATIONS_MISSING
     try:
-        return yaml.safe_load(value)
+        parsed = yaml.safe_load(value)
     except yaml.YAMLError:
         problems.append(f"{label} {key} is not valid YAML")
-        return None
+        return _NOTIFICATIONS_MISSING
+    if parsed is None:
+        problems.append(f"{label} {key} is empty")
+        return _NOTIFICATIONS_MISSING
+    return parsed
 
 
 def _notifications_configmap_problems(
@@ -6621,19 +6845,25 @@ def _notifications_configmap_problems(
 
     service_key = f"service.webhook.{ARGOCD_NOTIFICATIONS_WEBHOOK}"
     service = _notifications_document(data, service_key, problems, label)
-    if service is not None:
+    if service is not _NOTIFICATIONS_MISSING:
         if not isinstance(service, dict):
             problems.append(f"{label} {service_key} is malformed")
-        elif service.get("url") != "$healthchecks-url":
-            problems.append(
-                f"{label} {service_key} must set url to $healthchecks-url"
-            )
+        else:
+            if service.get("url") != "$healthchecks-url":
+                problems.append(
+                    f"{label} {service_key} must set url to $healthchecks-url"
+                )
+            extra_keys = sorted(key for key in service if key != "url")
+            if extra_keys:
+                problems.append(
+                    f"{label} {service_key} must set only url to $healthchecks-url"
+                )
 
     referenced_templates: set[str] = set()
     for trigger_name in ARGOCD_NOTIFICATIONS_TRIGGERS:
         key = f"trigger.{trigger_name}"
         conditions = _notifications_document(data, key, problems, label)
-        if conditions is None:
+        if conditions is _NOTIFICATIONS_MISSING:
             continue
         if (
             not isinstance(conditions, list)
@@ -6651,24 +6881,15 @@ def _notifications_configmap_problems(
         if not isinstance(when, str) or not when.strip():
             problems.append(f"{label} {key} has no when condition")
         else:
-            required = ["app.metadata.name", "mouseion"]
-            if trigger_name == "on-mouseion-failed":
-                required.extend(["Degraded", "operationState", "Error", "Failed"])
-                if not re.search(
-                    r"(?:\?\.\s*operationState"
-                    r"|operationState\s*(?:\?\.|!=\s*(?:nil|null)))",
-                    when,
-                ):
-                    problems.append(
-                        f"{label} {key} must guard a missing operationState"
-                    )
-            else:
-                required.extend(["Synced", "Healthy"])
-            for token in required:
-                if token not in when:
-                    problems.append(
-                        f"{label} {key} condition must contain {token}"
-                    )
+            try:
+                canonical = _canonical_trigger_condition(when)
+            except ValueError:
+                canonical = None
+            if canonical != ARGOCD_NOTIFICATIONS_TRIGGER_CONDITIONS[trigger_name]:
+                problems.append(
+                    f"{label} {key} when must be "
+                    f"{ARGOCD_NOTIFICATIONS_TRIGGER_DESCRIPTIONS[trigger_name]}"
+                )
         send = trigger.get("send")
         expected_template = ARGOCD_NOTIFICATIONS_TRIGGER_SENDS[trigger_name]
         if send != [expected_template]:
@@ -6683,9 +6904,9 @@ def _notifications_configmap_problems(
     for template_name, expected_path in ARGOCD_NOTIFICATIONS_TEMPLATES:
         key = f"template.{template_name}"
         template = _notifications_document(data, key, problems, label)
-        if template is None:
+        if template is _NOTIFICATIONS_MISSING:
             continue
-        if not isinstance(template, dict):
+        if not isinstance(template, dict) or not template:
             problems.append(f"{label} {key} is malformed")
             continue
         if "oncePer" in template:
@@ -6696,7 +6917,7 @@ def _notifications_configmap_problems(
             if isinstance(webhook, dict)
             else None
         )
-        if not isinstance(config, dict):
+        if not isinstance(config, dict) or not config:
             problems.append(
                 f"{label} {key} must configure webhook "
                 f"{ARGOCD_NOTIFICATIONS_WEBHOOK}"
@@ -6704,7 +6925,8 @@ def _notifications_configmap_problems(
             continue
         if "oncePer" in config:
             problems.append(f"{label} {key} must not use oncePer")
-        if str(config.get("method", "POST")).upper() != "POST":
+        method = config.get("method")
+        if not isinstance(method, str) or method.upper() != "POST":
             problems.append(f"{label} {key} must use method POST")
         if expected_path is None:
             if config.get("path") not in (None, ""):
@@ -6724,7 +6946,7 @@ def _notifications_configmap_problems(
     subscriptions = _notifications_document(
         data, "subscriptions", problems, label
     )
-    if subscriptions is not None:
+    if subscriptions is not _NOTIFICATIONS_MISSING:
         if not isinstance(subscriptions, list) or not subscriptions:
             problems.append(
                 f"{label} subscriptions must be a non-empty list"
@@ -6735,7 +6957,7 @@ def _notifications_configmap_problems(
                     f"{label} must have exactly one global subscription"
                 )
             for index, subscription in enumerate(subscriptions):
-                if not isinstance(subscription, dict):
+                if not isinstance(subscription, dict) or not subscription:
                     problems.append(
                         f"{label} subscription {index + 1} is malformed"
                     )
@@ -6748,17 +6970,22 @@ def _notifications_configmap_problems(
                     problems.append(
                         f"{label} subscription {index + 1} must not use oncePer"
                     )
-                if subscription.get("recipients") != [
-                    ARGOCD_NOTIFICATIONS_WEBHOOK
-                ]:
+                recipients = subscription.get("recipients")
+                if (
+                    not isinstance(recipients, list)
+                    or not all(isinstance(item, str) for item in recipients)
+                    or recipients != [ARGOCD_NOTIFICATIONS_WEBHOOK]
+                ):
                     problems.append(
                         f"{label} subscription {index + 1} must have recipients "
                         f"[{ARGOCD_NOTIFICATIONS_WEBHOOK}]"
                     )
                 triggers = subscription.get("triggers")
-                if not isinstance(triggers, list) or sorted(
-                    trigger for trigger in triggers if isinstance(trigger, str)
-                ) != sorted(ARGOCD_NOTIFICATIONS_TRIGGERS):
+                if (
+                    not isinstance(triggers, list)
+                    or not all(isinstance(item, str) for item in triggers)
+                    or sorted(triggers) != sorted(ARGOCD_NOTIFICATIONS_TRIGGERS)
+                ):
                     problems.append(
                         f"{label} subscription {index + 1} must trigger both "
                         + " and ".join(ARGOCD_NOTIFICATIONS_TRIGGERS)
@@ -6783,6 +7010,17 @@ def _notifications_controller_problems(
     if deployment is None:
         problems.append(f"{label} missing")
         return
+    status = _status(deployment)
+    desired = _spec(deployment).get("replicas", 1)
+    if not isinstance(desired, int) or desired < 1:
+        desired = 1
+    generation = _metadata(deployment).get("generation")
+    if (
+        not isinstance(generation, int)
+        or status.get("observedGeneration") != generation
+        or _int_count(status.get("updatedReplicas", 0)) < desired
+    ):
+        problems.append(f"{label} is not rolled out to its current revision")
     if not _replicas_ready(deployment) or not _has_condition(
         deployment, "Available"
     ):
@@ -6794,38 +7032,75 @@ def _notifications_controller_problems(
         isinstance(container, dict) for container in containers
     ):
         raise ClusterUnreachable(f"malformed {label} containers")
-    args: list[str] = []
-    for container in containers:
-        container_args = container.get("args", [])
-        if not isinstance(container_args, list) or not all(
-            isinstance(arg, str) for arg in container_args
-        ):
-            raise ClusterUnreachable(f"malformed {label} args")
-        args.extend(container_args)
+    controller = next(
+        (
+            container
+            for container in containers
+            if container.get("name") == ARGOCD_NOTIFICATIONS_CONTAINER
+        ),
+        None,
+    )
+    if controller is None:
+        problems.append(
+            f"{label} has no {ARGOCD_NOTIFICATIONS_CONTAINER} container"
+        )
+        return
+    container_args = controller.get("args", [])
+    if not isinstance(container_args, list) or not all(
+        isinstance(arg, str) for arg in container_args
+    ):
+        raise ClusterUnreachable(f"malformed {label} args")
     expected = f"--secret-name={ARGOCD_NOTIFICATIONS_HEALTHCHECKS}"
-    if expected not in args:
-        actual = [arg for arg in args if arg.startswith("--secret-name")]
-        suffix = f" (uses {', '.join(actual)})" if actual else ""
-        problems.append(f"{label} does not run with {expected}{suffix}")
+    if expected not in container_args:
+        problems.append(f"{label} does not run with {expected}")
 
 
 def _healthchecks_secret_data_problems(secret: dict[str, Any]) -> list[str]:
     label = f"ExternalSecret argocd/{ARGOCD_NOTIFICATIONS_HEALTHCHECKS}"
-    data = _spec(secret).get("data")
-    mapping_ok = isinstance(data, list) and any(
-        isinstance(entry, dict)
-        and entry.get("secretKey") == "healthchecks-url"
-        and isinstance(entry.get("remoteRef"), dict)
-        and entry["remoteRef"].get("key")
-        == "argocd.notifications.healthchecks_url"
-        for entry in data
+    spec = _spec(secret)
+    problems: list[str] = []
+    target = spec.get("target")
+    if target is None:
+        target_name: Any = _name(secret)
+    elif not isinstance(target, dict):
+        target_name = None
+    elif target.get("name") is None:
+        target_name = _name(secret)
+    else:
+        target_name = target.get("name")
+    if target_name != ARGOCD_NOTIFICATIONS_HEALTHCHECKS:
+        problems.append(
+            f"{label} must set target.name to "
+            f"{ARGOCD_NOTIFICATIONS_HEALTHCHECKS}"
+        )
+    store_ref = spec.get("secretStoreRef")
+    if (
+        not isinstance(store_ref, dict)
+        or store_ref.get("name") != ARGOCD_NOTIFICATIONS_STORE_NAME
+        or store_ref.get("kind") != ARGOCD_NOTIFICATIONS_STORE_KIND
+    ):
+        problems.append(
+            f"{label} must use {ARGOCD_NOTIFICATIONS_STORE_KIND} "
+            f"{ARGOCD_NOTIFICATIONS_STORE_NAME}"
+        )
+    data = spec.get("data")
+    mapping_ok = (
+        isinstance(data, list)
+        and bool(data)
+        and all(isinstance(entry, dict) for entry in data)
+        and any(
+            entry.get("secretKey") == "healthchecks-url"
+            and isinstance(entry.get("remoteRef"), dict)
+            and entry["remoteRef"].get("key") == ARGOCD_NOTIFICATIONS_REMOTE_KEY
+            for entry in data
+        )
     )
-    if mapping_ok:
-        return []
-    return [
-        f"{label} must map healthchecks-url from "
-        "argocd.notifications.healthchecks_url"
-    ]
+    if not mapping_ok:
+        problems.append(
+            f"{label} must map healthchecks-url from "
+            f"{ARGOCD_NOTIFICATIONS_REMOTE_KEY}"
+        )
+    return problems
 
 
 def gate_mouseion_alert(context: Evaluation) -> tuple[bool, str]:
