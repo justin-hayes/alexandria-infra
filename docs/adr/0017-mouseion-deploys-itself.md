@@ -47,16 +47,25 @@ It may change only the pin values, in three files:
 A repository check fails if a pull request from the updater changes anything
 else, including `follow` (§3) and the dictionary pin.
 
-The updater holds only its workflow's own `GITHUB_TOKEN`, with contents, pull
-request and actions write. The same required `validate` check applies as for a
-manual change, and none is skipped or bypassed. A pull request opened with this
-token does not start its checks, so the updater starts `validate` on its branch
-by dispatch. When `main` moves, it rebuilds its branch from `main` and starts
-`validate` again.
+The updater writes as the GitHub App `alexandria-mouseion-updater`, installed
+only on `alexandria-platform`, with contents and pull request write. It pushes
+its branch and opens, edits and auto-merges its pull request with a short-lived
+installation token, so `validate` starts from the `pull_request` event. The same
+required `validate` check applies as for a manual change, and none is skipped or
+bypassed. When `main` moves, it rebuilds its branch from `main`, and that push
+starts `validate` again.
 
-If GitHub does not count the dispatched check, the updater uses a GitHub App
-installed only on `alexandria-platform`, with contents and pull request write,
-and its key stored there. That is the only permitted fallback.
+The App's key is stored only in `alexandria-platform`, as the secret
+`MOUSEION_UPDATER_APP_PRIVATE_KEY` of the environment `mouseion-updater`, which
+only the branch `main` may use. The workflow's own `GITHUB_TOKEN` can only read
+contents.
+
+The updater first used only `GITHUB_TOKEN` and started `validate` by dispatch.
+That could not merge without a person: GitHub does not count a check from a
+`workflow_dispatch` run towards a required check, and the `pull_request` runs of
+a pull request opened with `GITHUB_TOKEN` wait for approval. The App is the only
+permitted replacement; a personal access token or a weaker branch protection is
+not.
 
 ### §3 Pause and going back
 
@@ -110,8 +119,9 @@ secret and trigger are in place.
   web server is replaced, not overlapped. This cost is accepted.
 - GitHub can delay scheduled runs. The target is deployment within an hour of
   publication, not an exact time.
-- The `alexandria-platform` setting that lets GitHub Actions create pull requests
-  must be on.
+- The App's key is one more credential to rotate every 180 days (`ACCESS-09`), as
+  its [runbook](../platform/mouseion-updater-app.md) describes. If the key stops
+  working, updates stop until it is replaced.
 - A later good main build repairs a bad one without extra steps. Nothing goes
   back to an earlier version by itself.
 - `mouseion-alert` checks that the alert is set up, not that it arrives. A gate

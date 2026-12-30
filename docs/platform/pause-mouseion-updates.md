@@ -64,10 +64,11 @@ a clean `alexandria-infra` checkout on `main`.
 - `alexandria-platform` `.github/workflows/update-mouseion.yml`, scheduled every
   10 minutes and startable by hand on `main`: on `follow: hold` it does nothing;
   on `follow: main` it pins the newest Mouseion main build in one pull request
-  from `automation/mouseion`, starts `validate.yml` on that branch and enables
-  auto-merge. A newer build replaces an open pull request's content, and each
-  run reconciles that pull request, its validation and auto-merge when a newer
-  build exists.
+  from `automation/mouseion` and enables auto-merge. It writes with a
+  [GitHub App](mouseion-updater-app.md), so `validate` starts from the pull
+  request by itself. A newer build replaces an open pull request's content, and
+  each run reconciles that pull request and auto-merge when a newer build
+  exists.
 - Mouseion's `.github/workflows/main-build.yml` publishes each main build as
   `0.0.0-main.<run>.<attempt>`. Main-build charts carry the annotations
   `io.github.justin-hayes.mouseion/commit`,
@@ -423,9 +424,8 @@ gh run list --repo justin-hayes/alexandria-platform \
 
 The run compares the published main builds with the pins. If a newer build
 exists, it rebuilds `automation/mouseion` from current `main`, pushes only when
-needed, opens or updates one pull request, starts `validate.yml` on that branch
-if needed and enables auto-merge. Passing that pull request is still required;
-nothing bypasses the check.
+needed, opens or updates one pull request and enables auto-merge. The pull
+request starts `validate`, which must still pass; nothing bypasses the check.
 
 ### When the alert arrives
 
@@ -495,18 +495,20 @@ Use `--repo justin-hayes/alexandria-platform` and
 - A failed or disabled `update-mouseion.yml` in
   `justin-hayes/alexandria-platform` means that run did not update the pins.
   Check `follow` on `main` is `main`, that the updater opened or updated the
-  `automation/mouseion` pull request, and that the `validate.yml` run it
-  dispatched on that branch exists and passed before concluding:
+  `automation/mouseion` pull request, and that the `validate.yml` run of that
+  pull request exists and passed before concluding:
 
   ```bash
   gh run list --repo justin-hayes/alexandria-platform \
-    --workflow validate.yml --branch automation/mouseion --limit 5
+    --workflow validate.yml --event pull_request \
+    --branch automation/mouseion --limit 5
   ```
 
   Scheduled runs can be delayed by GitHub; the target is deployment within an
-  hour of publication. Also check the repository setting allowing GitHub
-  Actions to create pull requests is on. Start the updater by hand with Deploy
-  now after fixing a failure.
+  hour of publication. If the step `Create the updater App token` failed, check
+  the App's key and installation as in
+  [GitHub App for the Mouseion updater](mouseion-updater-app.md). Start the
+  updater by hand with Deploy now after fixing a failure.
 
 ## Expected results
 
@@ -542,8 +544,8 @@ Use `--repo justin-hayes/alexandria-platform` and
 - Nothing arrives: `gh workflow list --all` shows disabled workflows, and the
   scoped run lists and job results show whether a run failed, was disabled, was
   delayed or was not needed, including whether `publish` ran before a failed
-  `verify` and whether the updater pull request and its dispatched `validate`
-  run exist, with no unvalidated change made to the pins.
+  `verify` and whether the updater pull request and its `validate` run
+  exist, with no unvalidated change made to the pins.
 
 ## Hard stops
 
@@ -618,7 +620,7 @@ health results and Pod readiness; for an alert, when it arrived, what Argo CD
 showed first, the failing version or commit, and the later good build that
 cleared it; for missing updates, the `--all` workflow lists, the scoped run and
 job results including `publish` versus `verify`, and the updater pull request
-and its dispatched `validate` run; and, if used, the earlier target pin
+and its `validate` run; and, if used, the earlier target pin
 selection and annotation decision, the stop, pin and start pull requests, the
 restore point `T`, snapshot IDs, the B4 path, the schema version before and
 after, the `check-objects` result, and the measured data loss. Never record
