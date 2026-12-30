@@ -86,6 +86,15 @@ recovery bundle. See
 [docs/platform/argocd-oauth-app.md](../platform/argocd-oauth-app.md) for
 creation, 180-day rotation, and revocation.
 
+It also holds `monitoring.alertmanager-config.telegram_bot_token`,
+`monitoring.alertmanager-config.telegram_chat_id`, and
+`monitoring.alertmanager-config.healthchecks_ping_url`, the cluster-only
+Telegram bot, alert chat, and Healthchecks.io dead-man check used by Alertmanager
+(`SECRET-05`, ADR 0016 §4 and §9). None of the three enters Git, Ansible Vault,
+or the recovery bundle. See
+[docs/platform/alerting.md](../platform/alerting.md) for creation, verification,
+rotation, and removal.
+
 It also holds `monitoring.grafana-github.client_id` and
 `monitoring.grafana-github.client_secret`, the GitHub OAuth App behind Grafana
 sign-in ([ADR 0016](../adr/0016-prometheus-monitoring.md) §4, §10). Neither value
@@ -127,8 +136,11 @@ Expected:
   and only the keys `platform.canary.value`, `platform-gateway.desec.token`,
   `tailscale.operator-oauth.client_id`,
   `tailscale.operator-oauth.client_secret`, `argocd.dex-github.client_id`,
-  `argocd.dex-github.client_secret`, `monitoring.grafana-github.client_id`, and
-  `monitoring.grafana-github.client_secret`.
+  `argocd.dex-github.client_secret`, `monitoring.grafana-github.client_id`,
+  `monitoring.grafana-github.client_secret`,
+  `monitoring.alertmanager-config.telegram_bot_token`,
+  `monitoring.alertmanager-config.telegram_chat_id`, and
+  `monitoring.alertmanager-config.healthchecks_ping_url`.
 - `mouseion` sees only `e15e2d44-2708-4305-abb4-b4f2013616d0 mouseion` and only
   the keys `mouseion.canary.value`, `mouseion.database.password`,
   `mouseion.database-readonly.password`

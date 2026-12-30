@@ -33,6 +33,7 @@ REQUIRED_RUNBOOKS = (
     "readonly-credential.md",
     "move-mouseion.md",
     "update-talos-nodes.md",
+    "alerting.md",
 )
 EXISTING_DOCUMENTS = (
     "recovery-bundle.md",
@@ -107,6 +108,7 @@ RUNBOOK_REQUIREMENTS = {
     "readonly-credential.md": ("ACCESS-07", "ACCESS-08", "LIFE-11"),
     "move-mouseion.md": ("LIFE-04", "LIFE-05", "LIFE-11"),
     "update-talos-nodes.md": ("LIFE-02", "LIFE-05", "LIFE-10", "LIFE-11"),
+    "alerting.md": ("SECRET-05", "SECRET-07", "LIFE-11"),
 }
 EXPECTED_REFERENCES = {
     "scripts/recovery_bundle.py",
@@ -890,6 +892,23 @@ class PlatformRunbookTests(unittest.TestCase):
             "repeat step 2's comparison",
         ):
             self.assertIn(expected, split)
+
+    def test_alerting_runbook_names_the_exact_keys_and_covers_rotation(self) -> None:
+        alerting = self.runbook_texts["alerting.md"]
+        for key in (
+            "monitoring.alertmanager-config.telegram_bot_token",
+            "monitoring.alertmanager-config.telegram_chat_id",
+            "monitoring.alertmanager-config.healthchecks_ping_url",
+        ):
+            self.assertIn(key, alerting)
+        for old_name in ("monitoring.telegram.", "monitoring.healthchecks."):
+            self.assertNotIn(old_name, alerting)
+        rotation = alerting.split("## Rotate the values")[1].split("\n## ")[0]
+        for item in ("Telegram bot token", "Telegram chat ID", "Healthchecks.io ping URL"):
+            self.assertIn(item, rotation)
+        self.assertIn("5 minutes", alerting)
+        self.assertIn("10 minutes", alerting)
+        self.assertIn("does not need the cluster", alerting)
 
     def test_desec_runbook_orders_policies_before_secret_and_protects_header(self) -> None:
         desec = self.runbook_texts["desec-token.md"]
