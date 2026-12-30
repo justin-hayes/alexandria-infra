@@ -91,6 +91,7 @@ VERDICT_GATES: dict[str, tuple[str, ...]] = {
         "mouseion-active",
         "mouseion-deployed",
         "mouseion-serving",
+        "mouseion-alert",
     ),
 }
 # A verdict also applies the allowlist entries of the verdicts it includes
@@ -235,6 +236,25 @@ GRPC_WEB_TRAILER_FLAG = 0x80
 ARGOCD_INITIAL_ADMIN_PATH = (
     "/api/v1/namespaces/argocd/secrets/argocd-initial-admin-secret"
 )
+ARGOCD_NOTIFICATIONS_HEALTHCHECKS = "argocd-notifications-healthchecks"
+ARGOCD_NOTIFICATIONS_CONFIGMAP = "argocd-notifications-cm"
+ARGOCD_NOTIFICATIONS_DEPLOYMENT = "argocd-notifications-controller"
+ARGOCD_NOTIFICATIONS_WEBHOOK = "healthchecks"
+ARGOCD_NOTIFICATIONS_TRIGGERS = (
+    "on-mouseion-failed",
+    "on-mouseion-deployed",
+)
+# The failed template overrides the webhook path; the deployed one posts to
+# the service address itself.
+ARGOCD_NOTIFICATIONS_TEMPLATES = (
+    ("mouseion-failed", "/fail"),
+    ("mouseion-deployed", None),
+)
+# Each trigger names the template it sends.
+ARGOCD_NOTIFICATIONS_TRIGGER_SENDS = {
+    "on-mouseion-failed": "mouseion-failed",
+    "on-mouseion-deployed": "mouseion-deployed",
+}
 # How old the root Application's last reconciliation may be for the repository
 # connection to count as live.
 ROOT_RECONCILE_MAXIMUM_AGE = timedelta(minutes=15)
@@ -3764,7 +3784,7 @@ def _check_store_and_canary(
 
 def _check_synced_secret(
     context: Evaluation, problems: list[str], namespace: str, name: str
-) -> None:
+) -> dict[str, Any] | None:
     """Judge a sync by the ExternalSecret's status; the Secret is never read."""
     label = f"ExternalSecret {namespace}/{name}"
     secret = _get_json(
@@ -3774,18 +3794,19 @@ def _check_synced_secret(
     )
     if secret is None:
         problems.append(f"{label} missing")
-        return
+        return None
     if not _has_condition(secret, "Ready"):
         problems.append(f"{label} is not Ready")
     refresh_time = _parse_rfc3339(_status(secret).get("refreshTime"))
     if refresh_time is None:
         problems.append(f"{label} has no valid refreshTime")
-        return
+        return secret
     age = context.now() - refresh_time
     if age < timedelta(0):
         problems.append(f"{label} refreshTime is in the future")
     elif age > timedelta(hours=2):
         problems.append(f"{label} last synced more than 2 hours ago")
+    return secret
 
 
 def gate_store_platform(context: Evaluation) -> tuple[bool, str]:
@@ -6507,6 +6528,270 @@ def _local_account_problems(context: Evaluation) -> list[str]:
     return problems
 
 
+def _notifications_document(
+    data: dict[str, Any],
+    key: str,
+    problems: list[str],
+    label: str,
+) -> Any:
+    value = data.get(key)
+    if not isinstance(value, str):
+        problems.append(f"{label} has no {key}")
+        return None
+    try:
+        return yaml.safe_load(value)
+    except yaml.YAMLError:
+        problems.append(f"{label} {key} is not valid YAML")
+        return None
+
+
+def _notifications_configmap_problems(
+    context: Evaluation,
+) -> list[str]:
+    label = f"configmap/{ARGOCD_NOTIFICATIONS_CONFIGMAP}"
+    configmap = _get_json(
+        context,
+        f"/api/v1/namespaces/argocd/configmaps/{ARGOCD_NOTIFICATIONS_CONFIGMAP}",
+        label,
+    )
+    if configmap is None:
+        return [f"{label} is missing"]
+    data = configmap.get("data") or {}
+    if not isinstance(data, dict):
+        raise ClusterUnreachable(f"malformed {label} data")
+    problems: list[str] = []
+
+    service_key = f"service.webhook.{ARGOCD_NOTIFICATIONS_WEBHOOK}"
+    service = _notifications_document(data, service_key, problems, label)
+    if service is not None:
+        if not isinstance(service, dict):
+            problems.append(f"{label} {service_key} is malformed")
+        elif service.get("url") != "$healthchecks-url":
+            problems.append(
+                f"{label} {service_key} must set url to $healthchecks-url"
+            )
+
+    referenced_templates: set[str] = set()
+    for trigger_name in ARGOCD_NOTIFICATIONS_TRIGGERS:
+        key = f"trigger.{trigger_name}"
+        conditions = _notifications_document(data, key, problems, label)
+        if conditions is None:
+            continue
+        if (
+            not isinstance(conditions, list)
+            or len(conditions) != 1
+            or not isinstance(conditions[0], dict)
+        ):
+            problems.append(
+                f"{label} {key} must define one condition"
+            )
+            continue
+        trigger = conditions[0]
+        if "oncePer" in trigger:
+            problems.append(f"{label} {key} must not use oncePer")
+        when = trigger.get("when")
+        if not isinstance(when, str) or not when.strip():
+            problems.append(f"{label} {key} has no when condition")
+        else:
+            required = ["app.metadata.name", "mouseion"]
+            if trigger_name == "on-mouseion-failed":
+                required.extend(["Degraded", "operationState", "Error", "Failed"])
+                if not re.search(
+                    r"(?:\?\.\s*operationState"
+                    r"|operationState\s*(?:\?\.|!=\s*(?:nil|null)))",
+                    when,
+                ):
+                    problems.append(
+                        f"{label} {key} must guard a missing operationState"
+                    )
+            else:
+                required.extend(["Synced", "Healthy"])
+            for token in required:
+                if token not in when:
+                    problems.append(
+                        f"{label} {key} condition must contain {token}"
+                    )
+        send = trigger.get("send")
+        expected_template = ARGOCD_NOTIFICATIONS_TRIGGER_SENDS[trigger_name]
+        if send != [expected_template]:
+            problems.append(
+                f"{label} {key} must send template {expected_template}"
+            )
+        if isinstance(send, list):
+            for template_name in send:
+                if isinstance(template_name, str):
+                    referenced_templates.add(template_name)
+
+    for template_name, expected_path in ARGOCD_NOTIFICATIONS_TEMPLATES:
+        key = f"template.{template_name}"
+        template = _notifications_document(data, key, problems, label)
+        if template is None:
+            continue
+        if not isinstance(template, dict):
+            problems.append(f"{label} {key} is malformed")
+            continue
+        if "oncePer" in template:
+            problems.append(f"{label} {key} must not use oncePer")
+        webhook = template.get("webhook")
+        config = (
+            webhook.get(ARGOCD_NOTIFICATIONS_WEBHOOK)
+            if isinstance(webhook, dict)
+            else None
+        )
+        if not isinstance(config, dict):
+            problems.append(
+                f"{label} {key} must configure webhook "
+                f"{ARGOCD_NOTIFICATIONS_WEBHOOK}"
+            )
+            continue
+        if "oncePer" in config:
+            problems.append(f"{label} {key} must not use oncePer")
+        if str(config.get("method", "POST")).upper() != "POST":
+            problems.append(f"{label} {key} must use method POST")
+        if expected_path is None:
+            if config.get("path") not in (None, ""):
+                problems.append(
+                    f"{label} {key} must post to the service address itself"
+                )
+        elif config.get("path") != expected_path:
+            problems.append(
+                f"{label} {key} must post to path {expected_path}"
+            )
+    for template_name in sorted(referenced_templates):
+        if f"template.{template_name}" not in data:
+            problems.append(
+                f"{label} references undefined template {template_name}"
+            )
+
+    subscriptions = _notifications_document(
+        data, "subscriptions", problems, label
+    )
+    if subscriptions is not None:
+        if not isinstance(subscriptions, list) or not subscriptions:
+            problems.append(
+                f"{label} subscriptions must be a non-empty list"
+            )
+        else:
+            if len(subscriptions) != 1:
+                problems.append(
+                    f"{label} must have exactly one global subscription"
+                )
+            for index, subscription in enumerate(subscriptions):
+                if not isinstance(subscription, dict):
+                    problems.append(
+                        f"{label} subscription {index + 1} is malformed"
+                    )
+                    continue
+                if "selector" in subscription or "source" in subscription:
+                    problems.append(
+                        f"{label} subscription {index + 1} must be global"
+                    )
+                if "oncePer" in subscription:
+                    problems.append(
+                        f"{label} subscription {index + 1} must not use oncePer"
+                    )
+                if subscription.get("recipients") != [
+                    ARGOCD_NOTIFICATIONS_WEBHOOK
+                ]:
+                    problems.append(
+                        f"{label} subscription {index + 1} must have recipients "
+                        f"[{ARGOCD_NOTIFICATIONS_WEBHOOK}]"
+                    )
+                triggers = subscription.get("triggers")
+                if not isinstance(triggers, list) or sorted(
+                    trigger for trigger in triggers if isinstance(trigger, str)
+                ) != sorted(ARGOCD_NOTIFICATIONS_TRIGGERS):
+                    problems.append(
+                        f"{label} subscription {index + 1} must trigger both "
+                        + " and ".join(ARGOCD_NOTIFICATIONS_TRIGGERS)
+                    )
+                elif len(triggers) != len(ARGOCD_NOTIFICATIONS_TRIGGERS):
+                    problems.append(
+                        f"{label} subscription {index + 1} must trigger each "
+                        "template once"
+                    )
+    return problems
+
+
+def _notifications_controller_problems(
+    context: Evaluation, problems: list[str]
+) -> None:
+    label = f"deployment/argocd/{ARGOCD_NOTIFICATIONS_DEPLOYMENT}"
+    deployment = _get_json(
+        context,
+        f"/apis/apps/v1/namespaces/argocd/deployments/{ARGOCD_NOTIFICATIONS_DEPLOYMENT}",
+        label,
+    )
+    if deployment is None:
+        problems.append(f"{label} missing")
+        return
+    if not _replicas_ready(deployment) or not _has_condition(
+        deployment, "Available"
+    ):
+        problems.append(f"{label} is not available")
+    template = _spec(deployment).get("template")
+    pod_spec = template.get("spec") if isinstance(template, dict) else None
+    containers = pod_spec.get("containers") if isinstance(pod_spec, dict) else None
+    if not isinstance(containers, list) or not all(
+        isinstance(container, dict) for container in containers
+    ):
+        raise ClusterUnreachable(f"malformed {label} containers")
+    args: list[str] = []
+    for container in containers:
+        container_args = container.get("args", [])
+        if not isinstance(container_args, list) or not all(
+            isinstance(arg, str) for arg in container_args
+        ):
+            raise ClusterUnreachable(f"malformed {label} args")
+        args.extend(container_args)
+    expected = f"--secret-name={ARGOCD_NOTIFICATIONS_HEALTHCHECKS}"
+    if expected not in args:
+        actual = [arg for arg in args if arg.startswith("--secret-name")]
+        suffix = f" (uses {', '.join(actual)})" if actual else ""
+        problems.append(f"{label} does not run with {expected}{suffix}")
+
+
+def _healthchecks_secret_data_problems(secret: dict[str, Any]) -> list[str]:
+    label = f"ExternalSecret argocd/{ARGOCD_NOTIFICATIONS_HEALTHCHECKS}"
+    data = _spec(secret).get("data")
+    mapping_ok = isinstance(data, list) and any(
+        isinstance(entry, dict)
+        and entry.get("secretKey") == "healthchecks-url"
+        and isinstance(entry.get("remoteRef"), dict)
+        and entry["remoteRef"].get("key")
+        == "argocd.notifications.healthchecks_url"
+        for entry in data
+    )
+    if mapping_ok:
+        return []
+    return [
+        f"{label} must map healthchecks-url from "
+        "argocd.notifications.healthchecks_url"
+    ]
+
+
+def gate_mouseion_alert(context: Evaluation) -> tuple[bool, str]:
+    problems: list[str] = []
+    external_secret = _check_synced_secret(
+        context, problems, "argocd", ARGOCD_NOTIFICATIONS_HEALTHCHECKS
+    )
+    if external_secret is not None:
+        problems.extend(_healthchecks_secret_data_problems(external_secret))
+    problems.extend(_notifications_configmap_problems(context))
+    _notifications_controller_problems(context, problems)
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"ExternalSecret argocd/{ARGOCD_NOTIFICATIONS_HEALTHCHECKS} is Ready; "
+        f"configmap/{ARGOCD_NOTIFICATIONS_CONFIGMAP} holds the "
+        f"{ARGOCD_NOTIFICATIONS_WEBHOOK} webhook, both Mouseion triggers, "
+        "their templates and one global subscription; "
+        f"deployment/argocd/{ARGOCD_NOTIFICATIONS_DEPLOYMENT} is available with "
+        f"--secret-name={ARGOCD_NOTIFICATIONS_HEALTHCHECKS}",
+    )
+
+
 def gate_readonly_credential(context: Evaluation) -> tuple[bool, str]:
     expiry = readonly_certificate_expiry(context.readonly_kubeconfig)
     expires = expiry.isoformat(timespec="seconds").replace("+00:00", "Z")
@@ -6655,6 +6940,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "mouseion-active": gate_mouseion_active,
     "mouseion-deployed": gate_mouseion_deployed,
     "mouseion-serving": gate_mouseion_serving,
+    "mouseion-alert": gate_mouseion_alert,
 }
 
 

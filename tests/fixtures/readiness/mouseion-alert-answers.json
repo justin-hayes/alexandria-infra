@@ -1,0 +1,98 @@
+{
+  "requests": {
+    "GET /apis/external-secrets.io/v1/namespaces/argocd/externalsecrets/argocd-notifications-healthchecks": {
+      "status": 200,
+      "body": {
+        "apiVersion": "external-secrets.io/v1",
+        "kind": "ExternalSecret",
+        "metadata": {
+          "name": "argocd-notifications-healthchecks",
+          "namespace": "argocd"
+        },
+        "spec": {
+          "secretStoreRef": {
+            "kind": "ClusterSecretStore",
+            "name": "bitwarden-platform"
+          },
+          "data": [
+            {
+              "secretKey": "healthchecks-url",
+              "remoteRef": {
+                "key": "argocd.notifications.healthchecks_url"
+              }
+            }
+          ]
+        },
+        "status": {
+          "refreshTime": "2026-12-25T12:00:00Z",
+          "conditions": [
+            {
+              "type": "Ready",
+              "status": "True",
+              "reason": "SecretSynced"
+            }
+          ]
+        }
+      }
+    },
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-notifications-cm": {
+      "status": 200,
+      "body": {
+        "apiVersion": "v1",
+        "kind": "ConfigMap",
+        "metadata": {
+          "name": "argocd-notifications-cm",
+          "namespace": "argocd"
+        },
+        "data": {
+          "context": "argocdUrl: https://argocd.apps.justinhayes.me\n",
+          "service.webhook.healthchecks": "url: $healthchecks-url\n",
+          "template.mouseion-failed": "webhook:\n  healthchecks:\n    method: POST\n    path: /fail\n    body: |\n      Mouseion deployment failed or its health is Degraded.\n",
+          "template.mouseion-deployed": "webhook:\n  healthchecks:\n    method: POST\n    body: |\n      Mouseion is Synced and Healthy.\n",
+          "trigger.on-mouseion-failed": "- when: app.metadata.name == 'mouseion' and (app.status?.health.status == 'Degraded' or app.status?.operationState.phase in ['Error', 'Failed'])\n  send: [mouseion-failed]\n",
+          "trigger.on-mouseion-deployed": "- when: app.metadata.name == 'mouseion' and app.status?.sync.status == 'Synced' and app.status?.health.status == 'Healthy'\n  send: [mouseion-deployed]\n",
+          "subscriptions": "- recipients:\n  - healthchecks\n  triggers:\n  - on-mouseion-failed\n  - on-mouseion-deployed\n"
+        }
+      }
+    },
+    "GET /apis/apps/v1/namespaces/argocd/deployments/argocd-notifications-controller": {
+      "status": 200,
+      "body": {
+        "apiVersion": "apps/v1",
+        "kind": "Deployment",
+        "metadata": {
+          "name": "argocd-notifications-controller",
+          "namespace": "argocd"
+        },
+        "spec": {
+          "replicas": 1,
+          "template": {
+            "spec": {
+              "containers": [
+                {
+                  "name": "notifications-controller",
+                  "args": [
+                    "/usr/local/bin/argocd-notifications",
+                    "--namespace=argocd",
+                    "--secret-name=argocd-notifications-healthchecks"
+                  ]
+                }
+              ]
+            }
+          }
+        },
+        "status": {
+          "readyReplicas": 1,
+          "availableReplicas": 1,
+          "conditions": [
+            {
+              "type": "Available",
+              "status": "True",
+              "reason": "MinimumReplicasAvailable"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

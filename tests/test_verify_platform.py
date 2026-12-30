@@ -98,6 +98,21 @@ MOUSEION_STANZA_CLAIM_KEY = (
 MOUSEION_ACTIVE_FIXTURE = FIXTURE_DIR / "mouseion-active-answers.json"
 MOUSEION_DEPLOYED_FIXTURE = FIXTURE_DIR / "mouseion-deployed-answers.json"
 MOUSEION_SERVING_FIXTURE = FIXTURE_DIR / "mouseion-serving-answers.json"
+MOUSEION_ALERT_FIXTURE = FIXTURE_DIR / "mouseion-alert-answers.json"
+MOUSEION_ALERT_EXTERNAL_SECRET_KEY = (
+    "GET /apis/external-secrets.io/v1/namespaces/argocd/externalsecrets/"
+    "argocd-notifications-healthchecks"
+)
+MOUSEION_ALERT_CONFIGMAP_KEY = (
+    "GET /api/v1/namespaces/argocd/configmaps/argocd-notifications-cm"
+)
+MOUSEION_ALERT_DEPLOYMENT_KEY = (
+    "GET /apis/apps/v1/namespaces/argocd/deployments/"
+    "argocd-notifications-controller"
+)
+MOUSEION_ALERT_ISSUE_URL = (
+    "https://github.com/justin-hayes/alexandria-infra/issues/364"
+)
 MOUSEION_APPLICATION_KEY = (
     "GET /apis/argoproj.io/v1alpha1/namespaces/argocd/applications/mouseion"
 )
@@ -3990,14 +4005,13 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         allowlist = load_json(ALLOWLIST)
         self.assertEqual(
-            allowlist,
-            {
-                "BootstrapReady": {},
-                "PlatformReady": {},
-                "MouseionReady": {},
-            },
+            set(allowlist),
+            {"BootstrapReady", "PlatformReady", "MouseionReady"},
         )
         self.assertEqual(self.verify.validate_allowlist(allowlist), [])
+        for gate, url in allowlist.get("MouseionReady", {}).items():
+            if gate == "mouseion-alert":
+                self.assertEqual(url, MOUSEION_ALERT_ISSUE_URL)
 
         answers = load_json(CERTIFICATES_FIXTURE)
         for fixture in (
@@ -4664,6 +4678,9 @@ class VerifyPlatformTests(unittest.TestCase):
         answers["probe"]["release"] = deployed["probe"]["release"]
         serving = load_json(MOUSEION_SERVING_FIXTURE)
         merge_mapping(answers["probe"], serving["probe"])
+        answers["requests"].update(
+            copy.deepcopy(load_json(MOUSEION_ALERT_FIXTURE)["requests"])
+        )
         return answers
 
     def run_mouseion_cluster_ready(self, answers, allowlist=None):
@@ -4692,6 +4709,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 "mouseion-active",
                 "mouseion-deployed",
                 "mouseion-serving",
+                "mouseion-alert",
             ),
         )
         self.assertIn("MouseionReady", self.verify.PREREQUISITE_VERDICTS)
@@ -4738,7 +4756,11 @@ class VerifyPlatformTests(unittest.TestCase):
         code, output, _ = self.run_command(
             ["--verdict", "MouseionReady"],
             answers=answers,
-            allowlist=load_json(ALLOWLIST),
+            allowlist={
+                "BootstrapReady": {},
+                "PlatformReady": {},
+                "MouseionReady": {},
+            },
             root=self.repository_root_with_split_dns_tfvars(
                 f"mouseion-ready-before-move-{next(self.runs)}"
             ),
@@ -4754,6 +4776,22 @@ class VerifyPlatformTests(unittest.TestCase):
         )
         for line in failures:
             self.assertNotIn("[allowlisted:", line)
+
+    def test_failing_mouseion_alert_is_allowlisted_with_364(self) -> None:
+        answers = self.build_mouseion_cluster_ready_answers()
+        answers["requests"][MOUSEION_ALERT_EXTERNAL_SECRET_KEY]["body"]["status"][
+            "conditions"
+        ][0]["status"] = "False"
+        allowlist = {
+            "MouseionReady": {"mouseion-alert": MOUSEION_ALERT_ISSUE_URL}
+        }
+        code, output, _ = self.run_mouseion_cluster_ready(
+            answers, allowlist=allowlist
+        )
+        self.assertEqual(code, 1, output)
+        self.assertIn("FAIL mouseion-alert", output)
+        self.assertIn(f"[allowlisted: {MOUSEION_ALERT_ISSUE_URL}]", output)
+        self.assertIn("MouseionReady: withheld", output)
 
     def test_a_platform_allowlist_entry_withholds_every_mouseion_verdict(
         self,
@@ -5687,6 +5725,188 @@ class VerifyPlatformTests(unittest.TestCase):
                 code, output, _ = self.run_mouseion_deployed(answers)
                 self.assertEqual(code, 2, output)
                 self.assertIn("ERROR mouseion-deployed", output)
+
+    def run_mouseion_alert(self, answers):
+        return self.run_command(
+            ["--gate", "mouseion-alert"],
+            answers=answers,
+            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
+        )
+
+    def test_mouseion_alert_passes_without_reading_a_secret(self) -> None:
+        code, output, _ = self.run_mouseion_alert(
+            load_json(MOUSEION_ALERT_FIXTURE)
+        )
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS mouseion-alert", output)
+        self.assertNotIn("mouseion-alert", self.verify.ADMIN_GATES)
+
+    def test_mouseion_alert_fails_when_any_part_is_missing_or_wrong(self) -> None:
+        def data(answers):
+            return answers["requests"][MOUSEION_ALERT_CONFIGMAP_KEY]["body"][
+                "data"
+            ]
+
+        def mutate_trigger(change):
+            def mutate(answers):
+                values = data(answers)
+                conditions = yaml.safe_load(
+                    values["trigger.on-mouseion-failed"]
+                )
+                change(conditions[0])
+                values["trigger.on-mouseion-failed"] = yaml.safe_dump(
+                    conditions
+                )
+
+            return mutate
+
+        def mutate_template(name, change):
+            def mutate(answers):
+                values = data(answers)
+                key = f"template.{name}"
+                template = yaml.safe_load(values[key])
+                change(template)
+                values[key] = yaml.safe_dump(template)
+
+            return mutate
+
+        def mutate_subscription(change):
+            def mutate(answers):
+                values = data(answers)
+                subscriptions = yaml.safe_load(values["subscriptions"])
+                change(subscriptions)
+                values["subscriptions"] = yaml.safe_dump(subscriptions)
+
+            return mutate
+
+        def without_optional_chaining(trigger):
+            trigger["when"] = (
+                "app.metadata.name == 'mouseion' and "
+                "app.status.operationState.phase in ['Error', 'Failed']"
+            )
+
+        def wrong_failed_path(template):
+            template["webhook"]["healthchecks"]["path"] = "/"
+
+        def deployed_posts_to_path(template):
+            template["webhook"]["healthchecks"]["path"] = "/"
+
+        cases = (
+            (
+                "external secret not ready",
+                lambda a: a["requests"][MOUSEION_ALERT_EXTERNAL_SECRET_KEY][
+                    "body"
+                ]["status"]["conditions"][0].update(status="False"),
+                "ExternalSecret argocd/argocd-notifications-healthchecks is not Ready",
+            ),
+            (
+                "missing trigger",
+                lambda a: data(a).pop("trigger.on-mouseion-failed"),
+                "has no trigger.on-mouseion-failed",
+            ),
+            (
+                "external secret maps another key",
+                lambda a: a["requests"][MOUSEION_ALERT_EXTERNAL_SECRET_KEY][
+                    "body"
+                ]["spec"]["data"][0]["remoteRef"].update(
+                    key="argocd.notifications.other"
+                ),
+                "must map healthchecks-url from argocd.notifications.healthchecks_url",
+            ),
+            (
+                "missing subscription",
+                lambda a: data(a).pop("subscriptions"),
+                "has no subscriptions",
+            ),
+            (
+                "missing service",
+                lambda a: data(a).pop("service.webhook.healthchecks"),
+                "has no service.webhook.healthchecks",
+            ),
+            (
+                "wrong service address",
+                lambda a: data(a).__setitem__(
+                    "service.webhook.healthchecks", "url: $other\n"
+                ),
+                "must set url to $healthchecks-url",
+            ),
+            (
+                "missing template",
+                lambda a: data(a).pop("template.mouseion-deployed"),
+                "has no template.mouseion-deployed",
+            ),
+            (
+                "another secret name",
+                lambda a: a["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"][
+                    "spec"
+                ]["template"]["spec"]["containers"][0]["args"].__setitem__(
+                    -1, "--secret-name=argocd-notifications-other"
+                ),
+                "does not run with --secret-name=argocd-notifications-healthchecks",
+            ),
+            (
+                "controller not available",
+                lambda a: a["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"][
+                    "status"
+                ].update(readyReplicas=0, availableReplicas=0, conditions=[]),
+                "deployment/argocd/argocd-notifications-controller is not available",
+            ),
+            (
+                "unguarded operation state",
+                mutate_trigger(without_optional_chaining),
+                "must guard a missing operationState",
+            ),
+            (
+                "wrong failed path",
+                mutate_template("mouseion-failed", wrong_failed_path),
+                "must post to path /fail",
+            ),
+            (
+                "deployed posts to a path",
+                mutate_template("mouseion-deployed", deployed_posts_to_path),
+                "must post to the service address itself",
+            ),
+            (
+                "subscription uses oncePer",
+                mutate_subscription(
+                    lambda entries: entries[0].update(
+                        oncePer="app.status.sync.revision"
+                    )
+                ),
+                "must not use oncePer",
+            ),
+            (
+                "subscription has a selector",
+                mutate_subscription(
+                    lambda entries: entries[0].update(selector="app=mouseion")
+                ),
+                "must be global",
+            ),
+            (
+                "subscription drops a trigger",
+                mutate_subscription(
+                    lambda entries: entries[0].update(
+                        triggers=["on-mouseion-failed"]
+                    )
+                ),
+                "must trigger both",
+            ),
+            (
+                "two subscriptions",
+                mutate_subscription(
+                    lambda entries: entries.append(copy.deepcopy(entries[0]))
+                ),
+                "must have exactly one global subscription",
+            ),
+        )
+        for name, mutate, message in cases:
+            with self.subTest(name):
+                answers = load_json(MOUSEION_ALERT_FIXTURE)
+                mutate(answers)
+                code, output, _ = self.run_mouseion_alert(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL mouseion-alert", output)
+                self.assertIn(message, output)
 
     def run_mouseion_serving(self, answers):
         return self.run_command(["--gate", "mouseion-serving"], answers=answers)
@@ -7475,6 +7695,15 @@ class VerifyPlatformTests(unittest.TestCase):
                     MOUSEION_LOGIN_KEY
                 ].update({"malformed": True}),
             ),
+            (
+                "mouseion-alert",
+                MOUSEION_ALERT_FIXTURE,
+                lambda a: a["requests"][MOUSEION_ALERT_EXTERNAL_SECRET_KEY][
+                    "body"
+                ]["status"]["conditions"][0].update(status="False"),
+                "ExternalSecret argocd/argocd-notifications-healthchecks is not Ready",
+                answer(MOUSEION_ALERT_EXTERNAL_SECRET_KEY, 500),
+            ),
         )
         for gate, fixture, wrong, message, unreadable in cases:
             for change, expected_code, expected in (
@@ -7501,6 +7730,7 @@ class VerifyPlatformTests(unittest.TestCase):
             ("mouseion-inputs", (str(readonly), "alexandria-readonly")),
             ("mouseion-deployed", (str(readonly), "alexandria-readonly")),
             ("mouseion-serving", (str(readonly), "alexandria-readonly")),
+            ("mouseion-alert", (str(readonly), "alexandria-readonly")),
         ):
             with self.subTest(gate=gate):
                 _, output, loaded, _ = self.run_with_kubeconfigs(
