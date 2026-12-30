@@ -41,6 +41,7 @@ EXISTING_DOCUMENTS = (
     "github-app.md",
     "argocd-oauth-app.md",
     "grafana-oauth-app.md",
+    "mouseion-updater-app.md",
 )
 REQUIRED_SECTIONS = (
     "## Prerequisites",
@@ -1576,7 +1577,8 @@ class PlatformRunbookTests(unittest.TestCase):
             "--json jobs --jq",
             "--workflow update-mouseion.yml",
             "gh pr list --repo justin-hayes/alexandria-platform",
-            "--workflow validate.yml --branch automation/mouseion",
+            "--workflow validate.yml --event pull_request \\ "
+            "--branch automation/mouseion",
             "`gh workflow list --all` includes disabled workflows",
             "Scope every run read to its repository.",
             "`verify` runs after `publish`, so a failed `verify` job leaves the "
@@ -1584,10 +1586,11 @@ class PlatformRunbookTests(unittest.TestCase):
             "Check the run's `plan`, check, `publish` and `verify` job results "
             "and the `publish` log before concluding",
             "that the updater opened or updated the `automation/mouseion` pull "
-            "request, and that the `validate.yml` run it dispatched on that "
-            "branch exists and passed before concluding",
+            "request, and that the `validate.yml` run of that pull request "
+            "exists and passed before concluding",
         ):
             self.assertIn(expected, flat)
+        self.assertNotIn("dispatch", text)
 
     def test_going_back_after_an_update_restores_every_node_before_the_verdict(
         self,
