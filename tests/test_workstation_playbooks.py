@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import json
 import os
 import re
@@ -3904,18 +3903,12 @@ raise SystemExit(int(os.environ.get("KSCREEN_STUB_RC", "0")))
         stub = self.bin / "sunshine"
         stub.write_text(
             '''#!/usr/bin/env python3
-import hashlib
 import json
 import os
 import sys
 
 with open(os.environ["SUNSHINE_STUB_LOG"], "a", encoding="utf-8") as handle:
-    handle.write(
-        json.dumps(
-            [hashlib.sha256(arg.encode()).hexdigest() for arg in sys.argv[1:]]
-        )
-        + "\\n"
-    )
+    handle.write(json.dumps(sys.argv[1:]) + "\\n")
 raise SystemExit(0)
 ''',
             encoding="utf-8",
@@ -3941,11 +3934,7 @@ raise SystemExit(0)
         self.assertEqual(len(calls), 1)
         self.assertEqual(
             calls[0],
-            [
-                hashlib.sha256(b"--creds").hexdigest(),
-                hashlib.sha256(b"sunshine").hexdigest(),
-                hashlib.sha256(SUNSHINE_PASSWORD_SENTINEL.encode()).hexdigest(),
-            ],
+            ["--creds", "sunshine", SUNSHINE_PASSWORD_SENTINEL],
         )
 
     def test_sunshine_gate_uses_the_ssh_commands(self) -> None:
