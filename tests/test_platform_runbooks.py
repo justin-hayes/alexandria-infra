@@ -1462,6 +1462,20 @@ class PlatformRunbookTests(unittest.TestCase):
             ["192.168.0.11", "192.168.0.12", "192.168.0.10"],
         )
 
+    def test_every_node_restart_drains_the_node_first(self) -> None:
+        # Without a drain, the Cilium operator is sent back to the Node that is
+        # shutting down and leaves a rejected Pod each time.
+        restarts = [
+            line
+            for text in self.runbook_texts.values()
+            for line in "".join(bash_blocks(text)).replace("\\\n", " ").splitlines()
+            if re.search(r"\btalosctl\b.*\sreboot\b", line)
+        ]
+        self.assertEqual(len(restarts), 3, restarts)
+        for line in restarts:
+            self.assertRegex(line, r"\sreboot --drain --wait\b")
+        self.assertNotIn("--drain=false", "".join(self.runbook_texts.values()))
+
     def test_kubernetes_patch_is_one_command_to_the_master_then_one_verdict(
         self,
     ) -> None:

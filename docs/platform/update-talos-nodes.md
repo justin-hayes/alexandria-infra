@@ -107,7 +107,8 @@ Do the Talos patch or the Kubernetes patch, then
 3. [Upgrade](https://docs.siderolabs.com/talos/v1.15/configure-your-talos-cluster/lifecycle-management/upgrading-talos#talosctl-upgrade)
    one Node at a time with the pinned installer image: the Workers `node02` and
    `node03` first, the Master `node01` last. Run one block, and start the next
-   only when its Node is Ready and `BootstrapReady` is granted.
+   only when its Node is Ready and `BootstrapReady` is granted. See
+   [when a Node restarts](#when-a-node-restarts).
 
    ```bash
    TALOS_VERSION="$(sed -n 's/^talos_version: //p' ansible/group_vars/all/vars.yml)"
@@ -246,6 +247,34 @@ cd ..
 Every kubelet also has to restart at least once a year to renew its
 certificates. Any Talos or Kubernetes update does that.
 
+### When a Node restarts
+
+Every restart drains the Node first: `talosctl reboot` needs `--drain`, and
+`talosctl upgrade` does it by default. The drain cordons the Node, moves its Pods
+away, and uncordons it when it is Ready again. Without it, the Cilium operator is
+sent back to the Node that is stopping, and each rejected try leaves a `Failed`
+Pod. Pods with a `local-path` volume wait for their Node to return.
+
+- `BootstrapReady` is often withheld just after a restart, while Cilium starts.
+  Wait a minute and request it again. If it is still withheld ten minutes after
+  the Node is Ready, treat it as a failed gate.
+- If the drain fails, the Node does not restart and can stay cordoned. If
+  `kubectl get nodes` still shows `SchedulingDisabled` when the command has
+  ended, fix the cause and uncordon that Node, here `node02`:
+
+  ```bash
+  kubectl --context alexandria-talos uncordon node02
+  ```
+
+- A Node that stops without a drain, for example with the Proxmox host, can leave
+  `Failed` operator Pods. They are harmless. Remove them, which leaves the running
+  one alone:
+
+  ```bash
+  kubectl --context alexandria-talos -n kube-system delete pods \
+    -l io.cilium/app=operator --field-selector=status.phase=Failed
+  ```
+
 ### Grow the Node disks
 
 This grows the disk of each Node from 64 to 96 GiB and its
@@ -308,8 +337,8 @@ configuration and its 16 GiB volume unchanged until its turn.
 4. For `node03`, then `node02`, then `node01`, resize its VM, apply the Talos
    configuration only to that Node, and restart it. Restarting `node02`
    interrupts Mouseion. Restarting `node01` interrupts the Kubernetes API.
-   Before the first plan, make the owner-only scratch directory for the plan
-   files:
+   Read [when a Node restarts](#when-a-node-restarts) first. Before the first
+   plan, make the owner-only scratch directory for the plan files:
 
    ```bash
    install -d -m 0700 "$HOME/.cache/scratch/grow-node-disks"
@@ -363,7 +392,7 @@ configuration and its 16 GiB volume unchanged until its turn.
    requested:
 
    ```bash
-   talosctl --talosconfig "$HOME/.config/alexandria/talos/talosconfig" --nodes 192.168.0.12 reboot --wait &&
+   talosctl --talosconfig "$HOME/.config/alexandria/talos/talosconfig" --nodes 192.168.0.12 reboot --drain --wait &&
      python3 scripts/verify_platform.py --verdict BootstrapReady
    ```
 
@@ -410,7 +439,7 @@ configuration and its 16 GiB volume unchanged until its turn.
    fails, before the verdict is requested:
 
    ```bash
-   talosctl --talosconfig "$HOME/.config/alexandria/talos/talosconfig" --nodes 192.168.0.11 reboot --wait &&
+   talosctl --talosconfig "$HOME/.config/alexandria/talos/talosconfig" --nodes 192.168.0.11 reboot --drain --wait &&
      python3 scripts/verify_platform.py --verdict BootstrapReady
    ```
 
@@ -457,7 +486,7 @@ configuration and its 16 GiB volume unchanged until its turn.
    if the restart fails, before the verdict is requested:
 
    ```bash
-   talosctl --talosconfig "$HOME/.config/alexandria/talos/talosconfig" --nodes 192.168.0.10 reboot --wait &&
+   talosctl --talosconfig "$HOME/.config/alexandria/talos/talosconfig" --nodes 192.168.0.10 reboot --drain --wait &&
      python3 scripts/verify_platform.py --verdict BootstrapReady
    ```
 
