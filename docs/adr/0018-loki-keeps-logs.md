@@ -7,7 +7,7 @@ and goes when its Pod is deleted. Mouseion is about to deploy itself several tim
 a day ([ADR 0017](0017-mouseion-deploys-itself.md)), so the log of a failed version
 can be gone before anyone looks. Kubernetes keeps its events for a short time only.
 
-A collector on each Node now sends every container's log, except its own, to Loki,
+A collector on each Node will send every container's log, except its own, to Loki,
 which keeps it for 30 days. Kubernetes events go there too. The operator searches
 both in Grafana, beside the metrics. A Telegram message says when logs stop
 arriving.
@@ -68,8 +68,10 @@ retries without a time limit.
 ### §6 Rights
 
 The collector reads `/var/log/pods` as root, so it runs in the namespace
-`monitoring-node`, which is `privileged`. Its cluster-wide rights are to read
-Pods, Namespaces, ReplicaSets and events.
+`monitoring-node`, which is `privileged`. This amends
+[ADR 0016](0016-prometheus-monitoring.md) §2: Node Exporter no longer runs alone
+in `monitoring-node`; the log collector joins it there. Its cluster-wide rights
+are to read Pods, Namespaces, ReplicaSets and events.
 
 One collector at a time collects events. It holds a lease through a Role in
 `monitoring-node` only. The chart's own preset would let every Node's collector
@@ -81,6 +83,15 @@ not used.
 Loki has no sign-in and gets no route. It accepts connections from `monitoring`,
 and from the collectors on TCP 3100. The collectors accept only Prometheus, on
 TCP 8888.
+
+This amends [ADR 0016](0016-prometheus-monitoring.md) §8: its default-deny
+allowlist gains these two ingress allowances, the collectors to Loki on TCP 3100
+and Prometheus to the collectors on TCP 8888. The default deny and the existing
+allowances stay.
+
+The collector's mandatory health check listens for kubelet probes on the local
+host on TCP 13133. It is not exposed by the network policy, which allows only
+Prometheus on TCP 8888.
 
 ### §8 Learners' content
 
@@ -103,5 +114,10 @@ readiness gate, as for Prometheus.
 ## Consequences
 
 - `alexandria-platform` owns Loki and the log collector.
+- The `k8sobjects` watch and lease configuration keeps no persisted event cursor
+  across a leader handover. An event in the handover gap may be missed, and
+  repeated Event updates may produce more than one record. The tested
+  configuration is kept; live proof (#379) covers normal collection and once-only
+  storage, while this limitation is documented.
 - Metrics from `db01` and `obj01`, Hubble metrics, Tempo, alerts on the content of
   logs, and structured logs in Mouseion are not part of this decision.
