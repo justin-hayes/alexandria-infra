@@ -1,8 +1,6 @@
 {
   "BootstrapReady": {},
-  "PlatformReady": {
-    "grafana-access": "https://github.com/justin-hayes/alexandria-infra/issues/356"
-  },
+  "PlatformReady": {},
   "MouseionReady": {
     "mouseion-alert": "https://github.com/justin-hayes/alexandria-infra/issues/364"
   }
