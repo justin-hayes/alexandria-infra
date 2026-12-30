@@ -1,7 +1,5 @@
 {
   "BootstrapReady": {},
   "PlatformReady": {},
-  "MouseionReady": {
-    "mouseion-alert": "https://github.com/justin-hayes/alexandria-infra/issues/364"
-  }
+  "MouseionReady": {}
 }
