@@ -54,6 +54,10 @@ ARGOCD_APPLICATIONS_KEY = "https://argocd.apps.justinhayes.me:443/api/v1/applica
 ARGOCD_GRPC_WEB_KEY = (
     "POST https://argocd.apps.justinhayes.me:443/cluster.SettingsService/Get"
 )
+GRAFANA_ACCESS_FIXTURE = FIXTURE_DIR / "grafana-access-answers.json"
+GRAFANA_RESOLVER_KEY = "A grafana.apps.justinhayes.me"
+GRAFANA_HEALTH_KEY = "https://grafana.apps.justinhayes.me:443/api/health"
+GRAFANA_SEARCH_KEY = "https://grafana.apps.justinhayes.me:443/api/search"
 ARGOCD_LOCAL_ACCESS_FIXTURE = FIXTURE_DIR / "argocd-local-access-answers.json"
 ARGOCD_RBAC_CM_PATH = "GET /api/v1/namespaces/argocd/configmaps/argocd-rbac-cm"
 ROLE_BINDINGS = "GET /apis/rbac.authorization.k8s.io/v1/rolebindings"
@@ -133,9 +137,9 @@ STORAGE_CLASSES_PATH = "GET /apis/storage.k8s.io/v1/storageclasses"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 # The ports each Node must and must not answer, by Node address.
 NODE_FIREWALL_TABLE = {
-    "192.168.0.10": ((6443, 50000), (2379, 4240, 4244, 10250, 50001)),
-    "192.168.0.11": ((50000,), (2379, 4240, 4244, 6443, 10250, 50001)),
-    "192.168.0.12": ((50000,), (2379, 4240, 4244, 6443, 10250, 50001)),
+    "192.168.0.10": ((6443, 50000), (2379, 4240, 4244, 9100, 10250, 50001)),
+    "192.168.0.11": ((50000,), (2379, 4240, 4244, 6443, 9100, 10250, 50001)),
+    "192.168.0.12": ((50000,), (2379, 4240, 4244, 6443, 9100, 10250, 50001)),
 }
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -3099,6 +3103,80 @@ class VerifyPlatformTests(unittest.TestCase):
             self.assertEqual(code, 2, output)
             self.assertIn("ERROR argocd-sso", output)
 
+    def run_grafana_access(self, mutate=None):
+        answers = load_json(GRAFANA_ACCESS_FIXTURE)
+        if mutate is not None:
+            mutate(answers["probe"])
+        return self.run_command(["--gate", "grafana-access"], answers=answers)
+
+    def test_grafana_access_passes(self) -> None:
+        code, output, _ = self.run_grafana_access()
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS grafana-access", output)
+        self.assertIn("grafana-access", self.verify.VERDICT_GATES["PlatformReady"])
+        self.assertNotIn("grafana-access", self.verify.ADMIN_GATES)
+
+    def test_grafana_access_failing_answers(self) -> None:
+        cases = (
+            (
+                lambda probe: probe["http"]["https_requests"][
+                    GRAFANA_SEARCH_KEY
+                ].update(status=200, body='{"items":[]}'),
+                "anonymous /api/search returned HTTP 200, expected 401",
+            ),
+            (
+                lambda probe: probe["http"]["https_requests"][
+                    GRAFANA_SEARCH_KEY
+                ].update(status=403),
+                "expected 401",
+            ),
+            (
+                lambda probe: probe["http"]["https_requests"][
+                    GRAFANA_HEALTH_KEY
+                ].update(status=404),
+                "/api/health returned HTTP 404, expected 200",
+            ),
+            (
+                lambda probe: probe["http"]["https_requests"][
+                    GRAFANA_HEALTH_KEY
+                ].update(error="certificate"),
+                "certificate verification failed",
+            ),
+            (
+                lambda probe: probe["resolver"]["queries"][GRAFANA_RESOLVER_KEY][
+                    "answers"
+                ][0].update(data="192.168.0.241"),
+                "did not return exactly 192.168.0.240",
+            ),
+            (
+                lambda probe: probe["resolver"]["queries"][
+                    GRAFANA_RESOLVER_KEY
+                ].update(rcode="NXDOMAIN", answers=[]),
+                "returned NXDOMAIN",
+            ),
+        )
+        for mutate, expected in cases:
+            with self.subTest(expected=expected):
+                code, output, _ = self.run_grafana_access(mutate)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL grafana-access", output)
+                self.assertIn(expected, output)
+
+    def test_grafana_access_unanswered_probes_exit_two(self) -> None:
+        cases = (
+            lambda probe: probe["http"].update(error="connection"),
+            lambda probe: probe["resolver"].update(error="timeout"),
+            lambda probe: probe["http"]["https_requests"].pop(GRAFANA_SEARCH_KEY),
+            lambda probe: probe["http"]["https_requests"][GRAFANA_HEALTH_KEY].update(
+                error="timeout"
+            ),
+        )
+        for mutate in cases:
+            with self.subTest(mutation=mutate):
+                code, output, _ = self.run_grafana_access(mutate)
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR grafana-access", output)
+
     def run_argocd_local_access(self, mutate=None):
         answers = load_json(ARGOCD_LOCAL_ACCESS_FIXTURE)
         if mutate is not None:
@@ -3986,6 +4064,7 @@ class VerifyPlatformTests(unittest.TestCase):
                 "readonly-credential",
                 "metrics",
                 "storage",
+                "grafana-access",
             ),
         )
         allowlist = load_json(ALLOWLIST)
@@ -3993,7 +4072,9 @@ class VerifyPlatformTests(unittest.TestCase):
             allowlist,
             {
                 "BootstrapReady": {},
-                "PlatformReady": {},
+                "PlatformReady": {
+                    "grafana-access": "https://github.com/justin-hayes/alexandria-infra/issues/356"
+                },
                 "MouseionReady": {},
             },
         )
@@ -4017,6 +4098,7 @@ class VerifyPlatformTests(unittest.TestCase):
             READONLY_CREDENTIAL_FIXTURE,
             METRICS_FIXTURE,
             STORAGE_FIXTURE,
+            GRAFANA_ACCESS_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
@@ -4100,6 +4182,7 @@ class VerifyPlatformTests(unittest.TestCase):
             READONLY_CREDENTIAL_FIXTURE,
             METRICS_FIXTURE,
             STORAGE_FIXTURE,
+            GRAFANA_ACCESS_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
@@ -4735,15 +4818,7 @@ class VerifyPlatformTests(unittest.TestCase):
             "body": "",
         }
         merge_mapping(answers["probe"], serving["probe"])
-        code, output, _ = self.run_command(
-            ["--verdict", "MouseionReady"],
-            answers=answers,
-            allowlist=load_json(ALLOWLIST),
-            root=self.repository_root_with_split_dns_tfvars(
-                f"mouseion-ready-before-move-{next(self.runs)}"
-            ),
-            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
-        )
+        code, output, _ = self.run_mouseion_cluster_ready(answers)
         self.assertEqual(code, 1, output)
         self.assertIn("MouseionReady: withheld", output)
         failures = [line for line in output.splitlines() if line.startswith("FAIL ")]
@@ -7209,6 +7284,7 @@ class VerifyPlatformTests(unittest.TestCase):
             "- Component pin External Secrets chart: 3.0.0",
             "- Component pin cert-manager-desec-webhook chart: 2.0.2",
             "- Component pin Tailscale Operator chart: 1.106.6",
+            "- Component pin kube-prometheus-stack chart: 96.11.2",
             "- Component pin CoreDNS image: registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
             "- Component pin agnhost image: registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85",
         ):
@@ -7604,6 +7680,18 @@ class VerifyPlatformTests(unittest.TestCase):
                     self.assertEqual(code, 1, output)
                     self.assertIn("FAIL node-firewall", output)
                     self.assertIn(f"{address}: answered forbidden {port}", output)
+
+    def test_node_firewall_open_node_exporter_port_fails(self) -> None:
+        for address in NODE_FIREWALL_TABLE:
+            with self.subTest(node=address):
+                answers = node_firewall_answers()
+                answers["probe"]["http"]["tcp"][f"{address}:9100"] = {
+                    "connected": True
+                }
+                code, output, _ = self.run_node_firewall(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL node-firewall", output)
+                self.assertIn(f"{address}: answered forbidden 9100", output)
 
     def test_node_firewall_silent_required_port_fails(self) -> None:
         # A Node with one required port cannot lose it without looking off, so

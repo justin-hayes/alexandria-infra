@@ -103,6 +103,16 @@ ingress:
 ---
 apiVersion: v1alpha1
 kind: NetworkRuleConfig
+name: ingress-node-exporter
+portSelector:
+  ports:
+    - 9100
+  protocol: tcp
+ingress:
+  - subnet: 10.42.0.0/16
+---
+apiVersion: v1alpha1
+kind: NetworkRuleConfig
 # The Gateway address is no Pod or Service address, so Talos drops connections to
 # it. Only Pods may connect: tailnet traffic arrives from the connector's Pod.
 name: ingress-gateway

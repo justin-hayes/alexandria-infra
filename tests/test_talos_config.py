@@ -36,13 +36,15 @@ TRUSTED_CONTROL_MACHINE = frozenset({"192.168.0.100/32"})
 
 # Port, protocol, where, admitted from. This is the #237 firewall table plus
 # TCP 4244 from Pods, which Cilium Hubble Relay needs on the trial (the live
-# Node ufw allows all Pods to reach Node services).
+# Node ufw allows all Pods to reach Node services), and TCP 9100 from Pods for
+# Node Exporter (ADR 0016 §7).
 FIREWALL_TABLE = (
     ("tcp", 6443, "control plane", NODES | PODS | TRUSTED_CONTROL_MACHINE),
     ("tcp", 50000, "both", NODES | TRUSTED_CONTROL_MACHINE),
     ("tcp", 50001, "control plane", NODES),
     ("tcp", 10250, "both", NODES | PODS),
     ("tcp", 4244, "both", PODS),
+    ("tcp", 9100, "both", PODS),
     # TCP 443 from Pods: the tailnet connector reaches the Gateway address, which
     # is outside the Pod and Service ranges that Talos admits (#63).
     ("tcp", 443, "both", PODS),
@@ -330,6 +332,26 @@ class TalosConfigTests(unittest.TestCase):
             self.assertIn(("udp", 8472), actual, filename)
             default_action = by_kind(docs, "NetworkDefaultActionConfig")[0]
             self.assertEqual(default_action["ingress"], "block")
+
+    def test_node_exporter_rule_listens_only_to_pods_on_all_nodes(self) -> None:
+        output = self.generate()
+        for filename in NODE_FILES:
+            with self.subTest(filename=filename):
+                rules = [
+                    rule
+                    for rule in by_kind(
+                        documents(output / filename), "NetworkRuleConfig"
+                    )
+                    if rule.get("name") == "ingress-node-exporter"
+                ]
+                self.assertEqual(len(rules), 1, filename)
+                rule = rules[0]
+                self.assertEqual(rule["portSelector"]["protocol"], "tcp")
+                self.assertEqual(
+                    [int(port) for port in rule["portSelector"]["ports"]],
+                    [9100],
+                )
+                self.assertEqual(rule["ingress"], [{"subnet": "10.42.0.0/16"}])
 
     def test_output_path_inside_repository_is_refused(self) -> None:
         output = ROOT / "tests" / "talos-config-output-should-not-exist"
