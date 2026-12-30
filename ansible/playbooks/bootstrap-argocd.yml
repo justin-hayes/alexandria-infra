@@ -126,11 +126,15 @@
                 body: |
                   Mouseion is Synced and Healthy.
         triggers:
+          # Failure wins over success, and every optional status object is
+          # guarded so an Application without health, sync or operation state
+          # still evaluates. Neither trigger uses oncePer, so clearing a failed
+          # operation at the same revision sends a fresh success.
           trigger.on-mouseion-failed: |
-            - when: app.metadata.name == 'mouseion' and (app.status?.health.status == 'Degraded' or app.status?.operationState.phase in ['Error', 'Failed'])
+            - when: app.metadata.name == 'mouseion' and (app.status?.health?.status == 'Degraded' or app.status?.operationState?.phase == 'Error' or app.status?.operationState?.phase == 'Failed')
               send: [mouseion-failed]
           trigger.on-mouseion-deployed: |
-            - when: app.metadata.name == 'mouseion' and app.status?.sync.status == 'Synced' and app.status?.health.status == 'Healthy'
+            - when: app.metadata.name == 'mouseion' and app.status?.sync?.status == 'Synced' and app.status?.health?.status == 'Healthy' and app.status?.operationState?.phase != 'Error' and app.status?.operationState?.phase != 'Failed'
               send: [mouseion-deployed]
         subscriptions:
           - recipients: [healthchecks]
