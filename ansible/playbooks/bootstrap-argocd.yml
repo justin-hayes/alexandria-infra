@@ -102,6 +102,43 @@
           policy.csv: "g, {{ argocd_operator_github_user_id }}, role:admin"
           policy.default: role:none
           scopes: "[federated_claims.user_id]"
+      # ADR 0017 §4: report Mouseion deployments to its Healthchecks.io check.
+      # The Secret is delivered by the Desired-state repository, not the chart.
+      notifications:
+        secret:
+          create: false
+          name: argocd-notifications-healthchecks
+        notifiers:
+          service.webhook.healthchecks: |
+            url: $healthchecks-url
+        templates:
+          template.mouseion-failed: |
+            webhook:
+              healthchecks:
+                method: POST
+                path: /fail
+                body: |
+                  Mouseion deployment failed or its health is Degraded.
+          template.mouseion-deployed: |
+            webhook:
+              healthchecks:
+                method: POST
+                body: |
+                  Mouseion is Synced and Healthy.
+        triggers:
+          # Failure wins over success, and every optional status object is
+          # guarded so an Application without health, sync or operation state
+          # still evaluates. Neither trigger uses oncePer, so clearing a failed
+          # operation at the same revision sends a fresh success.
+          trigger.on-mouseion-failed: |
+            - when: app.metadata.name == 'mouseion' and (app.status?.health?.status == 'Degraded' or app.status?.operationState?.phase == 'Error' or app.status?.operationState?.phase == 'Failed')
+              send: [mouseion-failed]
+          trigger.on-mouseion-deployed: |
+            - when: app.metadata.name == 'mouseion' and app.status?.sync?.status == 'Synced' and app.status?.health?.status == 'Healthy' and app.status?.operationState?.phase != 'Error' and app.status?.operationState?.phase != 'Failed'
+              send: [mouseion-deployed]
+        subscriptions:
+          - recipients: [healthchecks]
+            triggers: [on-mouseion-failed, on-mouseion-deployed]
       server:
         ingress:
           enabled: false

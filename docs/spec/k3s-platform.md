@@ -148,13 +148,17 @@ to the stable requirement IDs defined here.
   encode dependencies.
 - **GITOPS-04:** Reconciled platform packages use exact versions. Cilium, Argo
   CD, and Gateway API versions remain exclusively pinned by Ansible. Renovate
-  may propose but never merge changes automatically.
+  may propose but never merge changes automatically. Only Mouseion's web, NLP
+  and chart pins may change and merge without a person, within the updater's
+  limits ([ADR 0017](../adr/0017-mouseion-deploys-itself.md) §1, §2).
 - **GITOPS-05:** Mouseion publishes one SemVer release containing a public OCI
   Helm chart and public `web` and `nlp` images. The chart uses an exact version;
   both images use OCI digests; release metadata records all three artifacts. The
   dictionary index is a separate public OCI image with its own version,
   `<index format>-<dump date>`, and holds only sources that Mouseion's licence
-  review has cleared for republication (ADR 0008 §5).
+  review has cleared for republication (ADR 0008 §5). A main build of Mouseion
+  may keep an earlier `web` or `nlp` image, which its chart names by digest
+  ([ADR 0017](../adr/0017-mouseion-deploys-itself.md) §1).
 - **GITOPS-06:** Mouseion artifacts are published only by a GitHub-hosted job
   whose `GITHUB_TOKEN` grants `contents: read` and `packages: write`. Publishing
   is immutable and refuses an existing version.
@@ -413,7 +417,9 @@ live in [`docs/garage/`](../garage/README.md).
   an inseparable transition.
 - **LIFE-03:** Pull-request checks precede live checks. A trusted-control-machine
   verifier emits timestamped sanitized reports after initial installation,
-  every accepted lifecycle change, every recovery, and monthly.
+  every accepted lifecycle change, every recovery, and monthly. A routine
+  Mouseion update by the updater needs no report
+  ([ADR 0017](../adr/0017-mouseion-deploys-itself.md) §1, §2).
 - **LIFE-04:** Reviewed reports live under
   `alexandria-infra/docs/evidence/platform/` and include date, source revisions,
   component pins, duration, individual gates, and final verdicts. Secrets,
@@ -438,7 +444,9 @@ live in [`docs/garage/`](../garage/README.md).
   external authorities and the Talos image are available.
 - **LIFE-10:** Security and patch updates are reviewed monthly. Known-exploited
   or critical fixes apply within seven days; other supported security and patch
-  releases within 30 days. Nothing auto-merges or auto-upgrades.
+  releases within 30 days. Nothing auto-merges or auto-upgrades, except
+  Mouseion's web, NLP and chart pins
+  ([ADR 0017](../adr/0017-mouseion-deploys-itself.md) §1, §2).
 - **LIFE-11:** Every runbook states prerequisites, authoritative inputs,
   commands, expected observations, hard stops, rollback or rebuild path, and
   retained evidence.
@@ -471,9 +479,12 @@ live in [`docs/garage/`](../garage/README.md).
   chart version and both image digests and absence of every registry credential
   path.
 - **READY-06:** `MouseionReady` proves that Mouseion is `active` on the cluster
-  ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §3). It requires
+  ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §3) and that its
+  failure alert is configured
+  ([ADR 0017](../adr/0017-mouseion-deploys-itself.md) §4). It requires
   `PlatformReady` and the gates `mouseion-bindings`, `mouseion-inputs`,
-  `mouseion-active`, `mouseion-deployed`, and `mouseion-serving`.
+  `mouseion-active`, `mouseion-deployed`, `mouseion-serving`, and
+  `mouseion-alert`.
 - **READY-07:** Every hard gate is pass/fail. Warning-only exceptions cannot
   produce a readiness verdict.
 

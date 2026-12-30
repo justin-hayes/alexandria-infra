@@ -461,8 +461,8 @@ repositories only, and permit exactly `contents:read` and `metadata:read`. HTTP
 401, 403 or 404 fails the gate; a network or server error is an evaluation
 error.
 `MouseionReady` holds every `PlatformReady` gate, `mouseion-bindings`,
-`mouseion-inputs`, `mouseion-active`, `mouseion-deployed` and
-`mouseion-serving`. `MouseionOnboardingReady` was removed after the move; use
+`mouseion-inputs`, `mouseion-active`, `mouseion-deployed`, `mouseion-serving`
+and `mouseion-alert`. `MouseionOnboardingReady` was removed after the move; use
 `MouseionReady`.
 `mouseion-active` uses the admin context for access reviews and dry runs, which
 store nothing. Application `argocd/mouseion-boundary` must exist in project
@@ -550,6 +550,22 @@ their status, never a Secret. Claims `mouseion-stanza` (10Gi) and
 `mouseion-huggingface` (5Gi) must exist with class `local-path` and access mode
 `ReadWriteOnce`, and neither may be `Lost` or being deleted. A claim stays
 `Pending` until a Pod uses it, so `Pending` passes.
+`mouseion-alert` uses the read-only credential, reads no Secret and sends
+nothing. ExternalSecret `argocd/argocd-notifications-healthchecks` must report
+`Ready` with a refresh within the last two hours, target
+`argocd-notifications-healthchecks` from ClusterSecretStore
+`bitwarden-platform`, and map `healthchecks-url` from
+`argocd.notifications.healthchecks_url`; ConfigMap
+`argocd-notifications-cm` must hold the `service.webhook.healthchecks` service
+with url `$healthchecks-url` only, the `on-mouseion-failed` and
+`on-mouseion-deployed` triggers declaring the Mouseion-only failure
+(Degraded or operation Error/Failed, taking precedence) and Synced+Healthy
+success (with no failed operation) conditions, the templates they send (both
+method POST; the failed template posting to `/fail` and the deployed template to
+the service address itself), and one global subscription to both triggers with
+no `oncePer`; and the rolled-out, available Deployment
+`argocd-notifications-controller` must run its `notifications-controller`
+container with `--secret-name=argocd-notifications-healthchecks`.
 No readiness gate proves an anonymous clean pull (`READY-05`), and only part of
 it has evidence:
 
@@ -581,7 +597,8 @@ are valid. Every entry must name
 an existing gate and an issue URL. An allowlisted failure prints its ticket and
 still withholds the verdict; a passing gate that is still allowlisted is itself
 a failure in the console, report and exit status, so un-allowlist gates when
-their tickets land. The tracked allowlist is currently empty.
+their tickets land. The tracked allowlist currently carries one temporary
+`MouseionReady` entry, `mouseion-alert`, until its live proof lands.
 `MouseionReady` also applies `PlatformReady`'s entries to the gates it holds
 from that verdict.
 
