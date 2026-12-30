@@ -374,6 +374,26 @@ kubectl --context alexandria-talos -n argocd annotate externalsecret \
 
 Delete the old check only after Argo CD has reported to the new one.
 
+### The address in the controller's Pod log
+
+`argocd-notifications-controller` writes the check's address to its Pod log with
+each report, whatever its log level is. No setting prevents this; the upstream
+bug is
+[argoproj/notifications-engine#495](https://github.com/argoproj/notifications-engine/issues/495).
+
+This is an accepted risk. The address allows only false reports to this one
+check and gives no access to the cluster. Replacing the check does not help
+while the bug is there, because the next report writes the new address too.
+
+- Stored logs must not hold the address. The log collector must redact it before
+  a line is stored
+  ([spec #377](https://github.com/justin-hayes/alexandria-infra/issues/377) §4).
+- `argocd admin notifications template notify` prints the address when it sends
+  to the webhook. Do not share or keep its output.
+- Replace the check when an Argo CD version with the upstream fix is running.
+  Replace it at once if someone other than the operator may have the address, or
+  if false reports arrive.
+
 ## Hard stops
 
 - Bitwarden write access to `alexandria-platform` is unavailable, a key is
@@ -393,7 +413,11 @@ Delete the old check only after Argo CD has reported to the new one.
   exposed: for the bot token follow [Immediate rotation after token
   exposure](#rotate-the-telegram-bot-token-and-chat) first; for the ping URL
   replace the check and delete the old one; for the chat ID move to a new chat.
-  Do not record the exposed value.
+  Do not record the exposed value. The one exception is the Mouseion deployment
+  check's address in the Pod log of `argocd-notifications-controller`; see [The
+  address in the controller's Pod log](#the-address-in-the-controllers-pod-log).
+  It does not cover stored logs, any other place, or any other value, such as the
+  watchdog's ping URL.
 - The `alertmanager-config` ExternalSecret uses different remote key names or
   `dataFrom.find`. Stop and reconcile `alexandria-platform` to the explicit
   `spec.data` keys and `SECRET-05` naming rather than adding alias keys in
