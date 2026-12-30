@@ -95,6 +95,13 @@ or the recovery bundle. See
 [docs/platform/alerting.md](../platform/alerting.md) for creation, verification,
 rotation, and removal.
 
+It also holds `monitoring.grafana-github.client_id` and
+`monitoring.grafana-github.client_secret`, the GitHub OAuth App behind Grafana
+sign-in ([ADR 0016](../adr/0016-prometheus-monitoring.md) §4, §10). Neither value
+enters Git, Ansible Vault, or the recovery bundle. See
+[docs/platform/grafana-oauth-app.md](../platform/grafana-oauth-app.md) for
+creation, 180-day rotation, and revocation.
+
 The current tokens were created on 2026-10-29 with a 90-day expiry, so they
 expire around 2027-01-27. Rotate them before that date.
 
@@ -129,7 +136,8 @@ Expected:
   and only the keys `platform.canary.value`, `platform-gateway.desec.token`,
   `tailscale.operator-oauth.client_id`,
   `tailscale.operator-oauth.client_secret`, `argocd.dex-github.client_id`,
-  `argocd.dex-github.client_secret`,
+  `argocd.dex-github.client_secret`, `monitoring.grafana-github.client_id`,
+  `monitoring.grafana-github.client_secret`,
   `monitoring.alertmanager-config.telegram_bot_token`,
   `monitoring.alertmanager-config.telegram_chat_id`, and
   `monitoring.alertmanager-config.healthchecks_ping_url`.
