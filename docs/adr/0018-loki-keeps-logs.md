@@ -119,5 +119,8 @@ readiness gate, as for Prometheus.
   repeated Event updates may produce more than one record. The tested
   configuration is kept; live proof (#379) covers normal collection and once-only
   storage, while this limitation is documented.
+- Loki refuses a line that is more than 24 hours older than the newest line of its
+  stream, and the collector drops it. After a longer outage, logs can be lost
+  although the collector retries without a time limit (§5).
 - Metrics from `db01` and `obj01`, Hubble metrics, Tempo, alerts on the content of
   logs, and structured logs in Mouseion are not part of this decision.
