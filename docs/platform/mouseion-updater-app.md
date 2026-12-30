@@ -47,13 +47,15 @@ Rotate every 180 days, and also immediately after any exposure or scope change (
 
 The first rotation is due 180 days after the App's first key was created. The open issue labelled `ready-for-human` that names this App holds the due date.
 
+You need the GitHub account that owns the App, and `gh` signed in as an administrator of `justin-hayes/alexandria-platform`.
+
 1. In the App settings, under **Private keys**, generate a new private key. Keep the old key active for now. The browser downloads the new key as a `.pem` file.
-2. Store the new key without printing it, then delete the downloaded file:
+2. Store the new key without printing it. The downloaded file is deleted only if that succeeds; if it fails, stop and repair the access before going on:
    ```bash
    gh secret set MOUSEION_UPDATER_APP_PRIVATE_KEY \
      --repo justin-hayes/alexandria-platform --env mouseion-updater \
-     < <path-to-downloaded-key>.pem
-   shred -u <path-to-downloaded-key>.pem
+     < <path-to-downloaded-key>.pem \
+     && shred -u <path-to-downloaded-key>.pem
    ```
 3. Prove the replacement. The updater requests a token only when a newer main build exists, so a run that finds none proves nothing. Start the updater after Mouseion publishes a main build, with `follow: main`, as in [Deploy now](pause-mouseion-updates.md#deploy-now), then confirm that the step `Create the updater App token` succeeded, not skipped:
    ```bash
@@ -61,17 +63,18 @@ The first rotation is due 180 days after the App's first key was created. The op
      --json jobs --jq '.jobs[].steps[] | "\(.name) \(.conclusion)"'
    ```
    Also confirm that the pull request from `automation/mouseion` merged with no manual step.
-4. Only after step 3 succeeds, delete the old key under **Private keys** in the App settings.
+4. Only after step 3 succeeds, delete every key except the proven one under **Private keys** in the App settings.
 5. [Verify the boundary](#verify-the-boundary), close the reminder issue with the date and result, and open the next one for 180 days later with the label `ready-for-human`.
 
 If step 3 fails, keep the old key active in the App settings and repeat steps 1 and 2 with another new key. GitHub does not show a stored secret, so the old key cannot be read back. Until a key works, updates stop and Mouseion keeps running its current version.
 
 ## Revoke after exposure or scope change
 
-The App can write to the repository that declares the cluster, so an exposed key is revoked first and replaced afterwards. The only cost is that updates pause.
+The replacement is proven before the old key is revoked (`ACCESS-09`), and GitHub does not delete an App's only key. The App can write to the repository that declares the cluster, so suspending its installation contains an exposure at once. Suspension blocks the App but revokes no key.
 
-1. In the App settings, delete the exposed key under **Private keys**. If the App itself is compromised, suspend its installation on `justin-hayes/alexandria-platform` instead, which stops every key and token.
-2. Tokens issued before the revocation can last up to one hour. Until then, watch `alexandria-platform` for branches, pull requests and merges that the updater did not make, and revert any through a reviewed pull request. To hold updates meanwhile, follow [Pause automatic updates](pause-mouseion-updates.md#pause-automatic-updates).
-3. If the scope changed, remove every permission, installation or setting that [App and scope](#app-and-scope) does not list.
-4. Create and store a new key with [Rotate every 180 days](#rotate-every-180-days) steps 1 to 3. Lift a suspension first.
-5. [Verify the boundary](#verify-the-boundary), and record the date, reason and result in an infrastructure issue. Never record the key or a token.
+1. Contain the exposure: open the App settings, **Install App**, the installation on `justin-hayes/alexandria-platform`, and suspend it. Updates stop, and Mouseion keeps running its current version. For a scope change without exposure, skip this step.
+2. Check `alexandria-platform` for branches, pull requests and merges that the updater did not make, and revert any through a reviewed pull request. If the scope changed, remove every permission, installation or setting that [App and scope](#app-and-scope) does not list.
+3. Generate a replacement key with [Rotate every 180 days](#rotate-every-180-days) step 1. After an exposure, prove that GitHub accepts it while the installation is still suspended: sign an App JWT with the downloaded file and request `GET /app`, which must return 200 with the slug `alexandria-mouseion-updater`. Never print the JWT or the key.
+4. Store the replacement with rotation step 2. After an exposure, then delete every other key under **Private keys**, and only then lift the suspension. Never lift it while an exposed key is still active.
+5. Prove the updater with rotation step 3. For a scope change without exposure, delete the old key only now, as in rotation step 4.
+6. [Verify the boundary](#verify-the-boundary), update the reminder issue's due date, and record the date, reason and result in an infrastructure issue. Never record a key or a token.
