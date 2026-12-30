@@ -66,9 +66,9 @@ bws_as platform secret list -o json |
 
 Rotate every 180 days, and also immediately after any exposure or scope change (`ACCESS-09`). An OAuth App can hold two client secrets at once, so the replacement is proven before the old one is revoked. The client ID does not change.
 
-- Created: not yet
-- Next rotation due: 180 days after creation
-- Reminder: opened when the App is created
+- Created: 2026-12-30 (UTC)
+- Next rotation due: 2027-06-28 (UTC)
+- Reminder: https://github.com/justin-hayes/alexandria-infra/issues/369
 
 1. Open the App under **Settings > Developer settings > OAuth apps** and select **Generate a new client secret**. Keep the old secret.
 2. In the Bitwarden web vault, replace the value of `monitoring.grafana-github.client_secret`. Edit the existing entry; do not add a second one.
