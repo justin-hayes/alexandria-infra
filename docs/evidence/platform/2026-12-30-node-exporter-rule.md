@@ -4,10 +4,11 @@ Live evidence for [justin-hayes/alexandria-infra#352](https://github.com/justin-
 (ADR 0016 §7). All times are UTC on 2026-12-30. The repository revision was
 `18744e40f381b1969866d65a7b0ce459c45ed5c5`.
 
-**Result:** the rule of ADR 0016 §7 is applied on all three Nodes, no Node
-restarted, and `BootstrapReady` is granted. **The rule does not do its job yet:**
-Prometheus reaches Node Exporter only on its own Node. See
-[Pod traffic to another Node](#pod-traffic-to-another-node).
+**Result:** Prometheus reaches Node Exporter, and Hubble Relay reaches Hubble, on
+all three Nodes. The control machine stays refused on both ports. No Node
+restarted, and `BootstrapReady` is granted. The first version of the rule, which
+admitted only the Pod range, reached one Node of three and was corrected
+([#372](https://github.com/justin-hayes/alexandria-infra/pull/372)).
 
 **Deviations:**
 
@@ -68,5 +69,21 @@ runs on `node02`; `hubble list nodes` through it gives `Connected` for `node02` 
 `Error` for `node01` and `node03`. The `hubble-relay` gate passes because it counts
 ready peers and opens no connection.
 
-The correction admits the three Nodes in both rules. It is not applied in this
-record.
+The correction (#372) admits the three Nodes in both rules.
+
+## The correction applied
+
+The site playbook ran from `main` at `fa3106d3682090f6d994d2c05ac807a359290c7f`.
+
+| Step or check | Result |
+| --- | --- |
+| Site playbook, first run, 09:27:43 to 09:29:21 | 6 changed, 0 failed; configuration applied to the three Nodes |
+| Site playbook, second run, 09:29:21 to 09:30:58 | 4 changed, 0 failed; no Node changed |
+| Boot ID of each Node, before and after | the same |
+| `up` of the job `node-exporter` | 1 for `node01`, `node02` and `node03` |
+| `hubble list nodes` through Relay | `Connected` for `node01`, `node02` and `node03` |
+| Ports 9100 and 4244 of each Node from the control machine | no connection |
+| `BootstrapReady`, requested at 09:31:26 | [granted, 14 gates PASS](20261230T093126Z-BootstrapReady.md) |
+
+That the `hubble-relay` gate did not notice the fault is
+[#373](https://github.com/justin-hayes/alexandria-infra/issues/373).
