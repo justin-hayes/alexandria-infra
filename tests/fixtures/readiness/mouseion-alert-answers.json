@@ -49,8 +49,8 @@
           "service.webhook.healthchecks": "url: $healthchecks-url\n",
           "template.mouseion-failed": "webhook:\n  healthchecks:\n    method: POST\n    path: /fail\n    body: |\n      Mouseion deployment failed or its health is Degraded.\n",
           "template.mouseion-deployed": "webhook:\n  healthchecks:\n    method: POST\n    body: |\n      Mouseion is Synced and Healthy.\n",
-          "trigger.on-mouseion-failed": "- when: app.metadata.name == 'mouseion' and (app.status.health.status == 'Degraded' or app.status?.operationState.phase in ['Error', 'Failed'])\n  send: [mouseion-failed]\n",
-          "trigger.on-mouseion-deployed": "- when: app.metadata.name == 'mouseion' and app.status.sync.status == 'Synced' and app.status.health.status == 'Healthy'\n  send: [mouseion-deployed]\n",
+          "trigger.on-mouseion-failed": "- when: app.metadata.name == 'mouseion' and (app.status?.health.status == 'Degraded' or app.status?.operationState.phase in ['Error', 'Failed'])\n  send: [mouseion-failed]\n",
+          "trigger.on-mouseion-deployed": "- when: app.metadata.name == 'mouseion' and app.status?.sync.status == 'Synced' and app.status?.health.status == 'Healthy'\n  send: [mouseion-deployed]\n",
           "subscriptions": "- recipients:\n  - healthchecks\n  triggers:\n  - on-mouseion-failed\n  - on-mouseion-deployed\n"
         }
       }

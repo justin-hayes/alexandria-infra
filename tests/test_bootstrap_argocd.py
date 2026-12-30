@@ -52,13 +52,13 @@ NOTIFICATIONS_TEMPLATES = {
 NOTIFICATIONS_TRIGGERS = {
     "on-mouseion-failed": (
         "app.metadata.name == 'mouseion' and "
-        "(app.status.health.status == 'Degraded' or "
+        "(app.status?.health.status == 'Degraded' or "
         "app.status?.operationState.phase in ['Error', 'Failed'])"
     ),
     "on-mouseion-deployed": (
         "app.metadata.name == 'mouseion' and "
-        "app.status.sync.status == 'Synced' and "
-        "app.status.health.status == 'Healthy'"
+        "app.status?.sync.status == 'Synced' and "
+        "app.status?.health.status == 'Healthy'"
     ),
 }
 NOTIFICATIONS_SENDS = {

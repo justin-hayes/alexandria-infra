@@ -127,10 +127,10 @@
                   Mouseion is Synced and Healthy.
         triggers:
           trigger.on-mouseion-failed: |
-            - when: app.metadata.name == 'mouseion' and (app.status.health.status == 'Degraded' or app.status?.operationState.phase in ['Error', 'Failed'])
+            - when: app.metadata.name == 'mouseion' and (app.status?.health.status == 'Degraded' or app.status?.operationState.phase in ['Error', 'Failed'])
               send: [mouseion-failed]
           trigger.on-mouseion-deployed: |
-            - when: app.metadata.name == 'mouseion' and app.status.sync.status == 'Synced' and app.status.health.status == 'Healthy'
+            - when: app.metadata.name == 'mouseion' and app.status?.sync.status == 'Synced' and app.status?.health.status == 'Healthy'
               send: [mouseion-deployed]
         subscriptions:
           - recipients: [healthchecks]
