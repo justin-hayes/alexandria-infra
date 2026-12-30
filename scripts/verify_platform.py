@@ -80,6 +80,7 @@ PLATFORM_GATES = (
     "readonly-credential",
     "metrics",
     "storage",
+    "grafana-access",
 )
 VERDICT_GATES: dict[str, tuple[str, ...]] = {
     "BootstrapReady": BOOTSTRAP_GATES,
@@ -111,13 +112,13 @@ COMPONENT_PINS = (
 NODE_FIREWALL_PROBE_TIMEOUT = 3.0
 _TALOS_WORKER_RULES: dict[str, tuple[int, ...]] = {
     "required": (50000,),
-    "forbidden": (2379, 4240, 4244, 6443, 10250, 50001),
+    "forbidden": (2379, 4240, 4244, 6443, 9100, 10250, 50001),
 }
 # The TCP ports each Node must and must not answer, by address.
 NODE_FIREWALL_RULES: dict[str, dict[str, tuple[int, ...]]] = {
     "192.168.0.10": {
         "required": (6443, 50000),
-        "forbidden": (2379, 4240, 4244, 10250, 50001),
+        "forbidden": (2379, 4240, 4244, 9100, 10250, 50001),
     },
     "192.168.0.11": _TALOS_WORKER_RULES,
     "192.168.0.12": _TALOS_WORKER_RULES,
@@ -225,6 +226,10 @@ ARGOCD_HOST = "argocd.apps.justinhayes.me"
 ARGOCD_HTTPS_PORT = 443
 ARGOCD_SETTINGS_PATH = "/api/v1/settings"
 ARGOCD_APPLICATIONS_PATH = "/api/v1/applications"
+GRAFANA_HOST = "grafana.apps.justinhayes.me"
+GRAFANA_HTTPS_PORT = 443
+GRAFANA_HEALTH_PATH = "/api/health"
+GRAFANA_SEARCH_PATH = "/api/search"
 # The first call `argocd login --sso --grpc-web` makes. It needs no sign-in and
 # only reads, and is the only HTTPS request but GET that the probe can send.
 ARGOCD_GRPC_WEB_PATH = "/cluster.SettingsService/Get"
@@ -274,6 +279,7 @@ PLATFORM_PIN_APPLICATIONS = (
         "tailscale-operator",
         "Tailscale Operator chart",
     ),
+    ("monitoring", "kube-prometheus-stack", "kube-prometheus-stack chart"),
 )
 PLATFORM_PIN_LABELS = tuple(label for _, _, label in PLATFORM_PIN_APPLICATIONS) + (
     "CoreDNS image",
@@ -6442,6 +6448,58 @@ def gate_argocd_sso(context: Evaluation) -> tuple[bool, str]:
     )
 
 
+@contextlib.contextmanager
+def _verified_grafana_certificate() -> Iterator[None]:
+    try:
+        yield
+    except TlsCertificateError as error:
+        raise GateFailed(
+            f"HTTPS {GRAFANA_HOST} certificate verification failed: {error}"
+        ) from error
+
+
+def _probe_grafana_address(context: Evaluation) -> list[str]:
+    """Ask Grafana for its health and anonymously for the dashboard search."""
+    addresses, problem = _resolver_addresses(context, GRAFANA_HOST)
+    if addresses is None:
+        raise GateFailed(str(problem))
+    if addresses != {GATEWAY_ADDRESS}:
+        raise GateFailed(
+            f"system resolver {GRAFANA_HOST} A did not return exactly {GATEWAY_ADDRESS}"
+        )
+    with _verified_grafana_certificate():
+        health = context.https_get(
+            GATEWAY_ADDRESS, GRAFANA_HTTPS_PORT, GRAFANA_HOST, GRAFANA_HEALTH_PATH
+        )
+        search = context.https_get(
+            GATEWAY_ADDRESS, GRAFANA_HTTPS_PORT, GRAFANA_HOST, GRAFANA_SEARCH_PATH
+        )
+    problems: list[str] = []
+    if health.get("status") != 200:
+        problems.append(
+            f"{GRAFANA_HEALTH_PATH} returned HTTP {health.get('status')}, expected 200"
+        )
+    if search.get("status") != 401:
+        problems.append(
+            f"anonymous {GRAFANA_SEARCH_PATH} returned HTTP "
+            f"{search.get('status')}, expected 401"
+        )
+    return problems
+
+
+def gate_grafana_access(context: Evaluation) -> tuple[bool, str]:
+    problems = _probe_grafana_address(context)
+    if problems:
+        return False, "; ".join(problems)
+    return (
+        True,
+        f"system resolver {GRAFANA_HOST} returned {GATEWAY_ADDRESS}; HTTPS "
+        f"{GRAFANA_HOST} with a verified certificate answers "
+        f"{GRAFANA_HEALTH_PATH} with 200 and refuses anonymous "
+        f"{GRAFANA_SEARCH_PATH} with 401",
+    )
+
+
 def gate_argocd_local_access(context: Evaluation) -> tuple[bool, str]:
     document, problems = _probe_argocd_address(context)
     if document is not None:
@@ -6650,6 +6708,7 @@ EVALUATORS: dict[str, Callable[[Evaluation], tuple[bool, str]]] = {
     "readonly-credential": gate_readonly_credential,
     "metrics": gate_metrics,
     "storage": gate_storage,
+    "grafana-access": gate_grafana_access,
     "mouseion-bindings": gate_mouseion_bindings,
     "mouseion-inputs": gate_mouseion_inputs,
     "mouseion-active": gate_mouseion_active,
