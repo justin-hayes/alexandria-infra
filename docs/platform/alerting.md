@@ -383,8 +383,8 @@ bug is
 
 This is an accepted risk. The URL allows only false reports to this one check,
 which can hide a failed deployment, and gives no access to the cluster.
-Replacing the check does not help while the bug is there, because the next
-report writes the new URL too.
+Replacing the check cuts off anyone who has the old URL, but does not keep the
+new one out of the Pod log while the bug is there.
 
 - Stored logs must not hold the URL. The log collector must redact it before a
   line is stored
@@ -416,10 +416,10 @@ report writes the new URL too.
   replace the check and delete the old one; for the chat ID move to a new chat.
   Do not record the exposed value. One occurrence does not count as exposure: the
   Mouseion deployment check's ping URL in the Pod log of
-  `argocd-notifications-controller`; see [The ping URL in the controller's Pod
-  log](#the-ping-url-in-the-controllers-pod-log). This exception does not cover
-  copies of that log, stored logs, any other place, or any other value, such as
-  the watchdog's ping URL.
+  `argocd-notifications-controller`; see [The Mouseion deployment
+  check](#the-mouseion-deployment-check). This exception does not cover copies of
+  that log, stored logs, any other place, or any other value, such as the
+  watchdog's ping URL.
 - The `alertmanager-config` ExternalSecret uses different remote key names or
   `dataFrom.find`. Stop and reconcile `alexandria-platform` to the explicit
   `spec.data` keys and `SECRET-05` naming rather than adding alias keys in
