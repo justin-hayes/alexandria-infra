@@ -7,7 +7,7 @@ report was requested one commit later, without the `grafana-access` allowlist en
 
 **Result:** monitoring survives a restart of `node03` with its history, both alert
 paths deliver, and `PlatformReady` is granted.
-**Pending:** the [24-hour watch](#the-24-hour-watch).
+The 24-hour watch was [waived](#the-24-hour-watch-waived).
 
 **Deviations:**
 
@@ -74,8 +74,11 @@ The quotas are deliberate limits. ADR 0016 §9 sends `info` and `InfoInhibitor`
 nowhere and keeps the chart's rules unchanged. Updates in `platform-smoke` are
 not blocked: its Deployments use the strategy `Recreate`.
 
-## The 24-hour watch
+## The 24-hour watch, waived
 
-Started at 2026-12-30T10:16:34Z, after the alerts of the alarm test had cleared.
+The operator waived the 24-hour criterion of #356. The watch ran for 18 minutes,
+from 10:16:34 to 10:35:09, after the alerts of the alarm test had cleared. No
+`warning` or `critical` alert fired and none was pending at the end.
 
-PENDING: the alerts that fired until the same time on 2026-12-31.
+**Not proven:** that the alerts stay quiet for a full day. An alert that depends on
+a daily event, or on hours of data, may still turn out to be noisy.
