@@ -346,6 +346,34 @@ the old check first and accept the monitoring gap until the replacement is Up.
 Run `ping_check` after the switch to confirm the stored URL points to the new
 check.
 
+## The Mouseion deployment check
+
+Argo CD Notifications reports Mouseion's deployments to a check of its own
+([ADR 0017](../adr/0017-mouseion-deploys-itself.md) §4). It is separate from the
+cluster watchdog and from the `db01` and `obj01` checks.
+
+| Field | Value |
+| --- | --- |
+| Name | `mouseion-deployments` |
+| Schedule | Simple |
+| Period | 365 days, the longest allowed, because a week without a deployment is normal |
+| Grace time | 1 hour; a failure report alerts at once, without waiting for it |
+| Slug | Leave blank |
+| Integrations | The same as `alexandria-cluster-watchdog`; none may need the cluster |
+| Bitwarden key | `argocd.notifications.healthchecks_url` in `alexandria-platform` |
+
+Treat its ping URL like the watchdog's: never print, log, or commit it. To
+replace it, create a new check with these settings, send it a success, a `/fail`
+and a success ping, and confirm the notification arrives. Edit the Bitwarden key
+in place, then refresh the ExternalSecret:
+
+```bash
+kubectl --context alexandria-talos -n argocd annotate externalsecret \
+  argocd-notifications-healthchecks force-sync="$(date +%s)" --overwrite
+```
+
+Delete the old check only after Argo CD has reported to the new one.
+
 ## Hard stops
 
 - Bitwarden write access to `alexandria-platform` is unavailable, a key is

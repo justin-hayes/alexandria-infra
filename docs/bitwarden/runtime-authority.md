@@ -95,6 +95,14 @@ or the recovery bundle. See
 [docs/platform/alerting.md](../platform/alerting.md) for creation, verification,
 rotation, and removal.
 
+It also holds `argocd.notifications.healthchecks_url`, the ping address of the
+Healthchecks.io check `mouseion-deployments`, to which Argo CD Notifications
+reports Mouseion's deployments
+([ADR 0017](../adr/0017-mouseion-deploys-itself.md) §4). It never enters Git,
+Ansible Vault, or the recovery bundle. See
+[docs/platform/alerting.md](../platform/alerting.md#the-mouseion-deployment-check)
+for its settings and replacement.
+
 It also holds `monitoring.grafana-github.client_id` and
 `monitoring.grafana-github.client_secret`, the GitHub OAuth App behind Grafana
 sign-in ([ADR 0016](../adr/0016-prometheus-monitoring.md) §4, §10). Neither value
@@ -136,7 +144,8 @@ Expected:
   and only the keys `platform.canary.value`, `platform-gateway.desec.token`,
   `tailscale.operator-oauth.client_id`,
   `tailscale.operator-oauth.client_secret`, `argocd.dex-github.client_id`,
-  `argocd.dex-github.client_secret`, `monitoring.grafana-github.client_id`,
+  `argocd.dex-github.client_secret`, `argocd.notifications.healthchecks_url`,
+  `monitoring.grafana-github.client_id`,
   `monitoring.grafana-github.client_secret`,
   `monitoring.alertmanager-config.telegram_bot_token`,
   `monitoring.alertmanager-config.telegram_chat_id`, and
