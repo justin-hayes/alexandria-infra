@@ -33,9 +33,15 @@ REQUIRED_RUNBOOKS = (
     "readonly-credential.md",
     "move-mouseion.md",
     "update-talos-nodes.md",
+    "alerting.md",
     "pause-mouseion-updates.md",
 )
-EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md", "argocd-oauth-app.md")
+EXISTING_DOCUMENTS = (
+    "recovery-bundle.md",
+    "github-app.md",
+    "argocd-oauth-app.md",
+    "grafana-oauth-app.md",
+)
 REQUIRED_SECTIONS = (
     "## Prerequisites",
     "## Authoritative inputs",
@@ -103,6 +109,7 @@ RUNBOOK_REQUIREMENTS = {
     "readonly-credential.md": ("ACCESS-07", "ACCESS-08", "LIFE-11"),
     "move-mouseion.md": ("LIFE-04", "LIFE-05", "LIFE-11"),
     "update-talos-nodes.md": ("LIFE-02", "LIFE-05", "LIFE-10", "LIFE-11"),
+    "alerting.md": ("SECRET-05", "SECRET-07", "LIFE-11"),
     "pause-mouseion-updates.md": ("LIFE-05", "LIFE-11"),
 }
 EXPECTED_REFERENCES = {
@@ -888,6 +895,23 @@ class PlatformRunbookTests(unittest.TestCase):
         ):
             self.assertIn(expected, split)
 
+    def test_alerting_runbook_names_the_exact_keys_and_covers_rotation(self) -> None:
+        alerting = self.runbook_texts["alerting.md"]
+        for key in (
+            "monitoring.alertmanager-config.telegram_bot_token",
+            "monitoring.alertmanager-config.telegram_chat_id",
+            "monitoring.alertmanager-config.healthchecks_ping_url",
+        ):
+            self.assertIn(key, alerting)
+        for old_name in ("monitoring.telegram.", "monitoring.healthchecks."):
+            self.assertNotIn(old_name, alerting)
+        rotation = alerting.split("## Rotate the values")[1].split("\n## ")[0]
+        for item in ("Telegram bot token", "Telegram chat ID", "Healthchecks.io ping URL"):
+            self.assertIn(item, rotation)
+        self.assertIn("5 minutes", alerting)
+        self.assertIn("10 minutes", alerting)
+        self.assertIn("does not need the cluster", alerting)
+
     def test_desec_runbook_orders_policies_before_secret_and_protects_header(self) -> None:
         desec = self.runbook_texts["desec-token.md"]
         normalized = re.sub(r"\s+", " ", desec)
@@ -1422,6 +1446,149 @@ class PlatformRunbookTests(unittest.TestCase):
             "rollback-or-rebuild.md must link move-mouseion.md",
         )
 
+    def test_pause_mouseion_runbook_identifies_the_applied_build_before_going_back(
+        self,
+    ) -> None:
+        text = self.runbook_texts["pause-mouseion-updates.md"]
+        flat = flat_text(text)
+        for expected in (
+            "git fetch origin",
+            ".status.sync.revision",
+            ".status.operationState.phase",
+            ".spec.containers[*]",
+            "Compare the sync revision with `git rev-parse origin/main`",
+            "A failed or CrashLooping web Pod may already have run migrations "
+            "before failing",
+            "provenance is uncertain: hard stop and fix forward",
+            "Right before merging, recheck what Argo CD applied or attempted",
+            "do not merge; fix forward",
+            "A one-off earlier `Synced/Healthy` from the old revision does not "
+            "prove the rollback took effect",
+            "do not call the rollback safe",
+        ):
+            self.assertIn(expected, flat)
+
+    def test_pause_mouseion_go_back_creates_the_branch_and_restores_all_six_pins(
+        self,
+    ) -> None:
+        text = self.runbook_texts["pause-mouseion-updates.md"]
+        go_back = text.split("### Go back to an earlier build")[1].split(
+            "### Last resort"
+        )[0]
+        flat = flat_text(go_back)
+        for expected in (
+            "git switch -c go-back-mouseion origin/main",
+            "git push -u origin HEAD",
+            "gh pr create --base main --head go-back-mouseion",
+            "These are all six value occurrences in the three files.",
+        ):
+            self.assertIn(expected, flat)
+        for path in (
+            "clusters/homelab/applications/mouseion.yaml",
+            "validation/catalog.json",
+            "workloads/mouseion/release.yaml",
+        ):
+            self.assertIn(path, go_back)
+        for value in (
+            "`targetRevision`",
+            "`chart.version`",
+            "`chart.digest`",
+            "`web.digest`",
+            "`nlp.digest`",
+            "`follow: hold`",
+        ):
+            self.assertIn(value, go_back)
+
+    def test_pause_mouseion_last_resort_selects_pins_and_keeps_the_build_stopped(
+        self,
+    ) -> None:
+        text = self.runbook_texts["pause-mouseion-updates.md"]
+        last_resort = text.split("### Last resort: restore the database")[1].split(
+            "### Resume automatic updates"
+        )[0]
+        flat = flat_text(last_resort)
+        self.assertIn(
+            "every learner change written after that restore point is lost", flat
+        )
+        assert_order(
+            self,
+            flat,
+            "Identify the applied or attempted build",
+            "Select and validate the earlier pins before restoring",
+            "Keep the failed build from starting",
+            "Stop Mouseion",
+            "restore-mouseion-pins",
+            "Restore the data with Mouseion stopped",
+            "B4: restore",
+            "Start the compatible version",
+        )
+        for expected in (
+            "Both charts must have both annotations.",
+            "If either chart lacks either annotation (`unknown`), or the applied "
+            "or attempted chart, the restore point or the target pin set cannot "
+            "be matched without doubt, hard stop: do not restore or start an "
+            "earlier version; fix forward.",
+            "The failed build can no longer start or restart.",
+            "Leave the Application and its catalog entry absent until the start "
+            "step.",
+            "Every hard stop in K6 and B4 applies",
+            "keep the earlier pins and `follow: hold` in "
+            "`workloads/mouseion/release.yaml` unchanged",
+            "the running chart version and web and NLP digests match the earlier "
+            "target pins",
+        ):
+            self.assertIn(expected, flat)
+
+    def test_pause_mouseion_states_the_life_05_rule_and_undoes_accidental_pause(
+        self,
+    ) -> None:
+        text = self.runbook_texts["pause-mouseion-updates.md"]
+        flat = flat_text(text)
+        for expected in (
+            "After a hard-gate failure of a planned Mouseion change, `LIFE-05` "
+            "allows one source-level corrective attempt or 60 minutes of "
+            "diagnosis, whichever comes first.",
+            "Then restore the safe declaration: keep or set `follow: hold`, and "
+            "restore the previous pins only when the migration comparison in Go "
+            "back allows",
+            "after a migration the hard stop remains, so fix forward or use the "
+            "last resort",
+            "Rerun the local gates",
+            "and the end-to-end gates",
+            "undo it with the Resume procedure (`follow: main`); never open "
+            "another pause pull request",
+        ):
+            self.assertIn(expected, flat)
+
+    def test_pause_mouseion_when_nothing_arrives_checks_jobs_and_both_repositories(
+        self,
+    ) -> None:
+        text = self.runbook_texts["pause-mouseion-updates.md"]
+        section = text.split("### When nothing arrives")[1].split(
+            "## Expected results"
+        )[0]
+        flat = flat_text(section)
+        for expected in (
+            "gh workflow list --all --repo justin-hayes/mouseion",
+            "gh workflow list --all --repo justin-hayes/alexandria-platform",
+            "gh run view <run-id> --repo justin-hayes/mouseion --log-failed",
+            "gh run view <run-id> --repo justin-hayes/mouseion \\",
+            "--json jobs --jq",
+            "--workflow update-mouseion.yml",
+            "gh pr list --repo justin-hayes/alexandria-platform",
+            "--workflow validate.yml --branch automation/mouseion",
+            "`gh workflow list --all` includes disabled workflows",
+            "Scope every run read to its repository.",
+            "`verify` runs after `publish`, so a failed `verify` job leaves the "
+            "images and chart published",
+            "Check the run's `plan`, check, `publish` and `verify` job results "
+            "and the `publish` log before concluding",
+            "that the updater opened or updated the `automation/mouseion` pull "
+            "request, and that the `validate.yml` run it dispatched on that "
+            "branch exists and passed before concluding",
+        ):
+            self.assertIn(expected, flat)
+
     def test_going_back_after_an_update_restores_every_node_before_the_verdict(
         self,
     ) -> None:
@@ -1463,6 +1630,20 @@ class PlatformRunbookTests(unittest.TestCase):
             upgraded_nodes(patch),
             ["192.168.0.11", "192.168.0.12", "192.168.0.10"],
         )
+
+    def test_every_node_restart_drains_the_node_first(self) -> None:
+        # Without a drain, the Cilium operator is sent back to the Node that is
+        # shutting down and leaves a rejected Pod each time.
+        restarts = [
+            line
+            for text in self.runbook_texts.values()
+            for line in "".join(bash_blocks(text)).replace("\\\n", " ").splitlines()
+            if re.search(r"\btalosctl\b.*\sreboot\b", line)
+        ]
+        self.assertEqual(len(restarts), 3, restarts)
+        for line in restarts:
+            self.assertRegex(line, r"\sreboot --drain --wait\b")
+        self.assertNotIn("--drain=false", "".join(self.runbook_texts.values()))
 
     def test_kubernetes_patch_is_one_command_to_the_master_then_one_verdict(
         self,

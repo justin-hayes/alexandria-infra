@@ -347,6 +347,8 @@
             name: "{{ storage_pod_name }}"
             wait: true
 
+        # Drained first: the Cilium operator tolerates a Node that is not ready,
+        # so without a cordon its replacements return to the stopping Worker.
         - name: Restart the Worker
           ansible.builtin.command:
             argv:
@@ -356,6 +358,7 @@
               - --nodes
               - "{{ storage_worker_address }}"
               - reboot
+              - --drain
               - --wait
           changed_when: true
 

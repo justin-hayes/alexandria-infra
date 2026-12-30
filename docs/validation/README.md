@@ -267,8 +267,8 @@ a three-second timeout and sends no bytes:
 
 | Node | Must answer | Must not answer |
 | --- | --- | --- |
-| `192.168.0.10` | `6443`, `50000` | `2379`, `4240`, `4244`, `10250`, `50001` |
-| `192.168.0.11`, `.12` | `50000` | `2379`, `4240`, `4244`, `6443`, `10250`, `50001` |
+| `192.168.0.10` | `6443`, `50000` | `2379`, `4240`, `4244`, `9100`, `10250`, `50001` |
+| `192.168.0.11`, `.12` | `50000` | `2379`, `4240`, `4244`, `6443`, `9100`, `10250`, `50001` |
 
 Refused and timed-out connections both count as no answer. Every answering
 forbidden port is a failure naming the Node and port, as is every silent required
@@ -293,8 +293,8 @@ one or more repeatable `--gate <id>`. `BootstrapReady` holds these gates:
 holds `certificates-internal`, `store-platform`, `store-mouseion`,
 `wildcard-certificate`, `tailscale-operator`, `private-dns`, `gateway`,
 `gateway-route`, `split-dns`, `smoke-path`, `smoke-denials`, `readonly-role`,
-`argocd-sso`, `argocd-local-access`, `readonly-credential`, `metrics`, and
-`storage`. All seventeen are implemented:
+`argocd-sso`, `argocd-local-access`, `readonly-credential`, `metrics`,
+`storage`, and `grafana-access`. All eighteen are implemented:
 `certificates-internal` passes when the
 cert-manager controller, cainjector, and webhook deployments are
 available and the `external-secrets/bitwarden-tls-certs` Certificate reports
@@ -444,6 +444,10 @@ StorageClass is marked as the default by either
 `storageclass.beta.kubernetes.io/is-default-class: "true"`, named `local-path`,
 with provisioner `rancher.io/local-path`; other non-default StorageClasses are
 allowed. An authorization or server error is an evaluation error.
+`grafana-access` resolves `grafana.apps.justinhayes.me` to `192.168.0.240`
+and sends two HTTPS GET requests with certificate verification and no
+credential through the Gateway: `/api/health` must answer 200 and an anonymous
+`/api/search` must answer 401. It reads nothing from the Kubernetes API.
 In `BootstrapReady`, `repository-scope` passes when `argocd` holds exactly one
 repository Secret with only the declared GitHub App fields and no credential
 template; GitHub confirms the credential; and the root Application proves the
@@ -548,14 +552,20 @@ their status, never a Secret. Claims `mouseion-stanza` (10Gi) and
 `Pending` until a Pod uses it, so `Pending` passes.
 `mouseion-alert` uses the read-only credential, reads no Secret and sends
 nothing. ExternalSecret `argocd/argocd-notifications-healthchecks` must report
-`Ready` with a refresh within the last two hours and map `healthchecks-url` from
+`Ready` with a refresh within the last two hours, target
+`argocd-notifications-healthchecks` from ClusterSecretStore
+`bitwarden-platform`, and map `healthchecks-url` from
 `argocd.notifications.healthchecks_url`; ConfigMap
-`argocd-notifications-cm` must hold the `service.webhook.healthchecks` service,
-the `on-mouseion-failed` and `on-mouseion-deployed` triggers, the templates they
-send (the failed template posting to `/fail` and the deployed template to the
-service address itself), and one global subscription to both triggers with no
-`oncePer`; and Deployment `argocd-notifications-controller` must be available
-and run with `--secret-name=argocd-notifications-healthchecks`.
+`argocd-notifications-cm` must hold the `service.webhook.healthchecks` service
+with url `$healthchecks-url` only, the `on-mouseion-failed` and
+`on-mouseion-deployed` triggers declaring the Mouseion-only failure
+(Degraded or operation Error/Failed, taking precedence) and Synced+Healthy
+success (with no failed operation) conditions, the templates they send (both
+method POST; the failed template posting to `/fail` and the deployed template to
+the service address itself), and one global subscription to both triggers with
+no `oncePer`; and the rolled-out, available Deployment
+`argocd-notifications-controller` must run its `notifications-controller`
+container with `--secret-name=argocd-notifications-healthchecks`.
 No readiness gate proves an anonymous clean pull (`READY-05`), and only part of
 it has evidence:
 
@@ -587,8 +597,11 @@ are valid. Every entry must name
 an existing gate and an issue URL. An allowlisted failure prints its ticket and
 still withholds the verdict; a passing gate that is still allowlisted is itself
 a failure in the console, report and exit status, so un-allowlist gates when
-their tickets land. `MouseionReady` also applies `PlatformReady`'s entries to
-the gates it holds from that verdict.
+their tickets land. The tracked allowlist currently carries one temporary
+`PlatformReady` entry, `grafana-access`, until its live proof lands, and one
+temporary `MouseionReady` entry, `mouseion-alert`, until its ticket lands.
+`MouseionReady` also applies `PlatformReady`'s entries to the gates it holds
+from that verdict.
 
 With `--report <directory>` the command writes a sanitized Markdown report
 named `<UTC compact timestamp>-<verdict or gates>.md` containing the date,
@@ -601,8 +614,9 @@ Source revisions include the Infra commit and the reconciled
 available; otherwise the report says it was not observed. Component pins
 include the substrate versions read from the repository plus platform
 pins observed read-only from Argo CD Applications (cert-manager, External
-Secrets, cert-manager-desec-webhook, and Tailscale Operator chart
-targetRevisions) and Deployments (CoreDNS and agnhost image digests); any pin
+Secrets, cert-manager-desec-webhook, Tailscale Operator, and
+kube-prometheus-stack (`monitoring`) chart targetRevisions) and Deployments
+(CoreDNS and agnhost image digests); any pin
 not observed is reported as `not observed`. Reports never contain Secret
 data, tokens, certificates, kubeconfig, tailnet addresses or names, raw
 backend response text, or raw API objects; passing and failing reports redact

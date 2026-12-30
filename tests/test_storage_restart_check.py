@@ -529,6 +529,7 @@ class StorageRestartCheckTests(unittest.TestCase):
                 "--nodes",
                 "192.168.0.11",
                 "reboot",
+                "--drain",
                 "--wait",
             ],
         )

@@ -52,13 +52,16 @@ NOTIFICATIONS_TEMPLATES = {
 NOTIFICATIONS_TRIGGERS = {
     "on-mouseion-failed": (
         "app.metadata.name == 'mouseion' and "
-        "(app.status?.health.status == 'Degraded' or "
-        "app.status?.operationState.phase in ['Error', 'Failed'])"
+        "(app.status?.health?.status == 'Degraded' or "
+        "app.status?.operationState?.phase == 'Error' or "
+        "app.status?.operationState?.phase == 'Failed')"
     ),
     "on-mouseion-deployed": (
         "app.metadata.name == 'mouseion' and "
-        "app.status?.sync.status == 'Synced' and "
-        "app.status?.health.status == 'Healthy'"
+        "app.status?.sync?.status == 'Synced' and "
+        "app.status?.health?.status == 'Healthy' and "
+        "app.status?.operationState?.phase != 'Error' and "
+        "app.status?.operationState?.phase != 'Failed'"
     ),
 }
 NOTIFICATIONS_SENDS = {
@@ -255,7 +258,7 @@ def notifications_errors(values: Any) -> list[str]:
                 f"notifications must define template {name} for webhook healthchecks"
             )
             continue
-        if str(config.get("method", "POST")).upper() != "POST":
+        if config.get("method") != "POST":
             errors.append(f"template {name} must use method POST")
         if expected_path is None:
             if config.get("path") not in (None, ""):
@@ -924,12 +927,14 @@ class BootstrapArgocdTests(unittest.TestCase):
         failed = yaml.safe_load(
             notifications["templates"]["template.mouseion-failed"]
         )
+        self.assertEqual(failed["webhook"]["healthchecks"]["method"], "POST")
         self.assertEqual(
             failed["webhook"]["healthchecks"]["path"], "/fail"
         )
         deployed = yaml.safe_load(
             notifications["templates"]["template.mouseion-deployed"]
         )
+        self.assertEqual(deployed["webhook"]["healthchecks"]["method"], "POST")
         self.assertNotIn("path", deployed["webhook"]["healthchecks"])
         self.assertEqual(
             notifications["subscriptions"], NOTIFICATIONS_SUBSCRIPTIONS
@@ -973,6 +978,17 @@ class BootstrapArgocdTests(unittest.TestCase):
                 + NOTIFICATIONS_TRIGGERS["on-mouseion-failed"],
             ),
             (
+                lambda notifications: notifications["triggers"].__setitem__(
+                    "trigger.on-mouseion-deployed",
+                    "- when: app.metadata.name == 'mouseion' and "
+                    "app.status?.sync?.status == 'Synced' and "
+                    "app.status?.health?.status == 'Healthy'\n"
+                    "  send: [mouseion-deployed]\n",
+                ),
+                "trigger on-mouseion-deployed must use condition "
+                + NOTIFICATIONS_TRIGGERS["on-mouseion-deployed"],
+            ),
+            (
                 lambda notifications: notifications["templates"].__setitem__(
                     "template.mouseion-failed",
                     notifications["templates"]["template.mouseion-failed"].replace(
@@ -980,6 +996,23 @@ class BootstrapArgocdTests(unittest.TestCase):
                     ),
                 ),
                 "template mouseion-failed must post to path /fail",
+            ),
+            (
+                lambda notifications: notifications["templates"].__setitem__(
+                    "template.mouseion-failed",
+                    notifications["templates"]["template.mouseion-failed"].replace(
+                        "    method: POST\n", ""
+                    ),
+                ),
+                "template mouseion-failed must use method POST",
+            ),
+            (
+                lambda notifications: notifications["templates"].__setitem__(
+                    "template.mouseion-deployed",
+                    notifications["templates"]["template.mouseion-deployed"]
+                    + "    path: /fail\n",
+                ),
+                "template mouseion-deployed must post to the service address itself",
             ),
             (
                 lambda notifications: notifications["subscriptions"][0].update(

@@ -54,6 +54,10 @@ ARGOCD_APPLICATIONS_KEY = "https://argocd.apps.justinhayes.me:443/api/v1/applica
 ARGOCD_GRPC_WEB_KEY = (
     "POST https://argocd.apps.justinhayes.me:443/cluster.SettingsService/Get"
 )
+GRAFANA_ACCESS_FIXTURE = FIXTURE_DIR / "grafana-access-answers.json"
+GRAFANA_RESOLVER_KEY = "A grafana.apps.justinhayes.me"
+GRAFANA_HEALTH_KEY = "https://grafana.apps.justinhayes.me:443/api/health"
+GRAFANA_SEARCH_KEY = "https://grafana.apps.justinhayes.me:443/api/search"
 ARGOCD_LOCAL_ACCESS_FIXTURE = FIXTURE_DIR / "argocd-local-access-answers.json"
 ARGOCD_RBAC_CM_PATH = "GET /api/v1/namespaces/argocd/configmaps/argocd-rbac-cm"
 ROLE_BINDINGS = "GET /apis/rbac.authorization.k8s.io/v1/rolebindings"
@@ -148,9 +152,9 @@ STORAGE_CLASSES_PATH = "GET /apis/storage.k8s.io/v1/storageclasses"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 # The ports each Node must and must not answer, by Node address.
 NODE_FIREWALL_TABLE = {
-    "192.168.0.10": ((6443, 50000), (2379, 4240, 4244, 10250, 50001)),
-    "192.168.0.11": ((50000,), (2379, 4240, 4244, 6443, 10250, 50001)),
-    "192.168.0.12": ((50000,), (2379, 4240, 4244, 6443, 10250, 50001)),
+    "192.168.0.10": ((6443, 50000), (2379, 4240, 4244, 9100, 10250, 50001)),
+    "192.168.0.11": ((50000,), (2379, 4240, 4244, 6443, 9100, 10250, 50001)),
+    "192.168.0.12": ((50000,), (2379, 4240, 4244, 6443, 9100, 10250, 50001)),
 }
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
@@ -3114,6 +3118,80 @@ class VerifyPlatformTests(unittest.TestCase):
             self.assertEqual(code, 2, output)
             self.assertIn("ERROR argocd-sso", output)
 
+    def run_grafana_access(self, mutate=None):
+        answers = load_json(GRAFANA_ACCESS_FIXTURE)
+        if mutate is not None:
+            mutate(answers["probe"])
+        return self.run_command(["--gate", "grafana-access"], answers=answers)
+
+    def test_grafana_access_passes(self) -> None:
+        code, output, _ = self.run_grafana_access()
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS grafana-access", output)
+        self.assertIn("grafana-access", self.verify.VERDICT_GATES["PlatformReady"])
+        self.assertNotIn("grafana-access", self.verify.ADMIN_GATES)
+
+    def test_grafana_access_failing_answers(self) -> None:
+        cases = (
+            (
+                lambda probe: probe["http"]["https_requests"][
+                    GRAFANA_SEARCH_KEY
+                ].update(status=200, body='{"items":[]}'),
+                "anonymous /api/search returned HTTP 200, expected 401",
+            ),
+            (
+                lambda probe: probe["http"]["https_requests"][
+                    GRAFANA_SEARCH_KEY
+                ].update(status=403),
+                "expected 401",
+            ),
+            (
+                lambda probe: probe["http"]["https_requests"][
+                    GRAFANA_HEALTH_KEY
+                ].update(status=404),
+                "/api/health returned HTTP 404, expected 200",
+            ),
+            (
+                lambda probe: probe["http"]["https_requests"][
+                    GRAFANA_HEALTH_KEY
+                ].update(error="certificate"),
+                "certificate verification failed",
+            ),
+            (
+                lambda probe: probe["resolver"]["queries"][GRAFANA_RESOLVER_KEY][
+                    "answers"
+                ][0].update(data="192.168.0.241"),
+                "did not return exactly 192.168.0.240",
+            ),
+            (
+                lambda probe: probe["resolver"]["queries"][
+                    GRAFANA_RESOLVER_KEY
+                ].update(rcode="NXDOMAIN", answers=[]),
+                "returned NXDOMAIN",
+            ),
+        )
+        for mutate, expected in cases:
+            with self.subTest(expected=expected):
+                code, output, _ = self.run_grafana_access(mutate)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL grafana-access", output)
+                self.assertIn(expected, output)
+
+    def test_grafana_access_unanswered_probes_exit_two(self) -> None:
+        cases = (
+            lambda probe: probe["http"].update(error="connection"),
+            lambda probe: probe["resolver"].update(error="timeout"),
+            lambda probe: probe["http"]["https_requests"].pop(GRAFANA_SEARCH_KEY),
+            lambda probe: probe["http"]["https_requests"][GRAFANA_HEALTH_KEY].update(
+                error="timeout"
+            ),
+        )
+        for mutate in cases:
+            with self.subTest(mutation=mutate):
+                code, output, _ = self.run_grafana_access(mutate)
+                self.assertEqual(code, 2, output)
+                self.assertIn("ERROR grafana-access", output)
+
     def run_argocd_local_access(self, mutate=None):
         answers = load_json(ARGOCD_LOCAL_ACCESS_FIXTURE)
         if mutate is not None:
@@ -4001,12 +4079,21 @@ class VerifyPlatformTests(unittest.TestCase):
                 "readonly-credential",
                 "metrics",
                 "storage",
+                "grafana-access",
             ),
         )
         allowlist = load_json(ALLOWLIST)
         self.assertEqual(
-            set(allowlist),
-            {"BootstrapReady", "PlatformReady", "MouseionReady"},
+            allowlist,
+            {
+                "BootstrapReady": {},
+                "PlatformReady": {
+                    "grafana-access": "https://github.com/justin-hayes/alexandria-infra/issues/356"
+                },
+                "MouseionReady": {
+                    "mouseion-alert": MOUSEION_ALERT_ISSUE_URL
+                },
+            },
         )
         self.assertEqual(self.verify.validate_allowlist(allowlist), [])
         for gate, url in allowlist.get("MouseionReady", {}).items():
@@ -4031,6 +4118,7 @@ class VerifyPlatformTests(unittest.TestCase):
             READONLY_CREDENTIAL_FIXTURE,
             METRICS_FIXTURE,
             STORAGE_FIXTURE,
+            GRAFANA_ACCESS_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
@@ -4114,6 +4202,7 @@ class VerifyPlatformTests(unittest.TestCase):
             READONLY_CREDENTIAL_FIXTURE,
             METRICS_FIXTURE,
             STORAGE_FIXTURE,
+            GRAFANA_ACCESS_FIXTURE,
         ):
             fixture_answers = load_json(fixture)
             answers["requests"].update(fixture_answers.get("requests", {}))
@@ -4753,19 +4842,7 @@ class VerifyPlatformTests(unittest.TestCase):
             "body": "",
         }
         merge_mapping(answers["probe"], serving["probe"])
-        code, output, _ = self.run_command(
-            ["--verdict", "MouseionReady"],
-            answers=answers,
-            allowlist={
-                "BootstrapReady": {},
-                "PlatformReady": {},
-                "MouseionReady": {},
-            },
-            root=self.repository_root_with_split_dns_tfvars(
-                f"mouseion-ready-before-move-{next(self.runs)}"
-            ),
-            now=datetime(2026, 12, 25, 12, 30, tzinfo=timezone.utc),
-        )
+        code, output, _ = self.run_mouseion_cluster_ready(answers)
         self.assertEqual(code, 1, output)
         self.assertIn("MouseionReady: withheld", output)
         failures = [line for line in output.splitlines() if line.startswith("FAIL ")]
@@ -5741,22 +5818,57 @@ class VerifyPlatformTests(unittest.TestCase):
         self.assertIn("PASS mouseion-alert", output)
         self.assertNotIn("mouseion-alert", self.verify.ADMIN_GATES)
 
+    def test_mouseion_alert_ignores_a_sidecar_secret_flag(self) -> None:
+        answers = load_json(MOUSEION_ALERT_FIXTURE)
+        containers = answers["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"][
+            "spec"
+        ]["template"]["spec"]["containers"]
+        containers.append(
+            {
+                "name": "sidecar",
+                "args": ["--secret-name=argocd-notifications-other"],
+            }
+        )
+        code, output, _ = self.run_mouseion_alert(answers)
+        self.assertEqual(code, 0, output)
+        self.assertIn("PASS mouseion-alert", output)
+
+    def test_mouseion_alert_failure_does_not_echo_live_arguments(self) -> None:
+        answers = load_json(MOUSEION_ALERT_FIXTURE)
+        answers["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"]["spec"][
+            "template"
+        ]["spec"]["containers"][0]["args"][-1] = (
+            "--secret-name=argocd-notifications-secret-live"
+        )
+        code, output, _ = self.run_mouseion_alert(answers)
+        self.assertEqual(code, 1, output)
+        self.assertIn(
+            "does not run with --secret-name=argocd-notifications-healthchecks",
+            output,
+        )
+        self.assertNotIn("argocd-notifications-secret-live", output)
+
     def test_mouseion_alert_fails_when_any_part_is_missing_or_wrong(self) -> None:
         def data(answers):
             return answers["requests"][MOUSEION_ALERT_CONFIGMAP_KEY]["body"][
                 "data"
             ]
 
-        def mutate_trigger(change):
+        def external_secret(answers):
+            return answers["requests"][MOUSEION_ALERT_EXTERNAL_SECRET_KEY][
+                "body"
+            ]
+
+        def deployment(answers):
+            return answers["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"]
+
+        def mutate_trigger(trigger_name, change):
             def mutate(answers):
                 values = data(answers)
-                conditions = yaml.safe_load(
-                    values["trigger.on-mouseion-failed"]
-                )
+                key = f"trigger.{trigger_name}"
+                conditions = yaml.safe_load(values[key])
                 change(conditions[0])
-                values["trigger.on-mouseion-failed"] = yaml.safe_dump(
-                    conditions
-                )
+                values[key] = yaml.safe_dump(conditions)
 
             return mutate
 
@@ -5785,18 +5897,70 @@ class VerifyPlatformTests(unittest.TestCase):
                 "app.status.operationState.phase in ['Error', 'Failed']"
             )
 
+        def appended_always_false(trigger):
+            trigger["when"] = f"{trigger['when']} and false"
+
+        def reversed_app_name(trigger):
+            trigger["when"] = trigger["when"].replace(
+                "app.metadata.name == 'mouseion'",
+                "'mouseion' == app.metadata.name",
+            )
+
+        def wrong_app_name(trigger):
+            trigger["when"] = trigger["when"].replace(
+                "'mouseion'", "'other'", 1
+            )
+
+        def missing_operation_exclusion(trigger):
+            trigger["when"] = trigger["when"].replace(
+                " and app.status?.operationState?.phase != 'Error'"
+                " and app.status?.operationState?.phase != 'Failed'",
+                "",
+            )
+
+        def missing_failed_health(trigger):
+            trigger["when"] = (
+                "app.metadata.name == 'mouseion' and "
+                "(app.status?.operationState?.phase == 'Error' or "
+                "app.status?.operationState?.phase == 'Failed')"
+            )
+
+        def unguarded_deployed_status(trigger):
+            trigger["when"] = trigger["when"].replace(
+                "app.status?.sync?.status", "app.status.sync.status"
+            )
+
         def wrong_failed_path(template):
             template["webhook"]["healthchecks"]["path"] = "/"
 
         def deployed_posts_to_path(template):
             template["webhook"]["healthchecks"]["path"] = "/"
 
+        def remove_template_method(template):
+            del template["webhook"]["healthchecks"]["method"]
+
+        def get_template_method(template):
+            template["webhook"]["healthchecks"]["method"] = "GET"
+
+        def move_secret_flag_to_sidecar(answers):
+            containers = deployment(answers)["spec"]["template"]["spec"][
+                "containers"
+            ]
+            args = containers[0]["args"]
+            secret_arg = next(
+                arg for arg in args if arg.startswith("--secret-name")
+            )
+            containers[0]["args"] = [
+                arg for arg in args if not arg.startswith("--secret-name")
+            ]
+            containers.append({"name": "sidecar", "args": [secret_arg]})
+
         cases = (
             (
                 "external secret not ready",
-                lambda a: a["requests"][MOUSEION_ALERT_EXTERNAL_SECRET_KEY][
-                    "body"
-                ]["status"]["conditions"][0].update(status="False"),
+                lambda a: external_secret(a)["status"]["conditions"][0].update(
+                    status="False"
+                ),
                 "ExternalSecret argocd/argocd-notifications-healthchecks is not Ready",
             ),
             (
@@ -5806,12 +5970,38 @@ class VerifyPlatformTests(unittest.TestCase):
             ),
             (
                 "external secret maps another key",
-                lambda a: a["requests"][MOUSEION_ALERT_EXTERNAL_SECRET_KEY][
-                    "body"
-                ]["spec"]["data"][0]["remoteRef"].update(
-                    key="argocd.notifications.other"
-                ),
+                lambda a: external_secret(a)["spec"]["data"][0][
+                    "remoteRef"
+                ].update(key="argocd.notifications.other"),
                 "must map healthchecks-url from argocd.notifications.healthchecks_url",
+            ),
+            (
+                "external secret target name",
+                lambda a: external_secret(a)["spec"]["target"].update(
+                    name="argocd-notifications-other"
+                ),
+                "must set target.name to argocd-notifications-healthchecks",
+            ),
+            (
+                "external secret target type",
+                lambda a: external_secret(a)["spec"].update(
+                    target="argocd-notifications-healthchecks"
+                ),
+                "must set target.name to argocd-notifications-healthchecks",
+            ),
+            (
+                "external secret store name",
+                lambda a: external_secret(a)["spec"]["secretStoreRef"].update(
+                    name="bitwarden-other"
+                ),
+                "must use ClusterSecretStore bitwarden-platform",
+            ),
+            (
+                "external secret store kind",
+                lambda a: external_secret(a)["spec"]["secretStoreRef"].update(
+                    kind="SecretStore"
+                ),
+                "must use ClusterSecretStore bitwarden-platform",
             ),
             (
                 "missing subscription",
@@ -5831,35 +6021,134 @@ class VerifyPlatformTests(unittest.TestCase):
                 "must set url to $healthchecks-url",
             ),
             (
+                "service address with credentials",
+                lambda a: data(a).__setitem__(
+                    "service.webhook.healthchecks",
+                    "url: https://user:pass" + "@healthchecks.example\n",
+                ),
+                "must set url to $healthchecks-url",
+            ),
+            (
+                "service adds credentials",
+                lambda a: data(a).__setitem__(
+                    "service.webhook.healthchecks",
+                    "url: $healthchecks-url\nusername: user\n",
+                ),
+                "must set only url to $healthchecks-url",
+            ),
+            (
                 "missing template",
                 lambda a: data(a).pop("template.mouseion-deployed"),
                 "has no template.mouseion-deployed",
             ),
             (
                 "another secret name",
-                lambda a: a["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"][
-                    "spec"
-                ]["template"]["spec"]["containers"][0]["args"].__setitem__(
+                lambda a: deployment(a)["spec"]["template"]["spec"][
+                    "containers"
+                ][0]["args"].__setitem__(
                     -1, "--secret-name=argocd-notifications-other"
                 ),
                 "does not run with --secret-name=argocd-notifications-healthchecks",
             ),
             (
+                "secret flag only on sidecar",
+                move_secret_flag_to_sidecar,
+                "does not run with --secret-name=argocd-notifications-healthchecks",
+            ),
+            (
+                "controller container missing",
+                lambda a: deployment(a)["spec"]["template"]["spec"][
+                    "containers"
+                ][0].update(name="other"),
+                "has no notifications-controller container",
+            ),
+            (
                 "controller not available",
-                lambda a: a["requests"][MOUSEION_ALERT_DEPLOYMENT_KEY]["body"][
-                    "status"
-                ].update(readyReplicas=0, availableReplicas=0, conditions=[]),
+                lambda a: deployment(a)["status"].update(
+                    readyReplicas=0, availableReplicas=0, conditions=[]
+                ),
                 "deployment/argocd/argocd-notifications-controller is not available",
             ),
             (
+                "old rollout generation",
+                lambda a: deployment(a)["status"].update(observedGeneration=2),
+                "deployment/argocd/argocd-notifications-controller is not rolled out to its current revision",
+            ),
+            (
+                "old rollout updated replicas",
+                lambda a: deployment(a)["status"].update(updatedReplicas=0),
+                "deployment/argocd/argocd-notifications-controller is not rolled out to its current revision",
+            ),
+            (
                 "unguarded operation state",
-                mutate_trigger(without_optional_chaining),
-                "must guard a missing operationState",
+                mutate_trigger("on-mouseion-failed", without_optional_chaining),
+                "when must be the declared Mouseion failure condition",
+            ),
+            (
+                "failed trigger appended false",
+                mutate_trigger("on-mouseion-failed", appended_always_false),
+                "when must be the declared Mouseion failure condition",
+            ),
+            (
+                "failed trigger reversed app name",
+                mutate_trigger("on-mouseion-failed", reversed_app_name),
+                "when must be the declared Mouseion failure condition",
+            ),
+            (
+                "failed trigger wrong app name",
+                mutate_trigger("on-mouseion-failed", wrong_app_name),
+                "when must be the declared Mouseion failure condition",
+            ),
+            (
+                "failed trigger missing health",
+                mutate_trigger("on-mouseion-failed", missing_failed_health),
+                "when must be the declared Mouseion failure condition",
+            ),
+            (
+                "deployed trigger appended false",
+                mutate_trigger(
+                    "on-mouseion-deployed", appended_always_false
+                ),
+                "when must be the declared Mouseion success condition",
+            ),
+            (
+                "deployed trigger missing operation exclusion",
+                mutate_trigger(
+                    "on-mouseion-deployed", missing_operation_exclusion
+                ),
+                "when must be the declared Mouseion success condition",
+            ),
+            (
+                "deployed trigger unguarded status",
+                mutate_trigger(
+                    "on-mouseion-deployed", unguarded_deployed_status
+                ),
+                "when must be the declared Mouseion success condition",
             ),
             (
                 "wrong failed path",
                 mutate_template("mouseion-failed", wrong_failed_path),
                 "must post to path /fail",
+            ),
+            (
+                "failed template without method",
+                mutate_template("mouseion-failed", remove_template_method),
+                "must use method POST",
+            ),
+            (
+                "failed template GET",
+                mutate_template("mouseion-failed", get_template_method),
+                "must use method POST",
+            ),
+            (
+                "deployed template without method",
+                mutate_template("mouseion-deployed", remove_template_method),
+                "must use method POST",
+            ),
+            (
+                "deployed template GET",
+                mutate_template("mouseion-deployed", get_template_method),
+                "must use method POST",
             ),
             (
                 "deployed posts to a path",
@@ -5892,11 +6181,95 @@ class VerifyPlatformTests(unittest.TestCase):
                 "must trigger both",
             ),
             (
+                "subscription null recipient",
+                mutate_subscription(
+                    lambda entries: entries[0].update(
+                        recipients=["healthchecks", None]
+                    )
+                ),
+                "must have recipients [healthchecks]",
+            ),
+            (
                 "two subscriptions",
                 mutate_subscription(
                     lambda entries: entries.append(copy.deepcopy(entries[0]))
                 ),
                 "must have exactly one global subscription",
+            ),
+            (
+                "empty service",
+                lambda a: data(a).__setitem__("service.webhook.healthchecks", ""),
+                "service.webhook.healthchecks is empty",
+            ),
+            (
+                "null service",
+                lambda a: data(a).__setitem__(
+                    "service.webhook.healthchecks", "null\n"
+                ),
+                "service.webhook.healthchecks is empty",
+            ),
+            (
+                "wrong-type service",
+                lambda a: data(a).__setitem__(
+                    "service.webhook.healthchecks",
+                    "- url: $healthchecks-url\n",
+                ),
+                "service.webhook.healthchecks is malformed",
+            ),
+            (
+                "empty trigger",
+                lambda a: data(a).__setitem__(
+                    "trigger.on-mouseion-failed", "   \n"
+                ),
+                "trigger.on-mouseion-failed is empty",
+            ),
+            (
+                "null trigger",
+                lambda a: data(a).__setitem__(
+                    "trigger.on-mouseion-failed", "null\n"
+                ),
+                "trigger.on-mouseion-failed is empty",
+            ),
+            (
+                "wrong-type trigger",
+                lambda a: data(a).__setitem__(
+                    "trigger.on-mouseion-failed", "{}\n"
+                ),
+                "trigger.on-mouseion-failed must define one condition",
+            ),
+            (
+                "empty template",
+                lambda a: data(a).__setitem__("template.mouseion-failed", ""),
+                "template.mouseion-failed is empty",
+            ),
+            (
+                "null template",
+                lambda a: data(a).__setitem__(
+                    "template.mouseion-failed", "null\n"
+                ),
+                "template.mouseion-failed is empty",
+            ),
+            (
+                "wrong-type template",
+                lambda a: data(a).__setitem__(
+                    "template.mouseion-failed", "- x\n"
+                ),
+                "template.mouseion-failed is malformed",
+            ),
+            (
+                "empty subscription",
+                lambda a: data(a).__setitem__("subscriptions", ""),
+                "subscriptions is empty",
+            ),
+            (
+                "null subscription",
+                lambda a: data(a).__setitem__("subscriptions", "null\n"),
+                "subscriptions is empty",
+            ),
+            (
+                "wrong-type subscription",
+                lambda a: data(a).__setitem__("subscriptions", "sub: true\n"),
+                "subscriptions must be a non-empty list",
             ),
         )
         for name, mutate, message in cases:
@@ -7429,6 +7802,7 @@ class VerifyPlatformTests(unittest.TestCase):
             "- Component pin External Secrets chart: 3.0.0",
             "- Component pin cert-manager-desec-webhook chart: 2.0.2",
             "- Component pin Tailscale Operator chart: 1.106.6",
+            "- Component pin kube-prometheus-stack chart: 96.11.2",
             "- Component pin CoreDNS image: registry.k8s.io/coredns/coredns:v1.15.0@sha256:0a9d8c8ddf34347eb59aad9a8784f0710de88d6d112726d11d271f9bc6daca26",
             "- Component pin agnhost image: registry.k8s.io/e2e-test-images/agnhost:2.53@sha256:99c6b4bb4a1e1df3f0b3752168c89358794d02258ebebc26bf21c29399011a85",
         ):
@@ -7834,6 +8208,18 @@ class VerifyPlatformTests(unittest.TestCase):
                     self.assertEqual(code, 1, output)
                     self.assertIn("FAIL node-firewall", output)
                     self.assertIn(f"{address}: answered forbidden {port}", output)
+
+    def test_node_firewall_open_node_exporter_port_fails(self) -> None:
+        for address in NODE_FIREWALL_TABLE:
+            with self.subTest(node=address):
+                answers = node_firewall_answers()
+                answers["probe"]["http"]["tcp"][f"{address}:9100"] = {
+                    "connected": True
+                }
+                code, output, _ = self.run_node_firewall(answers)
+                self.assertEqual(code, 1, output)
+                self.assertIn("FAIL node-firewall", output)
+                self.assertIn(f"{address}: answered forbidden 9100", output)
 
     def test_node_firewall_silent_required_port_fails(self) -> None:
         # A Node with one required port cannot lose it without looking off, so

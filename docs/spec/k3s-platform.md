@@ -35,7 +35,6 @@ to the stable requirement IDs defined here.
 - Public application exposure, router changes, or public application A/AAAA
   records.
 - A highly available Kubernetes control plane, database, or site.
-- A Prometheus-based observability stack.
 - General Synology integration unrelated to recovery state or PostgreSQL
   backups.
 - Treating replicas, cached images, snapshots, or recovery copies as an HA
@@ -63,7 +62,7 @@ to the stable requirement IDs defined here.
 | Repository or authority | Owns | Must not own |
 | --- | --- | --- |
 | `alexandria-infra` | OpenTofu infrastructure, Talos machine configuration and Standalone VM configuration, Kubernetes on Talos, Gateway API CRDs, Cilium/Hubble, Argo CD controllers and configuration (including `argocd-cm`, `argocd-cmd-params-cm`, and `argocd-rbac-cm`), the root Application, pre-ESO credentials, recovery bundle, the readiness command (the live verifier for all three verdicts), PostgreSQL procedures | Reconciled platform resources or Mouseion application releases |
-| `alexandria-platform` | Projects, platform child Applications, Argo CD's route, cert-manager, ESO, Tailscale Operator resources, private DNS, Gateway and routes, the local storage provisioner and its `local-path` StorageClass, Metrics Server and its `APIService`, Workload boundaries | Talos, Kubernetes, Cilium/Hubble, Gateway API CRDs, Argo CD controllers or configuration, root Application, pre-ESO credentials |
+| `alexandria-platform` | Projects, platform child Applications, Argo CD's route, cert-manager, ESO, Tailscale Operator resources, private DNS, Gateway and routes, the local storage provisioner and its `local-path` StorageClass, Metrics Server and its `APIService`, the monitoring stack ([ADR 0016](../adr/0016-prometheus-monitoring.md)), Workload boundaries | Talos, Kubernetes, Cilium/Hubble, Gateway API CRDs, Argo CD controllers or configuration, root Application, pre-ESO credentials |
 | `mouseion` | Application source, two runtime images, versioned OCI Helm chart, separately versioned dictionary index image, release metadata, runtime health behavior | Homelab-specific values, namespace guardrails, platform credentials, PostgreSQL deployment |
 | Bitwarden Secrets Manager | Runtime platform and Mouseion secret values | Bootstrap-only credentials or a second recovery export |
 | Synology | Encrypted infrastructure recovery bundles, the PostgreSQL backup repository, and the object storage backup repository | Live PostgreSQL data or a second runtime-secret authority |

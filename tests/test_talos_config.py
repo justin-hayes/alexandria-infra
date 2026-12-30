@@ -35,14 +35,16 @@ PODS = frozenset({"10.42.0.0/16"})
 TRUSTED_CONTROL_MACHINE = frozenset({"192.168.0.100/32"})
 
 # Port, protocol, where, admitted from. This is the #237 firewall table plus
-# TCP 4244 from Pods, which Cilium Hubble Relay needs on the trial (the live
-# Node ufw allows all Pods to reach Node services).
+# TCP 4244 for Cilium Hubble Relay and TCP 9100 for Node Exporter (ADR 0016 §7).
+# Both admit the Nodes too: Cilium masquerades Pod traffic to another Node, so it
+# arrives from the address of the Node that the Pod runs on.
 FIREWALL_TABLE = (
     ("tcp", 6443, "control plane", NODES | PODS | TRUSTED_CONTROL_MACHINE),
     ("tcp", 50000, "both", NODES | TRUSTED_CONTROL_MACHINE),
     ("tcp", 50001, "control plane", NODES),
     ("tcp", 10250, "both", NODES | PODS),
-    ("tcp", 4244, "both", PODS),
+    ("tcp", 4244, "both", NODES | PODS),
+    ("tcp", 9100, "both", NODES | PODS),
     # TCP 443 from Pods: the tailnet connector reaches the Gateway address, which
     # is outside the Pod and Service ranges that Talos admits (#63).
     ("tcp", 443, "both", PODS),
@@ -330,6 +332,29 @@ class TalosConfigTests(unittest.TestCase):
             self.assertIn(("udp", 8472), actual, filename)
             default_action = by_kind(docs, "NetworkDefaultActionConfig")[0]
             self.assertEqual(default_action["ingress"], "block")
+
+    def test_pod_to_node_rules_admit_masqueraded_pods_on_all_nodes(self) -> None:
+        output = self.generate()
+        for name, port in (("ingress-hubble-peer", 4244), ("ingress-node-exporter", 9100)):
+            for filename in NODE_FILES:
+                with self.subTest(name=name, filename=filename):
+                    rules = [
+                        rule
+                        for rule in by_kind(
+                            documents(output / filename), "NetworkRuleConfig"
+                        )
+                        if rule.get("name") == name
+                    ]
+                    self.assertEqual(len(rules), 1, filename)
+                    rule = rules[0]
+                    self.assertEqual(rule["portSelector"]["protocol"], "tcp")
+                    self.assertEqual(
+                        [int(number) for number in rule["portSelector"]["ports"]],
+                        [port],
+                    )
+                    self.assertEqual(
+                        {entry["subnet"] for entry in rule["ingress"]}, NODES | PODS
+                    )
 
     def test_output_path_inside_repository_is_refused(self) -> None:
         output = ROOT / "tests" / "talos-config-output-should-not-exist"
