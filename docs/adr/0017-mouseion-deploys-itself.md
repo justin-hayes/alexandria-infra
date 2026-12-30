@@ -22,8 +22,11 @@ other platform package stays manual, and so does Mouseion's dictionary, which
 keeps its own version.
 
 The pins stay exact versions and digests in Git. A main build may keep an earlier
-web or NLP image: its chart then points to that image by digest. An unchanged
-image therefore does not restart its Pod.
+web or NLP image: its chart then points to that image by digest. A main build
+that keeps an earlier web or NLP image leaves that Pod unchanged, so it is not
+restarted. Keeping an image digest alone does not prevent a restart: if the
+chart changes the Pod template, the Pod is replaced and restarted with the same
+image digest.
 
 A routine Mouseion update needs no readiness report.
 
