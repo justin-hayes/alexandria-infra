@@ -7,8 +7,7 @@ report was requested one commit later, without the `grafana-access` allowlist en
 
 **Result:** monitoring survives a restart of `node03` with its history, both alert
 paths deliver, and `PlatformReady` is granted.
-**Pending:** the [24-hour watch](#the-24-hour-watch) and the time at which
-Healthchecks.io recovered.
+**Pending:** the [24-hour watch](#the-24-hour-watch).
 
 **Deviations:**
 
@@ -50,7 +49,7 @@ The alarm test is the one of justin-hayes/alexandria-platform#75:
 | 10:05 | the operator sees the check Down, about 15 minutes later; the limit is 20 |
 | 10:08:46 | automatic sync of `root` on; nothing else was restored by hand |
 | 10:09:01 | Argo CD has restored the sync of `monitoring` and Alertmanager |
-| PENDING | the operator sees the check Up |
+| 10:09 | the operator sees the check Up |
 
 Both Applications are Synced and Healthy afterwards. The test made
 `PrometheusNotConnectedToAlertmanagers` (`warning`) fire from 10:05 to 10:09.
