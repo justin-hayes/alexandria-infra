@@ -4072,9 +4072,7 @@ class VerifyPlatformTests(unittest.TestCase):
             allowlist,
             {
                 "BootstrapReady": {},
-                "PlatformReady": {
-                    "grafana-access": "https://github.com/justin-hayes/alexandria-infra/issues/356"
-                },
+                "PlatformReady": {},
                 "MouseionReady": {},
             },
         )
