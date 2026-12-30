@@ -62,8 +62,14 @@ webhook certificate, so the chart needs no hook Jobs.
 
 ### §7 Node port
 
-Talos opens TCP 9100 to the Pod range only. Metrics of etcd, the scheduler and the
-controller manager are off, together with their rules.
+Talos opens TCP 9100 to the Pod range and the three Nodes. Cilium masquerades Pod
+traffic to another Node, so Prometheus arrives there from the address of its own
+Node. With the Pod range alone it reached only that one
+([#352](https://github.com/justin-hayes/alexandria-infra/issues/352)). The control
+machine stays refused.
+
+Metrics of etcd, the scheduler and the controller manager are off, together with
+their rules.
 
 ### §8 Network
 

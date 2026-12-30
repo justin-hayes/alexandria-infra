@@ -62,3 +62,11 @@ and the Talos firewall drops it. Hubble shows only repeated `SYN` packets.
 
 `BootstrapReady` does not notice this: `node-firewall` checks only that the
 control machine is refused.
+
+`ingress-hubble-peer` (TCP 4244) has the same form and the same fault. Hubble Relay
+runs on `node02`; `hubble list nodes` through it gives `Connected` for `node02` and
+`Error` for `node01` and `node03`. The `hubble-relay` gate passes because it counts
+ready peers and opens no connection.
+
+The correction admits the three Nodes in both rules. It is not applied in this
+record.
