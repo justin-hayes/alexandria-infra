@@ -33,9 +33,15 @@ REQUIRED_RUNBOOKS = (
     "readonly-credential.md",
     "move-mouseion.md",
     "update-talos-nodes.md",
+    "alerting.md",
     "pause-mouseion-updates.md",
 )
-EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md", "argocd-oauth-app.md")
+EXISTING_DOCUMENTS = (
+    "recovery-bundle.md",
+    "github-app.md",
+    "argocd-oauth-app.md",
+    "grafana-oauth-app.md",
+)
 REQUIRED_SECTIONS = (
     "## Prerequisites",
     "## Authoritative inputs",
@@ -103,6 +109,7 @@ RUNBOOK_REQUIREMENTS = {
     "readonly-credential.md": ("ACCESS-07", "ACCESS-08", "LIFE-11"),
     "move-mouseion.md": ("LIFE-04", "LIFE-05", "LIFE-11"),
     "update-talos-nodes.md": ("LIFE-02", "LIFE-05", "LIFE-10", "LIFE-11"),
+    "alerting.md": ("SECRET-05", "SECRET-07", "LIFE-11"),
     "pause-mouseion-updates.md": ("LIFE-05", "LIFE-11"),
 }
 EXPECTED_REFERENCES = {
@@ -888,6 +895,23 @@ class PlatformRunbookTests(unittest.TestCase):
         ):
             self.assertIn(expected, split)
 
+    def test_alerting_runbook_names_the_exact_keys_and_covers_rotation(self) -> None:
+        alerting = self.runbook_texts["alerting.md"]
+        for key in (
+            "monitoring.alertmanager-config.telegram_bot_token",
+            "monitoring.alertmanager-config.telegram_chat_id",
+            "monitoring.alertmanager-config.healthchecks_ping_url",
+        ):
+            self.assertIn(key, alerting)
+        for old_name in ("monitoring.telegram.", "monitoring.healthchecks."):
+            self.assertNotIn(old_name, alerting)
+        rotation = alerting.split("## Rotate the values")[1].split("\n## ")[0]
+        for item in ("Telegram bot token", "Telegram chat ID", "Healthchecks.io ping URL"):
+            self.assertIn(item, rotation)
+        self.assertIn("5 minutes", alerting)
+        self.assertIn("10 minutes", alerting)
+        self.assertIn("does not need the cluster", alerting)
+
     def test_desec_runbook_orders_policies_before_secret_and_protects_header(self) -> None:
         desec = self.runbook_texts["desec-token.md"]
         normalized = re.sub(r"\s+", " ", desec)
@@ -1463,6 +1487,20 @@ class PlatformRunbookTests(unittest.TestCase):
             upgraded_nodes(patch),
             ["192.168.0.11", "192.168.0.12", "192.168.0.10"],
         )
+
+    def test_every_node_restart_drains_the_node_first(self) -> None:
+        # Without a drain, the Cilium operator is sent back to the Node that is
+        # shutting down and leaves a rejected Pod each time.
+        restarts = [
+            line
+            for text in self.runbook_texts.values()
+            for line in "".join(bash_blocks(text)).replace("\\\n", " ").splitlines()
+            if re.search(r"\btalosctl\b.*\sreboot\b", line)
+        ]
+        self.assertEqual(len(restarts), 3, restarts)
+        for line in restarts:
+            self.assertRegex(line, r"\sreboot --drain --wait\b")
+        self.assertNotIn("--drain=false", "".join(self.runbook_texts.values()))
 
     def test_kubernetes_patch_is_one_command_to_the_master_then_one_verdict(
         self,
