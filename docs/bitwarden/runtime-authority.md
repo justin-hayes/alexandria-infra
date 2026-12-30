@@ -86,6 +86,13 @@ recovery bundle. See
 [docs/platform/argocd-oauth-app.md](../platform/argocd-oauth-app.md) for
 creation, 180-day rotation, and revocation.
 
+It also holds `monitoring.grafana-github.client_id` and
+`monitoring.grafana-github.client_secret`, the GitHub OAuth App behind Grafana
+sign-in ([ADR 0016](../adr/0016-prometheus-monitoring.md) §4, §10). Neither value
+enters Git, Ansible Vault, or the recovery bundle. See
+[docs/platform/grafana-oauth-app.md](../platform/grafana-oauth-app.md) for
+creation, 180-day rotation, and revocation.
+
 The current tokens were created on 2026-10-29 with a 90-day expiry, so they
 expire around 2027-01-27. Rotate them before that date.
 
@@ -119,8 +126,9 @@ Expected:
 - `platform` sees only `809297cc-559a-41bb-be0e-b4f201360555 alexandria-platform`
   and only the keys `platform.canary.value`, `platform-gateway.desec.token`,
   `tailscale.operator-oauth.client_id`,
-  `tailscale.operator-oauth.client_secret`, `argocd.dex-github.client_id`, and
-  `argocd.dex-github.client_secret`.
+  `tailscale.operator-oauth.client_secret`, `argocd.dex-github.client_id`,
+  `argocd.dex-github.client_secret`, `monitoring.grafana-github.client_id`, and
+  `monitoring.grafana-github.client_secret`.
 - `mouseion` sees only `e15e2d44-2708-4305-abb4-b4f2013616d0 mouseion` and only
   the keys `mouseion.canary.value`, `mouseion.database.password`,
   `mouseion.database-readonly.password`

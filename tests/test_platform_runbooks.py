@@ -34,7 +34,12 @@ REQUIRED_RUNBOOKS = (
     "move-mouseion.md",
     "update-talos-nodes.md",
 )
-EXISTING_DOCUMENTS = ("recovery-bundle.md", "github-app.md", "argocd-oauth-app.md")
+EXISTING_DOCUMENTS = (
+    "recovery-bundle.md",
+    "github-app.md",
+    "argocd-oauth-app.md",
+    "grafana-oauth-app.md",
+)
 REQUIRED_SECTIONS = (
     "## Prerequisites",
     "## Authoritative inputs",
