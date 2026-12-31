@@ -743,18 +743,6 @@
         name: dbus.socket
         state: started
 
-    - name: Configure Prometheus Node Exporter and machine metrics admission
-      ansible.builtin.include_tasks: tasks/prometheus-node-exporter.yml
-      vars:
-        prometheus_node_exporter_listen_address: "{{ object_store_listen_address }}"
-        prometheus_node_exporter_textfile_owner: root
-        prometheus_node_exporter_firewall_ports:
-          - 9100
-          - 3903
-
-    - name: Apply pending Prometheus Node Exporter handlers
-      ansible.builtin.meta: flush_handlers
-
     - name: Download the pinned Garage binary
       ansible.builtin.get_url:
         url: "{{ object_store_garage_download_url }}"
@@ -1013,6 +1001,20 @@
       ansible.builtin.systemd_service:
         daemon_reload: true
       when: object_store_garage_unit.changed or object_store_garage_dropin.changed
+
+    - name: Configure Prometheus Node Exporter and machine metrics admission
+      ansible.builtin.include_tasks: tasks/prometheus-node-exporter.yml
+      vars:
+        prometheus_node_exporter_listen_address: "{{ object_store_listen_address }}"
+        prometheus_node_exporter_textfile_owner: root
+        prometheus_node_exporter_firewall_ports:
+          - 9100
+          - 3903
+
+    # This flush also runs a pending Garage restart, so keep it after the Garage
+    # units are installed and before Garage starts.
+    - name: Apply pending Prometheus Node Exporter handlers
+      ansible.builtin.meta: flush_handlers
 
     - name: Enable and start Garage
       ansible.builtin.systemd_service:
