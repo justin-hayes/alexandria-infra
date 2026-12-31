@@ -28,8 +28,8 @@ a clean `alexandria-infra` checkout on `main`.
 - Access to `alexandria-platform` to open, close and merge pull requests, and
   to start `update-mouseion.yml` by hand. Every change still passes the normal
   `validate` check and branch protection.
-- Access to Healthchecks.io to read the Mouseion check, and GitHub
-  notifications for failed workflow runs.
+- Access to Healthchecks.io to read the Mouseion check and the updater check,
+  and to GitHub to read workflow runs.
 - For going back, the earlier pin values in `alexandria-platform` Git history,
   the Argo CD application state and running Pod image digests, and both chart
   versions to compare. For the last resort, the prerequisites of
@@ -61,20 +61,24 @@ a clean `alexandria-infra` checkout on `main`.
   `web.digest` and `nlp.digest`. It never changes `follow` or `dictionary`. A
   comment-only change in these files alters no pin value and deploys nothing;
   any other change in them is refused.
-- `alexandria-platform` `.github/workflows/update-mouseion.yml`, scheduled every
-  10 minutes and startable by hand on `main`: on `follow: hold` it does nothing;
+- `alexandria-platform` `.github/workflows/update-mouseion.yml`, started by
+  dispatch from Mouseion's main build, by every push to `main`, every 10 minutes
+  as a backup, and by hand: on `follow: hold` it changes nothing;
   on `follow: main` it pins the newest Mouseion main build in one pull request
   from `automation/mouseion` and enables auto-merge. It writes with a
   [GitHub App](mouseion-updater-app.md), so `validate` starts from the pull
   request by itself. A newer build replaces an open pull request's content, and
   each run reconciles that pull request and auto-merge when a newer build
-  exists.
+  exists. A run that finds the pins current, or `follow: hold`, sends success to
+  the [updater check](mouseion-starter-app.md#the-updater-check).
 - Mouseion's `.github/workflows/main-build.yml` publishes each main build as
   `0.0.0-main.<run>.<attempt>`. Main-build charts carry the annotations
   `io.github.justin-hayes.mouseion/commit`,
   `io.github.justin-hayes.mouseion/app-migrations` and
   `io.github.justin-hayes.mouseion/river-version`; release charts carry none
-  (ADR 0214 §1).
+  (ADR 0214 §1). After `verify` succeeds, its job `start-update` sends the
+  updater check a start signal and dispatches the updater, with the
+  [starter App](mouseion-starter-app.md).
 - The data-service procedures:
   [Garage backup and recovery](../garage/backup-and-recovery.md), including
   [K6: restore Mouseion's files and database together](../garage/backup-and-recovery.md#k6-restore-mouseions-files-and-database-together),
@@ -120,7 +124,7 @@ git pull --ff-only
 grep '^follow:' workloads/mouseion/release.yaml
 ```
 
-It prints `follow: hold`. The updater now does nothing on each run. Any open
+It prints `follow: hold`. The updater now changes nothing on each run. Any open
 updater pull request from `automation/mouseion` falls behind `main` and cannot
 merge; close it:
 
@@ -406,14 +410,14 @@ git switch main
 git pull --ff-only
 ```
 
-The next updater run resumes with the newest main build. It opens or updates
-one pin pull request, which still passes `validate` and branch protection.
+The merge itself starts an updater run, which resumes with the newest main
+build. It opens or updates one pin pull request, which still passes `validate`
+and branch protection.
 
 ### Deploy now
 
-To start the updater by hand instead of waiting for its 10-minute schedule
-(only with `follow: main`; on `follow: hold` it exits without changing
-anything):
+Mouseion's main build starts the updater by itself. To start it by hand (only
+with `follow: main`; on `follow: hold` it exits without changing anything):
 
 ```bash
 cd /home/justin/Code/alexandria-platform
@@ -455,11 +459,31 @@ pinned and repairs the failure with no extra steps. When Argo CD reports
 `Synced` and `Healthy`, its success report clears the Healthchecks alert. If
 updates are on hold, resume only once the fix is ready.
 
+### When the updater check alerts
+
+An alert from the updater check means that Mouseion published a main build and
+no updater run within an hour found it pinned on the platform's `main`. The
+Mouseion check can stay green. Find the step that stopped, as in When nothing
+arrives:
+
+1. the job `start-update` of that main-build run: it sends the start signal and
+   dispatches the updater, so a failure there may mean the updater never
+   started;
+2. the updater runs since then, in `alexandria-platform`;
+3. the `automation/mouseion` pull request: its `validate` run and whether it
+   merged.
+
+Fix the cause, then use Deploy now. The alert clears by itself on the next
+updater run that finds the pins current or `follow: hold`, including the run
+that the pin pull request's merge starts. If the pins are current and the check
+still alerts, start the updater by hand once.
+
 ### When nothing arrives
 
 A merge to Mouseion's `main` may not reach the cluster. Check the workflow runs
-in both repositories before changing anything; failed workflow runs do not reach
-the Healthchecks check, and GitHub's own notifications report them:
+in both repositories before changing anything. A failed updater run usually
+notifies nobody; the updater check reports only a build not pinned within an
+hour:
 
 ```bash
 gh workflow list --all --repo justin-hayes/mouseion
@@ -504,9 +528,12 @@ Use `--repo justin-hayes/alexandria-platform` and
     --branch automation/mouseion --limit 5
   ```
 
-  Scheduled runs can be delayed by GitHub; the target is deployment within an
-  hour of publication. If the step `Create the updater App token` failed, check
-  the App's key and installation as in
+  Scheduled runs can be many hours late, so they are only a backup; the target
+  is deployment within an hour of publication. If `start-update` failed, check
+  the starter App's key and installation as in
+  [GitHub App that starts the Mouseion updater](mouseion-starter-app.md). If the
+  step `Create the updater App token` failed, check the App's key and
+  installation as in
   [GitHub App for the Mouseion updater](mouseion-updater-app.md). Start the
   updater by hand with Deploy now after fixing a failure.
 
@@ -532,15 +559,16 @@ Use `--repo justin-hayes/alexandria-platform` and
   the K6 schema and `check-objects` checks pass with the earlier pins; Mouseion
   then starts on the earlier target with `Synced/Healthy`, and learner data
   written after that point is gone; updates stay on hold until resumed.
-- Resume: `follow: main` is merged, and the next scheduled or hand-started
-  updater run pins the newest main build in one pull request with passing
-  checks.
+- Resume: `follow: main` is merged, and the updater run that the merge starts
+  pins the newest main build in one pull request with passing checks.
 - Deploy now: the `update-mouseion.yml` run starts; on `hold` it does nothing,
   and on `main` it opens or updates the updater pull request only when a newer
   main build exists.
 - Alert: Argo CD shows the failed sync or `Degraded` resource first, and a
   later good build leaves Application `mouseion` `Synced/Healthy` and clears
   the Healthchecks alert.
+- Updater check: the stopped step is found, and the next run that finds the
+  pins current clears the alert.
 - Nothing arrives: `gh workflow list --all` shows disabled workflows, and the
   scoped run lists and job results show whether a run failed, was disabled, was
   delayed or was not needed, including whether `publish` ran before a failed
