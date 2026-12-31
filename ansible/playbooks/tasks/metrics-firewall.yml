@@ -19,24 +19,50 @@
         listen = sys.argv[1]
         client = sys.argv[2]
         ports = [str(port) for port in json.loads(sys.argv[3])]
-        pattern = re.compile(
+        from_to_pattern = re.compile(
             r"^ufw\s+allow\s+from\s+(\S+)\s+to\s+(\S+)\s+port\s+(\S+)\s+proto\s+tcp"
             r"(?:\s+comment\s+'(.*)')?$"
         )
+        to_pattern = re.compile(
+            r"^ufw\s+allow\s+to\s+(\S+)\s+port\s+(\S+)\s+proto\s+tcp"
+            r"(?:\s+comment\s+'(.*)')?$"
+        )
+        any_pattern = re.compile(
+            r"^ufw\s+allow\s+(\S+?)(?:/tcp)?(?:\s+comment\s+'(.*)')?$"
+        )
         stale = []
         for raw in sys.stdin.read().splitlines():
-            match = pattern.match(raw.strip())
-            if not match:
-                continue
-            source, destination, port, comment = match.groups()
-            if destination != listen or port not in ports:
-                continue
-            if source == client and comment == "node03 metrics":
-                continue
-            entry = {"from": source, "to": destination, "port": port}
-            if comment is not None:
-                entry["comment"] = comment
-            stale.append(entry)
+            line = raw.strip()
+            entry = None
+            match = from_to_pattern.match(line)
+            if match:
+                source, destination, port, comment = match.groups()
+                if destination == listen and port in ports:
+                    if source != client or comment != "node03 metrics":
+                        entry = {"to": destination, "port": port}
+                        if source != "any":
+                            entry["from"] = source
+                        if comment is not None:
+                            entry["comment"] = comment
+            else:
+                match = to_pattern.match(line)
+                if match:
+                    destination, port, comment = match.groups()
+                    if destination == listen and port in ports:
+                        if comment != "node03 metrics":
+                            entry = {"to": destination, "port": port}
+                            if comment is not None:
+                                entry["comment"] = comment
+                else:
+                    match = any_pattern.match(line)
+                    if match:
+                        port, comment = match.groups()
+                        if port in ports and comment != "node03 metrics":
+                            entry = {"port": port}
+                            if comment is not None:
+                                entry["comment"] = comment
+            if entry is not None:
+                stale.append(entry)
         print(json.dumps(stale))
       - "{{ metrics_firewall_listen_address }}"
       - "{{ metrics_client_address }}"
@@ -53,15 +79,15 @@
 - name: Remove stale machine metrics firewall rules
   community.general.ufw:
     rule: allow
-    from_ip: "{{ item.from }}"
-    to_ip: "{{ item.to }}"
+    from_ip: "{{ item.from | default(omit) }}"
+    to_ip: "{{ item.to | default(omit) }}"
     port: "{{ item.port }}"
     proto: tcp
     delete: true
     comment: "{{ item.comment | default(omit) }}"
   loop: "{{ metrics_firewall_stale_rules }}"
   loop_control:
-    label: "{{ item.from }} {{ item.port }}"
+    label: "{{ item.from | default('any') }} {{ item.port }}"
 
 - name: Allow the metrics client through the firewall
   community.general.ufw:

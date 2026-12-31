@@ -721,13 +721,26 @@
         cache_valid_time: 3600
         install_recommends: false
 
-    - name: Install Prometheus Node Exporter
+    - name: Install Prometheus Node Exporter and D-Bus
       ansible.builtin.apt:
-        name: prometheus-node-exporter
+        name:
+          - dbus
+          - prometheus-node-exporter
         state: present
         update_cache: true
         cache_valid_time: 3600
         install_recommends: false
+      register: object_store_node_exporter_packages
+
+    - name: Reload systemd after installing Prometheus Node Exporter and D-Bus
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: object_store_node_exporter_packages.changed
+
+    - name: Start the D-Bus system socket for Node Exporter
+      ansible.builtin.systemd_service:
+        name: dbus.socket
+        state: started
 
     - name: Ensure the machine metrics textfile directory exists
       ansible.builtin.file:
@@ -778,6 +791,9 @@
         name: prometheus-node-exporter.service
         enabled: true
         state: started
+
+    - name: Apply pending Prometheus Node Exporter handlers
+      ansible.builtin.meta: flush_handlers
 
     - name: Download the pinned Garage binary
       ansible.builtin.get_url:

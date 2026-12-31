@@ -757,6 +757,7 @@ print(body)
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
             harness.start_nfs_share(server)
+            harness.exec_in(server, ["ufw", "allow", "9100/tcp"], timeout=30)
 
             extra_vars = self._object_store_vars(harness, disk.device)
             extra_vars["metrics_client_address"] = harness.client_address

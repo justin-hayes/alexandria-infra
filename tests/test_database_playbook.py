@@ -86,7 +86,7 @@ TEST_SECONDS = {
     "test_labelled_pgdata_disk_is_mounted_without_formatting": 137,
     "test_healthcheck_nfs_unreachable_finishes_and_fails": 109,
     "test_bad_pgdata_mount_and_absent_disk_keep_postgres_stopped": 79,
-    "test_machine_metrics_reach_only_the_admitted_address": 165,
+    "test_machine_metrics_reach_only_the_admitted_address": 197,
     "test_non_exact_client_addresses_are_refused": 48,
     "test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere": 43,
     "test_non_exact_metrics_address_is_refused": 37,
@@ -641,6 +641,7 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
             harness.start_nfs_share(server)
+            harness.exec_in(server, ["ufw", "allow", "9100/tcp"], timeout=30)
 
             extra_vars = self._database_vars(harness, disk.device)
             extra_vars["metrics_client_address"] = harness.client_address
@@ -672,6 +673,8 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
 
             metrics = scrape_node_metrics()
             self.assertIn("node_uname_info", metrics)
+            self.assertIn('name="prometheus-node-exporter.service"', metrics)
+            self.assertNotIn('name="alexandria-healthcheck.service"', metrics)
             self.assertFalse(
                 harness.tcp_connect(
                     other, harness.server_address, 9100, timeout=3.0
@@ -735,8 +738,6 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                     f"{after_restart[:500]}"
                 )
             self.assertIn("node_uname_info", after_metrics)
-            self.assertIn('name="prometheus-node-exporter.service"', after_metrics)
-            self.assertNotIn('name="alexandria-healthcheck.service"', after_metrics)
             after = harness.exec_in(
                 server,
                 [
