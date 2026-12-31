@@ -13,6 +13,8 @@ VMs: to rebuild the cluster use
   [rebuild prerequisites](../platform/rebuild-from-empty-nodes.md#prerequisites)
 - The Control machine built as in
   [the Control machine runbook](../platform/control-machine.md)
+- A clean checkout of `main` at `/home/justin/Code/alexandria-infra` (ADR 0020
+  §5); this change must merge to `main` before the live procedure
 - Proxmox API token with the permissions below
 - SSH key matching the cloud-init key (user `justin`)
 
@@ -56,9 +58,16 @@ Go on only after `no Node VM exists`. Otherwise stop, and use the rebuild
 runbook.
 
 An empty host has lost its VMs. After the loss of the whole host, start with the
-[Control machine runbook](../platform/control-machine.md) and then continue with
-the steps below. On the control machine, work in one terminal in a
-clean clone, with the recovery share mounted as in
+[Control machine runbook](../platform/control-machine.md) and use its Rebuild
+after a loss steps through the final `control01` build (Build steps 2, 3, 4,
+and 6). That runbook hands off here once the final `control01` owns the
+restored state and is reachable, before Build step 7: the cluster does not
+exist yet, so its admin kubeconfig and read-only credential steps wait. Do not
+run Build step 7 until the cluster is installed in step 2 below; after the
+cluster exists, return to Build step 7 on `control01`.
+
+On the control machine, work in one terminal in a clean clone of `main`, with
+the recovery share mounted as in
 [recovery bundle](../platform/recovery-bundle.md). Restore the Vault and
 variable files and the state of `tofu/external/` from the newest bundle. Before
 `control01` is rebuilt, leave the state of `tofu/` out: it lists the lost
@@ -67,23 +76,51 @@ After the Control machine runbook has rebuilt `control01`, keep the `tofu/`
 state from the newest bundle it made: that state lists only `control01`, not
 the lost host's VMs, and the steps below continue from it.
 
+Confirm the exact NFS export mount, select one bundle path, verify that same
+bundle, and restore that same bundle; stop on a failed mount, verify, restore,
+or install before later commands run:
+
 ```bash
-export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
-mkdir -p "$HOME/.cache/scratch"
-python3 scripts/recovery_bundle.py verify
-RESTORE_DIR="$(mktemp -d "$HOME/.cache/scratch/alexandria-restore.XXXXXX")"
-python3 scripts/recovery_bundle.py restore --to "$RESTORE_DIR"
-install -d -m 0700 ansible/group_vars/all tofu tofu/external
-install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/vault.yml" \
-  ansible/group_vars/all/vault.yml
-install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/bitwarden-vault.yml" \
-  ansible/group_vars/all/bitwarden-vault.yml
-find "$RESTORE_DIR/tofu" -maxdepth 1 -type f -name '*.tfvars' \
-  -exec install -m 0600 {} tofu/ \;
-find "$RESTORE_DIR/tofu/external" -maxdepth 1 -type f \
-  \( -name '*.tfstate' -o -name '*.tfstate.backup' -o -name '*.tfvars' \) \
-  -exec install -m 0600 {} tofu/external/ \;
-rm -rf "$RESTORE_DIR"
+(
+  set -euo pipefail
+  mount_info="$(findmnt --mountpoint /srv/alexandria-recovery --noheadings --output SOURCE,FSTYPE)" || {
+    echo "STOP: cannot read the recovery mount"
+    exit 1
+  }
+  read -r mount_source mount_fstype mount_extra <<<"$mount_info"
+  if [ -n "${mount_extra:-}" ] ||
+     [ "$mount_source" != "192.168.0.189:/volume1/alexandria-recovery" ] ||
+     { [ "$mount_fstype" != "nfs" ] && [ "$mount_fstype" != "nfs4" ]; }; then
+    echo "STOP: /srv/alexandria-recovery is not the expected NFS export"
+    exit 1
+  fi
+  export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
+  bundle="$(find "$RECOVERY_BUNDLE_DIR" -maxdepth 1 -type f \
+    -name 'alexandria-recovery-20*.tar.gz.gpg' -printf '%f\n' |
+    LC_ALL=C sort | tail -n 1)"
+  if [ -z "$bundle" ]; then
+    bundle="$(find "$RECOVERY_BUNDLE_DIR" -maxdepth 1 -type f \
+      -name 'alexandria-recovery-monthly-*.tar.gz.gpg' -printf '%f\n' |
+      LC_ALL=C sort | tail -n 1)"
+  fi
+  [ -n "$bundle" ] || { echo "STOP: no recovery bundle found"; exit 1; }
+  BUNDLE="$RECOVERY_BUNDLE_DIR/$bundle"
+  python3 scripts/recovery_bundle.py verify --bundle "$BUNDLE"
+  mkdir -p "$HOME/.cache/scratch"
+  RESTORE_DIR="$(mktemp -d "$HOME/.cache/scratch/alexandria-restore.XXXXXX")"
+  python3 scripts/recovery_bundle.py restore --to "$RESTORE_DIR" --bundle "$BUNDLE"
+  install -d -m 0700 ansible/group_vars/all tofu tofu/external
+  install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/vault.yml" \
+    ansible/group_vars/all/vault.yml
+  install -m 0600 "$RESTORE_DIR/ansible/group_vars/all/bitwarden-vault.yml" \
+    ansible/group_vars/all/bitwarden-vault.yml
+  find "$RESTORE_DIR/tofu" -maxdepth 1 -type f -name '*.tfvars' \
+    -exec install -m 0600 {} tofu/ \;
+  find "$RESTORE_DIR/tofu/external" -maxdepth 1 -type f \
+    \( -name '*.tfstate' -o -name '*.tfstate.backup' -o -name '*.tfvars' \) \
+    -exec install -m 0600 {} tofu/external/ \;
+  rm -rf "$RESTORE_DIR"
+)
 ```
 
 The apply creates every Node VM stopped, so that no Node runs before its firewall
@@ -102,8 +139,11 @@ stopped_nodes() {
 }
 ```
 
-If the new host differs, correct the endpoint, node name and SSH keys
-(`ssh_public_key`, `control_ssh_public_key`) in `tofu/terraform.tfvars`. Then:
+If the new host differs, correct `proxmox_endpoint`, `proxmox_node`,
+`template_vm_id` (`9000`), `datastore_id` (`local-lvm`), and the SSH keys
+(`ssh_public_key`, `control_ssh_public_key`) in `tofu/terraform.tfvars`;
+`tofu/versions.tofu` takes the provider endpoint from `proxmox_endpoint`, not
+the environment. Then:
 
 ```bash
 cd tofu
@@ -119,12 +159,34 @@ cd ..
 > **TLS note:** the bpg provider verifies the PVE TLS cert by default. For the homelab's self-signed cert, set `PROXMOX_VE_INSECURE=true` (skips verification) or point the provider at the PVE CA via `PROXMOX_VE_CA_FILE` if you prefer to trust rather than disable verification. This is intentionally an env var, not committed config.
 
 Make and verify a new bundle at once (`LIFE-08`), also when the apply failed
-part way: only this state knows the new VMs.
+part way: only this state knows the new VMs. Confirm the exact mount, stop if
+`create` fails before verifying, and verify the new bundle path only after
+`create` succeeds:
 
 ```bash
-export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
-python3 scripts/recovery_bundle.py create --source-root "$(pwd)" &&
-  python3 scripts/recovery_bundle.py verify
+(
+  set -euo pipefail
+  mount_info="$(findmnt --mountpoint /srv/alexandria-recovery --noheadings --output SOURCE,FSTYPE)" || {
+    echo "STOP: cannot read the recovery mount"
+    exit 1
+  }
+  read -r mount_source mount_fstype mount_extra <<<"$mount_info"
+  if [ -n "${mount_extra:-}" ] ||
+     [ "$mount_source" != "192.168.0.189:/volume1/alexandria-recovery" ] ||
+     { [ "$mount_fstype" != "nfs" ] && [ "$mount_fstype" != "nfs4" ]; }; then
+    echo "STOP: /srv/alexandria-recovery is not the expected NFS export"
+    exit 1
+  fi
+  export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery
+  created="$(python3 scripts/recovery_bundle.py create --source-root "$(pwd)")"
+  printf '%s\n' "$created"
+  new_bundle="$(printf '%s\n' "$created" | sed -n 's/^Created: //p')"
+  [ -n "$new_bundle" ] && [ -f "$new_bundle" ] || {
+    echo "STOP: create did not report a new bundle"
+    exit 1
+  }
+  python3 scripts/recovery_bundle.py verify --bundle "$new_bundle"
+)
 ```
 
 If `create` finds no state file and the `qm list` check above still prints
@@ -145,7 +207,11 @@ The cluster runs Talos Linux on its own three VMs. How they are created from the
 pinned Talos image, configured, and verified is in
 [rebuild from empty Nodes](../platform/rebuild-from-empty-nodes.md). Follow it
 from step 1, in the same checkout, and skip step 3. Its step 5 replaces the new,
-empty Talos VMs.
+empty Talos VMs. After the cluster exists, Build step 7 of the
+[Control machine runbook](../platform/control-machine.md) is safe to run on
+`control01` to generate `talosconfig` and the admin kubeconfig and issue the
+read-only credential if it was deferred during a whole-host rebuild; it must
+not run before the cluster exists.
 
 `db01` and `obj01` are new and empty too. Restore their data with the
 [PostgreSQL](../postgresql/backup-and-recovery.md) and
