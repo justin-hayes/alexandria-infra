@@ -9,8 +9,10 @@ locals {
     node03 = { name = "talos-node03", address = "192.168.0.12/24" }
   }
 
-  # The three Nodes, the Control machine and the Pod range. Cilium sends
-  # Pod traffic to another Node's own address outside the tunnel.
+  # The three Nodes, the Control machine, the retained old source and the Pod
+  # range. The old source is intentionally kept beside control01 until #404
+  # removes it. Cilium sends Pod traffic to another Node's own address outside
+  # the tunnel.
   talos_firewall_sources = [
     "192.168.0.10/32",
     "192.168.0.11/32",

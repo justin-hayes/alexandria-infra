@@ -754,6 +754,16 @@ class PlatformRunbookTests(unittest.TestCase):
             "Close the first session only when the second works",
         )
         self.assertIn("leave the first LAN session open", flat)
+        for expected in (
+            "tailnet SSH session",
+            "SSH_CONNECTION",
+            "Refusing to close the LAN",
+            "firewall has not been changed",
+            "removes stale UFW rules",
+            "TCP 22 on `tailscale0`",
+            "tailscale set --netfilter-mode=off",
+        ):
+            self.assertIn(expected, flat)
 
     def test_control_machine_verifies_bundle_before_restoring_it(self) -> None:
         text = self.runbook_texts["control-machine.md"]
@@ -762,11 +772,18 @@ class PlatformRunbookTests(unittest.TestCase):
         assert_order(
             self,
             flat,
-            "scripts/recovery_bundle.py verify",
+            "scripts/recovery_bundle.py verify --bundle",
             "scripts/recovery_bundle.py restore --to",
         )
         self.assertIn("mode `0600`", flat)
         self.assertIn("vault_control_ssh_private_key: |", flat)
+        self.assertIn("findmnt --mountpoint /srv/alexandria-recovery", flat)
+        self.assertIn("192.168.0.189:/volume1/alexandria-recovery", flat)
+        self.assertIn("nfs4", flat)
+        self.assertIn("set -euo pipefail", flat)
+        self.assertIn('restore --to "$RESTORE_DIR" --bundle "$BUNDLE"', flat)
+        self.assertIn('verify --bundle "$new_bundle"', flat)
+        self.assertNotIn("findmnt -T", text)
 
     def test_control_machine_admits_and_hands_over_before_the_build(self) -> None:
         text = self.runbook_texts["control-machine.md"]
@@ -779,6 +796,7 @@ class PlatformRunbookTests(unittest.TestCase):
             "Make and verify a new recovery bundle",
             "no OpenTofu or Ansible state is applied from the applying machine",
             "The way back is a new bundle made on `control01`",
+            "never restore the older handover bundle",
         ):
             self.assertIn(expected, flat)
 
@@ -804,6 +822,185 @@ class PlatformRunbookTests(unittest.TestCase):
         self.assertIn("stop if the plan touches any other VM", flat)
         self.assertNotIn("unless the whole host was lost", flat)
         self.assertTrue(flat.strip().endswith("Keep `192.168.0.17` admitted."))
+
+    def test_control_machine_whole_host_recovery_hands_off_before_cluster_steps(
+        self,
+    ) -> None:
+        runbook = self.runbook_texts["control-machine.md"]
+        rebuild = runbook[runbook.index("### Rebuild after a loss") :].split("\n## ")[0]
+        flat = flat_text(rebuild)
+        for expected in (
+            "before any live kubeconfig generation or read-only credential issuance",
+            "Do not run Build step 7 until the build spec has created the cluster",
+            "skip Build step 7 for now",
+            "only after the build spec has created the cluster",
+        ):
+            self.assertIn(expected, flat)
+        step7 = runbook[runbook.index("#### 7.") : runbook.index("### Rebuild after a loss")]
+        self.assertIn("This step requires the cluster to exist.", flat_text(step7))
+        build_spec = flat_text(
+            (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
+        )
+        for expected in (
+            "hands off here once the final `control01` owns the restored state and is reachable, before Build step 7",
+            "Do not run Build step 7 until the cluster is installed in step 2 below",
+            "After the cluster exists, Build step 7 of the [Control machine runbook](../platform/control-machine.md) is safe to run on `control01`",
+            "it must not run before the cluster exists",
+        ):
+            self.assertIn(expected, build_spec)
+
+    def test_control_machine_authorizes_new_key_from_trusted_device_or_console(
+        self,
+    ) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        step = text[text.index("#### 5.") : text.index("#### 6.")]
+        flat = flat_text(step)
+        for expected in (
+            "operator's own trusted device",
+            "Proxmox and DSM consoles",
+            "never from the old applying machine after the handover bundle",
+        ):
+            self.assertIn(expected, flat)
+        self.assertNotIn("machine that has access today", flat_text(text))
+
+    def test_control_machine_requires_clean_main_checkout(self) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        flat = flat_text(text)
+        for expected in (
+            "clean checkout of `main`",
+            "This change must merge to `main` before the live procedure runs",
+            "never apply a draft or feature branch from the new Control machine",
+        ):
+            self.assertIn(expected, flat)
+        step3 = text[text.index("#### 3.") : text.index("#### 4.")]
+        for expected in (
+            "git clone --branch main",
+            "git switch main",
+            "git rev-parse --abbrev-ref HEAD",
+            "git status --porcelain",
+            "git merge-base --is-ancestor origin/main HEAD",
+            "git ls-files --error-unmatch ansible/playbooks/control-machine.yml",
+        ):
+            self.assertIn(expected, step3)
+
+    def test_control_machine_rebuild_corrects_provider_settings_before_first_plan(
+        self,
+    ) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        rebuild = text[text.index("### Rebuild after a loss") :].split("\n## ")[0]
+        flat = flat_text(rebuild)
+        assert_order(
+            self,
+            flat,
+            "proxmox_endpoint",
+            "proxmox_node",
+            "template_vm_id",
+            "datastore_id",
+            "control_ssh_public_key",
+            "read -rsp 'Proxmox API token: '",
+            "tofu plan -out=",
+        )
+        assert_order(
+            self,
+            flat_text(text),
+            "scripts/recovery_bundle.py restore --to",
+            "proxmox_endpoint",
+        )
+        step4 = rebuild[rebuild.index("4. On") : rebuild.index("5. On")]
+        self.assertIn("Step 6 verifies and restores", flat_text(step4))
+        self.assertIn(
+            "`tofu/versions.tofu` sets the provider endpoint from `var.proxmox_endpoint`, so exporting the environment does not change the restored endpoint",
+            flat,
+        )
+
+    def test_control_machine_ssh_agent_host_keys_and_recovered_public_key(self) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        flat = flat_text(text)
+        for expected in (
+            "`ssh-agent`",
+            "ssh-add ~/.ssh/id_ed25519",
+            "ssh-add -L",
+            "ssh-keygen -y -f ~/.ssh/id_ed25519",
+            "~/.ssh/known_hosts",
+            "StrictHostKeyChecking=yes",
+            "-F /dev/null",
+            "BatchMode=yes",
+        ):
+            self.assertIn(expected, flat)
+        step6 = text[text.index("#### 6.") : text.index("#### 7.")]
+        assert_order(
+            self,
+            step6,
+            "vault_control_ssh_private_key",
+            "ssh-keygen -y -f ~/.ssh/id_ed25519",
+            "ssh-add -L",
+        )
+
+    def test_control_machine_tailnet_step_is_device_enrollment_only(self) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        step = text[text.index("#### 4.") : text.index("#### 5.")]
+        flat = flat_text(step)
+        for expected in (
+            "device under the existing tailnet policy",
+            "Do not edit OpenTofu-managed tailnet tags, groups, grants, route approval, or split DNS",
+            "#406",
+            "separately reviewed change",
+            "must not alter the external plan",
+        ):
+            self.assertIn(expected, flat)
+        self.assertNotIn("Authorize `control01` in the tailnet policy", flat_text(text))
+
+    def test_control_machine_evidence_is_sanitized_gate_results(self) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        evidence = text.split("## Retained evidence")[1]
+        flat = flat_text(evidence)
+        self.assertIn("only sanitized gate names and results", flat)
+        self.assertNotIn("proof that the tailnet session worked", flat)
+        self.assertNotIn("admission add and remove times", flat)
+        self.assertNotIn("the UTC times, the OpenTofu plan lines", flat)
+
+    def test_control_machine_describes_actual_secret_protections(self) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        results = text.split("## Expected results")[1].split("\n## ")[0]
+        flat = flat_text(results)
+        for expected in (
+            "passphrase",
+            "stay off disk",
+            "encrypted in the Ansible Vault",
+            "mode `0600`",
+            "not encrypted at rest",
+            "disk encryption is out of scope",
+        ):
+            self.assertIn(expected, flat)
+        self.assertNotIn("left unencrypted on disk", flat_text(text))
+        self.assertNotIn("unencrypted on disk", flat_text(text))
+
+    def test_build_spec_restore_and_rebundle_are_fail_closed_and_bound(self) -> None:
+        text = (ROOT / "docs/spec/build-spec.md").read_text(encoding="utf-8")
+        flat = flat_text(text)
+        self.assertIn("findmnt --mountpoint /srv/alexandria-recovery", flat)
+        self.assertNotIn("findmnt -T", text)
+        self.assertIn("192.168.0.189:/volume1/alexandria-recovery", flat)
+        self.assertIn('verify --bundle "$BUNDLE"', flat)
+        self.assertIn('restore --to "$RESTORE_DIR" --bundle "$BUNDLE"', flat)
+        self.assertIn('verify --bundle "$new_bundle"', flat)
+        self.assertIn("set -euo pipefail", flat)
+        self.assertIn("stop if `create` fails before verifying", flat)
+
+    def test_control_machine_uses_no_deps_and_boundary_command(self) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        step3 = text[text.index("#### 3.") : text.index("#### 4.")]
+        self.assertIn("--no-deps", step3)
+        self.assertIn("-r requirements.yml", step3)
+        flat = flat_text(text)
+        self.assertIn(
+            "python3 scripts/verify_boundary.py --machine control01 --proxmox-host <proxmox-host>",
+            flat,
+        )
+        self.assertIn("exits 0 only when every required path works", flat)
+        for line in text.splitlines():
+            if "findmnt" in line:
+                self.assertIn("--mountpoint", line, line)
 
     def test_rotate_bundles_before_revoking_old_credentials(self) -> None:
         rotate = self.runbook_texts["rotate-bootstrap-credentials.md"]
@@ -1756,6 +1953,240 @@ class PlatformRunbookTests(unittest.TestCase):
             self.assertLess(
                 block.index(" upgrade --image "),
                 block.index("--verdict BootstrapReady"),
+            )
+
+
+PYTHON_BUNDLE_STUB = """#!/usr/bin/env bash
+echo "python3 $*" >> "$STUB_LOG"
+case " $* " in
+  *" verify "*)
+    [ -z "${FAIL_VERIFY:-}" ] || exit 1 ;;
+  *" restore "*)
+    [ -z "${FAIL_RESTORE:-}" ] || exit 1
+    prev=
+    for arg in "$@"; do
+      if [ "$prev" = "--to" ]; then
+        mkdir -p "$arg/ansible/group_vars/all" "$arg/tofu" "$arg/tofu/external"
+        : > "$arg/ansible/group_vars/all/bitwarden-vault.yml"
+        if [ -z "${MISSING_RESTORE_FILE:-}" ]; then
+          : > "$arg/ansible/group_vars/all/vault.yml"
+        fi
+        : > "$arg/tofu/terraform.tfstate"
+        : > "$arg/tofu/terraform.tfvars"
+        : > "$arg/tofu/external/terraform.tfstate"
+        : > "$arg/tofu/external/terraform.tfvars"
+      fi
+      prev="$arg"
+    done ;;
+  *" create "*)
+    [ -z "${FAIL_CREATE:-}" ] || exit 1
+    [ -z "${CREATE_NO_OUTPUT:-}" ] || exit 0
+    created="$RECOVERY_BUNDLE_DIR/alexandria-recovery-20990102T000000Z.tar.gz.gpg"
+    [ -n "${SKIP_CREATE_FILE:-}" ] || : > "$created"
+    echo "Created: $created" ;;
+esac
+"""
+
+
+class ControlMachineBundleTests(BlockRunner):
+    """The Control machine's restore and rebundle blocks fail closed."""
+
+    BUNDLE = "alexandria-recovery-20990101T000000Z.tar.gz.gpg"
+    NEW_BUNDLE = "alexandria-recovery-20990102T000000Z.tar.gz.gpg"
+
+    def setUp(self) -> None:
+        super().setUp()
+        text = (DOCS / "control-machine.md").read_text(encoding="utf-8")
+        step6 = text[text.index("#### 6.") : text.index("#### 7.")]
+        restore, rebundle, _ = bash_blocks(step6)
+        rebuild = text[text.index("### Rebuild after a loss") :].split("\n## ")[0]
+        apply_block = one_block(
+            rebuild,
+            'tofu apply "$HOME/.cache/scratch/control01-create.plan"',
+        )
+        self.share = self.repo.parent / "share"
+        self.share.mkdir()
+        (self.share / self.BUNDLE).touch()
+        self.restore = self.prepare(restore)
+        self.rebundle = self.prepare(rebundle)
+        self.apply_bundle = self.prepare(apply_block)
+        self.stub("python3", PYTHON_BUNDLE_STUB)
+        self.stub(
+            "git",
+            '#!/usr/bin/env bash\necho "git $*" >> "$STUB_LOG"\n',
+        )
+        self.stub(
+            "findmnt",
+            "#!/usr/bin/env bash\n"
+            'if [ "${MOUNT_RC:-0}" != 0 ]; then exit "$MOUNT_RC"; fi\n'
+            'printf "%s\\n" "${MOUNT_INFO:-192.168.0.189:/volume1/alexandria-recovery nfs4}"\n',
+        )
+
+    def prepare(self, block: str) -> str:
+        return block.replace(
+            "/home/justin/Code/alexandria-infra", str(self.repo)
+        ).replace("/srv/alexandria-recovery", str(self.share))
+
+    def reset_work(self) -> None:
+        for root in (self.repo, self.home):
+            for child in root.iterdir():
+                if child.is_dir() and not child.is_symlink():
+                    shutil.rmtree(child)
+                else:
+                    child.unlink()
+        (self.repo / "tofu").mkdir(parents=True)
+        self.log.write_text("", encoding="utf-8")
+
+    def python_lines(self) -> list[str]:
+        return [
+            line
+            for line in self.log.read_text(encoding="utf-8").splitlines()
+            if line.startswith("python3 ")
+        ]
+
+    def test_restore_binds_verify_and_restore_to_the_same_bundle(self) -> None:
+        result = self.run_blocks(self.restore)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        verify, restore = self.python_lines()
+        self.assertIn("scripts/recovery_bundle.py verify --bundle ", verify)
+        self.assertIn("scripts/recovery_bundle.py restore --to ", restore)
+        self.assertEqual(
+            verify.split("--bundle ", 1)[1],
+            restore.split("--bundle ", 1)[1],
+        )
+        self.assertEqual(
+            verify.split("--bundle ", 1)[1], f"{self.share}/{self.BUNDLE}"
+        )
+        for relative in (
+            "ansible/group_vars/all/vault.yml",
+            "ansible/group_vars/all/bitwarden-vault.yml",
+            "tofu/terraform.tfstate",
+            "tofu/terraform.tfvars",
+            "tofu/external/terraform.tfstate",
+            "tofu/external/terraform.tfvars",
+        ):
+            path = self.repo / relative
+            self.assertTrue(path.is_file(), relative)
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600, relative)
+        self.assertEqual(list(self.home.glob(".cache/scratch/alexandria-restore.*")), [])
+        self.assertIn("git status --short", self.log.read_text(encoding="utf-8"))
+
+    def test_restore_stops_on_a_missing_or_wrong_nfs_mount(self) -> None:
+        for name, env in (
+            ("findmnt fails", {"MOUNT_RC": "1"}),
+            ("wrong source", {"MOUNT_INFO": "192.168.0.189:/volume1/other nfs4"}),
+            ("wrong type", {"MOUNT_INFO": "192.168.0.189:/volume1/alexandria-recovery ext4"}),
+            (
+                "containing or extra field",
+                {
+                    "MOUNT_INFO": (
+                        "192.168.0.189:/volume1/alexandria-recovery nfs4 extra"
+                    )
+                },
+            ),
+        ):
+            with self.subTest(name):
+                self.reset_work()
+                result = self.run_blocks(self.restore, **env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("STOP:", result.stdout + result.stderr)
+                self.assertEqual(self.python_lines(), [])
+
+    def test_restore_stops_on_verify_restore_or_install_failure(self) -> None:
+        for name, env in (
+            ("verify fails", {"FAIL_VERIFY": "1"}),
+            ("restore fails", {"FAIL_RESTORE": "1"}),
+            ("install fails", {"MISSING_RESTORE_FILE": "1"}),
+        ):
+            with self.subTest(name):
+                self.reset_work()
+                result = self.run_blocks(self.restore, **env)
+                self.assertNotEqual(result.returncode, 0)
+                lines = self.python_lines()
+                if name == "verify fails":
+                    self.assertEqual(len(lines), 1)
+                    self.assertIn("verify", lines[0])
+                else:
+                    self.assertEqual(len(lines), 2)
+                    self.assertIn("restore", lines[1])
+                self.assertNotIn("git status", self.log.read_text(encoding="utf-8"))
+                if name != "verify fails":
+                    self.assertFalse(
+                        (self.repo / "ansible/group_vars/all/vault.yml").exists()
+                    )
+
+    def test_rebundle_verifies_only_the_new_bundle_after_create(self) -> None:
+        result = self.run_blocks(self.rebundle)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        create, verify = self.python_lines()
+        self.assertIn(
+            f"scripts/recovery_bundle.py create --source-root {self.repo}", create
+        )
+        self.assertEqual(
+            verify,
+            f"python3 scripts/recovery_bundle.py verify --bundle "
+            f"{self.share}/{self.NEW_BUNDLE}",
+        )
+
+    def test_rebundle_does_not_verify_when_create_fails(self) -> None:
+        for name, env in (
+            ("create fails", {"FAIL_CREATE": "1"}),
+            ("create prints nothing", {"CREATE_NO_OUTPUT": "1"}),
+            ("create leaves no file", {"SKIP_CREATE_FILE": "1"}),
+        ):
+            with self.subTest(name):
+                self.reset_work()
+                result = self.run_blocks(self.rebundle, **env)
+                self.assertNotEqual(result.returncode, 0)
+                lines = self.python_lines()
+                self.assertEqual(len(lines), 1, lines)
+                self.assertIn("create", lines[0])
+                if name != "create fails":
+                    self.assertIn("STOP: create did not report a new bundle", result.stdout)
+
+    def test_rebundle_stops_on_a_wrong_mount(self) -> None:
+        result = self.run_blocks(
+            self.rebundle,
+            MOUNT_INFO="192.168.0.189:/volume1/other nfs4",
+        )
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.python_lines(), [])
+
+    def test_rebuild_apply_still_bundles_after_a_failed_apply_and_stops_on_bundle_failure(
+        self,
+    ) -> None:
+        def plan_file() -> None:
+            scratch = self.home / ".cache/scratch"
+            scratch.mkdir(parents=True, exist_ok=True)
+            (scratch / "control01-create.plan").write_text("plan\n", encoding="utf-8")
+
+        with self.subTest("apply succeeds"):
+            self.reset_work()
+            plan_file()
+            result = self.run_blocks(self.apply_bundle)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(
+                [line.split()[2] for line in self.python_lines()],
+                ["create", "verify"],
+            )
+        with self.subTest("apply fails part way"):
+            self.reset_work()
+            plan_file()
+            result = self.run_blocks(self.apply_bundle, FAIL_APPLY="1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("STOP: apply or new bundle failed", result.stdout)
+            self.assertEqual(
+                [line.split()[2] for line in self.python_lines()],
+                ["create", "verify"],
+            )
+        with self.subTest("bundle create fails"):
+            self.reset_work()
+            plan_file()
+            result = self.run_blocks(self.apply_bundle, FAIL_CREATE="1")
+            self.assertNotEqual(result.returncode, 0)
+            self.assertEqual(
+                [line.split()[2] for line in self.python_lines()],
+                ["create"],
             )
 
 
@@ -2859,6 +3290,11 @@ class LostHostTests(BlockRunner):
             "python3",
             f'#!/usr/bin/env bash\nexec {sys.executable} "$@"'
             " --passphrase-fd 3 3<<<throwaway\n",
+        )
+        self.stub(
+            "findmnt",
+            "#!/usr/bin/env bash\n"
+            "echo '192.168.0.189:/volume1/alexandria-recovery nfs4'\n",
         )
         self.stub(
             "tofu",

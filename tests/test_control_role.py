@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).parents[1]
 
@@ -29,9 +30,6 @@ ALLOWED = {
     "tofu/external/tailnet.tf": "tailnet policy keeps every non-control use of dev01",
     "docs/validation/README.md": (
         "boundary command documents both --machine dev01 and --machine control01 modes"
-    ),
-    "scripts/verify_boundary.py": (
-        "boundary command defines both --machine dev01 and --machine control01 modes"
     ),
 }
 
@@ -63,6 +61,7 @@ LEFTOVERS = {
     "scripts/issue-postgresql-certificate.sh": 1,
     "scripts/issue-readonly-credential.sh": 1,
     "scripts/setup-bitwarden-authority.sh": 2,
+    "scripts/verify_boundary.py": 8,
     "tofu/main.tf": 1,
 }
 
@@ -90,8 +89,9 @@ def in_scan_scope(relative: str) -> bool:
     return relative.startswith(SCANNED_DIRECTORIES)
 
 
-def count_control_role_lines(root: Path) -> dict[str, int]:
+def scan_control_role_lines(root: Path) -> tuple[dict[str, int], list[str]]:
     counts: dict[str, int] = {}
+    inspection_failures: list[str] = []
     for relative in tracked_paths(root):
         if not in_scan_scope(relative):
             continue
@@ -99,18 +99,30 @@ def count_control_role_lines(root: Path) -> dict[str, int]:
         try:
             mode = path.lstat().st_mode
         except OSError:
+            inspection_failures.append(
+                f"{relative}: cannot inspect tracked file (lstat failed)"
+            )
             continue
         if not stat.S_ISREG(mode):
             continue
         try:
             data = path.read_bytes()
         except OSError:
-            continue
-        if b"\x00" in data:
+            inspection_failures.append(
+                f"{relative}: cannot read tracked file"
+            )
             continue
         try:
             text = data.decode("utf-8")
         except UnicodeDecodeError:
+            inspection_failures.append(
+                f"{relative}: tracked file is not UTF-8 text"
+            )
+            continue
+        if "\x00" in text:
+            inspection_failures.append(
+                f"{relative}: tracked file contains NUL bytes"
+            )
             continue
         matches = sum(
             1
@@ -119,6 +131,13 @@ def count_control_role_lines(root: Path) -> dict[str, int]:
         )
         if matches:
             counts[relative] = matches
+    return counts, inspection_failures
+
+
+def count_control_role_lines(root: Path) -> dict[str, int]:
+    counts, inspection_failures = scan_control_role_lines(root)
+    if inspection_failures:
+        raise RuntimeError("; ".join(inspection_failures))
     return counts
 
 
@@ -127,8 +146,8 @@ def check_control_role(
     allowed: dict[str, str] = ALLOWED,
     leftovers: dict[str, int] = LEFTOVERS,
 ) -> list[str]:
-    failures: list[str] = []
-    counts = count_control_role_lines(root)
+    counts, inspection_failures = scan_control_role_lines(root)
+    failures: list[str] = list(inspection_failures)
     for relative in sorted(set(counts) | set(leftovers)):
         if relative in allowed:
             continue
@@ -252,6 +271,43 @@ class ControlRoleTests(unittest.TestCase):
                 leftovers={},
             )
         self.assertEqual(failures, [])
+
+    def test_unreadable_tracked_file_fails(self) -> None:
+        with write_temporary_repository({"docs/guide.md": "dev01\n"}) as directory:
+            root = Path(directory)
+            original_read_bytes = Path.read_bytes
+
+            def denied(path: Path) -> bytes:
+                if path == root / "docs/guide.md":
+                    raise PermissionError("denied")
+                return original_read_bytes(path)
+
+            with mock.patch.object(Path, "read_bytes", denied):
+                failures = check_control_role(
+                    root,
+                    allowed={"docs/guide.md": "fixture"},
+                    leftovers={},
+                )
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("docs/guide.md", failures[0])
+        self.assertIn("cannot read tracked file", failures[0])
+
+    def test_non_utf8_tracked_file_fails(self) -> None:
+        with write_temporary_repository({"docs/guide.md": "dev01\n"}) as directory:
+            root = Path(directory)
+            bad = root / "docs" / "bad.md"
+            bad.write_bytes(b"\xff\xfe dev01\n")
+            subprocess.run(
+                ["git", "add", "docs/bad.md"], cwd=root, check=True
+            )
+            failures = check_control_role(
+                root,
+                allowed={},
+                leftovers={"docs/guide.md": 1},
+            )
+        self.assertEqual(len(failures), 1, failures)
+        self.assertIn("docs/bad.md", failures[0])
+        self.assertIn("not UTF-8", failures[0])
 
 
 if __name__ == "__main__":

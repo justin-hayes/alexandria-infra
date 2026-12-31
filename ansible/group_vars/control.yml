@@ -1,4 +1,17 @@
 # Settings for the Control machine playbook.
+#
+# Pinning policy (parent spec #393 Implementation Decisions "The playbook", as
+# clarified by final-review C3):
+# - The five direct downloads (talosctl, kubectl, argocd, helm, bws) are pinned
+#   by version and checked against the SHA-256 values below before installation.
+# - Repository-managed packages have no artifact SHA-256 pin here:
+#   tofu is installed at the exact version in tofu/versions.tofu from the
+#   signed OpenTofu repository and held with apt-mark; tailscale comes from the
+#   signed Tailscale repository; jq, gpg, git, openssl, curl, python3-venv and
+#   nfs-common come from Debian.
+# - ansible-core and kubernetes are pinned to exact versions in the Python
+#   virtual environment; Ansible collections are pinned to Git commits in
+#   ansible/requirements.yml.
 control_machine_allowed_hostnames:
   - control01
   - control01-temp

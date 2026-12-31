@@ -718,14 +718,18 @@ from `ansible/`, with no extra-vars file, delete
 | --- | --- | --- |
 | `talos-api` | TCP 50000 on all three Nodes is refused | it answers |
 | `kubernetes-api` | TCP 6443 on `node01` is refused | it answers |
-| `standalone-ssh` | SSH logins as `justin` to `db01` and `obj01` are refused | a login works |
+| `standalone-ssh` | TCP 22 on `db01` and `obj01` is refused | an SSH login as `justin` works |
 | `control-ssh` | TCP 22 on both `control01` addresses is refused | not run |
-| `proxmox-ssh` | SSH login as `root` to the Proxmox host is refused | a login works |
-| `recovery-share` | nothing is mounted at `/srv/alexandria-recovery` | it is mounted |
-| `credential-files` | none of the listed credential files exists under `~/.kube`, `~/.talos`, `~/Code`, `~/backups` | not run |
+| `proxmox-ssh` | an SSH login as `root` to the Proxmox host is refused | an SSH login as `root` works |
+| `recovery-share` | nothing is mounted at `/srv/alexandria-recovery` | the recovery export `192.168.0.189:/volume1/alexandria-recovery` is mounted there with filesystem `nfs` or `nfs4` |
+| `credential-files` | none of the listed credential files exists under `~/.kube`, `~/.talos`, `~/.config/alexandria/talos`, `~/Code` or `~/backups` | not run |
 | `database-port` | TCP 5432 of `db01` answers | not run |
 
-`standalone-ssh` and `proxmox-ssh` use OpenSSH `BatchMode=yes`. A refused connection, a three-second timeout, and an SSH permission error all count as refused. `credential-files` looks for `config*` and `*.config` in `~/.kube` and `~/.talos`, and for `vault.yml`, `bitwarden-vault.yml`, `*.tfstate*`, `*.tfvars`, and `alexandria-recovery-*.gpg` in `~/Code` and `~/backups`; it ignores `*.example` and `.terraform/`, opens no file, and prints paths only. `recovery-share` uses `findmnt` at the exact mountpoint, so a containing `/` does not count.
+The SSH probes use `-F /dev/null`, `BatchMode=yes`, a three-second connect timeout, `UpdateHostKeys=no`, `StrictHostKeyChecking=yes`, and no `ControlMaster` or `ControlPath` multiplexing. They read the operator account's `~/.ssh/known_hosts` and never add or update entries. Before running, establish trusted Host keys for `db01`, `obj01` and the Proxmox host in `~/.ssh/known_hosts` from fingerprints verified out of band, such as on the Proxmox/DSM console or an existing trusted record; for example, inspect the key presented by an interactive `ssh` session and compare its `ssh-keygen -lf` fingerprint before accepting it. A missing or wrong Host key exits `2` instead of counting as refusal. Only a real connection refusal, a three-second timeout, or an SSH login permission denial counts as refused; a local key or file permission error, an unresolved name and any other SSH failure exit `2`.
+
+`--control-tailnet-address` must be a valid IPv4 address and must not be in the LAN `192.168.0.0/24` (including `control01`'s LAN address and the other probed LAN targets); an invalid, LAN or duplicate target exits `2`. On `dev01`, `standalone-ssh` probes TCP port 22 so an open port fails even when SSH rejects authentication; on `control01` it requires a working login. `recovery-share` uses `findmnt` at the exact mountpoint and requires the documented export source and filesystem; a containing `/` or a different filesystem fails the check, and a `findmnt` error exits `2` instead of counting as nothing mounted.
+
+`credential-files` looks for `config*` and `*.config` in `~/.kube` and `~/.talos`, for `talosconfig` and `config*` in the canonical `~/.config/alexandria/talos` location, and for `vault.yml`, `bitwarden-vault.yml`, `*.tfstate*`, `*.tfvars` and `alexandria-recovery-*.gpg` in `~/Code` and `~/backups`; it ignores `*.example` and `.terraform/`, opens no file, and prints every matching path without truncation. Each endpoint in a grouped check is evaluated even when another endpoint returns an evaluation error, so one error does not hide another open path.
 
 ```bash
 python3 scripts/verify_boundary.py --machine dev01 \
@@ -734,7 +738,7 @@ python3 scripts/verify_boundary.py --machine control01 \
   --proxmox-host HOST --report docs/evidence/platform/
 ```
 
-The command prints one `PASS`, `FAIL`, or `ERROR` line per check it runs. It exits `0` when every check passes, `1` when a check fails, and `2` when a check cannot be evaluated (a missing or invalid argument, an unresolved name, a missing tool, or an unexpected probe error). Error precedence is `2`, then `1`, then `0`. On `control01` a refused required path fails its check. Neither `--proxmox-host` nor `--control-tailnet-address` is ever printed or written to the report; with `--report` the command writes a dated sanitized report named `<UTC compact timestamp>-boundary-<machine>.md`.
+The command prints one `PASS`, `FAIL`, or `ERROR` line per check it runs. It exits `0` when every check passes, `1` when a check fails, and `2` when a check cannot be evaluated (a missing or invalid argument, an unresolved name, a missing tool, a Host-key failure, or an unexpected probe error). Error precedence is `2`, then `1`, then `0`. On `control01` a refused required path fails its check. Neither `--proxmox-host` nor `--control-tailnet-address` is ever printed or written to the report, and the report directory path is not printed; diagnostics use fixed categories rather than raw SSH output. With `--report` the command writes a dated sanitized report named `<UTC compact timestamp>-boundary-<machine>.md`.
 
 ## Slow-test optimization (#176)
 

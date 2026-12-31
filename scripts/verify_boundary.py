@@ -25,33 +25,41 @@ KUBERNETES_API_ADDRESS = "192.168.0.10"
 DB01_ADDRESS = "192.168.0.15"
 OBJ01_ADDRESS = "192.168.0.16"
 CONTROL01_LAN_ADDRESS = "192.168.0.17"
+LAN_NETWORK = ipaddress.ip_network("192.168.0.0/24")
 RECOVERY_SHARE = "/srv/alexandria-recovery"
+RECOVERY_SHARE_SOURCE = "192.168.0.189:/volume1/alexandria-recovery"
+RECOVERY_SHARE_FSTYPES = ("nfs", "nfs4")
 PROBE_TIMEOUT = 3.0
 
 MACHINE_CHOICES = ("dev01", "control01")
-DEV01_CHECKS = (
-    "talos-api",
-    "kubernetes-api",
-    "standalone-ssh",
-    "control-ssh",
-    "proxmox-ssh",
-    "recovery-share",
-    "credential-files",
-    "database-port",
-)
-CONTROL01_CHECKS = (
-    "talos-api",
-    "kubernetes-api",
-    "standalone-ssh",
-    "proxmox-ssh",
-    "recovery-share",
-)
+MACHINE_EXPECTATIONS = {
+    "dev01": {
+        "talos-api": "refused",
+        "kubernetes-api": "refused",
+        "standalone-ssh": "port-refused",
+        "control-ssh": "refused",
+        "proxmox-ssh": "login-refused",
+        "recovery-share": "not-mounted",
+        "credential-files": "absent",
+        "database-port": "answers",
+    },
+    "control01": {
+        "talos-api": "answers",
+        "kubernetes-api": "answers",
+        "standalone-ssh": "login-works",
+        "proxmox-ssh": "login-works",
+        "recovery-share": "mounted",
+    },
+}
+DEV01_CHECKS = tuple(MACHINE_EXPECTATIONS["dev01"])
+CONTROL01_CHECKS = tuple(MACHINE_EXPECTATIONS["control01"])
 CHECKS_BY_MACHINE = {
     "dev01": DEV01_CHECKS,
     "control01": CONTROL01_CHECKS,
 }
 
 KUBE_CREDENTIAL_PATTERNS = ("config*", "*.config")
+TALOS_CONFIG_PATTERNS = ("talosconfig", "config*")
 OTHER_CREDENTIAL_PATTERNS = (
     "vault.yml",
     "bitwarden-vault.yml",
@@ -62,6 +70,7 @@ OTHER_CREDENTIAL_PATTERNS = (
 CREDENTIAL_ROOTS = (
     (".kube", KUBE_CREDENTIAL_PATTERNS),
     (".talos", KUBE_CREDENTIAL_PATTERNS),
+    (".config/alexandria/talos", TALOS_CONFIG_PATTERNS),
     ("Code", OTHER_CREDENTIAL_PATTERNS),
     ("backups", OTHER_CREDENTIAL_PATTERNS),
 )
@@ -86,6 +95,34 @@ TAILNET_NAME_CANDIDATE = re.compile(
     r"(?i)(?<![a-z0-9.-])(?:[a-z0-9-]+\.)+ts\.net\.?"
 )
 
+SSH_BASE_OPTIONS = (
+    "-F",
+    "/dev/null",
+    "-o",
+    "BatchMode=yes",
+    "-o",
+    "ConnectTimeout=3",
+    "-o",
+    "UpdateHostKeys=no",
+    "-o",
+    "ControlMaster=no",
+    "-o",
+    "ControlPath=none",
+    "-o",
+    "StrictHostKeyChecking=yes",
+)
+SSH_CONNECTION_REFUSED = re.compile(
+    r"^ssh: connect to host .+ port \d+: Connection refused$"
+)
+SSH_CONNECTION_TIMEOUT = re.compile(
+    r"^ssh: connect to host .+ port \d+: (?:Connection timed out|Operation timed out)$"
+)
+SSH_LOGIN_PERMISSION_DENIED = re.compile(
+    r"^(?:[^\s:]+@[^\s:]+: )?Permission denied \([^)]+\)\.?$"
+)
+
+VERDICT_EXIT_CODES = {"PASS": 0, "FAIL": 1, "ERROR": 2}
+
 
 class EvaluationError(Exception):
     """A probe could not establish an answer (exit 2)."""
@@ -107,10 +144,7 @@ def _redact_argument_values(text: str, sensitive: list[str]) -> str:
     for value in sorted(set(sensitive), key=len, reverse=True):
         if not value:
             continue
-        pattern = (
-            rf"(?<![A-Za-z0-9_-]){re.escape(value)}(?![A-Za-z0-9_-])"
-        )
-        text = re.sub(pattern, "[redacted]", text, flags=re.IGNORECASE)
+        text = re.sub(re.escape(value), "[redacted]", text, flags=re.IGNORECASE)
     return text
 
 
@@ -155,9 +189,11 @@ def sanitize_text(text: str, sensitive: list[str]) -> str:
     return text
 
 
-def sanitize_detail(text: str, sensitive: list[str], limit: int = 240) -> str:
+def sanitize_detail(
+    text: str, sensitive: list[str], limit: int | None = None
+) -> str:
     cleaned = sanitize_text(str(text), sensitive).replace("\n", " ").strip()
-    if len(cleaned) > limit:
+    if limit is not None and len(cleaned) > limit:
         return cleaned[: limit - 3] + "..."
     return cleaned
 
@@ -248,10 +284,7 @@ def ssh_login(
     """Classify an SSH login as works or refused; other errors are evaluation errors."""
     argv = [
         "ssh",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=3",
+        *SSH_BASE_OPTIONS,
         f"{user}@{host}",
         "true",
     ]
@@ -272,54 +305,50 @@ def ssh_login(
         raise EvaluationError(f"ssh could not run ({type(error).__name__})") from error
     if result.returncode == 0:
         return "works"
-    text = ((result.stderr or "") + "\n" + (result.stdout or "")).lower()
-    unresolved = (
-        "could not resolve hostname",
-        "name or service not known",
-        "temporary failure in name resolution",
-        "no address associated with hostname",
-        "nodename nor servname provided",
-    )
-    if any(marker in text for marker in unresolved):
-        raise EvaluationError("could not resolve name")
-    refused = (
-        "permission denied",
-        "connection refused",
-        "connection timed out",
-        "operation timed out",
-        "timed out",
-    )
-    if any(marker in text for marker in refused):
+    lines = [line.strip() for line in (result.stderr or "").splitlines()]
+    for line in lines:
+        if line.lower().startswith("ssh: could not resolve hostname "):
+            raise EvaluationError("could not resolve name")
+        if "host key verification failed" in line.lower():
+            raise EvaluationError("ssh host key verification failed")
+    if any(SSH_LOGIN_PERMISSION_DENIED.match(line) for line in lines):
         return "refused"
-    first_line = next(
-        (
-            line.strip()
-            for line in (result.stderr or "").splitlines()
-            if line.strip()
-        ),
-        "",
-    )
-    detail = f"ssh failed (exit code {result.returncode})"
-    if first_line:
-        detail += f": {first_line[:160]}"
-    raise EvaluationError(detail)
+    if any(SSH_CONNECTION_REFUSED.match(line) for line in lines):
+        return "refused"
+    if any(SSH_CONNECTION_TIMEOUT.match(line) for line in lines):
+        return "refused"
+    raise EvaluationError("ssh probe failed (unexpected error)")
 
 
-def _findmnt_mounted(env: dict[str, str] | None) -> bool:
+def _findmnt_state(env: dict[str, str] | None) -> str:
     result = _run_command(
-        ["findmnt", "-n", "-o", "TARGET", "--mountpoint", RECOVERY_SHARE],
+        [
+            "findmnt",
+            "-n",
+            "-o",
+            "TARGET,SOURCE,FSTYPE",
+            "--mountpoint",
+            RECOVERY_SHARE,
+        ],
         env,
     )
-    if result.returncode == 0:
-        targets = [
-            line.split()[0]
-            for line in (result.stdout or "").splitlines()
-            if line.split()
-        ]
-        return RECOVERY_SHARE in targets
     if result.returncode == 1:
-        return False
-    raise EvaluationError(f"findmnt failed (exit code {result.returncode})")
+        if (result.stderr or "").strip() or (result.stdout or "").strip():
+            raise EvaluationError("findmnt failed (exit code 1)")
+        return "not-mounted"
+    if result.returncode != 0:
+        raise EvaluationError(f"findmnt failed (exit code {result.returncode})")
+    for line in (result.stdout or "").splitlines():
+        fields = line.split()
+        if not fields or fields[0] != RECOVERY_SHARE:
+            continue
+        if len(fields) < 3:
+            raise EvaluationError("findmnt output could not be parsed")
+        _target, source, fstype = fields[:3]
+        if source == RECOVERY_SHARE_SOURCE and fstype in RECOVERY_SHARE_FSTYPES:
+            return "mounted"
+        return "unexpected"
+    return "not-mounted"
 
 
 def _display_path(path: Path, home: Path) -> str:
@@ -330,18 +359,18 @@ def _display_path(path: Path, home: Path) -> str:
     return "~/" + relative.as_posix()
 
 
-def find_credential_files(home: Path) -> list[str]:
+def _scan_credential_files(home: Path) -> tuple[list[str], list[str]]:
     found: list[str] = []
-
-    def onerror(error: OSError) -> None:
-        raise EvaluationError(
-            f"cannot inspect credential directory ({type(error).__name__})"
-        ) from error
+    errors: list[str] = []
 
     for relative_root, patterns in CREDENTIAL_ROOTS:
         base = home / relative_root
         if not base.is_dir():
             continue
+
+        def onerror(_error: OSError, label: str = relative_root) -> None:
+            errors.append(f"cannot inspect credential directory ~/{label}")
+
         for directory, dirnames, filenames in os.walk(
             base, topdown=True, onerror=onerror, followlinks=False
         ):
@@ -358,7 +387,14 @@ def find_credential_files(home: Path) -> list[str]:
                 found.append(
                     _display_path(Path(directory) / filename, home)
                 )
-    return sorted(set(found))
+    return sorted(set(found)), errors
+
+
+def find_credential_files(home: Path) -> list[str]:
+    found, errors = _scan_credential_files(home)
+    if errors:
+        raise EvaluationError("; ".join(errors))
+    return found
 
 
 class Boundary:
@@ -373,135 +409,229 @@ class Boundary:
         tcp_probe: Callable[[str, int, float], bool],
     ) -> None:
         self.machine = machine
+        self.expectations = MACHINE_EXPECTATIONS[machine]
         self.proxmox_host = proxmox_host
         self.control_tailnet_address = control_tailnet_address
         self.home = home
         self.env = env
         self.tcp_probe = tcp_probe
 
+    def expectation(self, check: str) -> str:
+        return self.expectations[check]
+
     def tcp(self, address: str, port: int) -> bool:
         return _tcp_answer(self.tcp_probe, address, port)
 
     def checks(self) -> dict[str, Callable[[], tuple[bool, str]]]:
-        checks: dict[str, Callable[[], tuple[bool, str]]] = {
+        mapping: dict[str, Callable[[], tuple[bool, str]]] = {
             "talos-api": self.check_talos_api,
             "kubernetes-api": self.check_kubernetes_api,
             "standalone-ssh": self.check_standalone_ssh,
+            "control-ssh": self.check_control_ssh,
             "proxmox-ssh": self.check_proxmox_ssh,
             "recovery-share": self.check_recovery_share,
+            "credential-files": self.check_credential_files,
+            "database-port": self.check_database_port,
         }
-        if self.machine == "dev01":
-            checks["control-ssh"] = self.check_control_ssh
-            checks["credential-files"] = self.check_credential_files
-            checks["database-port"] = self.check_database_port
-        return checks
+        return {
+            name: mapping[name] for name in CHECKS_BY_MACHINE[self.machine]
+        }
 
-    def check_talos_api(self) -> tuple[bool, str]:
-        problems: list[str] = []
-        for address in TALOS_NODES:
-            answers = self.tcp(address, 50000)
-            if self.machine == "dev01":
-                if answers:
-                    problems.append(
-                        f"{address}:50000 answered; expected refused"
-                    )
-            elif not answers:
-                problems.append(f"{address}:50000 refused; expected answer")
+    @staticmethod
+    def _combine(
+        problems: list[str], errors: list[str], success_detail: str
+    ) -> tuple[bool, str]:
+        if errors:
+            raise EvaluationError("; ".join(problems + errors))
         if problems:
             return False, "; ".join(problems)
-        if self.machine == "dev01":
-            return (
-                True,
-                "port 50000 refused on all three Nodes "
-                f"({', '.join(TALOS_NODES)})",
-            )
-        return (
-            True,
-            "port 50000 answered on all three Nodes "
-            f"({', '.join(TALOS_NODES)})",
+        return True, success_detail
+
+    def _tcp_targets(
+        self,
+        check: str,
+        targets: tuple[tuple[str, str, int], ...],
+    ) -> tuple[list[str], list[str]]:
+        expect_answer = self.expectation(check) == "answers"
+        problems: list[str] = []
+        errors: list[str] = []
+        for label, address, port in targets:
+            try:
+                answers = self.tcp(address, port)
+            except EvaluationError as error:
+                errors.append(f"{label}:{port} could not be evaluated ({error})")
+                continue
+            if expect_answer:
+                if not answers:
+                    problems.append(
+                        f"{label}:{port} refused; expected answer"
+                    )
+            elif answers:
+                problems.append(
+                    f"{label}:{port} answered; expected refused"
+                )
+        return problems, errors
+
+    def _ssh_targets(
+        self,
+        targets: tuple[tuple[str, str, str], ...],
+        *,
+        expect_works: bool,
+    ) -> tuple[list[str], list[str]]:
+        problems: list[str] = []
+        errors: list[str] = []
+        for label, user, host in targets:
+            try:
+                outcome = ssh_login(user, host, self.env)
+            except EvaluationError as error:
+                errors.append(f"{label} login could not be evaluated ({error})")
+                continue
+            if expect_works:
+                if outcome != "works":
+                    problems.append(
+                        f"{label} login refused; expected it to work"
+                    )
+            elif outcome != "refused":
+                problems.append(f"{label} login worked; expected refused")
+        return problems, errors
+
+    def check_talos_api(self) -> tuple[bool, str]:
+        targets = tuple(
+            (address, address, 50000) for address in TALOS_NODES
+        )
+        problems, errors = self._tcp_targets("talos-api", targets)
+        expect_answer = self.expectation("talos-api") == "answers"
+        word = "answered" if expect_answer else "refused"
+        return self._combine(
+            problems,
+            errors,
+            f"port 50000 {word} on all three Nodes ({', '.join(TALOS_NODES)})",
         )
 
     def check_kubernetes_api(self) -> tuple[bool, str]:
-        answers = self.tcp(KUBERNETES_API_ADDRESS, 6443)
-        label = f"{KUBERNETES_API_ADDRESS}:6443"
-        if self.machine == "dev01":
-            if answers:
-                return False, f"{label} answered; expected refused"
-            return True, f"{label} refused"
-        if not answers:
-            return False, f"{label} refused; expected answer"
-        return True, f"{label} answered"
+        targets = (
+            (KUBERNETES_API_ADDRESS, KUBERNETES_API_ADDRESS, 6443),
+        )
+        problems, errors = self._tcp_targets("kubernetes-api", targets)
+        expect_answer = self.expectation("kubernetes-api") == "answers"
+        word = "answered" if expect_answer else "refused"
+        return self._combine(
+            problems,
+            errors,
+            f"{KUBERNETES_API_ADDRESS}:6443 {word}",
+        )
 
     def check_standalone_ssh(self) -> tuple[bool, str]:
-        problems: list[str] = []
-        for name, address in (
-            ("db01", DB01_ADDRESS),
-            ("obj01", OBJ01_ADDRESS),
-        ):
-            outcome = ssh_login("justin", address, self.env)
-            if self.machine == "dev01":
-                if outcome != "refused":
-                    problems.append(
-                        f"{name} login worked; expected refused"
-                    )
-            elif outcome != "works":
-                problems.append(f"{name} login refused; expected it to work")
-        if problems:
-            return False, "; ".join(problems)
-        if self.machine == "dev01":
-            return True, "SSH logins to db01 and obj01 refused"
-        return True, "SSH logins to db01 and obj01 work"
+        if self.expectation("standalone-ssh") == "port-refused":
+            targets = (
+                ("db01", DB01_ADDRESS, 22),
+                ("obj01", OBJ01_ADDRESS, 22),
+            )
+            problems, errors = self._tcp_targets(
+                "standalone-ssh", targets
+            )
+            return self._combine(
+                problems,
+                errors,
+                "port 22 refused on db01 and obj01",
+            )
+        targets = (
+            ("db01", "justin", DB01_ADDRESS),
+            ("obj01", "justin", OBJ01_ADDRESS),
+        )
+        problems, errors = self._ssh_targets(targets, expect_works=True)
+        return self._combine(
+            problems,
+            errors,
+            "SSH logins to db01 and obj01 work",
+        )
 
     def check_control_ssh(self) -> tuple[bool, str]:
-        problems: list[str] = []
+        if self.control_tailnet_address is None:
+            raise EvaluationError("control tailnet address is missing")
         targets = (
-            ("control01 LAN address", CONTROL01_LAN_ADDRESS),
-            ("control01 tailnet address", self.control_tailnet_address),
+            ("control01 LAN address", CONTROL01_LAN_ADDRESS, 22),
+            (
+                "control01 tailnet address",
+                self.control_tailnet_address,
+                22,
+            ),
         )
-        for label, address in targets:
-            if not address:
-                raise EvaluationError("control tailnet address is missing")
-            if self.tcp(address, 22):
-                problems.append(f"{label}:22 answered; expected refused")
-        if problems:
-            return False, "; ".join(problems)
-        return True, "port 22 refused on both control01 addresses (LAN and tailnet)"
+        problems, errors = self._tcp_targets("control-ssh", targets)
+        return self._combine(
+            problems,
+            errors,
+            "port 22 refused on both control01 addresses (LAN and tailnet)",
+        )
 
     def check_proxmox_ssh(self) -> tuple[bool, str]:
-        outcome = ssh_login("root", self.proxmox_host, self.env)
-        if self.machine == "dev01":
-            if outcome != "refused":
-                return False, "Proxmox host root login worked; expected refused"
-            return True, "Proxmox host root login refused"
-        if outcome != "works":
-            return False, "Proxmox host root login refused; expected it to work"
-        return True, "Proxmox host root login works"
+        expect_works = self.expectation("proxmox-ssh") == "login-works"
+        problems, errors = self._ssh_targets(
+            (("Proxmox host root", "root", self.proxmox_host),),
+            expect_works=expect_works,
+        )
+        word = "works" if expect_works else "refused"
+        return self._combine(
+            problems,
+            errors,
+            f"Proxmox host root login {word}",
+        )
 
     def check_recovery_share(self) -> tuple[bool, str]:
-        mounted = _findmnt_mounted(self.env)
-        if self.machine == "dev01":
-            if mounted:
+        state = _findmnt_state(self.env)
+        if self.expectation("recovery-share") == "not-mounted":
+            if state == "not-mounted":
+                return True, f"nothing mounted at {RECOVERY_SHARE}"
+            if state == "unexpected":
                 return (
                     False,
-                    f"mounted at {RECOVERY_SHARE}; expected nothing mounted",
+                    f"another filesystem mounted at {RECOVERY_SHARE}; "
+                    "expected nothing mounted",
                 )
-            return True, f"nothing mounted at {RECOVERY_SHARE}"
-        if not mounted:
-            return False, f"nothing mounted at {RECOVERY_SHARE}; expected mounted"
-        return True, f"mounted at {RECOVERY_SHARE}"
+            return (
+                False,
+                f"recovery export mounted at {RECOVERY_SHARE}; "
+                "expected nothing mounted",
+            )
+        if state == "mounted":
+            return True, f"recovery export mounted at {RECOVERY_SHARE}"
+        if state == "unexpected":
+            return (
+                False,
+                f"unexpected filesystem mounted at {RECOVERY_SHARE}; "
+                "expected the recovery export",
+            )
+        return (
+            False,
+            f"nothing mounted at {RECOVERY_SHARE}; expected recovery export",
+        )
 
     def check_credential_files(self) -> tuple[bool, str]:
         if self.home is None:
             raise EvaluationError("cannot determine home directory")
-        files = find_credential_files(self.home)
+        files, errors = _scan_credential_files(self.home)
+        if errors:
+            detail = "; ".join(errors)
+            if files:
+                detail = (
+                    "credential files present: "
+                    + ", ".join(files)
+                    + "; "
+                    + detail
+                )
+            raise EvaluationError(detail)
         if files:
             return False, "credential files present: " + ", ".join(files)
         return True, "no credential files found"
 
     def check_database_port(self) -> tuple[bool, str]:
-        if not self.tcp(DB01_ADDRESS, 5432):
-            return False, f"db01 ({DB01_ADDRESS}):5432 refused; expected answer"
-        return True, f"db01 ({DB01_ADDRESS}):5432 answered"
+        targets = ((f"db01 ({DB01_ADDRESS})", DB01_ADDRESS, 5432),)
+        problems, errors = self._tcp_targets("database-port", targets)
+        return self._combine(
+            problems,
+            errors,
+            f"db01 ({DB01_ADDRESS}):5432 answered",
+        )
 
 
 def _source_revision(root: Path) -> str:
@@ -532,6 +662,14 @@ def _evaluate(
     return CheckResult(name, "PASS" if passed else "FAIL", detail)
 
 
+def _verdict(results: list[CheckResult]) -> str:
+    if any(result.result == "ERROR" for result in results):
+        return "ERROR"
+    if any(result.result == "FAIL" for result in results):
+        return "FAIL"
+    return "PASS"
+
+
 def build_report(
     *,
     machine: str,
@@ -540,13 +678,8 @@ def build_report(
     root: Path,
     results: list[CheckResult],
     sensitive: list[str],
-) -> tuple[str, str]:
-    if any(result.result == "ERROR" for result in results):
-        final = "ERROR"
-    elif any(result.result == "FAIL" for result in results):
-        final = "FAIL"
-    else:
-        final = "PASS"
+    verdict: str,
+) -> str:
     source_revision = sanitize_detail(_source_revision(root), sensitive)
     lines = [
         "# Boundary verification report",
@@ -564,8 +697,8 @@ def build_report(
     for result in results:
         detail = sanitize_detail(result.detail, sensitive).replace("|", "\\|")
         lines.append(f"| {result.check} | {result.result} | {detail} |")
-    lines.extend(["", "## Final result", "", f"- {machine}: {final}", ""])
-    return "\n".join(lines), final
+    lines.extend(["", "## Final result", "", f"- {machine}: {verdict}", ""])
+    return "\n".join(lines)
 
 
 def run(
@@ -632,7 +765,29 @@ def run(
                 file=sys.stderr,
             )
             return 2
-        control_tailnet_address: str | None = args.control_tailnet_address
+        try:
+            tailnet_address = ipaddress.IPv4Address(
+                args.control_tailnet_address
+            )
+        except ValueError:
+            print(
+                sanitize_text(
+                    "ERROR: --control-tailnet-address must be a valid IPv4 address",
+                    sensitive,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        if tailnet_address in LAN_NETWORK:
+            print(
+                sanitize_text(
+                    "ERROR: --control-tailnet-address must not be a LAN address",
+                    sensitive,
+                ),
+                file=sys.stderr,
+            )
+            return 2
+        control_tailnet_address: str | None = str(tailnet_address)
     else:
         control_tailnet_address = None
 
@@ -672,22 +827,19 @@ def run(
     for result in results:
         print(f"{result.result} {result.check}: {result.detail}")
 
-    if any(result.result == "ERROR" for result in results):
-        exit_code = 2
-    elif any(result.result == "FAIL" for result in results):
-        exit_code = 1
-    else:
-        exit_code = 0
+    verdict = _verdict(results)
+    exit_code = VERDICT_EXIT_CODES[verdict]
 
     if args.report is not None:
         duration_seconds = time.monotonic() - started
-        report_text, _final = build_report(
+        report_text = build_report(
             machine=args.machine,
             timestamp=timestamp,
             duration_seconds=duration_seconds,
             root=root,
             results=results,
             sensitive=sensitive,
+            verdict=verdict,
         )
         report_name = (
             f"{timestamp.strftime('%Y%m%dT%H%M%SZ')}-boundary-{args.machine}.md"
@@ -696,13 +848,13 @@ def run(
         try:
             args.report.mkdir(parents=True, exist_ok=True)
             report_path.write_text(report_text, encoding="utf-8")
-        except OSError as error:
+        except OSError:
             print(
-                sanitize_text(f"ERROR: cannot write report: {error}", sensitive),
+                sanitize_text("ERROR: cannot write report", sensitive),
                 file=sys.stderr,
             )
             return 2
-        print("Report: " + sanitize_text(str(report_path), sensitive))
+        print(f"Report written: {report_name}")
     return exit_code
 
 

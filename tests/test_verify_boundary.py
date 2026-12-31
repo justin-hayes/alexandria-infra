@@ -20,6 +20,7 @@ SCRIPT = ROOT / "scripts/verify_boundary.py"
 
 PROXMOX_HOST = "192.168.0.99"
 TAILNET_ADDRESS = "100.64.0.222"
+RECOVERY_SOURCE = "192.168.0.189:/volume1/alexandria-recovery"
 
 SSH_STUB = """#!/bin/sh
 target=""
@@ -40,8 +41,11 @@ case "$mode" in
   works) exit 0 ;;
   refused) printf 'ssh: connect to host %s port 22: Connection refused\\n' "$target" >&2; exit 255 ;;
   permission) printf 'Permission denied (publickey).\\n' >&2; exit 255 ;;
+  permission-prefixed) printf 'justin@%s: Permission denied (publickey).\\n' "$target" >&2; exit 255 ;;
   timeout) printf 'ssh: connect to host %s port 22: Connection timed out\\n' "$target" >&2; exit 255 ;;
   unresolved) printf 'ssh: Could not resolve hostname %s: Name or service not known\\n' "$target" >&2; exit 255 ;;
+  local-permission) printf 'Load key "/home/justin/.ssh/id_ed25519": Permission denied\\n' >&2; exit 255 ;;
+  hostkey) printf 'Host key verification failed.\\n' >&2; exit 255 ;;
   error) printf 'unexpected ssh failure for %s\\n' "$target" >&2; exit 255 ;;
   *) printf 'unknown stub mode %s\\n' "$mode" >&2; exit 255 ;;
 esac
@@ -52,9 +56,13 @@ if [ -n "${FINDMNT_LOG:-}" ]; then
   printf '%s\\n' "$*" >> "$FINDMNT_LOG"
 fi
 case "${STUB_FINDMNT:-not-mounted}" in
-  mounted) printf '/srv/alexandria-recovery\\n'; exit 0 ;;
-  containing) printf '/\\n'; exit 0 ;;
+  mounted) printf '/srv/alexandria-recovery %s nfs4\\n' "$STUB_RECOVERY_SOURCE"; exit 0 ;;
+  mounted-nfs) printf '/srv/alexandria-recovery %s nfs\\n' "$STUB_RECOVERY_SOURCE"; exit 0 ;;
+  containing) printf '/ /dev/sda1 ext4\\n'; exit 0 ;;
+  wrong-source) printf '/srv/alexandria-recovery 192.168.0.99:/export nfs4\\n'; exit 0 ;;
+  wrong-fstype) printf '/srv/alexandria-recovery %s ext4\\n' "$STUB_RECOVERY_SOURCE"; exit 0 ;;
   not-mounted) exit 1 ;;
+  ambiguous-error) printf 'findmnt: permission denied reading mounts\\n' >&2; exit 1 ;;
   error) printf 'unexpected findmnt failure\\n' >&2; exit 2 ;;
   *) printf 'unknown findmnt stub mode\\n' >&2; exit 2 ;;
 esac
@@ -65,6 +73,8 @@ DEV01_OUTCOMES = {
     ("192.168.0.11", 50000): False,
     ("192.168.0.12", 50000): False,
     ("192.168.0.10", 6443): False,
+    ("192.168.0.15", 22): False,
+    ("192.168.0.16", 22): False,
     ("192.168.0.17", 22): False,
     (TAILNET_ADDRESS, 22): False,
     ("192.168.0.15", 5432): True,
@@ -93,6 +103,15 @@ CONTROL01_CHECKS = (
     "standalone-ssh",
     "proxmox-ssh",
     "recovery-share",
+)
+
+SSH_REQUIRED_OPTIONS = (
+    "BatchMode=yes",
+    "ConnectTimeout=3",
+    "UpdateHostKeys=no",
+    "ControlMaster=no",
+    "ControlPath=none",
+    "StrictHostKeyChecking=yes",
 )
 
 
@@ -172,6 +191,12 @@ class VerifyBoundaryTests(unittest.TestCase):
         path.write_text(content, encoding="utf-8")
         path.chmod(0o755)
 
+    def assert_ssh_read_only_options(self, lines: list[str]) -> None:
+        for line in lines:
+            self.assertIn("-F /dev/null", line)
+            for option in SSH_REQUIRED_OPTIONS:
+                self.assertIn(f"-o {option}", line)
+
     def run_boundary(
         self,
         machine: str,
@@ -215,6 +240,7 @@ class VerifyBoundaryTests(unittest.TestCase):
             if findmnt is not None
             else ("not-mounted" if machine == "dev01" else "mounted")
         )
+        env["STUB_RECOVERY_SOURCE"] = RECOVERY_SOURCE
         env["SSH_LOG"] = str(self.ssh_log)
         env["FINDMNT_LOG"] = str(self.findmnt_log)
 
@@ -229,6 +255,7 @@ class VerifyBoundaryTests(unittest.TestCase):
         self.tcp_calls = []
         closed_port = closed_loopback_port()
         with LocalListener() as open_port:
+
             def tcp_probe(address: str, port: int, timeout: float) -> bool:
                 self.tcp_calls.append((address, port, timeout))
                 outcome = base.get((address, port))
@@ -248,7 +275,9 @@ class VerifyBoundaryTests(unittest.TestCase):
                     )
                 if outcome == "error":
                     raise OSError(errno.EHOSTUNREACH, "No route to host")
-                raise AssertionError(f"no stub outcome for {address}:{port}")
+                raise AssertionError(
+                    f"no stub outcome for {address}:{port}"
+                )
 
             stdout = io.StringIO()
             stderr = io.StringIO()
@@ -318,12 +347,12 @@ class VerifyBoundaryTests(unittest.TestCase):
             (
                 "standalone-ssh-db01",
                 "standalone-ssh",
-                {"ssh": {"DB01": "works"}},
+                {"overrides": {("192.168.0.15", 22): True}},
             ),
             (
                 "standalone-ssh-obj01",
                 "standalone-ssh",
-                {"ssh": {"OBJ01": "works"}},
+                {"overrides": {("192.168.0.16", 22): True}},
             ),
             (
                 "control-ssh-lan",
@@ -406,12 +435,28 @@ class VerifyBoundaryTests(unittest.TestCase):
                 )
                 self.assertNotIn(TAILNET_ADDRESS, output + stderr)
 
+    def test_dev01_standalone_ssh_checks_tcp_not_login(self) -> None:
+        code, output, stderr = self.run_boundary(
+            "dev01",
+            overrides={("192.168.0.15", 22): True},
+            ssh={"DB01": "permission", "OBJ01": "permission"},
+        )
+        self.assertEqual(code, 1, output + stderr)
+        self.assertIn("FAIL standalone-ssh:", output)
+        self.assertIn("db01:22 answered; expected refused", output)
+        ssh_log = self.ssh_log.read_text(encoding="utf-8")
+        self.assertNotIn("192.168.0.15", ssh_log)
+        self.assertNotIn("192.168.0.16", ssh_log)
+        self.assertIn(f"root@{PROXMOX_HOST}", ssh_log)
+
     def test_timeout_counts_as_refused(self) -> None:
         dev01_timeouts = {
             ("192.168.0.10", 50000): "timeout",
             ("192.168.0.11", 50000): "timeout",
             ("192.168.0.12", 50000): "timeout",
             ("192.168.0.10", 6443): "timeout",
+            ("192.168.0.15", 22): "timeout",
+            ("192.168.0.16", 22): "timeout",
             ("192.168.0.17", 22): "timeout",
             (TAILNET_ADDRESS, 22): "timeout",
             ("192.168.0.15", 5432): True,
@@ -419,7 +464,7 @@ class VerifyBoundaryTests(unittest.TestCase):
         code, output, stderr = self.run_boundary(
             "dev01",
             outcomes=dev01_timeouts,
-            ssh={"DB01": "timeout", "OBJ01": "timeout", "PROXMOX": "timeout"},
+            ssh={"PROXMOX": "timeout"},
         )
         self.assertEqual(code, 0, output + stderr)
         self.assertNotIn("ERROR ", output)
@@ -470,8 +515,58 @@ class VerifyBoundaryTests(unittest.TestCase):
         self.assertEqual(code, 2, output + stderr)
         self.assertIn("ERROR proxmox-ssh:", output)
 
+        code, output, stderr = self.run_boundary(
+            "control01", ssh={"DB01": "unresolved"}
+        )
+        self.assertEqual(code, 2, output + stderr)
+        self.assertIn("ERROR standalone-ssh:", output)
+
+    def test_strict_ssh_error_classification(self) -> None:
+        for mode in ("local-permission", "hostkey", "error"):
+            with self.subTest(mode=mode):
+                code, output, stderr = self.run_boundary(
+                    "dev01", ssh={"PROXMOX": mode}
+                )
+                self.assertEqual(code, 2, output + stderr)
+                self.assertIn("ERROR proxmox-ssh:", output)
+                self.assertNotIn("PASS proxmox-ssh", output)
+                self.assertNotIn("Load key", output + stderr)
+                self.assertNotIn("Host key verification failed.", output + stderr)
+                self.assertNotIn("unexpected ssh failure", output + stderr)
+                self.assertNotIn(PROXMOX_HOST, output + stderr)
+
+        code, output, stderr = self.run_boundary(
+            "control01", ssh={"DB01": "local-permission"}
+        )
+        self.assertEqual(code, 2, output + stderr)
+        self.assertIn("ERROR standalone-ssh:", output)
+
+        code, output, stderr = self.run_boundary(
+            "control01", ssh={"DB01": "permission"}
+        )
+        self.assertEqual(code, 1, output + stderr)
+        self.assertIn("FAIL standalone-ssh:", output)
+
+        code, output, stderr = self.run_boundary(
+            "dev01", ssh={"PROXMOX": "permission-prefixed"}
+        )
+        self.assertEqual(code, 0, output + stderr)
+        self.assertIn("PASS proxmox-ssh", output)
+
+        code, output, stderr = self.run_boundary(
+            "control01", ssh={"OBJ01": "timeout"}
+        )
+        self.assertEqual(code, 1, output + stderr)
+        self.assertIn("FAIL standalone-ssh:", output)
+
     def test_missing_ssh_exits_two(self) -> None:
         code, output, stderr = self.run_boundary("dev01", no_ssh=True)
+        self.assertEqual(code, 2, output + stderr)
+        self.assertIn("ERROR proxmox-ssh:", output)
+        self.assertIn("PASS standalone-ssh:", output)
+        self.assertNotIn("ERROR standalone-ssh", output)
+
+        code, output, stderr = self.run_boundary("control01", no_ssh=True)
         self.assertEqual(code, 2, output + stderr)
         self.assertIn("ERROR standalone-ssh:", output)
         self.assertIn("ERROR proxmox-ssh:", output)
@@ -485,8 +580,18 @@ class VerifyBoundaryTests(unittest.TestCase):
                 {"overrides": {("192.168.0.17", 22): "error"}},
                 "control-ssh",
             ),
-            ("ssh", {"ssh": {"DB01": "error"}}, "standalone-ssh"),
+            (
+                "standalone-tcp",
+                {"overrides": {("192.168.0.15", 22): "error"}},
+                "standalone-ssh",
+            ),
+            ("ssh", {"ssh": {"PROXMOX": "error"}}, "proxmox-ssh"),
             ("findmnt", {"findmnt": "error"}, "recovery-share"),
+            (
+                "findmnt-ambiguous",
+                {"findmnt": "ambiguous-error"},
+                "recovery-share",
+            ),
         ]
         for label, kwargs, check in cases:
             with self.subTest(label=label):
@@ -537,6 +642,34 @@ class VerifyBoundaryTests(unittest.TestCase):
         self.assertIn("ERROR", result.stderr)
         self.assertNotIn("Traceback", result.stdout + result.stderr)
 
+    def test_invalid_control_tailnet_address_exits_two(self) -> None:
+        invalid_values = (
+            "not-an-ip",
+            "256.0.0.1",
+            "100.64.0.999",
+            "::1",
+            "192.168.0.10",
+            "192.168.0.15",
+            "192.168.0.17",
+            "192.168.0.99",
+        )
+        for value in invalid_values:
+            with self.subTest(value=value):
+                argv = [
+                    "--machine",
+                    "dev01",
+                    "--proxmox-host",
+                    PROXMOX_HOST,
+                    "--control-tailnet-address",
+                    value,
+                ]
+                code, output, stderr = self.run_raw(argv)
+                self.assertEqual(code, 2, output + stderr)
+                self.assertIn("ERROR", stderr)
+                self.assertNotIn(value, output + stderr)
+                self.assertNotIn(PROXMOX_HOST, output + stderr)
+                self.assertNotIn("Traceback", output + stderr)
+
     def test_unrecognized_argument_does_not_print_value(self) -> None:
         secret_typo_value = "typo-secret-host.invalid"
         code, output, stderr = self.run_raw(
@@ -570,16 +703,44 @@ class VerifyBoundaryTests(unittest.TestCase):
         self.assertNotIn("proxmox ", output.lower())
         report_text = next(report_dir.glob("*.md")).read_text(encoding="utf-8")
         self.assertIn("| proxmox-ssh | PASS |", report_text)
+        self.assertNotIn(str(report_dir), output + stderr + report_text)
         self.assertEqual(
             self.boundary.sanitize_detail(
                 "failed for 192.168.0.99.", [PROXMOX_HOST]
             ),
             "failed for [redacted].",
         )
-        self.assertIn(
-            "proxmox-ssh",
-            self.boundary.sanitize_detail("proxmox-ssh proxmox", ["proxmox"]),
+        self.assertEqual(
+            self.boundary.sanitize_detail(
+                "pve.example.invalid-report", ["pve.example.invalid"]
+            ),
+            "[redacted]-report",
         )
+
+    def test_report_directory_containing_hostname_is_not_printed(self) -> None:
+        host = "pve.example.invalid"
+        report_dir = self.tmp / f"{host}-report"
+        code, output, stderr = self.run_boundary(
+            "dev01", proxmox_host=host, report=report_dir
+        )
+        self.assertEqual(code, 0, output + stderr)
+        report_path = next(report_dir.glob("*.md"))
+        report_text = report_path.read_text(encoding="utf-8")
+        for text in (output, stderr, report_text):
+            self.assertNotIn(host, text)
+        self.assertNotIn(str(report_dir), output + stderr)
+        self.assertIn(f"Report written: {report_path.name}", output)
+
+        blocked = self.tmp / f"{host}-blocked"
+        blocked.write_text("not a directory", encoding="utf-8")
+        code, output, stderr = self.run_boundary(
+            "dev01", proxmox_host=host, report=blocked
+        )
+        self.assertEqual(code, 2, output + stderr)
+        self.assertIn("ERROR: cannot write report", stderr)
+        for text in (output, stderr):
+            self.assertNotIn(host, text)
+            self.assertNotIn(str(blocked), text)
 
     def test_dev01_all_paths_closed_but_database_port_closed_exits_one(self) -> None:
         code, output, stderr = self.run_boundary(
@@ -663,6 +824,8 @@ class VerifyBoundaryTests(unittest.TestCase):
             ".kube/other.config",
             ".talos/config",
             ".talos/talos.config",
+            ".config/alexandria/talos/talosconfig",
+            ".config/alexandria/talos/config.yaml",
             "Code/project/vault.yml",
             "Code/project/bitwarden-vault.yml",
             "Code/project/terraform.tfstate",
@@ -676,6 +839,7 @@ class VerifyBoundaryTests(unittest.TestCase):
         ignored = [
             ".kube/config.example",
             ".talos/config.yaml.example",
+            ".config/alexandria/talos/talosconfig.example",
             "Code/project/vault.yml.example",
             "Code/project/terraform.tfvars.example",
             "Code/.terraform/terraform.tfvars",
@@ -698,6 +862,7 @@ class VerifyBoundaryTests(unittest.TestCase):
         self.assertEqual(code, 1, output + stderr)
         self.assertIn("FAIL credential-files:", output)
         self.assertIn("credential files present: ~/", output)
+        self.assertIn("~/.config/alexandria/talos/talosconfig", output)
         self.assertNotIn(sentinel, output + stderr)
         self.assertNotIn("~/Code/.terraform/", output)
         self.assertNotIn("~/.kube/config.example", output)
@@ -714,23 +879,155 @@ class VerifyBoundaryTests(unittest.TestCase):
         self.assertEqual(code, 0, output + stderr)
         self.assertIn("PASS credential-files:", output)
 
+    def test_credential_files_prints_all_paths_without_truncation(self) -> None:
+        home = self.tmp / "many-credentials"
+        matching = [
+            ".kube/config",
+            ".talos/config",
+            ".config/alexandria/talos/talosconfig",
+            "backups/vault.yml",
+        ]
+        for index in range(10):
+            matching.append(
+                f"Code/{'long-directory-name-' * 4}{index:02d}/vault.yml"
+            )
+        sentinel = "CREDENTIAL_FILE_CONTENT_SENTINEL"
+        for relative in matching:
+            path = home / relative
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(sentinel, encoding="utf-8")
+        report_dir = self.tmp / "credential-reports"
+        fixed_now = datetime(2026, 12, 31, 13, 0, 0, tzinfo=timezone.utc)
+        code, output, stderr = self.run_boundary(
+            "dev01", home=home, report=report_dir, now=fixed_now
+        )
+        self.assertEqual(code, 1, output + stderr)
+        detail_line = next(
+            line
+            for line in output.splitlines()
+            if line.startswith("FAIL credential-files:")
+        )
+        self.assertGreater(len(detail_line), 240)
+        report_text = (
+            report_dir / "20261231T130000Z-boundary-dev01.md"
+        ).read_text(encoding="utf-8")
+        for relative in matching:
+            displayed = f"~/{relative}"
+            self.assertIn(displayed, output)
+            self.assertIn(displayed, report_text)
+        self.assertNotIn(sentinel, output + stderr + report_text)
+
+    def test_recovery_share_requires_exact_export_and_distinguishes_errors(self) -> None:
+        code, output, stderr = self.run_boundary(
+            "control01", findmnt="mounted-nfs"
+        )
+        self.assertEqual(code, 0, output + stderr)
+        self.assertIn("PASS recovery-share:", output)
+
+        for mode in ("wrong-source", "wrong-fstype", "containing"):
+            with self.subTest(mode=mode):
+                code, output, stderr = self.run_boundary(
+                    "control01", findmnt=mode
+                )
+                self.assertEqual(code, 1, output + stderr)
+                self.assertIn("FAIL recovery-share:", output)
+                self.assertNotIn("ERROR ", output)
+
+        code, output, stderr = self.run_boundary(
+            "dev01", findmnt="wrong-source"
+        )
+        self.assertEqual(code, 1, output + stderr)
+        self.assertIn("FAIL recovery-share:", output)
+
+        for machine in ("dev01", "control01"):
+            with self.subTest(machine=machine):
+                code, output, stderr = self.run_boundary(
+                    machine, findmnt="ambiguous-error"
+                )
+                self.assertEqual(code, 2, output + stderr)
+                self.assertIn("ERROR recovery-share:", output)
+                self.assertNotIn("PASS recovery-share", output)
+
+    def test_grouped_probes_evaluate_every_endpoint(self) -> None:
+        code, output, stderr = self.run_boundary(
+            "dev01",
+            overrides={
+                ("192.168.0.10", 50000): "unresolved",
+                ("192.168.0.11", 50000): True,
+            },
+        )
+        self.assertEqual(code, 2, output + stderr)
+        self.assertIn("ERROR talos-api:", output)
+        self.assertIn(
+            "192.168.0.10:50000 could not be evaluated", output
+        )
+        self.assertIn(
+            "192.168.0.11:50000 answered; expected refused", output
+        )
+        probed = {(address, port) for address, port, _ in self.tcp_calls}
+        self.assertIn(("192.168.0.12", 50000), probed)
+
+        code, output, stderr = self.run_boundary(
+            "dev01",
+            overrides={
+                ("192.168.0.15", 22): "error",
+                ("192.168.0.16", 22): True,
+            },
+        )
+        self.assertEqual(code, 2, output + stderr)
+        self.assertIn("ERROR standalone-ssh:", output)
+        self.assertIn("db01:22 could not be evaluated", output)
+        self.assertIn("obj01:22 answered; expected refused", output)
+        probed = {(address, port) for address, port, _ in self.tcp_calls}
+        self.assertIn(("192.168.0.16", 22), probed)
+
+        code, output, stderr = self.run_boundary(
+            "dev01",
+            overrides={
+                ("192.168.0.17", 22): "error",
+                (TAILNET_ADDRESS, 22): True,
+            },
+        )
+        self.assertEqual(code, 2, output + stderr)
+        self.assertIn("ERROR control-ssh:", output)
+        self.assertIn(
+            "control01 LAN address:22 could not be evaluated", output
+        )
+        self.assertIn(
+            "control01 tailnet address:22 answered; expected refused", output
+        )
+        self.assertNotIn(TAILNET_ADDRESS, output + stderr)
+        probed = {(address, port) for address, port, _ in self.tcp_calls}
+        self.assertIn((TAILNET_ADDRESS, 22), probed)
+
+        code, output, stderr = self.run_boundary(
+            "control01",
+            ssh={"DB01": "unresolved", "OBJ01": "refused"},
+        )
+        self.assertEqual(code, 2, output + stderr)
+        self.assertIn("ERROR standalone-ssh:", output)
+        self.assertIn(
+            "obj01 login refused; expected it to work", output
+        )
+        self.assertIn("db01 login could not be evaluated", output)
+        ssh_lines = self.ssh_log.read_text(encoding="utf-8").splitlines()
+        joined = "\n".join(ssh_lines)
+        self.assertIn("justin@192.168.0.15", joined)
+        self.assertIn("justin@192.168.0.16", joined)
+
     def test_ssh_and_findmnt_invocations_and_timeouts(self) -> None:
         code, output, stderr = self.run_boundary("dev01")
         self.assertEqual(code, 0, output + stderr)
         ssh_lines = self.ssh_log.read_text(encoding="utf-8").splitlines()
-        self.assertEqual(len(ssh_lines), 3, ssh_lines)
-        for line in ssh_lines:
-            self.assertIn("-o BatchMode=yes", line)
-        joined = "\n".join(ssh_lines)
-        for target in (
-            "justin@192.168.0.15",
-            "justin@192.168.0.16",
-            f"root@{PROXMOX_HOST}",
-        ):
-            self.assertIn(target, joined)
+        self.assertEqual(len(ssh_lines), 1, ssh_lines)
+        self.assert_ssh_read_only_options(ssh_lines)
+        self.assertIn(f"root@{PROXMOX_HOST}", ssh_lines[0])
+        self.assertNotIn("justin@192.168.0.15", "\n".join(ssh_lines))
+        self.assertNotIn("justin@192.168.0.16", "\n".join(ssh_lines))
         findmnt_lines = self.findmnt_log.read_text(encoding="utf-8").splitlines()
         self.assertTrue(findmnt_lines)
         for line in findmnt_lines:
+            self.assertIn("-n -o TARGET,SOURCE,FSTYPE", line)
             self.assertIn("--mountpoint /srv/alexandria-recovery", line)
         self.assertTrue(self.tcp_calls)
         self.assertTrue(
@@ -741,6 +1038,21 @@ class VerifyBoundaryTests(unittest.TestCase):
             {(address, port) for address, port, _ in self.tcp_calls},
             set(DEV01_OUTCOMES),
         )
+
+        self.ssh_log.unlink()
+        self.findmnt_log.unlink()
+        code, output, stderr = self.run_boundary("control01")
+        self.assertEqual(code, 0, output + stderr)
+        ssh_lines = self.ssh_log.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(ssh_lines), 3, ssh_lines)
+        self.assert_ssh_read_only_options(ssh_lines)
+        joined = "\n".join(ssh_lines)
+        for target in (
+            "justin@192.168.0.15",
+            "justin@192.168.0.16",
+            f"root@{PROXMOX_HOST}",
+        ):
+            self.assertIn(target, joined)
 
     def test_probe_tcp_timeout_refusal_and_errors(self) -> None:
         with mock.patch.object(
