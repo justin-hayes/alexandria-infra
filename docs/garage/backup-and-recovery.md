@@ -191,10 +191,17 @@ collector. The file contains one `alexandria_health_check_ok{check="<name>"}`
 line, `1` or `0`, for each check (`mounts`, `garage`, `s3`, `backup`,
 `backup_check`, `capacity`, `tls`), followed by one
 `alexandria_health_check_timestamp_seconds` line with the integer Unix time of
-the run. It is written to a temporary file beside the final name, mode `0644`,
-which is then renamed into place, so Node Exporter never reads half a file. If
-writing the file fails, the ping, its empty body and the exit status are the
-same as without it.
+the run, then for each **App bucket** in configured order one
+`alexandria_bucket_bytes{bucket="<name>"}` line with its stored size in bytes
+and one `alexandria_bucket_quota_bytes{bucket="<name>"}` line with its size
+limit in bytes, read with `garage json-api GetBucketInfo` within the check's
+time limit. If a bucket's size or limit cannot be read, both of its lines are
+left out and the rest of the file is still written; this is not a health
+signal, so it changes neither a check result, the ping nor the exit status. It
+is written to a temporary file beside the final name, mode `0644`, which is
+then renamed into place, so Node Exporter never reads half a file. If writing
+the file fails, the ping, its empty body and the exit status are the same as
+without it.
 
 Prerequisites and authoritative inputs:
 

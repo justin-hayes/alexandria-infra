@@ -4583,8 +4583,58 @@
                   return False
 
 
+          def metric_integer(value):
+              if isinstance(value, bool):
+                  return None
+              if isinstance(value, int):
+                  return value
+              if isinstance(value, float) and value.is_integer():
+                  return int(value)
+              return None
+
+
+          def escape_label_value(value):
+              return (
+                  value.replace("\\", "\\\\")
+                  .replace('"', '\\"')
+                  .replace("\n", "\\n")
+              )
+
+
           def bucket_metric_lines():
-              return []
+              lines = []
+              for bucket in APP_BUCKETS:
+                  try:
+                      info = call_garage_api(
+                          "GetBucketInfo",
+                          {"globalAlias": bucket},
+                          timeout=8,
+                      )
+                      if not isinstance(info, dict):
+                          continue
+                      size = metric_integer(info.get("bytes"))
+                      quotas = info.get("quotas")
+                      if not isinstance(quotas, dict):
+                          continue
+                      quota = metric_integer(quotas.get("maxSize"))
+                      if size is None or quota is None:
+                          continue
+                      label = escape_label_value(str(bucket))
+                      lines.append(
+                          'alexandria_bucket_bytes{bucket="'
+                          + label
+                          + '"} '
+                          + str(size)
+                      )
+                      lines.append(
+                          'alexandria_bucket_quota_bytes{bucket="'
+                          + label
+                          + '"} '
+                          + str(quota)
+                      )
+                  except Exception:
+                      continue
+              return lines
 
 
           def write_health_metrics(results):
