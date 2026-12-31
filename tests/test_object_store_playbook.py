@@ -6507,18 +6507,7 @@ for key, payload in payloads.items():
                 expect_run("capacity below 70 percent", True)
 
                 harness.exec_in(server, ["umount", "/srv/garage-backup"])
-                harness.exec_in(
-                    server,
-                    [
-                        "mount",
-                        "-t",
-                        "nfs4",
-                        "-o",
-                        "vers=4.1,hard,noatime",
-                        f"127.0.0.1:{NFS_EXPORT_PATH}",
-                        "/srv/garage-backup",
-                    ],
-                )
+                self._mount_wrong_backup_share(harness, server, "/srv/garage-backup")
                 try:
                     result = expect_run(
                         "backup share mounted from unexpected source",
