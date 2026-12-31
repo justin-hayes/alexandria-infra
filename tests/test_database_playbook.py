@@ -4749,23 +4749,7 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
 
                 # Mounts: wrong NFS source (NFS filesystem, wrong source), then absent.
                 self._unmount_backup_share(harness, server)
-                harness.exec_in(
-                    server,
-                    [
-                        "mount",
-                        "-t",
-                        "nfs4",
-                        "-o",
-                        "vers=4.1,hard,noatime",
-                        f"127.0.0.1:{NFS_EXPORT_PATH}",
-                        "/srv/pgbackrest",
-                    ],
-                )
-                wrong_mount = harness.exec_in(
-                    server, ["findmnt", "-n", "-o", "FSTYPE,SOURCE", "/srv/pgbackrest"]
-                ).stdout
-                self.assertIn("nfs4", wrong_mount)
-                self.assertIn("127.0.0.1", wrong_mount)
+                self._mount_wrong_backup_share(harness, server, "/srv/pgbackrest")
                 try:
                     expect_run(
                         "mounts pgbackrest wrong NFS source",
