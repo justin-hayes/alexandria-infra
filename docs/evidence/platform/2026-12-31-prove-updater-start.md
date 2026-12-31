@@ -4,8 +4,8 @@ Live evidence for [justin-hayes/alexandria-infra#385](https://github.com/justin-
 (ADR 0017 §2 and §4). All times are UTC on 2026-12-31.
 
 **Result:** the first published main build after the change reached the platform's
-`main` 3 minutes after publication, and learners about 4 minutes later, with no
-manual step. This is also proof 1 of
+`main` 3 minutes after publication, and was `Healthy` in the cluster about 4 minutes
+later, with no manual step. This is also proof 1 of
 [justin-hayes/alexandria-infra#366](https://github.com/justin-hayes/alexandria-infra/issues/366),
 which was open in the [earlier evidence](2026-12-30-prove-automatic-deployment.md).
 
