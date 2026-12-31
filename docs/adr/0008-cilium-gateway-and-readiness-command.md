@@ -50,7 +50,9 @@ One command in `alexandria-infra` holds every gate for `BootstrapReady`,
 `PlatformReady`, and `MouseionOnboardingReady`. It runs on the trusted control
 machine, so it still gives an answer when the cluster or Argo CD is down. It
 never changes the cluster, except as
-[ADR 0011](0011-readiness-may-create-temporary-pods.md) allows.
+[ADR 0011](0011-readiness-may-create-temporary-pods.md) allows. One gate also
+runs a fixed, read-only command in an existing Pod, as
+[ADR 0019](0019-hubble-relay-gate-runs-one-command.md) records.
 
 A gate tests what the platform does from outside, such as an answered or a
 refused request, not that a resource exists. Failures known today are on an

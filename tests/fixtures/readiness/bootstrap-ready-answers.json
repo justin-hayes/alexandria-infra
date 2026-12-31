@@ -68,6 +68,8 @@
         "status": {"readyReplicas": 1, "availableReplicas": 1}
       }
     },
+    "GET /api/v1/namespaces/kube-system/services/hubble-relay": {"status": 200, "body": {"metadata": {"name": "hubble-relay", "namespace": "kube-system"}, "spec": {"clusterIP": "10.96.0.50"}}},
+    "EXEC hubble list nodes": {"status": 101, "body": {"exit_code": 0, "stdout": "[{\"name\": \"node01\", \"state\": \"NODE_CONNECTED\"}, {\"name\": \"node02\", \"state\": \"NODE_CONNECTED\"}, {\"name\": \"node03\", \"state\": \"NODE_CONNECTED\"}]"}},
     "GET /api/v1/namespaces/kube-system/configmaps/cilium-config": {
       "status": 200,
       "body": {

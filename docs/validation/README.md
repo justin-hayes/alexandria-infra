@@ -222,7 +222,8 @@ verdicts (`docs/adr/0008-cilium-gateway-and-readiness-command.md` §4). It runs
 on the trusted control machine with the
 [read-only credential](../platform/readonly-credential.md)
 (`~/.kube/alexandria-readonly.config`). The gates `repository-scope`,
-`ownership-disjoint`, `tailscale-operator`, `gateway-route`, `readonly-role`,
+`ownership-disjoint`, `tailscale-operator`, `gateway-route`, `hubble-relay`,
+`readonly-role`,
 `argocd-local-access`, `mouseion-active` and `mouseion-bindings` need more, so
 they use the admin context declared by `kube_context` in
 `ansible/group_vars/all/vars.yml` from `~/.kube/config`, and mark their output
@@ -234,10 +235,12 @@ admin file.
 
 The command reads the cluster with `GET` requests and `SubjectAccessReview`
 creations (which store nothing) and sends the refusal probes of
-`readonly-credential` and the server-side Pod dry runs of `mouseion-active`; its
-Kubernetes adapter refuses any other request, including a refusal probe or
-dry-run Pod without its server-side dry run or with another body, and any other
-Pod creation or deletion. It also reads one file of the public
+`readonly-credential` and the server-side Pod dry runs of `mouseion-active`. The
+`hubble-relay` gate also runs one fixed command in a `cilium-agent` Pod
+([ADR 0019](../adr/0019-hubble-relay-gate-runs-one-command.md)). The Kubernetes
+adapter refuses any other request: any other exec, a refusal probe or dry-run
+Pod without its server-side dry run or with another body, and any other Pod
+creation or deletion. It also reads one file of the public
 `alexandria-platform` repository without a credential and
 sends one `GET` to the GitHub API about the repository credential, queries the Tailscale API for the tailnet
 device list using the Operator's OAuth client read from the
@@ -259,6 +262,14 @@ OAuth credentials and tokens are never printed or written to reports.
 The command checks the Talos Nodes. It expects 3 Nodes and Cilium `kubernetes`
 IPAM, and reports the Talos and Kubernetes pins (`talos_version` and
 `kubernetes_version`) with the substrate pins.
+
+The `hubble-relay` gate passes when the `hubble-relay` Deployment is ready, the
+`hubble-peer` Service has a ready endpoint per Node, and Relay reports every Node
+that the Kubernetes API lists as `NODE_CONNECTED`. It asks Relay with
+`hubble list nodes` at the ClusterIP of the `hubble-relay` Service, from a
+running `cilium-agent` Pod. A Node in another state or missing from the answer
+fails the gate by name, and so does no answer from Relay. A refused exec or
+output that is not the expected JSON is an evaluation error.
 
 The `node-firewall` gate is part of `BootstrapReady`. It probes from the trusted
 control machine, so run it there: the answer it gets is the one that machine is

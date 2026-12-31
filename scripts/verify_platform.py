@@ -133,6 +133,7 @@ ADMIN_GATES = frozenset(
         "ownership-disjoint",
         "tailscale-operator",
         "gateway-route",
+        "hubble-relay",
         "readonly-role",
         "argocd-local-access",
         "mouseion-active",
@@ -912,10 +913,41 @@ def _is_access_review(body: Any) -> bool:
     )
 
 
+# The one command readiness runs in a Pod (ADR 0019).
+HUBBLE_EXEC_TIMEOUT = 30
+_HUBBLE_EXEC_POD = re.compile(r"/api/v1/namespaces/kube-system/pods/(cilium-[a-z0-9]+)/exec\?")
+_HUBBLE_EXEC_SERVER = re.compile(r"&command=((?:[0-9]{1,3}\.){3}[0-9]{1,3})%3A80&")
+
+
+def hubble_list_nodes_path(pod: str, cluster_ip: str) -> str:
+    command = (
+        "hubble", "list", "nodes", "--server", f"{cluster_ip}:80", "-o", "json"
+    )
+    query = urllib.parse.urlencode(
+        [("container", "cilium-agent")]
+        + [("command", argument) for argument in command]
+        + [("stderr", "true"), ("stdin", "false"), ("stdout", "true"), ("tty", "false")]
+    )
+    return f"/api/v1/namespaces/kube-system/pods/{pod}/exec?{query}"
+
+
+def _is_hubble_exec(path: str) -> bool:
+    pod = _HUBBLE_EXEC_POD.match(path)
+    server = _HUBBLE_EXEC_SERVER.search(path)
+    return (
+        pod is not None
+        and server is not None
+        and path == hubble_list_nodes_path(pod[1], server[1])
+    )
+
+
 def check_kubernetes_request(
     method: str, path: str, body: dict[str, Any] | None
 ) -> None:
-    """Refuse all but reads, access reviews, refusal probes and dry-run Pods."""
+    """Refuse all but reads, access reviews, refusal probes, dry-run Pods and the
+    one Hubble exec."""
+    if method == "EXEC" and body is None and _is_hubble_exec(path):
+        return
     if method == "GET" and body is None:
         segments = path.partition("?")[0].split("/")
         if not _CONNECT_SUBRESOURCES.intersection(segments):
@@ -1008,6 +1040,12 @@ class Response:
     body: Any
 
 
+@dataclass
+class ExecResult:
+    exit_code: int | None  # None: the time limit ended first.
+    stdout: str
+
+
 def _refusal_status(body: Any) -> dict[str, Any]:
     """The Status object of a refusal, or nothing. Never report its text."""
     try:
@@ -1054,6 +1092,47 @@ class KubernetesCluster:
             body,
             any_status=True,
         )
+
+    def hubble_list_nodes(self, pod: str, cluster_ip: str) -> ExecResult:
+        """Run `hubble list nodes` in a cilium-agent Pod; it changes nothing."""
+        path = hubble_list_nodes_path(pod, cluster_ip)
+        check_kubernetes_request("EXEC", path, None)
+        try:
+            import websocket
+            from kubernetes.stream import ws_client
+
+            headers: dict[str, str] = {}
+            self._api.update_params_for_auth(headers, [], ["BearerToken"])
+            url = "ws" + self._api.configuration.host.removeprefix("http") + path
+            # The client takes no time limit for the handshake itself.
+            previous = websocket.getdefaulttimeout()
+            websocket.setdefaulttimeout(HUBBLE_EXEC_TIMEOUT)
+            try:
+                client = ws_client.WSClient(
+                    self._api.configuration, url, headers, False
+                )
+            finally:
+                websocket.setdefaulttimeout(previous)
+            try:
+                client.run_forever(timeout=HUBBLE_EXEC_TIMEOUT)
+                if client.is_open():
+                    return ExecResult(None, "")
+                stdout = client.read_channel(ws_client.STDOUT_CHANNEL)
+                status = json.loads(client.read_channel(ws_client.ERROR_CHANNEL))
+            finally:
+                client.close()
+            if status["status"] == "Success":
+                return ExecResult(0, stdout)
+            if status.get("reason") == "NonZeroExitCode":
+                code = int(status["details"]["causes"][0]["message"])
+                # 126 and 127: the command could not start.
+                if code not in (126, 127):
+                    return ExecResult(code, stdout)
+        except Exception as error:
+            raise ClusterUnreachable(
+                f"exec in Pod {pod} failed: {type(error).__name__}"
+            ) from error
+        raise ClusterUnreachable(f"exec in Pod {pod} could not run hubble")
 
     def access_review(
         self, user: str, groups: tuple[str, ...], attributes: dict[str, str]
@@ -1118,7 +1197,7 @@ class KubernetesCluster:
 
 
 class RecordedCluster:
-    """Replays recorded Kubernetes GET answers without a cluster."""
+    """Replays recorded Kubernetes answers without a cluster."""
 
     def __init__(self, answers: Any):
         self._answers = answers
@@ -1130,6 +1209,18 @@ class RecordedCluster:
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> Response:
         return self._recorded(method, path)
+
+    def hubble_list_nodes(self, pod: str, cluster_ip: str) -> ExecResult:
+        check_kubernetes_request(
+            "EXEC", hubble_list_nodes_path(pod, cluster_ip), None
+        )
+        answer = self._recorded("EXEC", "hubble list nodes")
+        if answer.status != 101:
+            raise ClusterUnreachable(f"exec was refused with HTTP {answer.status}")
+        body = answer.body
+        if not isinstance(body, dict) or not isinstance(body.get("stdout"), str):
+            raise ClusterUnreachable("recorded exec answer is malformed")
+        return ExecResult(body.get("exit_code"), body["stdout"])
 
     def _recorded(self, method: str, path: str) -> Response:
         if not isinstance(self._answers, dict):
@@ -2545,6 +2636,9 @@ class Evaluation:
     ) -> Response:
         return self.cluster.probe(method, path, body)
 
+    def hubble_list_nodes(self, pod: str, cluster_ip: str) -> ExecResult:
+        return self.cluster.hubble_list_nodes(pod, cluster_ip)
+
     def variables(self) -> dict[str, Any]:
         if self._vars is None:
             try:
@@ -3198,10 +3292,66 @@ def gate_hubble_relay(context: Evaluation) -> tuple[bool, str]:
         )
     if problems:
         return False, "; ".join(problems)
+    reached, detail = _relay_reaches_nodes(context)
+    if not reached:
+        return False, detail
     return (
         True,
-        f"hubble-relay ready; hubble-peer has {expected_nodes}/{expected_nodes} ready peers",
+        f"hubble-relay ready; hubble-peer has {expected_nodes}/{expected_nodes} ready peers; "
+        f"{detail}",
     )
+
+
+def _relay_reaches_nodes(context: Evaluation) -> tuple[bool, str]:
+    """Ask Relay for its Nodes: only that uses its connections to them."""
+    names = [
+        _name(node) for node in _list_items(context, "/api/v1/nodes", "Nodes")
+    ]
+    if not names or not all(names):
+        raise ClusterUnreachable("malformed Node list")
+    service = _get_json(
+        context, "/api/v1/namespaces/kube-system/services/hubble-relay"
+    )
+    if service is None:
+        return False, "service/kube-system/hubble-relay missing"
+    # The agent Pods use the host's resolver, so the Service name is not safe.
+    try:
+        cluster_ip = str(ipaddress.IPv4Address(service["spec"]["clusterIP"]))
+    except (KeyError, TypeError, ValueError) as error:
+        raise ClusterUnreachable("hubble-relay Service has no ClusterIP") from error
+    agents = sorted(
+        _name(pod)
+        for pod in _list_items(
+            context, "/api/v1/namespaces/kube-system/pods", "Pods"
+        )
+        if _labels(pod).get("k8s-app") == "cilium"
+        and isinstance(pod.get("status"), dict)
+        and pod["status"].get("phase") == "Running"
+    )
+    if not agents:
+        raise ClusterUnreachable("no running cilium-agent Pod")
+    result = context.hubble_list_nodes(agents[0], cluster_ip)
+    if result.exit_code != 0:
+        return False, "Relay did not answer `hubble list nodes`"
+    try:
+        states = {
+            entry["name"]: entry.get("state", "UNKNOWN_NODE_STATE")
+            for entry in json.loads(result.stdout)
+        }
+        if not all(isinstance(value, str) for pair in states.items() for value in pair):
+            raise TypeError
+    except (AttributeError, KeyError, TypeError, ValueError) as error:
+        raise ClusterUnreachable(
+            "`hubble list nodes` output is not the expected JSON"
+        ) from error
+    unreached = [
+        f"{name} ({states.get(name, 'missing')})"
+        for name in sorted(names)
+        if states.get(name) != "NODE_CONNECTED"
+    ]
+    if unreached:
+        return False, "Relay does not reach " + ", ".join(unreached)
+    return True, f"Relay reaches {len(names)} Nodes"
 
 
 def gate_legacy_datapath_absent(context: Evaluation) -> tuple[bool, str]:
