@@ -19,6 +19,25 @@ creates owned by `postgres` with mode `0755`. The firewall admits only
 exact IPv4 address, and changing the address replaces the old firewall rule on
 the next run.
 
+Prometheus also collects PostgreSQL metrics from Debian's
+`prometheus-postgres-exporter` on TCP 9187. It listens on
+`postgresql_listen_address` only (set in `ansible/group_vars/database.yml`) and
+waits for `network-online.target` through a systemd drop-in. The playbook
+writes `/etc/default/prometheus-postgres-exporter` owned by
+`prometheus:prometheus` with mode `0640`, setting
+`DATA_SOURCE_NAME='host=/run/postgresql user=prometheus dbname=postgres'` and
+`ARGS="--web.listen-address=<postgresql_listen_address>:9187"`. TCP 9187 uses
+the same `metrics_client_address` admission as port 9100.
+
+The exporter signs in over the local socket as the role `prometheus`, matching
+the system user through the existing `local all all peer` rule in
+`pg_hba.conf`, so no password or remote login is added. The playbook keeps the
+role at `LOGIN` with no other attribute, `CONNECTION LIMIT 3`, no password,
+membership in `pg_monitor` only, and ownership of nothing. It connects to the
+`postgres` database, not to an App database, and reports `pg_up`, WAL archiver
+failures in `pg_stat_archiver_failed_count`, and `pg_database_size_bytes` for
+each database, including App databases the role cannot connect to.
+
 ## Reboots
 
 `db01` never reboots itself. Debian security updates install automatically;
