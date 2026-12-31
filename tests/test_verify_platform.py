@@ -16,6 +16,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import threading
 import unittest
 import urllib.error
 from datetime import datetime, timedelta, timezone
@@ -7946,7 +7947,7 @@ class VerifyPlatformTests(unittest.TestCase):
         return code, output
 
     @staticmethod
-    def relay_answers(nodes, exit_code=0):
+    def relay_says(nodes, exit_code=0):
         def mutate(requests):
             stdout = nodes if isinstance(nodes, str) else json.dumps(
                 [{"name": name, "state": state} for name, state in nodes]
@@ -7973,7 +7974,7 @@ class VerifyPlatformTests(unittest.TestCase):
         ):
             with self.subTest(expected=expected, exit_code=exit_code):
                 code, output = self.run_hubble_relay(
-                    self.relay_answers(nodes, exit_code)
+                    self.relay_says(nodes, exit_code)
                 )
                 self.assertEqual(code, 1, output)
                 self.assertIn("FAIL hubble-relay", output)
@@ -7990,9 +7991,11 @@ class VerifyPlatformTests(unittest.TestCase):
         for mutate, expected in (
             (refused, "HTTP 403"),
             (no_agent, "no running cilium-agent Pod"),
-            (self.relay_answers("not json"), "not the expected JSON"),
-            (self.relay_answers('{"name": "node01"}'), "not the expected JSON"),
-            (self.relay_answers('[{"state": "NODE_CONNECTED"}]'), "not the expected JSON"),
+            (self.relay_says("not json"), "not the expected JSON"),
+            (self.relay_says('{"name": "node01"}'), "not the expected JSON"),
+            (self.relay_says("{}"), "not the expected JSON"),
+            (self.relay_says('[{"name": "node01"}]'), "not the expected JSON"),
+            (self.relay_says('[{"state": "NODE_CONNECTED"}]'), "not the expected JSON"),
         ):
             with self.subTest(expected=expected):
                 code, output = self.run_hubble_relay(mutate)
@@ -8061,6 +8064,31 @@ class VerifyPlatformTests(unittest.TestCase):
             with self.assertRaises(self.verify.ClusterUnreachable):
                 cluster.hubble_list_nodes("cilium-ab1cd", "10.96.0.50")
         cluster._api.call_api.assert_not_called()
+
+    def test_kubernetes_adapter_bounds_a_hanging_exec(self) -> None:
+        from kubernetes.stream import ws_client
+
+        cluster = object.__new__(self.verify.KubernetesCluster)
+        cluster._api = mock.Mock()
+        cluster._api.configuration.host = "https://192.0.2.1:6443"
+        release = threading.Event()
+        self.addCleanup(release.set)
+
+        def hang(*args, **kwargs):
+            release.wait(30)
+
+        with mock.patch.object(self.verify, "HUBBLE_EXEC_TIMEOUT", 0.05):
+            # The handshake never ends: the command did not start.
+            with mock.patch.object(ws_client, "WSClient", side_effect=hang):
+                with self.assertRaises(self.verify.ClusterUnreachable):
+                    cluster.hubble_list_nodes("cilium-ab1cd", "10.96.0.50")
+            # A read never ends: the command gave no answer.
+            client = mock.Mock()
+            client.run_forever.side_effect = hang
+            with mock.patch.object(ws_client, "WSClient", return_value=client):
+                result = cluster.hubble_list_nodes("cilium-ab1cd", "10.96.0.50")
+        self.assertIsNone(result.exit_code)
+        client.close.assert_not_called()
 
     def test_talos_rejects_cluster_pool_ipam(self) -> None:
         answers = passing_answers()

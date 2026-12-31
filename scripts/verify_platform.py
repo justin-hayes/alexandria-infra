@@ -17,6 +17,7 @@ import ssl
 import struct
 import subprocess
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -1055,6 +1056,31 @@ def _refusal_status(body: Any) -> dict[str, Any]:
     return document if isinstance(document, dict) else {}
 
 
+def _within(seconds: float, call: Callable[[], Any]) -> Any:
+    """Return what call returns, or raise TimeoutError after seconds.
+
+    The websocket client sets no time limit on its handshake or on a read, so
+    the call runs in a thread that is abandoned if it does not end.
+    """
+    outcome: list[tuple[bool, Any]] = []
+
+    def run() -> None:
+        try:
+            outcome.append((True, call()))
+        except BaseException as error:
+            outcome.append((False, error))
+
+    thread = threading.Thread(target=run, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if not outcome:
+        raise TimeoutError
+    succeeded, value = outcome[0]
+    if not succeeded:
+        raise value
+    return value
+
+
 class KubernetesCluster:
     """Kubernetes adapter limited to what check_kubernetes_request allows."""
 
@@ -1098,23 +1124,26 @@ class KubernetesCluster:
         path = hubble_list_nodes_path(pod, cluster_ip)
         check_kubernetes_request("EXEC", path, None)
         try:
-            import websocket
             from kubernetes.stream import ws_client
 
             headers: dict[str, str] = {}
             self._api.update_params_for_auth(headers, [], ["BearerToken"])
             url = "ws" + self._api.configuration.host.removeprefix("http") + path
-            # The client takes no time limit for the handshake itself.
-            previous = websocket.getdefaulttimeout()
-            websocket.setdefaulttimeout(HUBBLE_EXEC_TIMEOUT)
-            try:
-                client = ws_client.WSClient(
+            client = _within(
+                HUBBLE_EXEC_TIMEOUT,
+                lambda: ws_client.WSClient(
                     self._api.configuration, url, headers, False
-                )
-            finally:
-                websocket.setdefaulttimeout(previous)
+                ),
+            )
             try:
-                client.run_forever(timeout=HUBBLE_EXEC_TIMEOUT)
+                _within(
+                    HUBBLE_EXEC_TIMEOUT,
+                    lambda: client.run_forever(timeout=HUBBLE_EXEC_TIMEOUT),
+                )
+            except TimeoutError:
+                # Its thread still reads, so closing the client could block.
+                return ExecResult(None, "")
+            try:
                 if client.is_open():
                     return ExecResult(None, "")
                 stdout = client.read_channel(ws_client.STDOUT_CHANNEL)
@@ -3334,13 +3363,13 @@ def _relay_reaches_nodes(context: Evaluation) -> tuple[bool, str]:
     if result.exit_code != 0:
         return False, "Relay did not answer `hubble list nodes`"
     try:
-        states = {
-            entry["name"]: entry.get("state", "UNKNOWN_NODE_STATE")
-            for entry in json.loads(result.stdout)
-        }
+        entries = json.loads(result.stdout)
+        if not isinstance(entries, list):
+            raise TypeError
+        states = {entry["name"]: entry["state"] for entry in entries}
         if not all(isinstance(value, str) for pair in states.items() for value in pair):
             raise TypeError
-    except (AttributeError, KeyError, TypeError, ValueError) as error:
+    except (KeyError, TypeError, ValueError) as error:
         raise ClusterUnreachable(
             "`hubble list nodes` output is not the expected JSON"
         ) from error

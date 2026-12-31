@@ -23,8 +23,10 @@ hubble list nodes --server <ClusterIP of the hubble-relay Service>:80 -o json
 
 It runs in the container `cilium-agent` of a running `k8s-app=cilium` Pod in
 `kube-system`, with no stdin and no TTY, under a time limit, and it uses the
-admin context. The command's Kubernetes adapter refuses every other exec; only
-the Pod name and the ClusterIP vary.
+admin context. The command's Kubernetes adapter refuses every other exec. Only
+the Pod name and the address vary: the gate takes them from the Pod list and
+the Service, and the adapter requires the form of a Cilium agent Pod name and of
+an IPv4 address.
 
 ## Consequences
 
@@ -40,6 +42,6 @@ the Pod name and the ClusterIP vary.
 - **Create a temporary probe Pod that asks Relay** (ADR 0011): rejected. It
   changes the cluster, and needs an image and network policy, to answer what an
   existing Pod already can.
-- **Read Relay's state through the API server**, from its metrics by proxy or
-  from its logs: rejected. Relay's metrics are not enabled, and a log shows past
-  events, not which Nodes are connected now.
+- **Check it in `ansible/playbooks/bootstrap-network.yml` and record it**, as
+  `cross-node-connectivity` does: rejected. The record proves only the moment of
+  the last playbook run.
