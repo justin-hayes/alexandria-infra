@@ -185,6 +185,17 @@ bounded by one shared 45-second deadline and the ping is sent before 60 seconds
 pass, so the check reports failure within 60 seconds while the Synology is
 unreachable.
 
+After its checks and before the ping, the health check writes
+`/var/lib/alexandria/metrics/health.prom` for Node Exporter's textfile
+collector. The file contains one `alexandria_health_check_ok{check="<name>"}`
+line, `1` or `0`, for each check (`mounts`, `garage`, `s3`, `backup`,
+`backup_check`, `capacity`, `tls`), followed by one
+`alexandria_health_check_timestamp_seconds` line with the integer Unix time of
+the run. It is written to a temporary file beside the final name, mode `0644`,
+which is then renamed into place, so Node Exporter never reads half a file. If
+writing the file fails, the ping, its empty body and the exit status are the
+same as without it.
+
 Prerequisites and authoritative inputs:
 
 - `obj01`, its buckets, and keys from

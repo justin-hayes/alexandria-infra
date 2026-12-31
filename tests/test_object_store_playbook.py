@@ -68,6 +68,16 @@ HEALTHCHECK_PATH_ID = "object-store-check-id-163"
 OBJECT_STORE_CERT_PATH = "/etc/ssl/alexandria/object-store.crt"
 OBJECT_STORE_KEY_PATH = "/etc/ssl/alexandria/object-store.key"
 CHECK_SUCCESS_FILE = "/var/lib/alexandria/object-store-check-success"
+HEALTH_METRICS_FILE = "/var/lib/alexandria/metrics/health.prom"
+HEALTH_CHECK_NAMES = (
+    "mounts",
+    "garage",
+    "s3",
+    "backup",
+    "backup_check",
+    "capacity",
+    "tls",
+)
 
 # Approximate seconds per test, used only to balance CI shards and to start the
 # longest tests first. Keys are "ClassName.test_method"; a test missing here still
@@ -5802,6 +5812,112 @@ for key, payload in payloads.items():
                     f"{context}: ping header {name} must carry no detail",
                 )
 
+    def _assert_health_metrics(
+        self,
+        harness: DockerHarness,
+        server: str,
+        *,
+        context: str,
+        before: int,
+        after: int,
+        previous_timestamp: int | None = None,
+        expected_failures: tuple[str, ...] = (),
+    ) -> int:
+        unknown = set(expected_failures) - set(HEALTH_CHECK_NAMES)
+        self.assertEqual(
+            unknown,
+            set(),
+            f"{context}: unknown health check names {sorted(unknown)}",
+        )
+        result = harness.exec_in(
+            server, ["cat", HEALTH_METRICS_FILE], check=False
+        )
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"{context}: health metrics file must exist: {result.stderr}",
+        )
+        raw = result.stdout
+        self.assertTrue(
+            raw.endswith("\n"),
+            f"{context}: health metrics file must end with a newline: {raw!r}",
+        )
+        lines = raw.splitlines()
+        self.assertEqual(
+            len(lines),
+            len(HEALTH_CHECK_NAMES) + 1,
+            f"{context}: unexpected health metrics lines: {raw!r}",
+        )
+        values: dict[str, int] = {}
+        for index, name in enumerate(HEALTH_CHECK_NAMES):
+            prefix = f'alexandria_health_check_ok{{check="{name}"}} '
+            line = lines[index]
+            self.assertTrue(
+                line.startswith(prefix),
+                f"{context}: expected {name} metric at line {index + 1}, got {line!r}",
+            )
+            raw_value = line[len(prefix) :]
+            self.assertIn(
+                raw_value,
+                ("0", "1"),
+                f"{context}: {name} metric value must be 0 or 1, got {raw_value!r}",
+            )
+            values[name] = int(raw_value)
+        timestamp_prefix = "alexandria_health_check_timestamp_seconds "
+        timestamp_line = lines[len(HEALTH_CHECK_NAMES)]
+        self.assertTrue(
+            timestamp_line.startswith(timestamp_prefix),
+            f"{context}: expected timestamp metric line, got {timestamp_line!r}",
+        )
+        timestamp_text = timestamp_line[len(timestamp_prefix) :]
+        self.assertTrue(
+            timestamp_text.isdigit(),
+            f"{context}: timestamp must be integer epoch seconds: {timestamp_text!r}",
+        )
+        timestamp = int(timestamp_text)
+        self.assertGreaterEqual(timestamp, before, context)
+        self.assertLessEqual(timestamp, after, context)
+        if previous_timestamp is not None:
+            self.assertGreaterEqual(timestamp, previous_timestamp, context)
+        expected = {
+            name: 0 if name in expected_failures else 1
+            for name in HEALTH_CHECK_NAMES
+        }
+        self.assertEqual(
+            values,
+            expected,
+            f"{context}: health check metric values",
+        )
+        return timestamp
+
+    def _scrape_node_metrics(
+        self,
+        harness: DockerHarness,
+        client: str,
+        *,
+        timeout: float = 60.0,
+    ) -> str:
+        script = (
+            "import sys, urllib.request\n"
+            "with urllib.request.urlopen("
+            "'http://' + sys.argv[1] + ':9100/metrics', timeout=5) as response:\n"
+            "    sys.stdout.write(response.read().decode('utf-8'))\n"
+        )
+        deadline = time.monotonic() + timeout
+        last = ""
+        while time.monotonic() < deadline:
+            result = harness.exec_in(
+                client,
+                ["python3", "-c", script, harness.server_address],
+                check=False,
+                timeout=30,
+            )
+            last = result.stdout + result.stderr
+            if result.returncode == 0 and "node_uname_info" in result.stdout:
+                return result.stdout
+            time.sleep(1.0)
+        self.fail(f"Node Exporter metrics not readable: {last[:500]}")
+
     def _write_check_success(
         self, harness: DockerHarness, server: str, when: datetime
     ) -> None:
@@ -5971,6 +6087,9 @@ for key, payload in payloads.items():
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            admitted = harness.start_client(
+                "admitted", address=harness.client_address
+            )
             baseline = self._run_baseline(harness, server)
             self._assert_server_ok(baseline, server, context="healthcheck baseline")
             harness.start_nfs_share(server)
@@ -5992,6 +6111,7 @@ for key, payload in payloads.items():
                     disk.device,
                     vault_object_store_healthchecks_url=healthcheck_url,
                     object_store_healthcheck_capacity_paths=["/mnt/hc-cap"],
+                    metrics_client_address=harness.client_address,
                 )
                 first = self._run_object_store(harness, server, extra_vars, verbosity=3)
                 self._assert_server_ok(first, server, context="healthcheck setup")
@@ -6122,17 +6242,27 @@ for key, payload in payloads.items():
 
                 backup_key_secret = self._backup_key_secret(harness, server)
                 now = datetime.now(timezone.utc)
+                last_timestamp: int | None = None
 
                 def expect_run(
                     context: str,
                     should_pass: bool,
                     *,
+                    expected_failures: tuple[str, ...] = (),
                     timeout: float = 65,
                 ):
+                    nonlocal last_timestamp
+                    self.assertEqual(
+                        should_pass,
+                        not expected_failures,
+                        f"{context}: pass/fail must match expected failures",
+                    )
+                    before = int(time.time())
                     stub.clear()
                     result, _ = self._run_healthcheck(
                         harness, server, timeout=timeout
                     )
+                    after = int(time.time())
                     self.assertEqual(result.stdout, "", f"{context}: must print no stdout")
                     for secret in (
                         healthcheck_url,
@@ -6162,6 +6292,15 @@ for key, payload in payloads.items():
                             result.stderr.strip(),
                             f"{context}: failure detail must reach stderr/journal",
                         )
+                    last_timestamp = self._assert_health_metrics(
+                        harness,
+                        server,
+                        context=context,
+                        before=before,
+                        after=after,
+                        previous_timestamp=last_timestamp,
+                        expected_failures=expected_failures,
+                    )
                     self._expect_healthcheck_ping(
                         stub, fail=not should_pass, context=context, base_path=base_path
                     )
@@ -6200,7 +6339,7 @@ for key, payload in payloads.items():
                         f"{context}: expected only the stale snapshot",
                     )
                     self._write_check_success(harness, server, stale_now)
-                    result = expect_run(context, False)
+                    result = expect_run(context, False, expected_failures=("backup",))
                     self.assertIn("backup", result.stderr.lower())
 
                 self._create_snapshot(
@@ -6212,14 +6351,90 @@ for key, payload in payloads.items():
                 )
                 expect_run("baseline all signals", True)
 
+                metrics_mode = harness.exec_in(
+                    server, ["stat", "-c", "%a", HEALTH_METRICS_FILE]
+                ).stdout.strip()
+                self.assertEqual(metrics_mode, "644")
+                metrics_entries = harness.exec_in(
+                    server, ["ls", "-A", "/var/lib/alexandria/metrics"]
+                ).stdout.split()
+                self.assertEqual(
+                    metrics_entries,
+                    ["health.prom"],
+                    "no temporary health metrics file may remain",
+                )
+                node_metrics = self._scrape_node_metrics(harness, admitted)
+                node_metric_lines = node_metrics.splitlines()
+                self.assertIn("node_textfile_scrape_error 0", node_metric_lines)
+                self.assertIn(
+                    'alexandria_health_check_ok{check="mounts"} 1',
+                    node_metric_lines,
+                )
+                self.assertIn(
+                    'alexandria_health_check_ok{check="backup_check"} 1',
+                    node_metric_lines,
+                )
+                self.assertTrue(
+                    any(
+                        line.startswith("alexandria_health_check_timestamp_seconds ")
+                        for line in node_metric_lines
+                    ),
+                    "Node Exporter must serve the health check timestamp",
+                )
+
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "mv /var/lib/alexandria/metrics /var/lib/alexandria/metrics.backup && "
+                        "touch /var/lib/alexandria/metrics",
+                    ],
+                )
+                try:
+                    stub.clear()
+                    blocked_result, _ = self._run_healthcheck(harness, server)
+                    self.assertEqual(
+                        blocked_result.returncode,
+                        0,
+                        "health check must pass when metrics directory is a file\n"
+                        + blocked_result.stderr,
+                    )
+                    self.assertEqual(blocked_result.stdout, "")
+                    self.assertEqual(blocked_result.stderr, "")
+                    self._expect_healthcheck_ping(
+                        stub,
+                        fail=False,
+                        context="health metrics directory replaced by a file",
+                    )
+                finally:
+                    harness.exec_in(
+                        server,
+                        [
+                            "sh",
+                            "-c",
+                            "rm -f /var/lib/alexandria/metrics && "
+                            "mv /var/lib/alexandria/metrics.backup "
+                            "/var/lib/alexandria/metrics",
+                        ],
+                    )
+
                 harness.exec_in(server, ["rm", "-f", CHECK_SUCCESS_FILE])
-                result = expect_run("backup check success file missing", False)
+                result = expect_run(
+                    "backup check success file missing",
+                    False,
+                    expected_failures=("backup_check",),
+                )
                 self.assertIn("backup check", result.stderr.lower())
 
                 self._write_check_success(
                     harness, server, now - timedelta(days=9)
                 )
-                result = expect_run("backup check success older than 8 days", False)
+                result = expect_run(
+                    "backup check success older than 8 days",
+                    False,
+                    expected_failures=("backup_check",),
+                )
                 self.assertIn("backup check", result.stderr.lower())
 
                 self._write_check_success(harness, server, now)
@@ -6234,7 +6449,11 @@ for key, payload in payloads.items():
                     ],
                 )
                 try:
-                    result = expect_run("capacity at least 70 percent full", False)
+                    result = expect_run(
+                        "capacity at least 70 percent full",
+                        False,
+                        expected_failures=("capacity",),
+                    )
                     self.assertIn("capacity", result.stderr.lower())
                 finally:
                     harness.exec_in(server, ["rm", "-f", "/mnt/hc-cap/fill"])
@@ -6254,7 +6473,11 @@ for key, payload in payloads.items():
                     ],
                 )
                 try:
-                    result = expect_run("backup share mounted from unexpected source", False)
+                    result = expect_run(
+                        "backup share mounted from unexpected source",
+                        False,
+                        expected_failures=("mounts",),
+                    )
                     self.assertIn("mounts", result.stderr.lower())
                 finally:
                     harness.exec_in(server, ["umount", "/srv/garage-backup"])
@@ -6263,7 +6486,11 @@ for key, payload in payloads.items():
 
                 harness.exec_in(server, ["umount", "/srv/garage-backup"])
                 try:
-                    result = expect_run("backup share not mounted", False)
+                    result = expect_run(
+                        "backup share not mounted",
+                        False,
+                        expected_failures=("mounts", "backup"),
+                    )
                     self.assertIn("mounts", result.stderr.lower())
                 finally:
                     harness.exec_in(server, ["mount", "/srv/garage-backup"])
@@ -6271,7 +6498,11 @@ for key, payload in payloads.items():
 
                 harness.exec_in(server, ["umount", "-l", "/srv/garage"])
                 try:
-                    result = expect_run("object store data disk not mounted", False)
+                    result = expect_run(
+                        "object store data disk not mounted",
+                        False,
+                        expected_failures=("mounts", "garage", "s3"),
+                    )
                     self.assertIn("mounts", result.stderr.lower())
                 finally:
                     harness.exec_in(server, ["mount", "/srv/garage"])
@@ -6279,7 +6510,11 @@ for key, payload in payloads.items():
 
                 harness.exec_in(server, ["systemctl", "stop", "garage.service"])
                 try:
-                    result = expect_run("Garage unhealthy", False)
+                    result = expect_run(
+                        "Garage unhealthy",
+                        False,
+                        expected_failures=("garage", "s3"),
+                    )
                     self.assertIn("garage", result.stderr.lower())
                 finally:
                     harness.exec_in(server, ["systemctl", "start", "garage.service"])
@@ -6288,7 +6523,11 @@ for key, payload in payloads.items():
 
                 self._inject_block_error(harness, server)
                 try:
-                    result = expect_run("Garage block error present", False)
+                    result = expect_run(
+                        "Garage block error present",
+                        False,
+                        expected_failures=("garage",),
+                    )
                     self.assertIn("listblockerrors", result.stderr.lower())
                 finally:
                     self._clear_block_errors(harness, server)
@@ -6312,7 +6551,11 @@ for key, payload in payloads.items():
                 )
                 self.assertEqual(denied.returncode, 0, denied.stdout + denied.stderr)
                 try:
-                    result = expect_run("S3 bucket listing fails", False)
+                    result = expect_run(
+                        "S3 bucket listing fails",
+                        False,
+                        expected_failures=("s3",),
+                    )
                     self.assertIn("s3", result.stderr.lower())
                 finally:
                     allowed = self._garage_json_api(
@@ -6374,7 +6617,11 @@ for key, payload in payloads.items():
                 else:
                     self.fail("nginx did not reload the short-lived certificate")
                 try:
-                    result = expect_run("TLS certificate expires within 30 days", False)
+                    result = expect_run(
+                        "TLS certificate expires within 30 days",
+                        False,
+                        expected_failures=("tls",),
+                    )
                     self.assertIn("tls", result.stderr.lower())
                 finally:
                     harness.exec_in(
@@ -6615,10 +6862,12 @@ for key, payload in payloads.items():
                     harness.tcp_connect(server, "127.0.0.1", 2049, timeout=1.0),
                     "NFS server port 2049 must be closed for the unreachable test",
                 )
+                before = int(time.time())
                 stub.clear()
                 result, elapsed = self._run_healthcheck(
                     harness, server, timeout=65
                 )
+                after = int(time.time())
                 self.assertLess(
                     elapsed,
                     60.0,
@@ -6633,6 +6882,14 @@ for key, payload in payloads.items():
                 self.assertIn("mounts", result.stderr.lower())
                 for secret in (healthcheck_url, RESTIC_PASSWORD):
                     self._assert_secret_not_in_output(secret, result.stdout + result.stderr)
+                self._assert_health_metrics(
+                    harness,
+                    server,
+                    context="NFS share unreachable",
+                    before=before,
+                    after=after,
+                    expected_failures=("mounts", "backup", "capacity"),
+                )
                 self._expect_healthcheck_ping(
                     stub, fail=True, context="NFS share unreachable"
                 )
