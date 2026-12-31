@@ -84,6 +84,7 @@ jobs:
       - name: Check Ansible syntax
         run: |
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/site.yml
+          ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/control-machine.yml
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/control-machine-check.yml
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/database.yml
           ansible-playbook --syntax-check -i ansible/inventory.yml ansible/playbooks/object-store.yml
