@@ -22,7 +22,7 @@ variable "datastore_id" {
 }
 
 variable "ssh_public_key" {
-  description = "Public key seeded into VMs via cloud-init"
+  description = "Public key seeded into the Standalone VMs other than control01 via cloud-init"
   type        = string
 }
 

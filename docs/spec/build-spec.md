@@ -95,8 +95,8 @@ stopped_nodes() {
 }
 ```
 
-If the new host differs, correct the endpoint, node name and SSH key in
-`tofu/terraform.tfvars`. Then:
+If the new host differs, correct the endpoint, node name and SSH keys
+(`ssh_public_key`, `control_ssh_public_key`) in `tofu/terraform.tfvars`. Then:
 
 ```bash
 cd tofu
@@ -145,9 +145,9 @@ empty Talos VMs.
 [object storage](../garage/backup-and-recovery.md) runbooks;
 `MouseionReady` needs both.
 
-For any declared Standalone VM, `site.yml` applies the Standalone VM baseline:
-LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and
-unattended security updates.
+For the Standalone VMs `db01` and `obj01`, `site.yml` applies the Standalone VM
+baseline: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic,
+and unattended security updates.
 
 ## Rollback
 
