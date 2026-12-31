@@ -95,8 +95,8 @@ stopped_nodes() {
 }
 ```
 
-If the new host differs, correct the endpoint, node name and SSH key in
-`tofu/terraform.tfvars`. Then:
+If the new host differs, correct the endpoint, node name and SSH keys
+(`ssh_public_key`, `control_ssh_public_key`) in `tofu/terraform.tfvars`. Then:
 
 ```bash
 cd tofu
@@ -126,9 +126,11 @@ If `create` finds no state file and the `qm list` check above still prints
 the apply and the bundle in the same checkout.
 
 The configuration declares the three Talos VMs that are the cluster's Nodes, and
-the Standalone VMs `db01` and `obj01`, cloned from template
+the Standalone VMs `db01`, `obj01` and `control01`, cloned from template
 `9000 debian-13-cloud` on `local-lvm`. Cloud-init seeds the hostname, user
-`justin`, SSH key, static IP and DNS of the Standalone VMs.
+`justin`, SSH key, static IP and DNS of the Standalone VMs. The
+`control_ssh_public_key` variable seeds `control01`; `ssh_public_key` seeds the
+other Standalone VMs.
 
 ## 2. Install the cluster
 
@@ -143,9 +145,9 @@ empty Talos VMs.
 [object storage](../garage/backup-and-recovery.md) runbooks;
 `MouseionReady` needs both.
 
-For any declared Standalone VM, `site.yml` applies the Standalone VM baseline:
-LAN-only SSH, default-deny inbound traffic, allowed outbound traffic, and
-unattended security updates.
+For the Standalone VMs `db01` and `obj01`, `site.yml` applies the Standalone VM
+baseline: LAN-only SSH, default-deny inbound traffic, allowed outbound traffic,
+and unattended security updates.
 
 ## Rollback
 

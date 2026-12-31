@@ -474,7 +474,7 @@ python3 - ${NODES:-node01 node02 node03} <<'PY'
 import json, re, socket, subprocess, sys
 
 SOURCES = {"192.168.0.10/32", "192.168.0.11/32", "192.168.0.12/32",
-           "192.168.0.100/32", "10.42.0.0/16"}
+           "192.168.0.17/32", "192.168.0.100/32", "10.42.0.0/16"}
 
 
 def run(*command):
@@ -499,7 +499,7 @@ for node in sys.argv[1:]:
                 r"(?m)^net0: (.*,)?firewall=1(,|$)", run("qm", "config", vmid))),
             ("firewall not enabled", options.get("enable") == 1),
             ("input policy is not DROP", options.get("policy_in") == "DROP"),
-            ("rules do not admit exactly the five sources",
+            ("rules do not admit exactly the six sources",
              {rule.get("source") for rule in rules} == SOURCES
              and all((rule.get("type"), rule.get("action"), rule.get("iface"))
                      == ("in", "ACCEPT", "net0") for rule in rules)),

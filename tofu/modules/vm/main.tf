@@ -63,6 +63,10 @@ resource "proxmox_virtual_environment_vm" "vm" {
       keys     = [var.ssh_key]
     }
   }
+
+  lifecycle {
+    ignore_changes = [initialization[0].user_account[0].keys]
+  }
 }
 
 output "vm_name" {
@@ -77,6 +81,10 @@ output "planned" {
     on_boot     = proxmox_virtual_environment_vm.vm.on_boot
     clone_vm_id = one(proxmox_virtual_environment_vm.vm.clone[*].vm_id)
     disks       = [for d in proxmox_virtual_environment_vm.vm.disk : [d.interface, d.size]]
+    cores       = proxmox_virtual_environment_vm.vm.cpu[0].cores
+    memory      = proxmox_virtual_environment_vm.vm.memory[0].dedicated
+    protection  = proxmox_virtual_environment_vm.vm.protection
+    keys        = proxmox_virtual_environment_vm.vm.initialization[0].user_account[0].keys
   }
 }
 
