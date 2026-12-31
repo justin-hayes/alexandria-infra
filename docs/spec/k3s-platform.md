@@ -281,11 +281,13 @@ to the stable requirement IDs defined here.
   or service for other machines, and holds no model credential and no credential
   that can push to GitHub. It accepts no inbound connection from the LAN; the
   tailnet policy defines the operator's access. SSH never accepts a password, and
-  a console password kept by the operator is the way back
-  ([ADR 0020](../adr/0020-control01-is-the-control-machine.md) §1 to §3).
-- **ACCESS-11:** dev01 keeps only the `mouseion_readonly` database login. It has
-  no access to the Talos API, the Kubernetes API, the Standalone VMs over SSH, the
-  recovery share, or `control01`, and no read-only cluster credential.
+  a console password, kept by the operator, is the way back when that access
+  fails ([ADR 0020](../adr/0020-control01-is-the-control-machine.md) §1 to §3).
+- **ACCESS-11:** After
+  [#392](https://github.com/justin-hayes/alexandria-infra/issues/392), dev01 keeps
+  only the `mouseion_readonly` database login. It has no access to the Talos API,
+  the Kubernetes API, the Standalone VMs over SSH, the recovery share, or
+  `control01`, and no read-only cluster credential.
   `control01` is not a database client
   ([ADR 0020](../adr/0020-control01-is-the-control-machine.md) §4).
 
