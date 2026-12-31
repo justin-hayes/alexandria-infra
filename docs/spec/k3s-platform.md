@@ -276,11 +276,28 @@ to the stable requirement IDs defined here.
 - **ACCESS-09:** GitHub App and OAuth credentials rotate every 180 days and
   after exposure or scope changes. Replacement is proven before revocation
   where the provider supports overlap.
+- **ACCESS-10:** The Standalone VM `control01` is the Control machine and has no
+  other job. It runs no coding agent, development toolchain, container runtime,
+  or service for other machines, and holds no model credential and no credential
+  that can push to GitHub. It accepts no inbound connection from the LAN; the
+  tailnet policy defines the operator's access. SSH never accepts a password, and
+  a console password, kept by the operator, is the way back when that access
+  fails ([ADR 0020](../adr/0020-control01-is-the-control-machine.md) §1 to §3).
+- **ACCESS-11:** After
+  [#392](https://github.com/justin-hayes/alexandria-infra/issues/392), dev01 keeps
+  only the `mouseion_readonly` database login. It has no access to the Talos API,
+  the Kubernetes API, the Standalone VMs over SSH, the recovery share, or
+  `control01`, and no read-only cluster credential.
+  `control01` is not a database client
+  ([ADR 0020](../adr/0020-control01-is-the-control-machine.md) §4).
 
 ### Workload admission
 
 - **WORKLOAD-01:** Each Workload has one dedicated namespace and one immutable
   Workload identity. Initial namespaces are `mouseion` and `platform-smoke`.
+  The one exception is the temporary namespace `mouseion-restore`, which exists
+  only while the quarterly restore test runs and is not a Workload
+  ([ADR 0020](../adr/0020-control01-is-the-control-machine.md) §8).
 - **WORKLOAD-02:** Workload namespaces carry exact tenancy, identity, and
   lifecycle labels. Gateway eligibility exists only in `activating` or
   `active`. Pod Security enforce/warn/audit is `restricted`, pinned to the
@@ -366,7 +383,8 @@ to the stable requirement IDs defined here.
   them transiently to reconcile roles. ESO delivers Mouseion's password to the
   cluster from the same value
   ([ADR 0013](../adr/0013-mouseion-runs-on-the-cluster.md) §2). dev01 holds
-  no copy (ADR 0013 §5).
+  the `mouseion_readonly` password and no other
+  ([ADR 0020](../adr/0020-control01-is-the-control-machine.md) §4).
 - **DATA-09:** Backups use encrypted pgBackRest to a dedicated Synology NFS share
   with a 100 GiB quota, five-minute archive timeout, weekly full and daily
   differential backups, four complete chains, and eight weekly encrypted logical
