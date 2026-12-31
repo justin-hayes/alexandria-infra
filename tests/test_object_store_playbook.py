@@ -130,6 +130,7 @@ TEST_SECONDS = {
     "ObjectStorePlaybookTests.test_backup_waits_for_restore": 61,
     "ObjectStorePlaybookTests.test_incomplete_copy_takes_no_snapshot": 61,
     "ObjectStorePlaybookTests.test_healthcheck_zero_app_buckets_still_probes_s3": 54,
+    "ObjectStorePlaybookTests.test_healthcheck_reports_bucket_size_and_limit": 135,
     "ObjectStorePlaybookTests.test_machine_metrics_reach_only_the_admitted_address": 210,
     "ObjectStorePlaybookTests.test_non_exact_client_addresses_are_refused": 31,
     "ObjectStorePlaybookTests.test_invalid_app_configuration_is_refused": 28,
@@ -5822,6 +5823,7 @@ for key, payload in payloads.items():
         after: int,
         previous_timestamp: int | None = None,
         expected_failures: tuple[str, ...] = (),
+        expected_bucket_metrics: dict[str, tuple[int, int]] | None = None,
     ) -> int:
         unknown = set(expected_failures) - set(HEALTH_CHECK_NAMES)
         self.assertEqual(
@@ -5843,10 +5845,10 @@ for key, payload in payloads.items():
             f"{context}: health metrics file must end with a newline: {raw!r}",
         )
         lines = raw.splitlines()
-        self.assertEqual(
+        self.assertGreaterEqual(
             len(lines),
             len(HEALTH_CHECK_NAMES) + 1,
-            f"{context}: unexpected health metrics lines: {raw!r}",
+            f"{context}: missing health metrics lines: {raw!r}",
         )
         values: dict[str, int] = {}
         for index, name in enumerate(HEALTH_CHECK_NAMES):
@@ -5888,6 +5890,51 @@ for key, payload in payloads.items():
             expected,
             f"{context}: health check metric values",
         )
+        tail = lines[len(HEALTH_CHECK_NAMES) + 1 :]
+        if expected_bucket_metrics is not None:
+            expected_lines: list[str] = []
+            for bucket, (size, quota) in expected_bucket_metrics.items():
+                label = (
+                    str(bucket)
+                    .replace("\\", "\\\\")
+                    .replace('"', '\\"')
+                    .replace("\n", "\\n")
+                )
+                expected_lines.append(
+                    f'alexandria_bucket_bytes{{bucket="{label}"}} {size}'
+                )
+                expected_lines.append(
+                    f'alexandria_bucket_quota_bytes{{bucket="{label}"}} {quota}'
+                )
+            self.assertEqual(
+                tail,
+                expected_lines,
+                f"{context}: bucket metric lines",
+            )
+        else:
+            self.assertEqual(
+                len(tail) % 2,
+                0,
+                f"{context}: bucket metric lines must be pairs: {tail!r}",
+            )
+            for index in range(0, len(tail), 2):
+                size_line, quota_line = tail[index], tail[index + 1]
+                self.assertTrue(
+                    size_line.startswith('alexandria_bucket_bytes{bucket="'),
+                    f"{context}: unexpected health metrics line {size_line!r}",
+                )
+                self.assertTrue(
+                    quota_line.startswith(
+                        'alexandria_bucket_quota_bytes{bucket="'
+                    ),
+                    f"{context}: unexpected health metrics line {quota_line!r}",
+                )
+                for line in (size_line, quota_line):
+                    _, separator, value = line.partition('"} ')
+                    self.assertTrue(
+                        separator and value.isdigit(),
+                        f"{context}: bucket metric value must be an integer: {line!r}",
+                    )
         return timestamp
 
     def _scrape_node_metrics(
@@ -6712,6 +6759,178 @@ for key, payload in payloads.items():
                 )
         self.assertEqual(harness.remaining_resources(), [])
 
+    def test_healthcheck_reports_bucket_size_and_limit(self) -> None:
+        harness = self._harness()
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            baseline = self._run_baseline(harness, server)
+            self._assert_server_ok(baseline, server, context="bucket metrics baseline")
+            harness.start_nfs_share(server)
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "mkdir -p /mnt/hc-cap && "
+                    "mount -t tmpfs -o size=10m tmpfs /mnt/hc-cap && "
+                    "chmod 0777 /mnt/hc-cap",
+                ],
+            )
+            with HttpStub(harness) as stub:
+                healthcheck_url = stub.base_url + HEALTHCHECK_PATH
+                extra_vars = self._object_store_vars(
+                    harness,
+                    disk.device,
+                    apps=[self._mouseion_app(harness), self._other_app(harness)],
+                    vault_object_store_healthchecks_url=healthcheck_url,
+                    object_store_healthcheck_capacity_paths=["/mnt/hc-cap"],
+                )
+                first = self._run_object_store(harness, server, extra_vars)
+                self._assert_server_ok(first, server, context="bucket metrics setup")
+                self._stop_backup_timers(
+                    harness,
+                    server,
+                    extra_timers=("alexandria-object-store-healthcheck.timer",),
+                    extra_services=(
+                        "alexandria-object-store-healthcheck.service",
+                    ),
+                )
+                self._trust_test_ca_for_object_store(harness, server)
+                self._wait_for_garage(harness, server)
+                self._wait_for_nginx(harness, server)
+
+                payload = "bucket-metrics-payload-" + "x" * 200
+                bucket_bytes = len(payload.encode("utf-8"))
+                self._s3_object(
+                    harness,
+                    server,
+                    MOUSEION_BUCKET,
+                    MOUSEION_ACCESS_KEY_ID,
+                    MOUSEION_SECRET_KEY,
+                    put=True,
+                    object_key="bucket-metrics.txt",
+                    payload=payload,
+                )
+                info = self._garage_json_api(
+                    harness, server, "GetBucketInfo", {"globalAlias": MOUSEION_BUCKET}
+                )
+                self.assertEqual(info.returncode, 0, info.stdout + info.stderr)
+                self.assertEqual(
+                    json.loads(info.stdout).get("bytes"),
+                    bucket_bytes,
+                    "Garage bucket bytes must be the stored object size",
+                )
+
+                now = datetime.now(timezone.utc)
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "mkdir -p /root/hc-source && echo healthcheck > /root/hc-source/marker",
+                    ],
+                )
+                for bucket in (MOUSEION_BUCKET, OTHER_BUCKET):
+                    self._create_snapshot(
+                        harness,
+                        server,
+                        bucket,
+                        now,
+                        source_path="/root/hc-source",
+                    )
+                self._write_check_success(harness, server, now)
+
+                stub.clear()
+                before = int(time.time())
+                healthy, _ = self._run_healthcheck(harness, server)
+                after = int(time.time())
+                self.assertEqual(
+                    healthy.returncode, 0, healthy.stdout + healthy.stderr
+                )
+                self.assertEqual(healthy.stdout, "")
+                self.assertEqual(healthy.stderr, "")
+                healthy_timestamp = self._assert_health_metrics(
+                    harness,
+                    server,
+                    context="bucket metrics healthy",
+                    before=before,
+                    after=after,
+                    expected_bucket_metrics={
+                        MOUSEION_BUCKET: (bucket_bytes, 15 * 1024**3),
+                        OTHER_BUCKET: (0, 2 * 1024**3),
+                    },
+                )
+                self._expect_healthcheck_ping(
+                    stub, fail=False, context="bucket metrics healthy"
+                )
+
+                garage_binary = "/usr/local/bin/garage"
+                real_garage = garage_binary + ".bucket-metrics-real"
+                wrapper = (
+                    "#!/bin/sh\n"
+                    'for arg in "$@"; do\n'
+                    '  if [ "$arg" = "GetBucketInfo" ]; then\n'
+                    "    input=$(cat)\n"
+                    '    case "$input" in\n'
+                    f"      *'\"globalAlias\": \"{OTHER_BUCKET}\"'*) exit 1 ;;\n"
+                    "    esac\n"
+                    f"    printf '%s' \"$input\" | {real_garage} \"$@\"\n"
+                    "    exit $?\n"
+                    "  fi\n"
+                    "done\n"
+                    f"exec {real_garage} \"$@\"\n"
+                )
+                harness.exec_in(server, ["mv", garage_binary, real_garage])
+                try:
+                    harness.exec_in(
+                        server,
+                        [
+                            "sh",
+                            "-c",
+                            f"cat > {garage_binary} && chmod 0755 {garage_binary}",
+                        ],
+                        input=wrapper,
+                    )
+                    stub.clear()
+                    before = int(time.time())
+                    failed_lookup, _ = self._run_healthcheck(harness, server)
+                    after = int(time.time())
+                    self.assertEqual(
+                        failed_lookup.returncode,
+                        healthy.returncode,
+                        failed_lookup.stdout + failed_lookup.stderr,
+                    )
+                    self.assertEqual(failed_lookup.stdout, "")
+                    self.assertEqual(failed_lookup.stderr, "")
+                    self._assert_health_metrics(
+                        harness,
+                        server,
+                        context="bucket metrics one bucket lookup fails",
+                        before=before,
+                        after=after,
+                        previous_timestamp=healthy_timestamp,
+                        expected_bucket_metrics={
+                            MOUSEION_BUCKET: (bucket_bytes, 15 * 1024**3),
+                        },
+                    )
+                    self._expect_healthcheck_ping(
+                        stub,
+                        fail=False,
+                        context="bucket metrics one bucket lookup fails",
+                    )
+                finally:
+                    harness.exec_in(
+                        server,
+                        [
+                            "sh",
+                            "-c",
+                            f"rm -f {garage_binary} && "
+                            f"mv {real_garage} {garage_binary}",
+                        ],
+                    )
+        self.assertEqual(harness.remaining_resources(), [])
+
     def test_healthcheck_zero_app_buckets_still_probes_s3(self) -> None:
         harness = self._harness()
         with harness:
@@ -6756,12 +6975,22 @@ for key, payload in payloads.items():
                     harness, server, datetime.now(timezone.utc)
                 )
                 stub.clear()
+                before = int(time.time())
                 passed, _ = self._run_healthcheck(harness, server)
+                after = int(time.time())
                 self.assertEqual(
                     passed.returncode, 0, passed.stdout + passed.stderr
                 )
                 self.assertEqual(passed.stdout, "")
                 self.assertEqual(passed.stderr, "")
+                passed_timestamp = self._assert_health_metrics(
+                    harness,
+                    server,
+                    context="zero app buckets baseline",
+                    before=before,
+                    after=after,
+                    expected_bucket_metrics={},
+                )
                 self._expect_healthcheck_ping(
                     stub, fail=False, context="zero app buckets baseline"
                 )
@@ -6787,11 +7016,22 @@ for key, payload in payloads.items():
                     )
                     self._wait_for_nginx(harness, server)
                 stub.clear()
+                before = int(time.time())
                 restored, _ = self._run_healthcheck(harness, server)
+                after = int(time.time())
                 self.assertEqual(
                     restored.returncode, 0, restored.stdout + restored.stderr
                 )
                 self.assertEqual(restored.stderr, "")
+                self._assert_health_metrics(
+                    harness,
+                    server,
+                    context="zero app buckets restored",
+                    before=before,
+                    after=after,
+                    previous_timestamp=passed_timestamp,
+                    expected_bucket_metrics={},
+                )
                 self._expect_healthcheck_ping(
                     stub, fail=False, context="zero app buckets restored"
                 )
