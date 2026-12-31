@@ -57,7 +57,28 @@ TAILSCALE_PEER_ADDRESS = "10.254.254.1"
 UNATTENDED_REBOOT_CONFIG = (
     "/etc/apt/apt.conf.d/51alexandria-control-unattended-upgrades"
 )
+TAILSCALE_NETFILTER_MARKER = (
+    "/run/alexandria-control-test/tailscale-netfilter-off"
+)
+OPERATOR_SSH_KEY = "/root/control-test-key"
+NON_SSH_PORT = 8080
+STALE_SENTINEL = "ALEXANDRIA_STALE_EXTRACTION_SENTINEL"
 TOOLS = ("talosctl", "kubectl", "helm", "argocd", "bws")
+
+# The Docker fixture copies only these synthetic, repository-controlled inputs.
+# Real Vault files and other ignored local files under ansible/ are never
+# archived into a reusable image.
+FIXTURE_INPUTS = (
+    "ansible/ansible.cfg",
+    "ansible/inventory.yml",
+    "ansible/requirements.yml",
+    "ansible/group_vars/all/vars.yml",
+    "ansible/group_vars/control.yml",
+    "ansible/playbooks/control-machine.yml",
+    "ansible/playbooks/control-machine-check.yml",
+    "ansible/playbooks/tasks/control-machine-firewall.yml",
+    "tofu/versions.tofu",
+)
 
 EXPECTED_SHAS = {
     "control_talosctl_sha256": "609de34d0484df86edd70c75b6718e5de7260f11ca7b55cd68bc629d8fccd8da",
@@ -134,18 +155,12 @@ def flatten_inventory_hosts(group: dict) -> set[str]:
     return hosts
 
 
-def repo_archive() -> str:
-    files: list[tuple[Path, str]] = []
-    for path in sorted((ROOT / "ansible").rglob("*")):
-        if "__pycache__" in path.parts:
-            continue
-        if path.is_file():
-            files.append((path, path.relative_to(ROOT).as_posix()))
-    files.append((TOFU_VERSIONS, "tofu/versions.tofu"))
+def repo_archive(root: Path = ROOT) -> str:
     buffer = io.BytesIO()
+    names = list(FIXTURE_INPUTS)
     with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
-        for path, name in files:
-            archive.add(path, arcname=name, recursive=False)
+        for name in names:
+            archive.add(root / name, arcname=name, recursive=False)
     return base64.b64encode(buffer.getvalue()).decode("ascii")
 
 
@@ -158,7 +173,7 @@ def provision_control_fixture(harness: DockerHarness, server: str) -> None:
             "export DEBIAN_FRONTEND=noninteractive; "
             "apt-get update -qq && "
             "apt-get install -y -qq --no-install-recommends "
-            "ansible-core git iproute2; "
+            "ansible-core git iproute2 ufw; "
             f"id -u {OPERATOR} >/dev/null 2>&1 || useradd -m -s /bin/sh {OPERATOR}; "
             f"printf '{OPERATOR} ALL=(ALL) NOPASSWD:ALL\\n' "
             f"> /etc/sudoers.d/{OPERATOR}; "
@@ -192,13 +207,29 @@ def provision_control_fixture(harness: DockerHarness, server: str) -> None:
 
 
 def install_tailscale_stub(
-    harness: DockerHarness, server: str, backend_state: str = "Running"
+    harness: DockerHarness,
+    server: str,
+    backend_state: str = "Running",
+    raw_status: str | None = None,
 ) -> None:
+    status = (
+        raw_status
+        if raw_status is not None
+        else json.dumps({"BackendState": backend_state})
+    )
+    marker_dir = Path(TAILSCALE_NETFILTER_MARKER).parent
     script = (
         "#!/bin/sh\n"
-        "case \"$1\" in\n"
-        "  status)\n"
-        f"    printf '%s\\n' '{{\"BackendState\": \"{backend_state}\"}}'\n"
+        "case \"$*\" in\n"
+        "  \"status --json\")\n"
+        f"    printf '%s\\n' {shlex.quote(status)}\n"
+        "    ;;\n"
+        "  \"ip -4\")\n"
+        f"    printf '%s\\n' {shlex.quote(TAILSCALE_SERVER_ADDRESS)}\n"
+        "    ;;\n"
+        "  \"set --netfilter-mode=off\")\n"
+        f"    mkdir -p {shlex.quote(str(marker_dir))}\n"
+        f"    : > {shlex.quote(TAILSCALE_NETFILTER_MARKER)}\n"
         "    ;;\n"
         "  version)\n"
         "    printf '%s\\n' '1.90.0'\n"
@@ -215,11 +246,65 @@ def install_tailscale_stub(
             "sh",
             "-c",
             "mkdir -p /usr/local/bin && "
+            f"rm -f {shlex.quote(TAILSCALE_NETFILTER_MARKER)} && "
             "cat > /usr/local/bin/tailscale && "
             "chmod 0755 /usr/local/bin/tailscale",
         ],
         input=script,
     )
+
+
+def authorize_operator_ssh(harness: DockerHarness, server: str) -> None:
+    script = (
+        "set -e; "
+        f"rm -f {shlex.quote(OPERATOR_SSH_KEY)} {shlex.quote(OPERATOR_SSH_KEY)}.pub; "
+        f"ssh-keygen -q -t ed25519 -N '' -C control-test "
+        f"-f {shlex.quote(OPERATOR_SSH_KEY)}; "
+        f"cat {shlex.quote(OPERATOR_SSH_KEY)}.pub >> "
+        "/etc/ssh/harness_authorized_keys; "
+        "chmod 0644 /etc/ssh/harness_authorized_keys"
+    )
+    harness.exec_in(server, ["sh", "-c", script])
+
+
+def ssh_over_tailnet(
+    harness: DockerHarness,
+    server: str,
+    remote: str,
+    *,
+    user: str = OPERATOR,
+    timeout: float = 120,
+) -> Any:
+    command = [
+        "ip",
+        "netns",
+        "exec",
+        TAILSCALE_NETNS,
+        "ssh",
+        "-F",
+        "/dev/null",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        "StrictHostKeyChecking=no",
+        "-o",
+        "UserKnownHostsFile=/dev/null",
+        "-o",
+        "IdentitiesOnly=yes",
+        "-o",
+        "PreferredAuthentications=publickey",
+        "-o",
+        "PasswordAuthentication=no",
+        "-o",
+        "ConnectTimeout=10",
+        "-o",
+        "LogLevel=ERROR",
+        "-i",
+        OPERATOR_SSH_KEY,
+        f"{user}@{TAILSCALE_SERVER_ADDRESS}",
+        remote,
+    ]
+    return harness.exec_in(server, command, check=False, timeout=timeout)
 
 
 def create_tailscale0_interface(harness: DockerHarness, server: str) -> None:
@@ -407,6 +492,62 @@ class ControlMachinePlaybookStaticTests(unittest.TestCase):
         self.assertIn("_netdev", options)
         self.assertIn("nofail", options)
 
+    def test_fixture_archive_excludes_local_only_and_ignored_inputs(self) -> None:
+        with tarfile.open(
+            fileobj=io.BytesIO(base64.b64decode(repo_archive())), mode="r:gz"
+        ) as archive:
+            archived = set(archive.getnames())
+        self.assertEqual(archived, set(FIXTURE_INPUTS))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            for name in FIXTURE_INPUTS:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("fixture\n", encoding="utf-8")
+            local_only = (
+                "ansible/group_vars/all/vault.yml",
+                "ansible/group_vars/all/bitwarden-vault.yml",
+                "ansible/vault.yml",
+                "ansible/untracked-local.yml",
+                "ansible/.terraform/plugin",
+            )
+            for name in local_only:
+                path = root / name
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text("local secret\n", encoding="utf-8")
+            with tarfile.open(
+                fileobj=io.BytesIO(base64.b64decode(repo_archive(root))),
+                mode="r:gz",
+            ) as archive:
+                built = set(archive.getnames())
+            self.assertEqual(built, set(FIXTURE_INPUTS))
+            for name in local_only:
+                self.assertNotIn(name, built)
+                self.assertNotIn(name, archived)
+
+    def test_pinning_policy_is_documented_and_applied(self) -> None:
+        control_text = CONTROL_VARS.read_text(encoding="utf-8")
+        self.assertIn("Pinning policy", control_text)
+        self.assertIn("Repository-managed packages have no artifact SHA-256 pin", control_text)
+        self.assertIn("signed OpenTofu repository", control_text)
+        playbook_text = PLAYBOOK.read_text(encoding="utf-8")
+        self.assertIn("tofu={{ control_tofu_version }}", playbook_text)
+        self.assertIn("selection: hold", playbook_text)
+        self.assertIn(
+            "signed-by=/etc/apt/keyrings/opentofu.gpg", playbook_text
+        )
+        self.assertIn(
+            "signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg",
+            playbook_text,
+        )
+        requirements = yaml.safe_load(
+            (ROOT / "ansible/requirements.yml").read_text(encoding="utf-8")
+        )["collections"]
+        self.assertTrue(requirements)
+        for collection in requirements:
+            self.assertEqual(collection["type"], "git")
+            self.assertRegex(collection["version"], r"^[0-9a-f]{40}$")
+
     def test_syntax_check_is_in_the_validate_job_and_docs(self) -> None:
         workflow = WORKFLOW.read_text(encoding="utf-8")
         validate_start = workflow.index("  validate:\n")
@@ -463,6 +604,7 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
             command.extend(["-e", f"{key}={value}"])
         home = OPERATOR_HOME if user else "/root"
         script = (
+            "unset SSH_CONNECTION SSH_CLIENT; "
             f"cd {shlex.quote(CONTAINER_ANSIBLE)} && "
             f"export HOME={shlex.quote(home)} ANSIBLE_NOCOLOR=1 "
             "ANSIBLE_RETRY_FILES_ENABLED=0 && "
@@ -484,6 +626,42 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
             docker_command = ["sh", "-c", script]
         return harness.exec_in(
             server, docker_command, check=False, timeout=timeout
+        )
+
+    def _run_ansible_over_tailnet(
+        self,
+        harness: DockerHarness,
+        server: str,
+        executable: str,
+        playbook: str,
+        limit: str,
+        *,
+        extra_vars: dict[str, str] | None = None,
+        timeout: float = 600,
+        user: str = OPERATOR,
+        marker: str | None = None,
+    ) -> Any:
+        command = [
+            executable,
+            "-i",
+            "inventory.yml",
+            f"playbooks/{playbook}",
+            "--limit",
+            limit,
+        ]
+        for key, value in (extra_vars or {}).items():
+            command.extend(["-e", f"{key}={value}"])
+        home = OPERATOR_HOME if user else "/root"
+        script = (
+            f"cd {shlex.quote(CONTAINER_ANSIBLE)} && "
+            f"export HOME={shlex.quote(home)} ANSIBLE_NOCOLOR=1 "
+            "ANSIBLE_RETRY_FILES_ENABLED=0 && "
+            f"{shlex.join(command)}; rc=$?; "
+            + (f"echo {shlex.quote(marker)}; " if marker else "")
+            + "exit $rc"
+        )
+        return ssh_over_tailnet(
+            harness, server, script, user=user, timeout=timeout
         )
 
     def _recap(self, result: Any, host: str) -> dict[str, int]:
@@ -508,15 +686,62 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                 "control_recovery_share_path": path,
             }
             client = harness.start_client("client", address=harness.client_address)
+            rendered = render_control_vars()
             install_tailscale_stub(harness, server)
             create_tailscale0_interface(harness, server)
+            authorize_operator_ssh(harness, server)
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    f"set -e; ufw --force reset >/dev/null; "
+                    "ufw default deny incoming >/dev/null; "
+                    "ufw default allow outgoing >/dev/null; "
+                    "ufw allow 22/tcp >/dev/null; "
+                    f"ufw allow {NON_SSH_PORT}/tcp >/dev/null; "
+                    "ufw --force enable >/dev/null",
+                ],
+            )
+            harness.exec_detached(
+                server,
+                [
+                    "python3",
+                    "-m",
+                    "http.server",
+                    str(NON_SSH_PORT),
+                    "--bind",
+                    "0.0.0.0",
+                ],
+            )
+            harness.wait_for_local_port(server, NON_SSH_PORT, timeout=30.0)
+            for stale in (
+                f"{rendered['control_helm_extract_dir']}/linux-amd64/helm",
+                f"{rendered['control_bws_extract_dir']}/bws",
+            ):
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        f"mkdir -p {shlex.quote(str(Path(stale).parent))} && "
+                        f"printf '#!/bin/sh\\necho {STALE_SENTINEL}\\n' > "
+                        f"{shlex.quote(stale)} && chmod 0755 {shlex.quote(stale)}",
+                    ],
+                )
             self.assertTrue(
                 harness.tcp_connect(
                     client, harness.server_address, 22, timeout=5.0
                 ),
                 "LAN SSH must work before the playbook closes it",
             )
-            first = self._run_ansible(
+            self.assertTrue(
+                connect_from_tailnet(
+                    harness, server, TAILSCALE_SERVER_ADDRESS, NON_SSH_PORT
+                ),
+                "the pre-existing UFW allow rule must work before the run",
+            )
+            first = self._run_ansible_over_tailnet(
                 harness,
                 server,
                 "/usr/bin/ansible-playbook",
@@ -525,9 +750,11 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                 extra_vars=extra,
                 timeout=1800,
                 user=OPERATOR,
+                marker="FIRST_SESSION_SURVIVED",
             )
             first_output = first.stdout + first.stderr
             self.assertEqual(first.returncode, 0, first_output)
+            self.assertIn("FIRST_SESSION_SURVIVED", first.stdout, first_output)
             first_recap = self._recap(first, CONTROL_HOST)
             self.assertEqual(first_recap.get("failed"), 0, first_output)
             self.assertEqual(first_recap.get("unreachable"), 0, first_output)
@@ -544,6 +771,27 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                     harness, server, TAILSCALE_SERVER_ADDRESS, 22
                 ),
                 "SSH through tailscale0 must be admitted",
+            )
+            self.assertFalse(
+                connect_from_tailnet(
+                    harness, server, TAILSCALE_SERVER_ADDRESS, NON_SSH_PORT
+                ),
+                "a non-SSH port on tailscale0 must be refused",
+            )
+            fresh = ssh_over_tailnet(harness, server, "hostname")
+            self.assertEqual(
+                fresh.returncode, 0, fresh.stdout + fresh.stderr
+            )
+            self.assertEqual(fresh.stdout.strip(), CONTROL_HOST)
+            netfilter_marker = harness.exec_in(
+                server,
+                ["test", "-f", TAILSCALE_NETFILTER_MARKER],
+                check=False,
+            )
+            self.assertEqual(
+                netfilter_marker.returncode,
+                0,
+                "the playbook must disable Tailscale's netfilter mode",
             )
 
             ufw_status = harness.exec_in(
@@ -563,6 +811,29 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
             self.assertIn(f"on {TAILSCALE_INTERFACE}", ufw_added)
             self.assertIn("port 22", ufw_added)
             self.assertNotIn(harness.subnet, ufw_added)
+            added_rules = [
+                line.strip()
+                for line in ufw_added.splitlines()
+                if line.strip().startswith("ufw ")
+            ]
+            self.assertEqual(len(added_rules), 1, ufw_added)
+            self.assertNotIn(str(NON_SSH_PORT), ufw_added)
+            for tool in ("helm", "bws"):
+                stale_check = harness.exec_in(
+                    server,
+                    [
+                        "grep",
+                        "-q",
+                        STALE_SENTINEL,
+                        f"/usr/local/bin/{tool}",
+                    ],
+                    check=False,
+                )
+                self.assertNotEqual(
+                    stale_check.returncode,
+                    0,
+                    f"{tool} must come from the verified archive, not a stale extraction",
+                )
 
             sshd = harness.exec_in(server, ["sshd", "-T"]).stdout
             sshd_settings = {}
@@ -648,7 +919,6 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                 )
                 self.assertEqual(metadata.stdout.strip(), "755", tool)
 
-            rendered = render_control_vars()
             installed_tofu = harness.exec_in(
                 server, ["dpkg-query", "-W", "-f=${Version}", "tofu"]
             ).stdout.strip()
@@ -717,7 +987,7 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
             check_recap = self._recap(check, "localhost")
             self.assertEqual(check_recap.get("failed"), 0, check_output)
 
-            second = self._run_ansible(
+            second = self._run_ansible_over_tailnet(
                 harness,
                 server,
                 "/usr/local/bin/ansible-playbook",
@@ -726,9 +996,11 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                 extra_vars=extra,
                 timeout=600,
                 user=OPERATOR,
+                marker="SECOND_SESSION_SURVIVED",
             )
             second_output = second.stdout + second.stderr
             self.assertEqual(second.returncode, 0, second_output)
+            self.assertIn("SECOND_SESSION_SURVIVED", second.stdout, second_output)
             second_recap = self._recap(second, CONTROL_HOST)
             self.assertEqual(second_recap.get("failed"), 0, second_output)
             self.assertEqual(second_recap.get("unreachable"), 0, second_output)
@@ -746,6 +1018,33 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                     f"{command} must not be installed: {found.stdout}",
                 )
         self.assertEqual(harness.remaining_resources(), [])
+
+    def _assert_ufw_not_enabled(self, harness: DockerHarness, server: str) -> None:
+        enabled = harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                "test -f /etc/ufw/ufw.conf && "
+                "grep -qx 'ENABLED=yes' /etc/ufw/ufw.conf",
+            ],
+            check=False,
+        )
+        self.assertNotEqual(
+            enabled.returncode,
+            0,
+            "ufw must not be enabled after a refused run",
+        )
+        ufw_status = harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                "if command -v ufw >/dev/null 2>&1; then ufw status; fi",
+            ],
+            check=False,
+        )
+        self.assertNotIn("Status: active", ufw_status.stdout)
 
     def test_not_running_tailscale_stops_before_enabling_ufw(self) -> None:
         harness = DockerHarness(image=self.fixture.name, hostname=CONTROL_HOST)
@@ -765,6 +1064,7 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
             )
             install_tailscale_stub(harness, server, "Stopped")
             create_tailscale0_interface(harness, server)
+            authorize_operator_ssh(harness, server)
             result = self._run_ansible(
                 harness,
                 server,
@@ -779,31 +1079,7 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
             self.assertNotEqual(result.returncode, 0, output)
             self.assertIn("Join the tailnet and run this playbook again.", output)
             self.assertIn("The firewall has not been changed.", output)
-            enabled = harness.exec_in(
-                server,
-                [
-                    "sh",
-                    "-c",
-                    "test -f /etc/ufw/ufw.conf && "
-                    "grep -qx 'ENABLED=yes' /etc/ufw/ufw.conf",
-                ],
-                check=False,
-            )
-            self.assertNotEqual(
-                enabled.returncode,
-                0,
-                "ufw must not be enabled when tailscale is not running",
-            )
-            ufw_status = harness.exec_in(
-                server,
-                [
-                    "sh",
-                    "-c",
-                    "if command -v ufw >/dev/null 2>&1; then ufw status; fi",
-                ],
-                check=False,
-            )
-            self.assertNotIn("Status: active", ufw_status.stdout)
+            self._assert_ufw_not_enabled(harness, server)
             self.assertTrue(
                 harness.tcp_connect(
                     client, harness.server_address, 22, timeout=5.0
@@ -811,19 +1087,118 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                 "LAN SSH must still work when the firewall is left unchanged",
             )
 
-            install_tailscale_stub(harness, server)
-            second = self._run_ansible(
+            mount = harness.exec_in(
+                server,
+                [
+                    "findmnt",
+                    "--mountpoint",
+                    RECOVERY_MOUNT,
+                    "--noheadings",
+                    "--output",
+                    "TARGET,SOURCE,FSTYPE",
+                ],
+                check=False,
+            )
+            self.assertEqual(mount.returncode, 0, mount.stdout + mount.stderr)
+            mount_fields = mount.stdout.split()
+            self.assertEqual(mount_fields[0], RECOVERY_MOUNT)
+            self.assertEqual(mount_fields[1], f"{address}:{path}")
+            self.assertIn(mount_fields[2], ("nfs", "nfs4"))
+            check = self._run_ansible(
+                harness,
+                server,
+                "/usr/local/bin/ansible-playbook",
+                "control-machine-check.yml",
+                "localhost",
+                timeout=300,
+                user=OPERATOR,
+            )
+            check_output = check.stdout + check.stderr
+            self.assertEqual(check.returncode, 0, check_output)
+            check_recap = self._recap(check, "localhost")
+            self.assertEqual(check_recap.get("failed"), 0, check_output)
+
+            install_tailscale_stub(
+                harness, server, raw_status='{"BackendState": '
+            )
+            malformed = self._run_ansible(
                 harness,
                 server,
                 "/usr/bin/ansible-playbook",
                 "control-machine.yml",
                 CONTROL_HOST,
                 extra_vars=extra,
-                timeout=1800,
+                timeout=600,
                 user=OPERATOR,
+            )
+            malformed_output = malformed.stdout + malformed.stderr
+            self.assertNotEqual(malformed.returncode, 0, malformed_output)
+            self.assertIn(
+                "Join the tailnet and run this playbook again.",
+                malformed_output,
+            )
+            self.assertIn("The firewall has not been changed.", malformed_output)
+            self.assertNotIn("Unexpected Exception", malformed_output)
+            self._assert_ufw_not_enabled(harness, server)
+            self.assertTrue(
+                harness.tcp_connect(
+                    client, harness.server_address, 22, timeout=5.0
+                ),
+                "LAN SSH must still work after malformed tailscale status",
+            )
+
+            install_tailscale_stub(harness, server)
+            no_route = self._run_ansible(
+                harness,
+                server,
+                "/usr/bin/ansible-playbook",
+                "control-machine.yml",
+                CONTROL_HOST,
+                extra_vars=extra,
+                timeout=600,
+                user=OPERATOR,
+            )
+            no_route_output = no_route.stdout + no_route.stderr
+            self.assertNotEqual(no_route.returncode, 0, no_route_output)
+            self.assertIn(
+                "this playbook must be run from an SSH session",
+                no_route_output,
+            )
+            self.assertIn(
+                "The firewall has not been changed.", no_route_output
+            )
+            self._assert_ufw_not_enabled(harness, server)
+            self.assertTrue(
+                harness.tcp_connect(
+                    client, harness.server_address, 22, timeout=5.0
+                ),
+                "LAN SSH must still work when the tailnet route proof fails",
+            )
+            marker = harness.exec_in(
+                server,
+                ["test", "-f", TAILSCALE_NETFILTER_MARKER],
+                check=False,
+            )
+            self.assertNotEqual(
+                marker.returncode,
+                0,
+                "Tailscale netfilter mode must not change before the route proof",
+            )
+
+            second = self._run_ansible_over_tailnet(
+                harness,
+                server,
+                "/usr/bin/ansible-playbook",
+                "control-machine.yml",
+                CONTROL_HOST,
+                extra_vars=extra,
+                timeout=600,
+                user=OPERATOR,
+                marker="FIRST_SESSION_SURVIVED",
             )
             second_output = second.stdout + second.stderr
             self.assertEqual(second.returncode, 0, second_output)
+            self.assertIn("FIRST_SESSION_SURVIVED", second.stdout, second_output)
             second_recap = self._recap(second, CONTROL_HOST)
             self.assertEqual(second_recap.get("failed"), 0, second_output)
             self.assertGreater(second_recap.get("changed", 0), 0, second_output)
@@ -838,6 +1213,21 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                     harness, server, TAILSCALE_SERVER_ADDRESS, 22
                 ),
                 "SSH through tailscale0 must be admitted after the second run",
+            )
+            fresh = ssh_over_tailnet(harness, server, "hostname")
+            self.assertEqual(
+                fresh.returncode, 0, fresh.stdout + fresh.stderr
+            )
+            self.assertEqual(fresh.stdout.strip(), CONTROL_HOST)
+            marker = harness.exec_in(
+                server,
+                ["test", "-f", TAILSCALE_NETFILTER_MARKER],
+                check=False,
+            )
+            self.assertEqual(
+                marker.returncode,
+                0,
+                "the playbook must disable Tailscale's netfilter mode",
             )
         self.assertEqual(harness.remaining_resources(), [])
 
@@ -871,6 +1261,97 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                     0,
                     f"{tool} must not be installed after a checksum failure",
                 )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_wrong_archive_checksum_stops_without_installing_stale_extraction(
+        self,
+    ) -> None:
+        harness = DockerHarness(image=self.fixture.name, hostname=CONTROL_HOST)
+        wrong = "0" * 64
+        with harness:
+            server = harness.start_server()
+            rendered = render_control_vars()
+            for stale in (
+                f"{rendered['control_helm_extract_dir']}/linux-amd64/helm",
+                f"{rendered['control_bws_extract_dir']}/bws",
+            ):
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        f"mkdir -p {shlex.quote(str(Path(stale).parent))} && "
+                        f"printf '#!/bin/sh\\necho {STALE_SENTINEL}\\n' > "
+                        f"{shlex.quote(stale)} && chmod 0755 {shlex.quote(stale)}",
+                    ],
+                )
+            result = self._run_ansible(
+                harness,
+                server,
+                "/usr/bin/ansible-playbook",
+                "control-machine.yml",
+                CONTROL_HOST,
+                extra_vars={"control_helm_sha256": wrong},
+                timeout=900,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            lowered = output.lower()
+            self.assertIn("checksum", lowered)
+            self.assertIn("did not match", lowered)
+            for tool in TOOLS:
+                exists = harness.exec_in(
+                    server,
+                    ["sh", "-c", f"test ! -e /usr/local/bin/{tool}"],
+                    check=False,
+                )
+                self.assertEqual(
+                    exists.returncode,
+                    0,
+                    f"{tool} must not be installed after an archive checksum failure",
+                )
+            fstab = harness.exec_in(server, ["cat", "/etc/fstab"], check=False)
+            self.assertNotIn(RECOVERY_MOUNT, fstab.stdout)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_wrong_existing_recovery_mount_stops_without_changing_state(
+        self,
+    ) -> None:
+        harness = DockerHarness(image=self.fixture.name, hostname=CONTROL_HOST)
+        with harness:
+            server = harness.start_server()
+            address, path = harness.start_nfs_share(server)
+            extra = {
+                "control_recovery_share_server": address,
+                "control_recovery_share_path": path,
+            }
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    f"mkdir -p {shlex.quote(RECOVERY_MOUNT)} && "
+                    f"mount -t tmpfs tmpfs {shlex.quote(RECOVERY_MOUNT)}",
+                ],
+            )
+            result = self._run_ansible(
+                harness,
+                server,
+                "/usr/bin/ansible-playbook",
+                "control-machine.yml",
+                CONTROL_HOST,
+                extra_vars=extra,
+                timeout=1800,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("Refusing to continue", output)
+            self.assertIn("tmpfs", output)
+            self.assertIn(f"{address}:{path}", output)
+            self.assertIn("filesystem type nfs4", output)
+            fstab = harness.exec_in(server, ["cat", "/etc/fstab"], check=False)
+            self.assertNotIn(RECOVERY_MOUNT, fstab.stdout)
+            self._assert_ufw_not_enabled(harness, server)
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_another_hostname_stops_before_anything_changes(self) -> None:

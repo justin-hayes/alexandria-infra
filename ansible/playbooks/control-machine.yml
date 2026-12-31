@@ -65,6 +65,15 @@
         group: root
         mode: "0644"
 
+    # Always unpack the freshly checksum-verified archives, never an earlier
+    # extraction. The final copy step stays idempotent because it compares the
+    # installed binary with the newly extracted one.
+    - name: Remove the previous Helm extraction
+      ansible.builtin.file:
+        path: "{{ control_helm_extract_dir }}"
+        state: absent
+      changed_when: false
+
     - name: Ensure the Helm extraction directory exists
       ansible.builtin.file:
         path: "{{ control_helm_extract_dir }}"
@@ -72,13 +81,20 @@
         owner: root
         group: root
         mode: "0755"
+      changed_when: false
 
-    - name: Extract the pinned Helm binary
+    - name: Extract the pinned Helm binary from the verified archive
       ansible.builtin.unarchive:
         src: "{{ control_download_dir }}/helm-v{{ control_helm_version }}-linux-amd64.tar.gz"
         dest: "{{ control_helm_extract_dir }}"
         remote_src: true
-        creates: "{{ control_helm_extract_dir }}/linux-amd64/helm"
+      changed_when: false
+
+    - name: Remove the previous Bitwarden Secrets Manager extraction
+      ansible.builtin.file:
+        path: "{{ control_bws_extract_dir }}"
+        state: absent
+      changed_when: false
 
     - name: Ensure the Bitwarden Secrets Manager extraction directory exists
       ansible.builtin.file:
@@ -87,8 +103,9 @@
         owner: root
         group: root
         mode: "0755"
+      changed_when: false
 
-    - name: Extract the pinned Bitwarden Secrets Manager binary
+    - name: Extract the pinned Bitwarden Secrets Manager binary from the verified archive
       ansible.builtin.command:
         argv:
           - python3
@@ -97,7 +114,7 @@
           - -e
           - "{{ control_download_dir }}/bws-x86_64-unknown-linux-gnu-{{ control_bws_version }}.zip"
           - "{{ control_bws_extract_dir }}"
-        creates: "{{ control_bws_extract_dir }}/bws"
+      changed_when: false
 
     - name: Install the verified tools in /usr/local/bin
       ansible.builtin.copy:
@@ -120,6 +137,75 @@
           src: "{{ control_bws_extract_dir }}/bws"
       loop_control:
         label: "{{ item.name }}"
+
+    - name: Inspect whether the recovery share is mounted
+      ansible.builtin.command:
+        argv:
+          - findmnt
+          - --mountpoint
+          - "{{ control_recovery_share_mount_path }}"
+          - --noheadings
+          - --output
+          - SOURCE,FSTYPE
+      register: control_recovery_mount
+      changed_when: false
+      failed_when: false
+
+    - name: Record the active recovery share mount fields
+      ansible.builtin.set_fact:
+        control_recovery_mount_fields: >-
+          {{ control_recovery_mount.stdout.split()
+             if control_recovery_mount.rc == 0 else [] }}
+
+    - name: Require an existing recovery mount to match the configured export
+      ansible.builtin.assert:
+        that:
+          - control_recovery_mount_fields | length == 2
+          - >-
+            control_recovery_mount_fields[0] ==
+            control_recovery_share_server ~ ':' ~ control_recovery_share_path
+          - control_recovery_mount_fields[1] == control_recovery_share_fstype
+        fail_msg: >-
+          Refusing to continue: {{ control_recovery_share_mount_path }} is
+          mounted from a different source or filesystem type. Found
+          {{ control_recovery_mount.stdout | trim or 'unreadable output' }}; the
+          configured recovery export is
+          {{ control_recovery_share_server }}:{{ control_recovery_share_path }}
+          with filesystem type {{ control_recovery_share_fstype }}. Unmount or
+          correct the existing mount, then run this playbook again. The
+          firewall has not been changed.
+        quiet: true
+      when: control_recovery_mount.rc == 0
+
+    - name: Ensure the recovery share mountpoint exists
+      ansible.builtin.file:
+        path: "{{ control_recovery_share_mount_path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      when: control_recovery_mount.rc != 0
+
+    - name: Persist the recovery share mount in /etc/fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^\S+\s+{{ control_recovery_share_mount_path | regex_escape }}\s+'
+        line: >-
+          {{ control_recovery_share_server }}:{{ control_recovery_share_path }}
+          {{ control_recovery_share_mount_path }}
+          {{ control_recovery_share_fstype }}
+          {{ control_recovery_share_options }} 0 0
+        owner: root
+        group: root
+        mode: "0644"
+        create: true
+
+    - name: Mount the recovery share
+      ansible.builtin.command:
+        argv:
+          - mount
+          - "{{ control_recovery_share_mount_path }}"
+      when: control_recovery_mount.rc != 0
 
     - name: Ensure the APT keyring directory exists
       ansible.builtin.file:
@@ -304,49 +390,6 @@
       loop_control:
         label: "{{ item }}"
 
-    - name: Inspect whether the recovery share is mounted
-      ansible.builtin.command:
-        argv:
-          - findmnt
-          - --mountpoint
-          - "{{ control_recovery_share_mount_path }}"
-          - --noheadings
-          - --output
-          - SOURCE,FSTYPE
-      register: control_recovery_mount
-      changed_when: false
-      failed_when: false
-
-    - name: Ensure the recovery share mountpoint exists
-      ansible.builtin.file:
-        path: "{{ control_recovery_share_mount_path }}"
-        state: directory
-        owner: root
-        group: root
-        mode: "0700"
-      when: control_recovery_mount.rc != 0
-
-    - name: Persist the recovery share mount in /etc/fstab
-      ansible.builtin.lineinfile:
-        path: /etc/fstab
-        regexp: '^\S+\s+{{ control_recovery_share_mount_path | regex_escape }}\s+'
-        line: >-
-          {{ control_recovery_share_server }}:{{ control_recovery_share_path }}
-          {{ control_recovery_share_mount_path }}
-          {{ control_recovery_share_fstype }}
-          {{ control_recovery_share_options }} 0 0
-        owner: root
-        group: root
-        mode: "0644"
-        create: true
-
-    - name: Mount the recovery share
-      ansible.builtin.command:
-        argv:
-          - mount
-          - "{{ control_recovery_share_mount_path }}"
-      when: control_recovery_mount.rc != 0
-
     - name: Read the tailscale backend state
       ansible.builtin.command:
         argv:
@@ -357,12 +400,22 @@
       changed_when: false
       failed_when: false
 
-    - name: Read the tailscale backend state name
+    - name: Assume tailscale is not running until its status is parsed
       ansible.builtin.set_fact:
-        control_tailscale_backend_state: >-
-          {{ (control_tailscale_status.stdout | from_json).BackendState
-             | default('')
-             if control_tailscale_status.rc == 0 else '' }}
+        control_tailscale_backend_state: ""
+
+    - name: Read the tailscale backend state name
+      block:
+        - name: Parse the tailscale status JSON
+          ansible.builtin.set_fact:
+            control_tailscale_backend_state: >-
+              {{ (control_tailscale_status.stdout | from_json).BackendState
+                 | default('') }}
+          when: control_tailscale_status.rc == 0
+      rescue:
+        - name: Treat unreadable tailscale status output as not running
+          ansible.builtin.set_fact:
+            control_tailscale_backend_state: ""
 
     - name: Require tailscale to be running before closing the LAN
       ansible.builtin.assert:
@@ -372,6 +425,36 @@
           Tailscale is not running (BackendState is
           {{ control_tailscale_backend_state or 'unknown' }}). Join the tailnet
           and run this playbook again. The firewall has not been changed.
+        quiet: true
+
+    - name: Read the tailscale IPv4 addresses
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - ip
+          - -4
+      register: control_tailscale_ipv4
+      changed_when: false
+      failed_when: false
+
+    - name: Record the SSH connection that invoked the playbook
+      ansible.builtin.set_fact:
+        control_ssh_connection_fields: >-
+          {{ (lookup('env', 'SSH_CONNECTION') | default('', true)).split() }}
+
+    - name: Require the playbook to run from a tailnet SSH session
+      ansible.builtin.assert:
+        that:
+          - control_tailscale_ipv4.rc == 0
+          - control_ssh_connection_fields | length == 4
+          - >-
+            control_ssh_connection_fields[2] in
+            control_tailscale_ipv4.stdout.split()
+        fail_msg: >-
+          Refusing to close the LAN: this playbook must be run from an SSH
+          session that reached this machine over the tailnet, so a working
+          operator route exists. Open a tailnet SSH session and run this
+          playbook again from it. The firewall has not been changed.
         quiet: true
 
     - name: Install the firewall and unattended-upgrades
