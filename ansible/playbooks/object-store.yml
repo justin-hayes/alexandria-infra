@@ -992,6 +992,9 @@
           [s3_api]
           s3_region = "garage"
           api_bind_addr = "127.0.0.1:3900"
+
+          [admin]
+          api_bind_addr = "{{ object_store_listen_address }}:3903"
       notify: Restart Garage
 
     - name: Write the Garage systemd service unit
@@ -1898,6 +1901,7 @@
         metrics_firewall_listen_address: "{{ object_store_listen_address }}"
         metrics_firewall_ports:
           - 9100
+          - 3903
 
     - name: Write the object store backup script
       ansible.builtin.copy:
@@ -3894,6 +3898,7 @@
           import ssl
           import subprocess
           import sys
+          import tempfile
           import time
           import urllib.parse
           from datetime import datetime, timezone
@@ -3911,6 +3916,7 @@
           REPO_DIR = {{ object_store_backup_repo_dir | to_json }}
           PASSWORD_FILE = {{ object_store_restic_password_path | to_json }}
           SUCCESS_FILE = {{ object_store_check_success_file | to_json }}
+          HEALTH_METRICS_FILE = "/var/lib/alexandria/metrics/health.prom"
           CHECK_PATHS = {{ object_store_healthcheck_capacity_paths | to_json }}
           CHECK_THRESHOLD = {{ object_store_healthcheck_capacity_threshold | int }}
           BACKUP_MAX_AGE_SECONDS = {{ (object_store_backup_max_age_minutes | int) * 60 }}
@@ -3950,6 +3956,15 @@
               "print(str(used) + ' ' + str(used + avail))\n"
           )
 
+          HEALTH_CHECK_NAMES = (
+              "mounts",
+              "garage",
+              "s3",
+              "backup",
+              "backup_check",
+              "capacity",
+              "tls",
+          )
           DETAILS = []
 
 
@@ -4568,6 +4583,98 @@
                   return False
 
 
+          def metric_integer(value):
+              if isinstance(value, bool):
+                  return None
+              if isinstance(value, int):
+                  return value
+              if isinstance(value, float) and value.is_integer():
+                  return int(value)
+              return None
+
+
+          def escape_label_value(value):
+              return (
+                  value.replace("\\", "\\\\")
+                  .replace('"', '\\"')
+                  .replace("\n", "\\n")
+              )
+
+
+          def bucket_metric_lines():
+              lines = []
+              for bucket in APP_BUCKETS:
+                  try:
+                      info = call_garage_api(
+                          "GetBucketInfo",
+                          {"globalAlias": bucket},
+                          timeout=8,
+                      )
+                      if not isinstance(info, dict):
+                          continue
+                      size = metric_integer(info.get("bytes"))
+                      quotas = info.get("quotas")
+                      if not isinstance(quotas, dict):
+                          continue
+                      quota = metric_integer(quotas.get("maxSize"))
+                      if size is None or quota is None:
+                          continue
+                      label = escape_label_value(str(bucket))
+                      lines.append(
+                          'alexandria_bucket_bytes{bucket="'
+                          + label
+                          + '"} '
+                          + str(size)
+                      )
+                      lines.append(
+                          'alexandria_bucket_quota_bytes{bucket="'
+                          + label
+                          + '"} '
+                          + str(quota)
+                      )
+                  except Exception:
+                      continue
+              return lines
+
+
+          def write_health_metrics(results):
+              directory = os.path.dirname(HEALTH_METRICS_FILE)
+              lines = []
+              for name in HEALTH_CHECK_NAMES:
+                  value = 1 if results.get(name) else 0
+                  lines.append(
+                      'alexandria_health_check_ok{check="'
+                      + name
+                      + '"} '
+                      + str(value)
+                  )
+              lines.append(
+                  "alexandria_health_check_timestamp_seconds " + str(int(time.time()))
+              )
+              temporary = None
+              try:
+                  lines.extend(bucket_metric_lines())
+                  content = "\n".join(lines) + "\n"
+                  with tempfile.NamedTemporaryFile(
+                      mode="w",
+                      encoding="utf-8",
+                      dir=directory,
+                      prefix=".health-metrics-",
+                      delete=False,
+                  ) as handle:
+                      temporary = handle.name
+                      handle.write(content)
+                  os.chmod(temporary, 0o644)
+                  os.replace(temporary, HEALTH_METRICS_FILE)
+                  temporary = None
+              except Exception:
+                  if temporary is not None:
+                      try:
+                          os.unlink(temporary)
+                      except Exception:
+                          pass
+
+
           def main():
               DETAILS.clear()
               if not validate_config():
@@ -4584,19 +4691,20 @@
                   return 2
               try:
                   nfs_ok = safe("mounts", nfs_reachable)
-                  healthy = all(
-                      [
-                          safe("mounts", lambda: mounts_ok(nfs_ok)),
-                          safe("garage", garage_ok),
-                          safe("s3", s3_ok),
-                          safe("backup", lambda: backup_ok(nfs_ok)),
-                          safe("backup check", backup_check_ok),
-                          safe("capacity", lambda: capacity_ok(nfs_ok)),
-                          safe("tls", tls_ok),
-                      ]
-                  )
+                  results = {
+                      "mounts": safe("mounts", lambda: mounts_ok(nfs_ok)),
+                      "garage": safe("garage", garage_ok),
+                      "s3": safe("s3", s3_ok),
+                      "backup": safe("backup", lambda: backup_ok(nfs_ok)),
+                      "backup_check": safe("backup check", backup_check_ok),
+                      "capacity": safe("capacity", lambda: capacity_ok(nfs_ok)),
+                      "tls": safe("tls", tls_ok),
+                  }
+                  healthy = all(results.values())
               except BaseException:
+                  results = {name: False for name in HEALTH_CHECK_NAMES}
                   healthy = False
+              write_health_metrics(results)
               if not healthy:
                   message = "; ".join(DETAILS) if DETAILS else "health check failed"
                   sys.stderr.write(

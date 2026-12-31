@@ -98,6 +98,7 @@ TEST_SECONDS = {
     "test_healthcheck_nfs_unreachable_finishes_and_fails": 109,
     "test_bad_pgdata_mount_and_absent_disk_keep_postgres_stopped": 79,
     "test_machine_metrics_reach_only_the_admitted_address": 197,
+    "test_postgresql_metrics_reach_only_the_admitted_address": 378,
     "test_non_exact_client_addresses_are_refused": 48,
     "test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere": 43,
     "test_non_exact_metrics_address_is_refused": 37,
@@ -771,6 +772,316 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             result = self._run_database(harness, server, variables)
             self.assertNotEqual(result.returncode, 0, result.diagnostics())
             self.assertIn("exact IPv4", result.stdout + result.stderr)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_postgresql_metrics_reach_only_the_admitted_address(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            admitted = harness.start_client(
+                "admitted", address=harness.client_address
+            )
+            other_address = harness.address(21)
+            other = harness.start_client("other", address=other_address)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
+
+            token_secrets = self._app_token_secrets()
+            stub, tokens_file, call_log = self._write_bws_stub(harness, token_secrets)
+            extra_vars = self._app_extra_vars(harness, disk.device, stub)
+            extra_vars["metrics_client_address"] = harness.client_address
+            extra_env = self._bws_env(tokens_file, call_log)
+
+            first = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self._assert_server_ok(first, server, context="postgresql metrics first run")
+
+            scrape_script = (
+                "import sys, urllib.request\n"
+                "with urllib.request.urlopen("
+                "'http://' + sys.argv[1] + ':9187/metrics', timeout=5) as response:\n"
+                "    sys.stdout.write(response.read().decode('utf-8'))\n"
+            )
+
+            def scrape_postgres_metrics(timeout: float = 60.0) -> str:
+                deadline = time.monotonic() + timeout
+                last = ""
+                while time.monotonic() < deadline:
+                    result = harness.exec_in(
+                        admitted,
+                        ["python3", "-c", scrape_script, harness.server_address],
+                        check=False,
+                        timeout=30,
+                    )
+                    last = result.stdout + result.stderr
+                    if result.returncode == 0 and "pg_up" in result.stdout:
+                        return result.stdout
+                    time.sleep(1.0)
+                self.fail(f"PostgreSQL exporter metrics not readable: {last[:500]}")
+
+            metrics = scrape_postgres_metrics()
+
+            def metric_samples(name: str) -> list[tuple[str, str]]:
+                samples = []
+                for line in metrics.splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    fields = stripped.split()
+                    if len(fields) < 2:
+                        continue
+                    sample = fields[0]
+                    metric_name = sample.split("{", 1)[0]
+                    if metric_name == name:
+                        samples.append((sample[len(metric_name) :], fields[1]))
+                return samples
+
+            pg_up = metric_samples("pg_up")
+            self.assertTrue(pg_up, metrics)
+            self.assertTrue(
+                all(float(value) == 1 for _, value in pg_up),
+                f"pg_up must be 1 while PostgreSQL is running: {pg_up}",
+            )
+            archiver = metric_samples("pg_stat_archiver_failed_count")
+            self.assertTrue(
+                archiver,
+                "pg_stat_archiver_failed_count must be exported",
+            )
+            app_sizes = [
+                (labels, value)
+                for labels, value in metric_samples("pg_database_size_bytes")
+                if f'"{MOUSEION_DB}"' in labels
+            ]
+            self.assertTrue(
+                app_sizes,
+                f"pg_database_size_bytes must report the App database: "
+                f"{metric_samples('pg_database_size_bytes')}",
+            )
+            self.assertGreater(float(app_sizes[0][1]), 0)
+
+            self.assertFalse(
+                harness.tcp_connect(other, harness.server_address, 9187, timeout=3.0),
+                "another client must not reach port 9187",
+            )
+
+            refused_psql = harness.exec_in(
+                server,
+                [
+                    "sudo",
+                    "-u",
+                    "prometheus",
+                    "psql",
+                    "-X",
+                    "-d",
+                    MOUSEION_DB,
+                    "-Atqc",
+                    "SELECT 1",
+                ],
+                check=False,
+                timeout=30,
+            )
+            self.assertNotEqual(
+                refused_psql.returncode,
+                0,
+                refused_psql.stdout + refused_psql.stderr,
+            )
+            refused_output = refused_psql.stdout + refused_psql.stderr
+            self.assertIn("permission denied for database", refused_output)
+            self.assertIn(MOUSEION_DB, refused_output)
+
+            def prometheus_memberships() -> str:
+                return self._psql_value(
+                    harness,
+                    server,
+                    "SELECT coalesce(string_agg(granted.rolname, ',' ORDER BY granted.rolname), '') "
+                    "FROM pg_auth_members m "
+                    "JOIN pg_roles granted ON granted.oid = m.roleid "
+                    "JOIN pg_roles member ON member.oid = m.member "
+                    "WHERE member.rolname = 'prometheus'",
+                )
+
+            self.assertEqual(prometheus_memberships(), "pg_monitor")
+            role_state = self._psql_value(
+                harness,
+                server,
+                "SELECT rolcanlogin || '|' || rolsuper || '|' || rolcreatedb || '|' || "
+                "rolcreaterole || '|' || rolinherit || '|' || rolreplication || '|' || "
+                "rolbypassrls || '|' || rolconnlimit || '|' || "
+                "(rolpassword IS NOT NULL)::text FROM pg_authid WHERE rolname = 'prometheus'",
+            )
+            self.assertEqual(role_state, "true|false|false|false|false|false|false|3|false")
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_database "
+                    "WHERE datdba = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus')",
+                ),
+                "0",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE c.relowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus') "
+                    "AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'",
+                    dbname=MOUSEION_DB,
+                ),
+                "0",
+            )
+
+            env_stat = harness.exec_in(
+                server,
+                ["stat", "-c", "%U:%G %a", "/etc/default/prometheus-postgres-exporter"],
+            ).stdout.strip()
+            self.assertEqual(env_stat, "prometheus:prometheus 640")
+            after = harness.exec_in(
+                server,
+                [
+                    "systemctl",
+                    "show",
+                    "-p",
+                    "After",
+                    "prometheus-postgres-exporter.service",
+                ],
+            ).stdout
+            self.assertIn("network-online.target", after)
+
+            harness.exec_in(
+                server,
+                [
+                    "sudo",
+                    "-u",
+                    "postgres",
+                    "psql",
+                    "-X",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-d",
+                    "postgres",
+                    "-c",
+                    "CREATE ROLE metricgrantor LOGIN; "
+                    "GRANT pg_read_all_data TO metricgrantor WITH ADMIN OPTION; "
+                    "SET ROLE metricgrantor; "
+                    "GRANT pg_read_all_data TO prometheus; "
+                    "RESET ROLE; "
+                    "GRANT pg_read_all_data TO prometheus; "
+                    "ALTER ROLE prometheus CONNECTION LIMIT 7; "
+                    "CREATE TYPE prometheus_owned_enum AS ENUM ('a'); "
+                    "ALTER TYPE prometheus_owned_enum OWNER TO prometheus",
+                ],
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT rolconnlimit FROM pg_roles WHERE rolname = 'prometheus'",
+                ),
+                "7",
+            )
+            self.assertIn("pg_read_all_data", prometheus_memberships())
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_type t "
+                    "JOIN pg_namespace n ON n.oid = t.typnamespace "
+                    "WHERE t.typowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus') "
+                    "AND t.typname = 'prometheus_owned_enum' "
+                    "AND n.nspname NOT LIKE 'pg_%' "
+                    "AND n.nspname <> 'information_schema'",
+                ),
+                "1",
+            )
+
+            corrected = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self._assert_server_ok(
+                corrected, server, context="postgresql metrics role correction"
+            )
+            self.assertGreater(corrected.changed, 0, corrected.diagnostics())
+            self.assertEqual(prometheus_memberships(), "pg_monitor")
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT rolconnlimit FROM pg_roles WHERE rolname = 'prometheus'",
+                ),
+                "3",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_namespace "
+                    "WHERE nspowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus')",
+                ),
+                "0",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_type t "
+                    "JOIN pg_namespace n ON n.oid = t.typnamespace "
+                    "WHERE t.typowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus') "
+                    "AND n.nspname NOT LIKE 'pg_%' "
+                    "AND n.nspname <> 'information_schema'",
+                ),
+                "0",
+            )
+
+            second = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self._assert_zero_changes(
+                second, server, context="postgresql metrics second run"
+            )
+
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "postgresql@19-main.service"],
+                timeout=60,
+            )
+            deadline = time.monotonic() + 90.0
+            last = ""
+            pg_down = False
+            while time.monotonic() < deadline:
+                result = harness.exec_in(
+                    admitted,
+                    ["python3", "-c", scrape_script, harness.server_address],
+                    check=False,
+                    timeout=30,
+                )
+                last = result.stdout + result.stderr
+                if result.returncode == 0:
+                    for line in result.stdout.splitlines():
+                        stripped = line.strip()
+                        if not stripped or stripped.startswith("#"):
+                            continue
+                        fields = stripped.split()
+                        if len(fields) < 2:
+                            continue
+                        if (
+                            fields[0].split("{", 1)[0] == "pg_up"
+                            and float(fields[1]) == 0
+                        ):
+                            pg_down = True
+                            break
+                if pg_down:
+                    break
+                time.sleep(1.0)
+            self.assertTrue(
+                pg_down,
+                f"PostgreSQL exporter must report pg_up 0 when PostgreSQL is stopped: "
+                f"{last[:500]}",
+            )
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere(self) -> None:
