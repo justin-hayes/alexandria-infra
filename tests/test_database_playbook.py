@@ -22,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from docker_harness import (  # noqa: E402
     NFS_EXPORT_PATH,
+    NFS_EXPORT_ROOT,
     NFS_SHARE_DIRECTORY,
     DockerHarness,
     HttpStub,
@@ -2919,23 +2920,12 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                     )
                 finally:
                     harness.exec_in(server, ["umount", "/srv/pgbackrest"], check=False)
-                harness.exec_in(
-                    server,
-                    [
-                        "mount",
-                        "-t",
-                        "nfs4",
-                        "-o",
-                        "vers=4.1,hard,noatime",
-                        f"127.0.0.1:{NFS_EXPORT_PATH}",
-                        "/srv/pgbackrest",
-                    ],
-                )
+                self._mount_wrong_backup_share(harness, server, "/srv/pgbackrest")
                 try:
                     wrong_nfs = self._run_database(harness, server, extra_vars)
                     self.assertNotEqual(wrong_nfs.returncode, 0, wrong_nfs.diagnostics())
                     self.assertIn(
-                        "127.0.0.1",
+                        f"{harness.server_address}:/wrong-share",
                         wrong_nfs.stdout + wrong_nfs.stderr,
                     )
                     for unit in (
@@ -2955,6 +2945,8 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                         )
                 finally:
                     harness.exec_in(server, ["umount", "/srv/pgbackrest"], check=False)
+                    # A later check allows no other repository copy on the system disk.
+                    harness.exec_in(server, ["rm", "-rf", f"{NFS_EXPORT_ROOT}/wrong-share"])
             finally:
                 harness.exec_in(
                     server,
