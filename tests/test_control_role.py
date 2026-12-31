@@ -30,6 +30,9 @@ ALLOWED = {
     "docs/validation/README.md": (
         "boundary command documents both --machine dev01 and --machine control01 modes"
     ),
+    "scripts/verify_boundary.py": (
+        "boundary command defines both --machine dev01 and --machine control01 modes"
+    ),
 }
 
 LEFTOVERS = {

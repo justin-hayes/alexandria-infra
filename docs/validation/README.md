@@ -710,6 +710,32 @@ After `STOP`, run
 from `ansible/`, with no extra-vars file, delete
 `~/.cache/mouseion-ready-admission.json`, and check again.
 
+## Boundary command
+
+`scripts/verify_boundary.py` checks the boundary in ADR 0020 §4 and `ACCESS-11`. It is read-only, runs on the machine it checks, and changes nothing. It takes `--machine dev01` or `--machine control01`, `--proxmox-host HOST`, `--control-tailnet-address ADDR` (required for `dev01`; optional and ignored for `control01`), and optionally `--report DIRECTORY`.
+
+| Check | `dev01` passes when | `control01` passes when |
+| --- | --- | --- |
+| `talos-api` | TCP 50000 on all three Nodes is refused | it answers |
+| `kubernetes-api` | TCP 6443 on `node01` is refused | it answers |
+| `standalone-ssh` | SSH logins as `justin` to `db01` and `obj01` are refused | a login works |
+| `control-ssh` | TCP 22 on both `control01` addresses is refused | not run |
+| `proxmox-ssh` | SSH login as `root` to the Proxmox host is refused | a login works |
+| `recovery-share` | nothing is mounted at `/srv/alexandria-recovery` | it is mounted |
+| `credential-files` | none of the listed credential files exists under `~/.kube`, `~/.talos`, `~/Code`, `~/backups` | not run |
+| `database-port` | TCP 5432 of `db01` answers | not run |
+
+`standalone-ssh` and `proxmox-ssh` use OpenSSH `BatchMode=yes`. A refused connection, a three-second timeout, and an SSH permission error all count as refused. `credential-files` looks for `config*` and `*.config` in `~/.kube` and `~/.talos`, and for `vault.yml`, `bitwarden-vault.yml`, `*.tfstate*`, `*.tfvars`, and `alexandria-recovery-*.gpg` in `~/Code` and `~/backups`; it ignores `*.example` and `.terraform/`, opens no file, and prints paths only. `recovery-share` uses `findmnt` at the exact mountpoint, so a containing `/` does not count.
+
+```bash
+python3 scripts/verify_boundary.py --machine dev01 \
+  --proxmox-host HOST --control-tailnet-address ADDR --report docs/evidence/platform/
+python3 scripts/verify_boundary.py --machine control01 \
+  --proxmox-host HOST --report docs/evidence/platform/
+```
+
+The command prints one `PASS`, `FAIL`, or `ERROR` line per check it runs. It exits `0` when every check passes, `1` when a check fails, and `2` when a check cannot be evaluated (a missing or invalid argument, an unresolved name, a missing tool, or an unexpected probe error). Error precedence is `2`, then `1`, then `0`. On `control01` a refused required path fails its check. Neither `--proxmox-host` nor `--control-tailnet-address` is ever printed or written to the report; with `--report` the command writes a dated sanitized report named `<UTC compact timestamp>-boundary-<machine>.md`.
+
 ## Slow-test optimization (#176)
 
 `tests/test_object_store_playbook.py` builds the Standalone VM baseline once
