@@ -877,6 +877,9 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 0,
                 refused_psql.stdout + refused_psql.stderr,
             )
+            refused_output = refused_psql.stdout + refused_psql.stderr
+            self.assertIn("permission denied for database", refused_output)
+            self.assertIn(MOUSEION_DB, refused_output)
 
             def prometheus_memberships() -> str:
                 return self._psql_value(
@@ -951,8 +954,15 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                     "-d",
                     "postgres",
                     "-c",
+                    "CREATE ROLE metricgrantor LOGIN; "
+                    "GRANT pg_read_all_data TO metricgrantor WITH ADMIN OPTION; "
+                    "SET ROLE metricgrantor; "
                     "GRANT pg_read_all_data TO prometheus; "
-                    "ALTER ROLE prometheus CONNECTION LIMIT 7",
+                    "RESET ROLE; "
+                    "GRANT pg_read_all_data TO prometheus; "
+                    "ALTER ROLE prometheus CONNECTION LIMIT 7; "
+                    "CREATE TYPE prometheus_owned_enum AS ENUM ('a'); "
+                    "ALTER TYPE prometheus_owned_enum OWNER TO prometheus",
                 ],
             )
             self.assertEqual(
@@ -964,6 +974,19 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 "7",
             )
             self.assertIn("pg_read_all_data", prometheus_memberships())
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_type t "
+                    "JOIN pg_namespace n ON n.oid = t.typnamespace "
+                    "WHERE t.typowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus') "
+                    "AND t.typname = 'prometheus_owned_enum' "
+                    "AND n.nspname NOT LIKE 'pg_%' "
+                    "AND n.nspname <> 'information_schema'",
+                ),
+                "1",
+            )
 
             corrected = self._run_database(
                 harness, server, extra_vars, extra_env=extra_env
@@ -980,6 +1003,27 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                     "SELECT rolconnlimit FROM pg_roles WHERE rolname = 'prometheus'",
                 ),
                 "3",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_namespace "
+                    "WHERE nspowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus')",
+                ),
+                "0",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_type t "
+                    "JOIN pg_namespace n ON n.oid = t.typnamespace "
+                    "WHERE t.typowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus') "
+                    "AND n.nspname NOT LIKE 'pg_%' "
+                    "AND n.nspname <> 'information_schema'",
+                ),
+                "0",
             )
 
             second = self._run_database(
