@@ -42,6 +42,7 @@ EXISTING_DOCUMENTS = (
     "argocd-oauth-app.md",
     "grafana-oauth-app.md",
     "mouseion-updater-app.md",
+    "mouseion-starter-app.md",
 )
 REQUIRED_SECTIONS = (
     "## Prerequisites",
@@ -1590,7 +1591,8 @@ class PlatformRunbookTests(unittest.TestCase):
             "exists and passed before concluding",
         ):
             self.assertIn(expected, flat)
-        self.assertNotIn("dispatch", text)
+        # The updater's pull request starts `validate` itself.
+        self.assertNotIn("workflow_dispatch", text)
 
     def test_going_back_after_an_update_restores_every_node_before_the_verdict(
         self,

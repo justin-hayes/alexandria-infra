@@ -20,11 +20,13 @@ Where each input is kept, all in `justin-hayes/alexandria-platform`:
 | Private key | Secret `MOUSEION_UPDATER_APP_PRIVATE_KEY` of the environment `mouseion-updater`. Nowhere else: not in Git, Ansible Vault, Bitwarden or the recovery bundle. A lost key is replaced, not restored. |
 | App ID | Variable `MOUSEION_UPDATER_APP_ID` of the same environment. Not a secret. |
 
+The environment also holds the secret `MOUSEION_UPDATER_HEALTHCHECKS_URL`, which is not part of this App: it is the ping URL of the [updater check](mouseion-starter-app.md#the-updater-check).
+
 Only the branch `main` may use the environment `mouseion-updater`. The workflow `.github/workflows/update-mouseion.yml` requests a token for one run, limited to contents and pull request write, and the token is revoked when the job ends.
 
 ## Verify the boundary
 
-The environment must allow only `main` and hold only the one secret and the one variable:
+The environment must allow only `main` and hold only the two secrets and the one variable:
 
 ```bash
 gh api repos/justin-hayes/alexandria-platform/environments/mouseion-updater \
@@ -35,7 +37,7 @@ gh secret list --repo justin-hayes/alexandria-platform --env mouseion-updater
 gh variable list --repo justin-hayes/alexandria-platform --env mouseion-updater
 ```
 
-Expected: `custom_branch_policies` is `true` and `protected_branches` is `false`; the only policy is the branch `main`; the secret list shows only `MOUSEION_UPDATER_APP_PRIVATE_KEY`; the variable list shows only `MOUSEION_UPDATER_APP_ID`.
+Expected: `custom_branch_policies` is `true` and `protected_branches` is `false`; the only policy is the branch `main`; the secret list shows only `MOUSEION_UPDATER_APP_PRIVATE_KEY` and `MOUSEION_UPDATER_HEALTHCHECKS_URL`; the variable list shows only `MOUSEION_UPDATER_APP_ID`.
 
 In the App settings at `https://github.com/settings/apps/alexandria-mouseion-updater`, confirm that **Permissions & events** shows only the permissions above, that the webhook is not active, and that **Install App** shows the App only on `justin-hayes/alexandria-platform`.
 
