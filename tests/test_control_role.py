@@ -138,7 +138,8 @@ def check_control_role(
             if actual > expected:
                 failures.append(
                     f"{relative}: expected {expected} LEFTOVERS match(es), found {actual}; "
-                    f"raise the LEFTOVERS entry to {actual}"
+                    f"remove the new control-role mention(s) instead of raising the "
+                    f"LEFTOVERS entry"
                 )
             else:
                 failures.append(
