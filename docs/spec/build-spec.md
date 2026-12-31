@@ -11,6 +11,8 @@ VMs: to rebuild the cluster use
 - `ansible-core==2.19.2` and `kubernetes==32.0.1` Python packages
 - The other tools in the
   [rebuild prerequisites](../platform/rebuild-from-empty-nodes.md#prerequisites)
+- The Control machine built as in
+  [the Control machine runbook](../platform/control-machine.md)
 - Proxmox API token with the permissions below
 - SSH key matching the cloud-init key (user `justin`)
 
@@ -53,7 +55,9 @@ fi
 Go on only after `no Node VM exists`. Otherwise stop, and use the rebuild
 runbook.
 
-An empty host has lost its VMs. On the control machine, work in one terminal in a
+An empty host has lost its VMs. After the loss of the whole host, start with the
+[Control machine runbook](../platform/control-machine.md) and then continue with
+the steps below. On the control machine, work in one terminal in a
 clean clone, with the recovery share mounted as in
 [recovery bundle](../platform/recovery-bundle.md). Restore the Vault and
 variable files and the state of `tofu/external/` from the newest bundle. Leave

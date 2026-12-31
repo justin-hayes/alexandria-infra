@@ -35,6 +35,7 @@ REQUIRED_RUNBOOKS = (
     "update-talos-nodes.md",
     "alerting.md",
     "pause-mouseion-updates.md",
+    "control-machine.md",
 )
 EXISTING_DOCUMENTS = (
     "recovery-bundle.md",
@@ -53,7 +54,16 @@ REQUIRED_SECTIONS = (
     "## Rollback or rebuild",
     "## Retained evidence",
 )
-REQUIREMENTS = ("BOOT-07", "BOOT-08", "ACCESS-06", "LIFE-05", "LIFE-06", "LIFE-11")
+REQUIREMENTS = (
+    "BOOT-07",
+    "BOOT-08",
+    "ACCESS-06",
+    "ACCESS-10",
+    "ACCESS-11",
+    "LIFE-05",
+    "LIFE-06",
+    "LIFE-11",
+)
 RUNBOOK_REQUIREMENTS = {
     "rollback-or-rebuild.md": (
         "BOOT-07",
@@ -113,6 +123,7 @@ RUNBOOK_REQUIREMENTS = {
     "update-talos-nodes.md": ("LIFE-02", "LIFE-05", "LIFE-10", "LIFE-11"),
     "alerting.md": ("SECRET-05", "SECRET-07", "LIFE-11"),
     "pause-mouseion-updates.md": ("LIFE-05", "LIFE-11"),
+    "control-machine.md": ("ACCESS-10", "ACCESS-11", "LIFE-11"),
 }
 EXPECTED_REFERENCES = {
     "scripts/recovery_bundle.py",
@@ -729,6 +740,51 @@ class PlatformRunbookTests(unittest.TestCase):
                             canonical_roots,
                             f"docs/platform/{name} runs {command!r} from {cwd}, not a repository root",
                         )
+
+    def test_control_machine_proves_tailnet_before_closing_lan_session(self) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        step = text[text.index("#### 4.") : text.index("#### 5.")]
+        flat = flat_text(step)
+        assert_order(
+            self,
+            flat,
+            "tailscale up",
+            "open a second session",
+            "playbooks/control-machine.yml",
+            "Close the first session only when the second works",
+        )
+        self.assertIn("leave the first LAN session open", flat)
+
+    def test_control_machine_verifies_bundle_before_restoring_it(self) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        step = text[text.index("#### 6.") : text.index("#### 7.")]
+        flat = flat_text(step)
+        assert_order(
+            self,
+            flat,
+            "scripts/recovery_bundle.py verify",
+            "scripts/recovery_bundle.py restore --to",
+        )
+        self.assertIn("mode `0600`", flat)
+
+    def test_control_machine_rebuild_deletes_temp_vm_and_admission_last(self) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        rebuild = text[text.index("### Rebuild after a loss") :]
+        flat = flat_text(rebuild)
+        assert_order(
+            self,
+            flat,
+            "clone the Template",
+            "admit `192.168.0.18`",
+            "skipping steps 5 and 7",
+            "OpenTofu create `control01`",
+            "Build the final `control01` normally",
+            "Delete the temporary VM and its DSM recovery-share admission last",
+            "then in DSM remove `192.168.0.18`",
+        )
+        self.assertIn("without removing existing admissions", flat)
+        self.assertIn("Stop if the plan touches any other VM", flat)
+        self.assertIn("unless the whole host was lost", flat)
 
     def test_rotate_bundles_before_revoking_old_credentials(self) -> None:
         rotate = self.runbook_texts["rotate-bootstrap-credentials.md"]
