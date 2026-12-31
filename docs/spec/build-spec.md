@@ -60,9 +60,12 @@ An empty host has lost its VMs. After the loss of the whole host, start with the
 the steps below. On the control machine, work in one terminal in a
 clean clone, with the recovery share mounted as in
 [recovery bundle](../platform/recovery-bundle.md). Restore the Vault and
-variable files and the state of `tofu/external/` from the newest bundle. Leave
-the state of `tofu/` out: it lists the lost host's VMs. Do not install it or
-apply with it; it stays in the older bundles.
+variable files and the state of `tofu/external/` from the newest bundle. Before
+`control01` is rebuilt, leave the state of `tofu/` out: it lists the lost
+host's VMs. Do not install it or apply with it; it stays in the older bundles.
+After the Control machine runbook has rebuilt `control01`, keep the `tofu/`
+state from the newest bundle it made: that state lists only `control01`, not
+the lost host's VMs, and the steps below continue from it.
 
 ```bash
 export RECOVERY_BUNDLE_DIR=/srv/alexandria-recovery

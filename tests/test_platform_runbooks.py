@@ -766,25 +766,44 @@ class PlatformRunbookTests(unittest.TestCase):
             "scripts/recovery_bundle.py restore --to",
         )
         self.assertIn("mode `0600`", flat)
+        self.assertIn("vault_control_ssh_private_key: |", flat)
+
+    def test_control_machine_admits_and_hands_over_before_the_build(self) -> None:
+        text = self.runbook_texts["control-machine.md"]
+        step = text[text.index("#### 1.") : text.index("#### 2.")]
+        flat = flat_text(step)
+        for expected in (
+            "Talos ingress rules",
+            "Proxmox firewall rules for the Nodes",
+            "DSM `alexandria-recovery` recovery-share export",
+            "Make and verify a new recovery bundle",
+            "no OpenTofu or Ansible state is applied from the applying machine",
+            "The way back is a new bundle made on `control01`",
+        ):
+            self.assertIn(expected, flat)
 
     def test_control_machine_rebuild_deletes_temp_vm_and_admission_last(self) -> None:
         text = self.runbook_texts["control-machine.md"]
-        rebuild = text[text.index("### Rebuild after a loss") :]
+        rebuild = text[text.index("### Rebuild after a loss") :].split("\n## ")[0]
         flat = flat_text(rebuild)
         assert_order(
             self,
             flat,
             "clone the Template",
             "admit `192.168.0.18`",
+            "skip the OpenTofu creation",
             "skipping steps 5 and 7",
+            "leave the old `tofu/` state out",
             "OpenTofu create `control01`",
+            "-target='module.standalone_vm[\"control01\"]'",
             "Build the final `control01` normally",
             "Delete the temporary VM and its DSM recovery-share admission last",
             "then in DSM remove `192.168.0.18`",
         )
         self.assertIn("without removing existing admissions", flat)
-        self.assertIn("Stop if the plan touches any other VM", flat)
-        self.assertIn("unless the whole host was lost", flat)
+        self.assertIn("stop if the plan touches any other VM", flat)
+        self.assertNotIn("unless the whole host was lost", flat)
+        self.assertTrue(flat.strip().endswith("Keep `192.168.0.17` admitted."))
 
     def test_rotate_bundles_before_revoking_old_credentials(self) -> None:
         rotate = self.runbook_texts["rotate-bootstrap-credentials.md"]

@@ -69,14 +69,23 @@ open until the second session works. Run `scripts/...` commands from
 
 ### Build
 
-#### 1. Create the VM and log in
+#### 1. Create the VM, admit it, and log in
 
-OpenTofu creates `control01` from the declared configuration as in the
-[build spec](../spec/build-spec.md), seeded with the operator-device public key
-(`control_ssh_public_key`). The apply uses `PROXMOX_VE_ENDPOINT`,
+Before the Control machine uses the playbook or the recovery bundle, the
+handover admits it and creates the VM. The last changes made from the machine
+that owns OpenTofu state today create `control01` from the declared
+configuration as in the [build spec](../spec/build-spec.md), seeded with the
+operator-device public key (`control_ssh_public_key`). `192.168.0.17` is added
+beside existing admissions to the Talos ingress rules, the Proxmox firewall
+rules for the Nodes, and the DSM `alexandria-recovery` recovery-share export;
+nothing is removed. The apply uses `PROXMOX_VE_ENDPOINT`,
 `PROXMOX_VE_INSECURE=true`, and a hidden-prompt `PROXMOX_VE_API_TOKEN`, never on
-disk, in argv, or in shell history. Log in over the LAN with the key from the
-operator's own device:
+disk, in argv, or in shell history. Make and verify a new recovery bundle on
+that applying machine after the create and admission applies. From that bundle
+on, `control01` owns the state and no OpenTofu or Ansible state is applied from
+the applying machine. The way back is a new bundle made on `control01` and
+restored on the machine that still holds old access. Log in over the LAN with
+the key from the operator's own device:
 
 ```bash
 ssh justin@192.168.0.17
@@ -182,12 +191,12 @@ ssh justin@192.168.0.15 'cat >> ~/.ssh/authorized_keys' < control01-id_ed25519.p
 ssh justin@192.168.0.16 'cat >> ~/.ssh/authorized_keys' < control01-id_ed25519.pub
 ```
 
-Store the passphrase-protected private key encrypted in the Ansible Vault,
-which the recovery bundle backs up, in step 6 after the Vault is restored. Then
-create and verify a new recovery bundle after that Vault update. Never store
-the private key in plaintext or the passphrase on disk, and never commit
-either. On a rebuild, recover the key from the restored Vault and bundle
-instead of recreating this step.
+Store the passphrase-protected private key encrypted in the Ansible Vault under
+`vault_control_ssh_private_key`, which the recovery bundle backs up, in step 6
+after the Vault is restored. Then create and verify a new recovery bundle after
+that Vault update. Never store the private key in plaintext or the passphrase
+on disk, and never commit either. On a rebuild, recover the key from the
+restored Vault and bundle instead of recreating this step.
 
 #### 6. Restore the newest recovery bundle
 
@@ -220,9 +229,10 @@ git status --short
 
 On a first build, after restoring the Vault, store the step 5
 passphrase-protected private key encrypted in
-`ansible/group_vars/all/vault.yml` (for example with
-`ansible-vault edit ansible/group_vars/all/vault.yml`) without printing it, and
-create and verify a new recovery bundle immediately (`LIFE-08`):
+`ansible/group_vars/all/vault.yml` under `vault_control_ssh_private_key: |` as
+the full key block (for example with `ansible-vault edit
+ansible/group_vars/all/vault.yml`) without printing it, and create and verify a
+new recovery bundle immediately (`LIFE-08`):
 
 ```bash
 cd /home/justin/Code/alexandria-infra
@@ -284,7 +294,15 @@ their contents.
 
 `control01` has no backup; the recovery bundle is the only backup of the data it
 restores (ADR 0020 §7). Rebuild it through a temporary VM, then build the final
-`control01` normally, recovering the SSH key from the restored bundle.
+`control01` normally, recovering the SSH key from the restored bundle. After the
+loss of the whole host (all its VMs), this runbook is the start of the
+[build spec](../spec/build-spec.md), which continues with its own steps after
+step 7 below. When the build spec creates the new Proxmox host, `db01`, and
+`obj01` after a whole-host loss, authorize the recovered public key
+`~/.ssh/id_ed25519.pub` from `control01` (or the operator's copy) for `root` on
+the new Proxmox host and `justin` on the new `db01` and `obj01`, using the
+operator device or console; this is the live authorization from Build step 5
+without creating a new key.
 
 1. Check that `192.168.0.18` does not answer ping and is outside the router's
    DHCP range, as for `192.168.0.17`, before creating the temporary VM:
@@ -307,11 +325,16 @@ restores (ADR 0020 §7). Rebuild it through a temporary VM, then build the final
    `alexandria-recovery` share's NFS export (the recovery share export), without
    removing existing admissions. Confirm `192.168.0.17` is admitted too.
 
-4. On `control01-temp`, follow Build steps 1-4 and 6, skipping steps 5 and 7.
-   Step 4 joins the tailnet and proves the second session before closing the
-   LAN session; step 6 verifies and restores the newest recovery bundle on the
-   temporary VM. Do not create a new SSH key or issue the read-only credential
-   on `control01-temp`.
+4. On `control01-temp`, skip the OpenTofu creation and the `192.168.0.17` login
+   in Build step 1; log in over the LAN at `192.168.0.18` with the
+   operator-device key. Do Build steps 2, 3, 4, and 6, skipping steps 5 and 7.
+   In step 4, open the second session through `control01-temp`'s tailnet
+   address and prove it before closing the LAN session. Step 6 verifies and
+   restores the newest recovery bundle on the temporary VM. Do not create a new
+   SSH key or issue the read-only credential on `control01-temp`. If the whole
+   host was lost, in step 6 leave the old `tofu/` state out because it lists the
+   lost host's VMs: install only the Vault, `tofu/*.tfvars`, and
+   `tofu/external/` state and variables.
 
 5. On `control01-temp`, with the bundle restored, set the Proxmox API
    environment for OpenTofu and read the token with a hidden prompt; never put
@@ -326,20 +349,26 @@ restores (ADR 0020 §7). Rebuild it through a temporary VM, then build the final
    read -rsp 'Proxmox API token: ' PROXMOX_VE_API_TOKEN && export PROXMOX_VE_API_TOKEN; echo
    ```
 
-   Let OpenTofu create `control01`. Stop if the plan touches any other VM or
-   resource, unless the whole host was lost:
+   Let OpenTofu create `control01`. On an ordinary loss, stop if the plan
+   touches any other VM or resource. On a whole-host loss, leave the old
+   `tofu/` state out as step 4 says and plan only `control01` with
+   `-target='module.standalone_vm["control01"]'`; the build spec creates the
+   other VMs after this runbook:
 
    ```bash
    cd /home/justin/Code/alexandria-infra/tofu
    tofu init
+   # On a whole-host loss, add: -target='module.standalone_vm["control01"]'
    tofu plan -out="$HOME/.cache/scratch/control01-create.plan"
    tofu show -json "$HOME/.cache/scratch/control01-create.plan" | jq -r '
      .resource_changes[]? | select(.change.actions != ["no-op"])
      | "\(.change.actions | join(",")) \(.address)"'
    ```
 
-   The plan may only create `control01`. Apply, and make and verify a new
-   recovery bundle at once, also when the apply failed part way:
+   The plan may only create `control01`. On a whole-host loss, the targeted plan
+   creates only `control01`, and the new bundle's `tofu/` state lists only
+   `control01`. Apply, and make and verify a new recovery bundle at once, also
+   when the apply failed part way:
 
    ```bash
    cd /home/justin/Code/alexandria-infra/tofu
@@ -350,20 +379,19 @@ restores (ADR 0020 §7). Rebuild it through a temporary VM, then build the final
    ```
 
 6. Build the final `control01` normally, including step 7, recovering the SSH
-   key from the restored bundle instead of recreating step 5. Follow Build
-   steps 1-4, 6, and 7 on `control01`; step 6 restores the newest bundle (the
-   one just made) and its Vault key, and step 7 generates `talosconfig` and the
-   admin kubeconfig and issues the read-only credential. Confirm `control01`
-   works through its tailnet session before cleanup.
+   key from the restored bundle instead of recreating step 5. Start at the
+   `192.168.0.17` login in Build step 1 (skip the OpenTofu creation, which ran
+   on `control01-temp`), then do Build steps 2, 3, 4, 6, and 7. Step 6 restores
+   the newest bundle (the one just made) and its Vault key; on a whole-host
+   loss it also restores the new `tofu/` state listing only `control01`. Step 7
+   generates `talosconfig` and the admin kubeconfig and issues the read-only
+   credential. Confirm `control01` works through its tailnet session before
+   cleanup.
 
 7. Delete the temporary VM and its DSM recovery-share admission last, after the
    final `control01` build is proven. In Proxmox stop and delete the
    `control01-temp` VM, then in DSM remove `192.168.0.18` from the
    `alexandria-recovery` export admission. Keep `192.168.0.17` admitted.
-
-After the loss of the whole host (every VM), the
-[build spec](../spec/build-spec.md) starts here with this Rebuild after a loss
-procedure and then continues with its own steps.
 
 ## Expected results
 
@@ -438,7 +466,8 @@ procedure and then continues with its own steps.
   recovery bundle at once, compare the VMs with the state as the
   [build spec](../spec/build-spec.md) and
   [rebuild from empty Nodes](rebuild-from-empty-nodes.md) describe, and retry.
-  Stop if the plan touches any other VM unless the whole host was lost.
+  On an ordinary loss, stop if the plan touches any other VM; on a whole-host
+  loss, use the targeted plan so only `control01` is created here.
 - If `control01` is lost, follow the Rebuild after a loss steps above and keep
   the temporary VM and its DSM admission until the final `control01` is proven.
   If the whole host was lost, the [build spec](../spec/build-spec.md) starts
