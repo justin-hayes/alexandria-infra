@@ -50,6 +50,13 @@ CONTAINER_ANSIBLE = f"{CONTAINER_REPO}/ansible"
 CONTAINER_VENV = f"{OPERATOR_HOME}/.local/share/alexandria-ansible"
 ROOT_VENV = "/root/.local/share/alexandria-ansible"
 RECOVERY_MOUNT = "/srv/alexandria-recovery"
+TAILSCALE_INTERFACE = "tailscale0"
+TAILSCALE_NETNS = "tailnet"
+TAILSCALE_SERVER_ADDRESS = "10.254.254.2"
+TAILSCALE_PEER_ADDRESS = "10.254.254.1"
+UNATTENDED_REBOOT_CONFIG = (
+    "/etc/apt/apt.conf.d/51alexandria-control-unattended-upgrades"
+)
 TOOLS = ("talosctl", "kubectl", "helm", "argocd", "bws")
 
 EXPECTED_SHAS = {
@@ -150,7 +157,8 @@ def provision_control_fixture(harness: DockerHarness, server: str) -> None:
             "-c",
             "export DEBIAN_FRONTEND=noninteractive; "
             "apt-get update -qq && "
-            "apt-get install -y -qq --no-install-recommends ansible-core; "
+            "apt-get install -y -qq --no-install-recommends "
+            "ansible-core git iproute2; "
             f"id -u {OPERATOR} >/dev/null 2>&1 || useradd -m -s /bin/sh {OPERATOR}; "
             f"printf '{OPERATOR} ALL=(ALL) NOPASSWD:ALL\\n' "
             f"> /etc/sudoers.d/{OPERATOR}; "
@@ -170,6 +178,109 @@ def provision_control_fixture(harness: DockerHarness, server: str) -> None:
         input=repo_archive(),
         timeout=120,
     )
+    harness.exec_in(
+        server,
+        [
+            "sh",
+            "-c",
+            "ansible-galaxy collection install --no-deps "
+            f"--requirements-file {CONTAINER_REPO}/ansible/requirements.yml "
+            "--collections-path /usr/share/ansible/collections",
+        ],
+        timeout=600,
+    )
+
+
+def install_tailscale_stub(
+    harness: DockerHarness, server: str, backend_state: str = "Running"
+) -> None:
+    script = (
+        "#!/bin/sh\n"
+        "case \"$1\" in\n"
+        "  status)\n"
+        f"    printf '%s\\n' '{{\"BackendState\": \"{backend_state}\"}}'\n"
+        "    ;;\n"
+        "  version)\n"
+        "    printf '%s\\n' '1.90.0'\n"
+        "    ;;\n"
+        "  *)\n"
+        "    printf 'unsupported tailscale stub command: %s\\n' \"$*\" >&2\n"
+        "    exit 1\n"
+        "    ;;\n"
+        "esac\n"
+    )
+    harness.exec_in(
+        server,
+        [
+            "sh",
+            "-c",
+            "mkdir -p /usr/local/bin && "
+            "cat > /usr/local/bin/tailscale && "
+            "chmod 0755 /usr/local/bin/tailscale",
+        ],
+        input=script,
+    )
+
+
+def create_tailscale0_interface(harness: DockerHarness, server: str) -> None:
+    harness.exec_in(
+        server,
+        [
+            "sh",
+            "-e",
+            "-c",
+            f"ip netns add {TAILSCALE_NETNS}; "
+            f"ip link add {TAILSCALE_INTERFACE} type veth "
+            f"peer name {TAILSCALE_NETNS}-peer; "
+            f"ip link set {TAILSCALE_NETNS}-peer netns {TAILSCALE_NETNS}; "
+            f"ip addr add {TAILSCALE_SERVER_ADDRESS}/30 dev {TAILSCALE_INTERFACE}; "
+            f"ip link set {TAILSCALE_INTERFACE} up; "
+            f"ip netns exec {TAILSCALE_NETNS} ip link set lo up; "
+            f"ip netns exec {TAILSCALE_NETNS} ip link set "
+            f"{TAILSCALE_NETNS}-peer up; "
+            f"ip netns exec {TAILSCALE_NETNS} ip addr add "
+            f"{TAILSCALE_PEER_ADDRESS}/30 dev {TAILSCALE_NETNS}-peer",
+        ],
+    )
+
+
+def connect_from_tailnet(
+    harness: DockerHarness,
+    server: str,
+    host: str,
+    port: int,
+    *,
+    timeout: float = 3.0,
+) -> bool:
+    script = (
+        "import socket, sys\n"
+        "sock = socket.socket()\n"
+        "sock.settimeout(float(sys.argv[3]))\n"
+        "try:\n"
+        "    sock.connect((sys.argv[1], int(sys.argv[2])))\n"
+        "except OSError:\n"
+        "    raise SystemExit(1)\n"
+        "finally:\n"
+        "    sock.close()\n"
+    )
+    result = harness.exec_in(
+        server,
+        [
+            "ip",
+            "netns",
+            "exec",
+            TAILSCALE_NETNS,
+            "python3",
+            "-c",
+            script,
+            host,
+            str(port),
+            str(timeout),
+        ],
+        check=False,
+        timeout=timeout + 10,
+    )
+    return result.returncode == 0
 
 
 class ControlMachinePlaybookStaticTests(unittest.TestCase):
@@ -396,6 +507,15 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                 "control_recovery_share_server": address,
                 "control_recovery_share_path": path,
             }
+            client = harness.start_client("client", address=harness.client_address)
+            install_tailscale_stub(harness, server)
+            create_tailscale0_interface(harness, server)
+            self.assertTrue(
+                harness.tcp_connect(
+                    client, harness.server_address, 22, timeout=5.0
+                ),
+                "LAN SSH must work before the playbook closes it",
+            )
             first = self._run_ansible(
                 harness,
                 server,
@@ -412,6 +532,71 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
             self.assertEqual(first_recap.get("failed"), 0, first_output)
             self.assertEqual(first_recap.get("unreachable"), 0, first_output)
             self.assertGreater(first_recap.get("changed", 0), 0, first_output)
+
+            self.assertFalse(
+                harness.tcp_connect(
+                    client, harness.server_address, 22, timeout=3.0
+                ),
+                "LAN SSH must be refused after the playbook closes it",
+            )
+            self.assertTrue(
+                connect_from_tailnet(
+                    harness, server, TAILSCALE_SERVER_ADDRESS, 22
+                ),
+                "SSH through tailscale0 must be admitted",
+            )
+
+            ufw_status = harness.exec_in(
+                server, ["ufw", "status", "verbose"]
+            ).stdout
+            self.assertIn("Status: active", ufw_status)
+            self.assertIn(
+                "Default: deny (incoming), allow (outgoing)", ufw_status
+            )
+            self.assertRegex(
+                ufw_status,
+                rf"(?m)^22/tcp\s+on\s+{TAILSCALE_INTERFACE}\s+ALLOW IN",
+            )
+            ufw_added = harness.exec_in(
+                server, ["ufw", "show", "added"]
+            ).stdout
+            self.assertIn(f"on {TAILSCALE_INTERFACE}", ufw_added)
+            self.assertIn("port 22", ufw_added)
+            self.assertNotIn(harness.subnet, ufw_added)
+
+            sshd = harness.exec_in(server, ["sshd", "-T"]).stdout
+            sshd_settings = {}
+            for line in sshd.splitlines():
+                parts = line.split(None, 1)
+                if len(parts) == 2:
+                    sshd_settings[parts[0]] = parts[1].strip()
+            for key, value in (
+                ("passwordauthentication", "no"),
+                ("kbdinteractiveauthentication", "no"),
+                ("permitrootlogin", "no"),
+                ("allowtcpforwarding", "yes"),
+                ("pubkeyauthentication", "yes"),
+            ):
+                self.assertEqual(sshd_settings.get(key), value, sshd)
+
+            apt_config = harness.exec_in(server, ["apt-config", "dump"]).stdout
+            for setting in (
+                'APT::Periodic::Update-Package-Lists "1";',
+                'APT::Periodic::Unattended-Upgrade "1";',
+                'Unattended-Upgrade::Automatic-Reboot "false";',
+            ):
+                self.assertIn(setting, apt_config)
+            reboot_config = harness.exec_in(
+                server, ["cat", UNATTENDED_REBOOT_CONFIG]
+            ).stdout
+            self.assertIn(
+                'Unattended-Upgrade::Automatic-Reboot "false";',
+                reboot_config,
+            )
+            timer = harness.exec_in(
+                server, ["systemctl", "is-enabled", "apt-daily-upgrade.timer"]
+            ).stdout.strip()
+            self.assertEqual(timer, "enabled", timer)
 
             mount = harness.exec_in(
                 server,
@@ -560,6 +745,65 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                     0,
                     f"{command} must not be installed: {found.stdout}",
                 )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_not_running_tailscale_stops_before_enabling_ufw(self) -> None:
+        harness = DockerHarness(image=self.fixture.name, hostname=CONTROL_HOST)
+        with harness:
+            server = harness.start_server()
+            address, path = harness.start_nfs_share(server)
+            extra = {
+                "control_recovery_share_server": address,
+                "control_recovery_share_path": path,
+            }
+            client = harness.start_client("client", address=harness.client_address)
+            install_tailscale_stub(harness, server, "Stopped")
+            create_tailscale0_interface(harness, server)
+            result = self._run_ansible(
+                harness,
+                server,
+                "/usr/bin/ansible-playbook",
+                "control-machine.yml",
+                CONTROL_HOST,
+                extra_vars=extra,
+                timeout=1800,
+                user=OPERATOR,
+            )
+            output = result.stdout + result.stderr
+            self.assertNotEqual(result.returncode, 0, output)
+            self.assertIn("Join the tailnet and run this playbook again.", output)
+            self.assertIn("The firewall has not been changed.", output)
+            enabled = harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "test -f /etc/ufw/ufw.conf && "
+                    "grep -qx 'ENABLED=yes' /etc/ufw/ufw.conf",
+                ],
+                check=False,
+            )
+            self.assertNotEqual(
+                enabled.returncode,
+                0,
+                "ufw must not be enabled when tailscale is not running",
+            )
+            ufw_status = harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "if command -v ufw >/dev/null 2>&1; then ufw status; fi",
+                ],
+                check=False,
+            )
+            self.assertNotIn("Status: active", ufw_status.stdout)
+            self.assertTrue(
+                harness.tcp_connect(
+                    client, harness.server_address, 22, timeout=5.0
+                ),
+                "LAN SSH must still work when the firewall is left unchanged",
+            )
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_wrong_checksum_stops_the_run_and_installs_no_tool(self) -> None:

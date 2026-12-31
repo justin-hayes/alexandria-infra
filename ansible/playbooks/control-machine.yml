@@ -346,3 +346,101 @@
           - mount
           - "{{ control_recovery_share_mount_path }}"
       when: control_recovery_mount.rc != 0
+
+    - name: Read the tailscale backend state
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - status
+          - --json
+      register: control_tailscale_status
+      changed_when: false
+      failed_when: false
+
+    - name: Read the tailscale backend state name
+      ansible.builtin.set_fact:
+        control_tailscale_backend_state: >-
+          {{ (control_tailscale_status.stdout | from_json).BackendState
+             | default('')
+             if control_tailscale_status.rc == 0 else '' }}
+
+    - name: Require tailscale to be running before closing the LAN
+      ansible.builtin.assert:
+        that:
+          - control_tailscale_backend_state == 'Running'
+        fail_msg: >-
+          Tailscale is not running (BackendState is
+          {{ control_tailscale_backend_state or 'unknown' }}). Join the tailnet
+          and run this playbook again. The firewall has not been changed.
+        quiet: true
+
+    - name: Install the firewall and unattended-upgrades
+      ansible.builtin.apt:
+        name:
+          - ufw
+          - unattended-upgrades
+        state: present
+        install_recommends: false
+
+    - name: Ensure the sshd configuration drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/ssh/sshd_config.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Configure SSH to accept keys only
+      ansible.builtin.copy:
+        dest: "{{ control_sshd_config }}"
+        content: |
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin no
+          PubkeyAuthentication yes
+          AllowTcpForwarding yes
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload sshd
+
+    - name: Validate the sshd configuration
+      ansible.builtin.command:
+        argv:
+          - sshd
+          - -t
+      changed_when: false
+
+    - name: Enable periodic security updates
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Disable automatic restarts for unattended upgrades
+      ansible.builtin.copy:
+        dest: "{{ control_unattended_reboot_config }}"
+        content: |
+          Unattended-Upgrade::Automatic-Reboot "false";
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Enable the unattended-upgrades timer
+      ansible.builtin.systemd_service:
+        name: apt-daily-upgrade.timer
+        enabled: true
+        state: started
+
+    - name: Apply the tailnet-only firewall
+      ansible.builtin.include_tasks: tasks/control-machine-firewall.yml
+
+  handlers:
+    - name: Reload sshd
+      ansible.builtin.systemd_service:
+        name: ssh
+        state: reloaded
