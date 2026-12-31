@@ -1451,19 +1451,21 @@ print(len(body))
                     time.sleep(1.0)
                 self.fail(f"Garage metrics not readable: {last[:500]}")
 
-            def has_s3_requests(lines: list[str]) -> bool:
+            def s3_request_count(lines: list[str]) -> int:
+                total = 0
                 for line in lines:
                     if not line.startswith("api_s3_request_counter{"):
                         continue
                     value = line.rsplit(" ", 1)[-1]
-                    if value.isdigit() and int(value) > 0:
-                        return True
-                return False
+                    if value.isdigit():
+                        total += int(value)
+                return total
 
             metrics = scrape_metrics(
                 60.0, lambda lines: "cluster_healthy 1" in lines
             )
             self.assertIn("cluster_healthy 1", metrics.splitlines())
+            before_s3 = s3_request_count(metrics.splitlines())
 
             bucket, access_key, secret_key = self._create_bucket_and_key(
                 harness, server
@@ -1472,7 +1474,9 @@ print(len(body))
                 harness, server, bucket, access_key, secret_key, put=True
             )
             self.assertEqual(body, OBJECT_PAYLOAD)
-            after_s3 = scrape_metrics(30.0, has_s3_requests)
+            after_s3 = scrape_metrics(
+                30.0, lambda lines: s3_request_count(lines) > before_s3
+            )
             self.assertRegex(
                 after_s3, r"(?m)^api_s3_request_counter\{[^}]*\} [1-9][0-9]*$"
             )
