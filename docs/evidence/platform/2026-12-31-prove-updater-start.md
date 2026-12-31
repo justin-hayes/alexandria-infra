@@ -1,4 +1,4 @@
-# Mouseion's main build starts the updater, proven live except its alert
+# Mouseion's main build starts the updater, proven live with its alert
 
 Live evidence for [justin-hayes/alexandria-infra#385](https://github.com/justin-hayes/alexandria-infra/issues/385)
 (ADR 0017 §2 and §4). All times are UTC on 2026-12-31.
@@ -12,11 +12,13 @@ which was open in the [earlier evidence](2026-12-30-prove-automatic-deployment.m
 | Proof | Result |
 | --- | --- |
 | A publishing merge starts the updater by dispatch, and its pins reach `main` within an hour | pass |
-| The updater check gets the start signal, then success | both signals accepted; the check itself not looked at |
-| A start signal with no success raises the alert, and a later run clears it | open |
+| The updater check gets the start signal, then success | pass |
+| A start signal with no success raises the alert, and a later run clears it | pass |
 
 **How it was run:** the merge was an ordinary Mouseion change. An agent read the
 results afterwards from GitHub and, with the read-only credential, from the cluster.
+For the alert, the agent sent the start signal by hand, and the operator read the check
+in Healthchecks.io.
 
 ## One merge, deployed by itself
 
@@ -48,7 +50,8 @@ change, and the Pod `mouseion-nlp-5dd68cfdb8-5mbr7`, created on 2026-12-29, kept
 running without a restart. Both Pods were Ready.
 
 The workflows count a signal as accepted only when Healthchecks.io answers `OK`,
-because it also answers 200 to a signal that it ignores.
+because it also answers 200 to a signal that it ignores. The operator looked at the
+check afterwards and confirmed it for this build.
 
 ## A build that publishes nothing
 
@@ -57,11 +60,20 @@ The main build for mouseion#4480
 published nothing. `start-update` was skipped, so it sent no start signal and started
 no updater.
 
+## The alert
+
+| Time | Event |
+| --- | --- |
+| 12:51:38 | a start signal is sent by hand, and Healthchecks.io accepts it |
+| 13:51 | the check goes down, after its grace time of 1 hour |
+| 15:37:11 | GitHub's schedule starts the updater ([run](https://github.com/justin-hayes/alexandria-platform/actions/runs/52992028686)) |
+| 15:37:25 | that run finds the pins current and sends success, and Healthchecks.io accepts it |
+| 15:37 | the check is up again |
+
+No updater run and no Mouseion main build started between the start signal and the
+alert. The operator reported both changes of the check. The updater was not started by
+hand to clear the alert, because the scheduled run came first.
+
 ## Not proven
 
-- That the check shows the start signal and then success for this build. The two
-  repositories each store its address as a secret, so only the check's own page shows
-  that both signals reached the same check.
-- That a start signal with no success within the grace time raises the alert, and that
-  the next updater run that finds the pins current clears it.
 - The final `MouseionReady` verdict, which belongs to #366.
