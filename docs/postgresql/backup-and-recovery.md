@@ -78,6 +78,15 @@ otherwise. The ping body is empty. The ping URL is in Ansible Vault.
 | Capacity | `/`, `/srv/pgdata`, or `/srv/pgbackrest` is at least 70 percent full |
 | TLS | The served certificate expires within 30 days |
 
+Each run also writes `/var/lib/alexandria/metrics/health.prom` for Node
+Exporter's textfile collector, so Prometheus records each signal. The file has
+one `alexandria_health_check_ok{check="<name>"}` line, 1 or 0, for each signal
+(`mounts`, `postgresql`, `archive`, `backup`, `logical_dump`, `capacity`,
+`tls`) and an `alexandria_health_check_timestamp_seconds` line with the time it
+last ran. The file is written beside its final name with mode `0644` and then
+renamed, so a half-written file is never read. If writing it fails, the ping and
+exit status do not change.
+
 The archive signal measures waiting WAL, not the age of the last archived
 segment: an idle database archives nothing and is still healthy. Bound each NFS
 access with `timeout`, because a hard mount blocks while the Synology is down.

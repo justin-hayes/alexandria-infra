@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -72,6 +73,16 @@ LOGICAL_DUMP_EXTRA_SUFFIX = "-second-table"
 HEALTHCHECK_PATH_ID = "hc-check-id-78d3a1"
 HEALTHCHECK_PATH = f"/{HEALTHCHECK_PATH_ID}"
 HEALTHCHECK_DEFAULT_URL = "http://healthchecks.invalid/token"
+HEALTH_METRICS_PATH = "/var/lib/alexandria/metrics/health.prom"
+HEALTH_CHECK_NAMES = (
+    "mounts",
+    "postgresql",
+    "archive",
+    "backup",
+    "logical_dump",
+    "capacity",
+    "tls",
+)
 
 # Approximate seconds per test, used only to balance CI shards and to start the
 # longest tests first. A test missing here still runs; it is just assumed to be of
@@ -3745,6 +3756,68 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
         )
         return result.stdout + result.stderr
 
+    def _read_health_metrics(
+        self, harness: DockerHarness, server: str
+    ) -> tuple[dict[str, int], int]:
+        result = harness.exec_in(server, ["cat", HEALTH_METRICS_PATH], check=False)
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"health metrics file missing: {result.stdout}{result.stderr}",
+        )
+        self.assertTrue(
+            result.stdout.endswith("\n"),
+            "health metrics file must be newline-terminated",
+        )
+        checks: dict[str, int] = {}
+        timestamp: int | None = None
+        for line in result.stdout.splitlines():
+            match = re.fullmatch(
+                r'alexandria_health_check_ok\{check="([a-z_]+)"\} ([01])', line
+            )
+            if match:
+                name, value = match.groups()
+                self.assertNotIn(
+                    name, checks, f"duplicate health check line: {line!r}"
+                )
+                checks[name] = int(value)
+                continue
+            match = re.fullmatch(
+                r"alexandria_health_check_timestamp_seconds (\d+)", line
+            )
+            if match:
+                self.assertIsNone(timestamp, "duplicate health timestamp line")
+                timestamp = int(match.group(1))
+                continue
+            self.fail(f"unexpected health metrics line: {line!r}")
+        self.assertIsNotNone(timestamp, "health metrics file has no timestamp")
+        self.assertEqual(
+            list(checks),
+            list(HEALTH_CHECK_NAMES),
+            "health checks must appear once each in the documented order",
+        )
+        return checks, timestamp
+
+    def _unmount_backup_share(
+        self, harness: DockerHarness, server: str, *, check: bool = True
+    ) -> None:
+        result = harness.exec_in(
+            server, ["umount", "/srv/pgbackrest"], check=check
+        )
+        if result.returncode != 0:
+            return
+        harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                "for control in /sys/fs/nfs/*:*/shutdown; do "
+                'if [ -e "$control" ]; then echo 1 > "$control" || true; fi; '
+                "done",
+            ],
+            check=False,
+        )
+
     def _pgdata_mount_command(
         self, harness: DockerHarness, server: str, command: list[str]
     ) -> None:
@@ -4002,6 +4075,9 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            admitted = harness.start_client(
+                "admitted", address=harness.client_address
+            )
             baseline = self._run_baseline(harness, server)
             self._assert_server_ok(baseline, server, context="healthcheck baseline")
             harness.start_nfs_share(server)
@@ -4018,6 +4094,7 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
             with HttpStub(harness) as stub:
                 healthcheck_url = f"{stub.base_url}{HEALTHCHECK_PATH}"
                 extra_vars = self._database_vars(harness, disk.device)
+                extra_vars["metrics_client_address"] = harness.client_address
                 extra_vars.update(
                     {
                         "postgresql_healthchecks_url": healthcheck_url,
@@ -4116,16 +4193,30 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     server, ["systemctl", "stop", "alexandria-healthcheck.timer"]
                 )
 
+                last_timestamp: int | None = None
+
                 def expect_run(
                     context: str,
                     should_pass: bool,
                     *,
+                    failed: set[str] | frozenset[str] = frozenset(),
                     timeout: float = 60,
                 ) -> None:
+                    nonlocal last_timestamp
+                    if should_pass:
+                        self.assertFalse(
+                            failed, f"{context}: a passing run has no failed checks"
+                        )
+                    else:
+                        self.assertTrue(
+                            failed, f"{context}: a failing run names its failed checks"
+                        )
                     stub.clear()
+                    started = int(time.time())
                     result, _ = self._run_healthcheck(
                         harness, server, timeout=timeout
                     )
+                    finished = int(time.time())
                     if should_pass:
                         if result.returncode != 0:
                             self.fail(
@@ -4141,14 +4232,28 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     self._expect_healthcheck_ping(
                         stub, fail=not should_pass, context=context
                     )
+                    checks, timestamp = self._read_health_metrics(harness, server)
+                    expected = {
+                        name: 0 if name in failed else 1
+                        for name in HEALTH_CHECK_NAMES
+                    }
+                    self.assertEqual(checks, expected, context)
+                    self.assertGreaterEqual(timestamp, started, context)
+                    self.assertLessEqual(timestamp, finished, context)
+                    if last_timestamp is not None:
+                        self.assertGreaterEqual(timestamp, last_timestamp, context)
+                    last_timestamp = timestamp
 
+                self._wait_for_archive_idle(harness, server)
                 stub.clear()
+                service_started = int(time.time())
                 service_start = harness.exec_in(
                     server,
                     ["systemctl", "start", "alexandria-healthcheck.service"],
                     check=False,
                     timeout=60,
                 )
+                service_finished = int(time.time())
                 self.assertNotEqual(
                     service_start.returncode,
                     0,
@@ -4157,6 +4262,18 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 self._expect_healthcheck_ping(
                     stub, fail=True, context="service missing backups and dumps"
                 )
+                checks, timestamp = self._read_health_metrics(harness, server)
+                self.assertEqual(
+                    checks,
+                    {
+                        name: 0 if name in {"backup", "logical_dump"} else 1
+                        for name in HEALTH_CHECK_NAMES
+                    },
+                    "service missing backups and dumps",
+                )
+                self.assertGreaterEqual(timestamp, service_started)
+                self.assertLessEqual(timestamp, service_finished)
+                last_timestamp = timestamp
 
                 full = harness.exec_in(
                     server,
@@ -4166,7 +4283,9 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 )
                 self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
                 self._wait_for_archive_idle(harness, server)
-                expect_run("logical dump missing", False)
+                expect_run(
+                    "logical dump missing", False, failed={"logical_dump"}
+                )
 
                 dump = harness.exec_in(
                     server,
@@ -4189,6 +4308,15 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     ready, "", "idle database must have no waiting .ready WAL files"
                 )
                 expect_run("baseline idle database pass", True)
+                metrics_meta = harness.exec_in(
+                    server,
+                    ["stat", "-c", "%U:%G %a", HEALTH_METRICS_PATH],
+                ).stdout.strip()
+                self.assertEqual(metrics_meta, "postgres:postgres 644")
+                metrics_entries = harness.exec_in(
+                    server, ["ls", "-A", "/var/lib/alexandria/metrics"]
+                ).stdout.splitlines()
+                self.assertEqual(metrics_entries, ["health.prom"])
 
                 # Archive: fresh waiting WAL passes; older than 15 minutes fails.
                 ready_file = (
@@ -4212,7 +4340,7 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                             f"touch -d '20 minutes ago' {ready_file}",
                         ],
                     )
-                    expect_run("archive old ready WAL", False)
+                    expect_run("archive old ready WAL", False, failed={"archive"})
                 finally:
                     harness.exec_in(
                         server,
@@ -4256,7 +4384,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 )
                 self.assertGreater(now - last_success, 26 * 3600)
                 self.assertLess(now - last_full, 8 * 86400)
-                expect_run("backup last success older than 26 hours", False)
+                expect_run(
+                    "backup last success older than 26 hours",
+                    False,
+                    failed={"backup"},
+                )
 
                 self._reset_pgbackrest_repo(harness, server)
                 self._fake_time_backup(harness, server, "-9 days", "full")
@@ -4275,7 +4407,9 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 )
                 self.assertLess(now - last_success, 26 * 3600)
                 self.assertGreater(now - last_full, 8 * 86400)
-                expect_run("backup last full older than 8 days", False)
+                expect_run(
+                    "backup last full older than 8 days", False, failed={"backup"}
+                )
 
                 self._reset_pgbackrest_repo(harness, server)
                 recent_full = harness.exec_in(
@@ -4294,7 +4428,7 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 expect_run("backup recent restored", True)
 
                 # Mounts: wrong NFS source (NFS filesystem, wrong source), then absent.
-                harness.exec_in(server, ["umount", "/srv/pgbackrest"])
+                self._unmount_backup_share(harness, server)
                 harness.exec_in(
                     server,
                     [
@@ -4313,16 +4447,22 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 self.assertIn("nfs4", wrong_mount)
                 self.assertIn("127.0.0.1", wrong_mount)
                 try:
-                    expect_run("mounts pgbackrest wrong NFS source", False)
-                finally:
-                    harness.exec_in(
-                        server, ["umount", "/srv/pgbackrest"], check=False
+                    expect_run(
+                        "mounts pgbackrest wrong NFS source",
+                        False,
+                        failed={"mounts"},
                     )
+                finally:
+                    self._unmount_backup_share(harness, server, check=False)
                     harness.exec_in(server, ["mount", "/srv/pgbackrest"])
                 expect_run("mounts pgbackrest restored", True)
-                harness.exec_in(server, ["umount", "/srv/pgbackrest"])
+                self._unmount_backup_share(harness, server)
                 try:
-                    expect_run("mounts pgbackrest absent", False)
+                    expect_run(
+                        "mounts pgbackrest absent",
+                        False,
+                        failed={"mounts", "backup", "logical_dump"},
+                    )
                 finally:
                     harness.exec_in(server, ["mount", "/srv/pgbackrest"])
                 expect_run("mounts pgbackrest remounted", True)
@@ -4347,7 +4487,9 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     "active",
                 )
                 try:
-                    expect_run("mounts pgdata absent", False)
+                    expect_run(
+                        "mounts pgdata absent", False, failed={"mounts"}
+                    )
                 finally:
                     self._pgdata_mount_command(
                         harness, server, ["mount", "/srv/pgdata"]
@@ -4375,7 +4517,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                         server, ["mount", other_disk.device, "/srv/pgdata"]
                     )
                     try:
-                        expect_run("mounts pgdata wrong identity", False)
+                        expect_run(
+                            "mounts pgdata wrong identity",
+                            False,
+                            failed={"mounts"},
+                        )
                     finally:
                         self._pgdata_mount_command(
                             harness, server, ["umount", "/srv/pgdata"]
@@ -4453,7 +4599,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 )
                 self.assertTrue(self._served_cert_fingerprint(harness, server))
                 try:
-                    expect_run("postgresql rejecting connections", False)
+                    expect_run(
+                        "postgresql rejecting connections",
+                        False,
+                        failed={"postgresql"},
+                    )
                 finally:
                     harness.exec_in(
                         server, ["sh", "-c", f"kill -INT {postmaster}"], check=False
@@ -4508,7 +4658,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     ],
                 )
                 try:
-                    expect_run("logical dump older than 8 days", False)
+                    expect_run(
+                        "logical dump older than 8 days",
+                        False,
+                        failed={"logical_dump"},
+                    )
                     harness.exec_in(
                         server,
                         [
@@ -4549,7 +4703,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     ],
                 )
                 try:
-                    expect_run("capacity at least 70 percent full", False)
+                    expect_run(
+                        "capacity at least 70 percent full",
+                        False,
+                        failed={"capacity"},
+                    )
                 finally:
                     harness.exec_in(server, ["rm", "-f", "/mnt/hc-cap/fill"])
                 expect_run("capacity below 70 percent", True)
@@ -4602,7 +4760,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 else:
                     self.fail("PostgreSQL did not reload the short-lived certificate")
                 try:
-                    expect_run("TLS certificate expires within 30 days", False)
+                    expect_run(
+                        "TLS certificate expires within 30 days",
+                        False,
+                        failed={"tls"},
+                    )
                 finally:
                     harness.exec_in(
                         server,
@@ -4625,6 +4787,97 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                         self.fail("PostgreSQL did not restore the original certificate")
                 self._wait_for_archive_idle(harness, server)
                 expect_run("TLS certificate restored", True)
+
+                checks, metrics_timestamp = self._read_health_metrics(
+                    harness, server
+                )
+                scrape_script = (
+                    "import sys, urllib.request\n"
+                    "with urllib.request.urlopen("
+                    "'http://' + sys.argv[1] + ':9100/metrics', timeout=5) as response:\n"
+                    "    sys.stdout.write(response.read().decode('utf-8'))\n"
+                )
+                deadline = time.monotonic() + 30.0
+                last_scrape = ""
+                scraped = ""
+                while time.monotonic() < deadline:
+                    scrape = harness.exec_in(
+                        admitted,
+                        ["python3", "-c", scrape_script, harness.server_address],
+                        check=False,
+                        timeout=30,
+                    )
+                    last_scrape = scrape.stdout + scrape.stderr
+                    if (
+                        scrape.returncode == 0
+                        and "node_textfile_scrape_error 0" in scrape.stdout
+                        and 'alexandria_health_check_ok{check="tls"} 1'
+                        in scrape.stdout
+                    ):
+                        scraped = scrape.stdout
+                        break
+                    time.sleep(1.0)
+                self.assertTrue(
+                    scraped,
+                    "Node Exporter did not serve the health metrics: "
+                    f"{last_scrape[:500]}",
+                )
+                self.assertIn("node_textfile_scrape_error 0", scraped)
+                for name in HEALTH_CHECK_NAMES:
+                    self.assertIn(
+                        f'alexandria_health_check_ok{{check="{name}"}} 1',
+                        scraped,
+                    )
+                scraped_timestamp = re.search(
+                    r"^alexandria_health_check_timestamp_seconds ([\d.e+]+)$",
+                    scraped,
+                    re.MULTILINE,
+                )
+                self.assertIsNotNone(
+                    scraped_timestamp,
+                    "Node Exporter did not serve the health timestamp",
+                )
+                self.assertEqual(
+                    float(scraped_timestamp.group(1)),
+                    float(metrics_timestamp),
+                )
+
+                # Write failure: the metrics directory is replaced by a file.
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "mv /var/lib/alexandria/metrics "
+                        "/var/lib/alexandria/metrics.saved && "
+                        ": > /var/lib/alexandria/metrics",
+                    ],
+                )
+                try:
+                    stub.clear()
+                    result, _ = self._run_healthcheck(harness, server)
+                    self.assertEqual(
+                        result.returncode,
+                        0,
+                        "health check must stay healthy when the metrics file "
+                        "cannot be written",
+                    )
+                    self._expect_healthcheck_ping(
+                        stub,
+                        fail=False,
+                        context="metrics directory replaced by a file",
+                    )
+                finally:
+                    harness.exec_in(
+                        server,
+                        [
+                            "sh",
+                            "-c",
+                            "rm -f /var/lib/alexandria/metrics && "
+                            "mv /var/lib/alexandria/metrics.saved "
+                            "/var/lib/alexandria/metrics",
+                        ],
+                    )
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_healthcheck_nfs_unreachable_finishes_and_fails(self) -> None:
@@ -4657,6 +4910,7 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 )
                 first = self._run_database(harness, server, extra_vars)
                 self._assert_server_ok(first, server, context="nfs healthcheck first run")
+                self._wait_for_archive_idle(harness, server)
                 harness.exec_in(
                     server, ["systemctl", "stop", "alexandria-healthcheck.timer"]
                 )
@@ -4677,9 +4931,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     "NFS server port 2049 must be closed for the unreachable test",
                 )
                 stub.clear()
+                started = int(time.time())
                 result, elapsed = self._run_healthcheck(
                     harness, server, timeout=65
                 )
+                finished = int(time.time())
                 self.assertLess(
                     elapsed,
                     60.0,
@@ -4694,6 +4950,17 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     context="NFS unreachable",
                     base_path=base_path,
                 )
+                checks, timestamp = self._read_health_metrics(harness, server)
+                self.assertEqual(
+                    checks,
+                    {
+                        name: 0 if name in {"mounts", "backup", "logical_dump"} else 1
+                        for name in HEALTH_CHECK_NAMES
+                    },
+                    "NFS unreachable",
+                )
+                self.assertGreaterEqual(timestamp, started)
+                self.assertLessEqual(timestamp, finished)
 
                 for unit in (
                     "pgbackrest-full.service",

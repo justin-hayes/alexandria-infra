@@ -1117,6 +1117,7 @@
           import struct
           import subprocess
           import sys
+          import tempfile
           import time
           import urllib.parse
 
@@ -1131,6 +1132,16 @@
           LOGICAL_DUMP_ROOT = "/srv/pgbackrest/logical"
           NFS_SERVER = {{ postgresql_backup_share_server | to_json }}
           URL_FILE = "/etc/alexandria/healthchecks-url"
+          METRICS_FILE = "/var/lib/alexandria/metrics/health.prom"
+          CHECK_NAMES = [
+              "mounts",
+              "postgresql",
+              "archive",
+              "backup",
+              "logical_dump",
+              "capacity",
+              "tls",
+          ]
 
           PG_ARCHIVE_STATUS_DIR = os.path.join(PGDATA_DIR, "pg_wal", "archive_status")
           ARCHIVE_MAX_AGE_SECONDS = 15 * 60
@@ -1535,27 +1546,58 @@
               except Exception:
                   return False
 
+          def write_metrics(results):
+              timestamp = int(time.time())
+              lines = []
+              for name in CHECK_NAMES:
+                  value = 1 if results.get(name) else 0
+                  lines.append('alexandria_health_check_ok{check="%s"} %d\n' % (name, value))
+              lines.append("alexandria_health_check_timestamp_seconds %d\n" % timestamp)
+              content = "".join(lines)
+              temporary = None
+              try:
+                  directory = os.path.dirname(METRICS_FILE)
+                  with tempfile.NamedTemporaryFile(
+                      mode="w",
+                      encoding="utf-8",
+                      dir=directory,
+                      prefix=".health.",
+                      delete=False,
+                  ) as handle:
+                      temporary = handle.name
+                      handle.write(content)
+                  os.chmod(temporary, 0o644)
+                  os.replace(temporary, METRICS_FILE)
+                  temporary = None
+              except BaseException:
+                  pass
+              finally:
+                  if temporary is not None:
+                      try:
+                          os.unlink(temporary)
+                      except Exception:
+                          pass
+
           def main():
               try:
                   url = read_url()
               except Exception:
                   sys.stderr.write("alexandria-healthcheck: invalid Healthchecks.io ping URL\n")
                   return 2
+              results = {name: False for name in CHECK_NAMES}
               try:
                   nfs_ok = safe(nfs_reachable)
-                  healthy = all(
-                      [
-                          safe(lambda: mounts_ok(nfs_ok)),
-                          safe(postgresql_ok),
-                          safe(archive_ok),
-                          safe(backup_ok) if nfs_ok else False,
-                          safe(logical_dump_ok) if nfs_ok else False,
-                          safe(lambda: capacity_ok(nfs_ok)),
-                          safe(tls_ok),
-                      ]
-                  )
+                  results["mounts"] = safe(lambda: mounts_ok(nfs_ok))
+                  results["postgresql"] = safe(postgresql_ok)
+                  results["archive"] = safe(archive_ok)
+                  results["backup"] = safe(backup_ok) if nfs_ok else False
+                  results["logical_dump"] = safe(logical_dump_ok) if nfs_ok else False
+                  results["capacity"] = safe(lambda: capacity_ok(nfs_ok))
+                  results["tls"] = safe(tls_ok)
+                  healthy = all(results.values())
               except BaseException:
                   healthy = False
+              write_metrics(results)
               try:
                   send_ping(url, bool(healthy))
               except Exception:
