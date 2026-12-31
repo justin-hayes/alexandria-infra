@@ -934,15 +934,37 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 )
 
             self.assertEqual(prometheus_memberships(), "pg_monitor")
-            role_state = self._psql_value(
-                harness,
-                server,
-                "SELECT rolcanlogin || '|' || rolsuper || '|' || rolcreatedb || '|' || "
-                "rolcreaterole || '|' || rolinherit || '|' || rolreplication || '|' || "
-                "rolbypassrls || '|' || rolconnlimit || '|' || "
-                "(rolpassword IS NOT NULL)::text FROM pg_authid WHERE rolname = 'prometheus'",
+            prometheus_attributes = json.loads(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT json_build_object("
+                    "'login', rolcanlogin, "
+                    "'superuser', rolsuper, "
+                    "'createdb', rolcreatedb, "
+                    "'createrole', rolcreaterole, "
+                    "'inherit', rolinherit, "
+                    "'replication', rolreplication, "
+                    "'bypassrls', rolbypassrls, "
+                    "'connection_limit', rolconnlimit, "
+                    "'has_password', rolpassword IS NOT NULL"
+                    ")::text FROM pg_authid WHERE rolname = 'prometheus'",
+                )
             )
-            self.assertEqual(role_state, "true|false|false|false|false|false|false|3|false")
+            self.assertEqual(
+                prometheus_attributes,
+                {
+                    "login": True,
+                    "superuser": False,
+                    "createdb": False,
+                    "createrole": False,
+                    "inherit": False,
+                    "replication": False,
+                    "bypassrls": False,
+                    "connection_limit": 3,
+                    "has_password": False,
+                },
+            )
             self.assertEqual(
                 self._psql_value(
                     harness,
@@ -995,16 +1017,37 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                     "-d",
                     "postgres",
                     "-c",
+                    f"REVOKE pg_read_all_data FROM {MOUSEION_READONLY_LOGIN}; "
                     "CREATE ROLE metricgrantor LOGIN; "
                     "GRANT pg_read_all_data TO metricgrantor WITH ADMIN OPTION; "
                     "SET ROLE metricgrantor; "
                     "GRANT pg_read_all_data TO prometheus; "
                     "RESET ROLE; "
-                    "GRANT pg_read_all_data TO prometheus; "
+                    "GRANT pg_read_all_data TO prometheus WITH ADMIN OPTION; "
+                    "SET ROLE prometheus; "
+                    f"GRANT pg_read_all_data TO {MOUSEION_READONLY_LOGIN}; "
+                    "RESET ROLE; "
                     "ALTER ROLE prometheus CONNECTION LIMIT 7; "
                     "CREATE TYPE prometheus_owned_enum AS ENUM ('a'); "
                     "ALTER TYPE prometheus_owned_enum OWNER TO prometheus",
                 ],
+            )
+            delegated_grantors = self._psql_value(
+                harness,
+                server,
+                "SELECT count(*) FROM pg_auth_members m "
+                "JOIN pg_roles granted ON granted.oid = m.roleid "
+                "JOIN pg_roles member ON member.oid = m.member "
+                "JOIN pg_roles grantor ON grantor.oid = m.grantor "
+                "WHERE granted.rolname = 'pg_read_all_data' "
+                "AND member.rolname = 'mouseion_readonly' "
+                "AND grantor.rolname = 'prometheus'",
+            )
+            self.assertEqual(
+                delegated_grantors,
+                "1",
+                "the drift setup must delegate mouseion_readonly's membership "
+                "through the exporter role",
             )
             self.assertEqual(
                 self._psql_value(
@@ -1041,6 +1084,44 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 self._psql_value(
                     harness,
                     server,
+                    "SELECT pg_has_role('mouseion_readonly', 'pg_read_all_data', 'MEMBER')",
+                ),
+                "t",
+                "one apply must leave mouseion_readonly with pg_read_all_data",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT has_database_privilege('mouseion_readonly', 'mouseion', 'CONNECT')",
+                ),
+                "t",
+            )
+            readonly_config = self._psql_value(
+                harness,
+                server,
+                "SELECT coalesce(array_to_string(rolconfig, ','), '') "
+                "FROM pg_roles WHERE rolname = 'mouseion_readonly'",
+            ).split(",")
+            self.assertIn("default_transaction_read_only=on", readonly_config)
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_auth_members m "
+                    "JOIN pg_roles granted ON granted.oid = m.roleid "
+                    "JOIN pg_roles member ON member.oid = m.member "
+                    "JOIN pg_roles grantor ON grantor.oid = m.grantor "
+                    "WHERE granted.rolname = 'pg_read_all_data' "
+                    "AND member.rolname = 'mouseion_readonly' "
+                    "AND grantor.rolname = 'prometheus'",
+                ),
+                "0",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
                     "SELECT rolconnlimit FROM pg_roles WHERE rolname = 'prometheus'",
                 ),
                 "3",
@@ -1073,6 +1154,33 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             self._assert_zero_changes(
                 second, server, context="postgresql metrics second run"
             )
+
+            locked_database = "prometheus_locked_ownership"
+            self._psql_value(
+                harness,
+                server,
+                f"CREATE DATABASE {locked_database}",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "CREATE TABLE exporter_owned_table (id integer); "
+                "ALTER TABLE exporter_owned_table OWNER TO prometheus",
+                dbname=locked_database,
+            )
+            self._psql_value(
+                harness,
+                server,
+                f"ALTER DATABASE {locked_database} ALLOW_CONNECTIONS false",
+            )
+            locked = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self.assertNotEqual(locked.returncode, 0, locked.diagnostics())
+            locked_output = locked.stdout + locked.stderr
+            self.assertIn(locked_database, locked_output)
+            self.assertIn("still owns objects", locked_output)
+            self.assertIn("connections disallowed", locked_output)
 
             harness.exec_in(
                 server,
