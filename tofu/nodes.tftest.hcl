@@ -67,6 +67,14 @@ run "the_nodes_are_three_running_talos_vms" {
     error_message = "The Standalone VMs must have their sizes and protection."
   }
   assert {
+    condition = { for k, vm in module.standalone_vm : k => vm.planned.address } == {
+      db01      = "192.168.0.15/24"
+      obj01     = "192.168.0.16/24"
+      control01 = "192.168.0.17/24"
+    }
+    error_message = "The Standalone VMs must take their addresses from cloud-init."
+  }
+  assert {
     condition = output.standalone_vms == {
       db01      = { name = "db01", ip = "192.168.0.15" }
       obj01     = { name = "obj01", ip = "192.168.0.16" }
