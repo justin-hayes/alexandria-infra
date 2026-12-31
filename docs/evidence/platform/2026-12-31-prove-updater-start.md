@@ -35,7 +35,8 @@ published `0.0.0-main.6.1`, which replaced `0.0.0-main.4.1`.
 | 11:53:58 | the merge starts the updater again, by push ([run](https://github.com/justin-hayes/alexandria-platform/actions/runs/52959871409)) |
 | 11:54:24 | that run finds the pins current and sends success, and Healthchecks.io accepts it |
 | 11:58:01 | Argo CD syncs Application `mouseion` automatically and replaces the web Pod |
-| 11:58:13 | Application `mouseion` is `Healthy` |
+| 11:58:12 | the new web Pod is Ready |
+| 11:58:13 | Application `mouseion` is `Synced` and `Healthy` |
 
 | From publication to | Duration |
 | --- | --- |
@@ -44,7 +45,7 @@ published `0.0.0-main.6.1`, which replaced `0.0.0-main.4.1`.
 
 Afterwards the web Pod ran the pinned digest `sha256:9b054759…`. The NLP pin did not
 change, and the Pod `mouseion-nlp-5dd68cfdb8-5mbr7`, created on 2026-12-29, kept
-running without a restart.
+running without a restart. Both Pods were Ready.
 
 The workflows count a signal as accepted only when Healthchecks.io answers `OK`,
 because it also answers 200 to a signal that it ignores.

@@ -12,7 +12,7 @@ with no manual step, is open: nothing starts the updater in time
 
 | Proof | Result |
 | --- | --- |
-| 1. One merge deployed with no manual step, within an hour | open |
+| 1. One merge deployed with no manual step, within an hour | open on 2026-12-30 |
 | 2. One documentation merge publishes nothing | pass, with a limit named below |
 | 3. One web-only change leaves the NLP Pod running | pass |
 | 4. One deliberate failure raises the alert, and a good state clears it | pass |
