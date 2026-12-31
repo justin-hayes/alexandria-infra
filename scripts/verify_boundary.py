@@ -105,10 +105,12 @@ class CheckResult:
 
 def _redact_argument_values(text: str, sensitive: list[str]) -> str:
     for value in sorted(set(sensitive), key=len, reverse=True):
-        if value:
-            text = re.sub(
-                re.escape(value), "[redacted]", text, flags=re.IGNORECASE
-            )
+        if not value:
+            continue
+        pattern = (
+            rf"(?<![A-Za-z0-9_-]){re.escape(value)}(?![A-Za-z0-9_-])"
+        )
+        text = re.sub(pattern, "[redacted]", text, flags=re.IGNORECASE)
     return text
 
 
@@ -545,13 +547,14 @@ def build_report(
         final = "FAIL"
     else:
         final = "PASS"
+    source_revision = sanitize_detail(_source_revision(root), sensitive)
     lines = [
         "# Boundary verification report",
         "",
         f"- Date: {timestamp.isoformat(timespec='seconds').replace('+00:00', 'Z')}",
         f"- Duration: {duration_seconds:.2f} s",
         f"- Machine: {machine}",
-        f"- Source revisions: alexandria-infra {_source_revision(root)}",
+        f"- Source revisions: alexandria-infra {source_revision}",
         "",
         "## Checks",
         "",
@@ -562,7 +565,7 @@ def build_report(
         detail = sanitize_detail(result.detail, sensitive).replace("|", "\\|")
         lines.append(f"| {result.check} | {result.result} | {detail} |")
     lines.extend(["", "## Final result", "", f"- {machine}: {final}", ""])
-    return sanitize_text("\n".join(lines), sensitive), final
+    return "\n".join(lines), final
 
 
 def run(
@@ -598,8 +601,11 @@ def run(
     try:
         args = parser.parse_args(arguments)
     except ValueError as error:
+        message = str(error)
+        if message.startswith("unrecognized arguments:"):
+            message = "unrecognized arguments"
         print(
-            sanitize_text(f"ERROR: {error}", sensitive),
+            sanitize_text(f"ERROR: {message}", sensitive),
             file=sys.stderr,
         )
         return 2
@@ -664,8 +670,7 @@ def run(
         )
 
     for result in results:
-        line = f"{result.result} {result.check}: {result.detail}"
-        print(sanitize_text(line, sensitive))
+        print(f"{result.result} {result.check}: {result.detail}")
 
     if any(result.result == "ERROR" for result in results):
         exit_code = 2
@@ -697,7 +702,7 @@ def run(
                 file=sys.stderr,
             )
             return 2
-        print(sanitize_text(f"Report: {report_path}", sensitive))
+        print("Report: " + sanitize_text(str(report_path), sensitive))
     return exit_code
 
 

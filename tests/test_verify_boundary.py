@@ -537,6 +537,50 @@ class VerifyBoundaryTests(unittest.TestCase):
         self.assertIn("ERROR", result.stderr)
         self.assertNotIn("Traceback", result.stdout + result.stderr)
 
+    def test_unrecognized_argument_does_not_print_value(self) -> None:
+        secret_typo_value = "typo-secret-host.invalid"
+        code, output, stderr = self.run_raw(
+            [
+                "--machine",
+                "dev01",
+                "--proxmox-host",
+                PROXMOX_HOST,
+                "--control-tailnet-address",
+                TAILNET_ADDRESS,
+                "--control-tailnet-adress",
+                secret_typo_value,
+            ]
+        )
+        self.assertEqual(code, 2, output + stderr)
+        self.assertIn("ERROR", stderr)
+        for text in (output, stderr):
+            self.assertNotIn(secret_typo_value, text)
+            self.assertNotIn(PROXMOX_HOST, text)
+            self.assertNotIn(TAILNET_ADDRESS, text)
+            self.assertNotIn("Traceback", text)
+
+    def test_argument_values_do_not_erase_check_names(self) -> None:
+        report_dir = self.tmp / "proxmox-report"
+        code, output, stderr = self.run_boundary(
+            "dev01", proxmox_host="proxmox", report=report_dir
+        )
+        self.assertEqual(code, 0, output + stderr)
+        for check in DEV01_CHECKS:
+            self.assertIn(f"PASS {check}:", output)
+        self.assertNotIn("proxmox ", output.lower())
+        report_text = next(report_dir.glob("*.md")).read_text(encoding="utf-8")
+        self.assertIn("| proxmox-ssh | PASS |", report_text)
+        self.assertEqual(
+            self.boundary.sanitize_detail(
+                "failed for 192.168.0.99.", [PROXMOX_HOST]
+            ),
+            "failed for [redacted].",
+        )
+        self.assertIn(
+            "proxmox-ssh",
+            self.boundary.sanitize_detail("proxmox-ssh proxmox", ["proxmox"]),
+        )
+
     def test_dev01_all_paths_closed_but_database_port_closed_exits_one(self) -> None:
         code, output, stderr = self.run_boundary(
             "dev01", overrides={("192.168.0.15", 5432): False}
