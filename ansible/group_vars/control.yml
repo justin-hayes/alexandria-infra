@@ -77,3 +77,8 @@ control_recovery_share_path: /volume1/alexandria-recovery
 control_recovery_share_mount_path: /srv/alexandria-recovery
 control_recovery_share_fstype: nfs4
 control_recovery_share_options: vers=4.1,_netdev,nofail,hard,noatime
+
+# Tailnet-only access, SSH hardening, and automatic security updates.
+control_tailscale_interface: tailscale0
+control_sshd_config: /etc/ssh/sshd_config.d/50-alexandria-control.conf
+control_unattended_reboot_config: /etc/apt/apt.conf.d/51alexandria-control-unattended-upgrades

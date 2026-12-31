@@ -1,0 +1,22 @@
+---
+- name: Deny unsolicited inbound traffic
+  community.general.ufw:
+    direction: incoming
+    default: deny
+
+- name: Allow outbound traffic
+  community.general.ufw:
+    direction: outgoing
+    default: allow
+
+- name: Allow SSH through the tailnet interface only
+  community.general.ufw:
+    rule: allow
+    direction: in
+    interface: "{{ control_tailscale_interface }}"
+    port: "22"
+    proto: tcp
+
+- name: Enable the firewall
+  community.general.ufw:
+    state: enabled
