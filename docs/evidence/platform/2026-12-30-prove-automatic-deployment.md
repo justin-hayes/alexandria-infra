@@ -7,6 +7,9 @@ Live evidence for [justin-hayes/alexandria-infra#366](https://github.com/justin-
 with no manual step, is open: nothing starts the updater in time
 ([#385](https://github.com/justin-hayes/alexandria-infra/issues/385)).
 
+**Update, 2026-12-31:** proof 1 passed with the next published main build, as recorded in
+[the evidence for #385](2026-12-31-prove-updater-start.md).
+
 | Proof | Result |
 | --- | --- |
 | 1. One merge deployed with no manual step, within an hour | open |
