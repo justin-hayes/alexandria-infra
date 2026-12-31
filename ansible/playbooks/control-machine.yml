@@ -411,6 +411,9 @@
           - -t
       changed_when: false
 
+    - name: Reload sshd after validating its configuration
+      ansible.builtin.meta: flush_handlers
+
     - name: Enable periodic security updates
       ansible.builtin.copy:
         dest: /etc/apt/apt.conf.d/20auto-upgrades

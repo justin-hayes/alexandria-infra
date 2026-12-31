@@ -757,6 +757,12 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                 "control_recovery_share_path": path,
             }
             client = harness.start_client("client", address=harness.client_address)
+            # Start from a machine that has no collections yet, as a fresh
+            # Control machine does: the first run installs them and stops at the
+            # tailnet guard; only a later run loads the UFW tasks.
+            harness.exec_in(
+                server, ["rm", "-rf", "/usr/share/ansible/collections"]
+            )
             install_tailscale_stub(harness, server, "Stopped")
             create_tailscale0_interface(harness, server)
             result = self._run_ansible(
@@ -803,6 +809,35 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                     client, harness.server_address, 22, timeout=5.0
                 ),
                 "LAN SSH must still work when the firewall is left unchanged",
+            )
+
+            install_tailscale_stub(harness, server)
+            second = self._run_ansible(
+                harness,
+                server,
+                "/usr/bin/ansible-playbook",
+                "control-machine.yml",
+                CONTROL_HOST,
+                extra_vars=extra,
+                timeout=1800,
+                user=OPERATOR,
+            )
+            second_output = second.stdout + second.stderr
+            self.assertEqual(second.returncode, 0, second_output)
+            second_recap = self._recap(second, CONTROL_HOST)
+            self.assertEqual(second_recap.get("failed"), 0, second_output)
+            self.assertGreater(second_recap.get("changed", 0), 0, second_output)
+            self.assertFalse(
+                harness.tcp_connect(
+                    client, harness.server_address, 22, timeout=3.0
+                ),
+                "LAN SSH must be refused once tailscale is running and the firewall is applied",
+            )
+            self.assertTrue(
+                connect_from_tailnet(
+                    harness, server, TAILSCALE_SERVER_ADDRESS, 22
+                ),
+                "SSH through tailscale0 must be admitted after the second run",
             )
         self.assertEqual(harness.remaining_resources(), [])
 
