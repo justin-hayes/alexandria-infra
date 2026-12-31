@@ -86,8 +86,10 @@ TEST_SECONDS = {
     "test_labelled_pgdata_disk_is_mounted_without_formatting": 137,
     "test_healthcheck_nfs_unreachable_finishes_and_fails": 109,
     "test_bad_pgdata_mount_and_absent_disk_keep_postgres_stopped": 79,
+    "test_machine_metrics_reach_only_the_admitted_address": 165,
     "test_non_exact_client_addresses_are_refused": 48,
     "test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere": 43,
+    "test_non_exact_metrics_address_is_refused": 37,
     "test_missing_backup_share_and_cipher_variables_are_named": 29,
     "test_missing_certificate_vault_variables_are_named": 6,
     "test_client_admission_gives_dev01_only_the_readonly_login": 1,
@@ -624,6 +626,139 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(untouched.returncode, 0, path)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_machine_metrics_reach_only_the_admitted_address(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            admitted = harness.start_client(
+                "admitted", address=harness.client_address
+            )
+            other_address = harness.address(21)
+            other = harness.start_client("other", address=other_address)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
+
+            extra_vars = self._database_vars(harness, disk.device)
+            extra_vars["metrics_client_address"] = harness.client_address
+            first = self._run_database(harness, server, extra_vars)
+            self._assert_server_ok(first, server, context="machine metrics first run")
+
+            scrape_script = (
+                "import sys, urllib.request\n"
+                "with urllib.request.urlopen("
+                "'http://' + sys.argv[1] + ':9100/metrics', timeout=5) as response:\n"
+                "    sys.stdout.write(response.read().decode('utf-8'))\n"
+            )
+
+            def scrape_node_metrics(timeout: float = 60.0) -> str:
+                deadline = time.monotonic() + timeout
+                last = ""
+                while time.monotonic() < deadline:
+                    result = harness.exec_in(
+                        admitted,
+                        ["python3", "-c", scrape_script, harness.server_address],
+                        check=False,
+                        timeout=30,
+                    )
+                    last = result.stdout + result.stderr
+                    if result.returncode == 0 and "node_uname_info" in result.stdout:
+                        return result.stdout
+                    time.sleep(1.0)
+                self.fail(f"Node Exporter metrics not readable: {last[:500]}")
+
+            metrics = scrape_node_metrics()
+            self.assertIn("node_uname_info", metrics)
+            self.assertFalse(
+                harness.tcp_connect(
+                    other, harness.server_address, 9100, timeout=3.0
+                ),
+                "another client must not reach port 9100",
+            )
+
+            def app_firewall_rules() -> list[str]:
+                added = harness.exec_in(server, ["ufw", "show", "added"]).stdout
+                return sorted(
+                    line for line in added.splitlines() if "port 5432" in line
+                )
+
+            app_rules_before = app_firewall_rules()
+            self.assertTrue(app_rules_before, "the app client firewall rule must exist")
+
+            changed_vars = dict(extra_vars)
+            changed_vars["metrics_client_address"] = other_address
+            second = self._run_database(harness, server, changed_vars)
+            self._assert_server_ok(
+                second, server, context="machine metrics address change"
+            )
+            self.assertGreater(second.changed, 0, second.diagnostics())
+            self.assertFalse(
+                harness.tcp_connect(
+                    admitted, harness.server_address, 9100, timeout=3.0
+                ),
+                "the old metrics address must be refused after the address changes",
+            )
+            self.assertTrue(
+                harness.tcp_connect(other, harness.server_address, 9100, timeout=3.0),
+                "the new metrics address must reach port 9100",
+            )
+            self.assertEqual(
+                app_firewall_rules(),
+                app_rules_before,
+                "changing metrics_client_address must not change app client rules",
+            )
+
+            harness.stop_nfs_share(server)
+            harness.restart_container(server, timeout=120)
+            self._wait_for_systemd(harness, server)
+            deadline = time.monotonic() + 90.0
+            after_restart = ""
+            after_metrics = ""
+            while time.monotonic() < deadline:
+                result = harness.exec_in(
+                    other,
+                    ["python3", "-c", scrape_script, harness.server_address],
+                    check=False,
+                    timeout=30,
+                )
+                after_restart = result.stdout + result.stderr
+                if result.returncode == 0 and "node_uname_info" in result.stdout:
+                    after_metrics = result.stdout
+                    break
+                time.sleep(1.0)
+            else:
+                self.fail(
+                    "Node Exporter did not answer after restarting the container: "
+                    f"{after_restart[:500]}"
+                )
+            self.assertIn("node_uname_info", after_metrics)
+            self.assertIn('name="prometheus-node-exporter.service"', after_metrics)
+            self.assertNotIn('name="alexandria-healthcheck.service"', after_metrics)
+            after = harness.exec_in(
+                server,
+                [
+                    "systemctl",
+                    "show",
+                    "-p",
+                    "After",
+                    "prometheus-node-exporter.service",
+                ],
+            ).stdout
+            self.assertIn("network-online.target", after)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_non_exact_metrics_address_is_refused(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            variables = self._database_vars(harness, "/dev/does-not-exist")
+            variables["metrics_client_address"] = "192.168.0.0/24"
+            result = self._run_database(harness, server, variables)
+            self.assertNotEqual(result.returncode, 0, result.diagnostics())
+            self.assertIn("exact IPv4", result.stdout + result.stderr)
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere(self) -> None:

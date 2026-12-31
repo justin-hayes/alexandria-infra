@@ -1,0 +1,76 @@
+---
+- name: Read current ufw rules
+  ansible.builtin.command:
+    argv:
+      - ufw
+      - show
+      - added
+  register: metrics_firewall_ufw_rules
+  check_mode: false
+  changed_when: false
+
+- name: Find stale machine metrics firewall rules
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import json, re, sys
+        listen = sys.argv[1]
+        client = sys.argv[2]
+        ports = [str(port) for port in json.loads(sys.argv[3])]
+        pattern = re.compile(
+            r"^ufw\s+allow\s+from\s+(\S+)\s+to\s+(\S+)\s+port\s+(\S+)\s+proto\s+tcp"
+            r"(?:\s+comment\s+'(.*)')?$"
+        )
+        stale = []
+        for raw in sys.stdin.read().splitlines():
+            match = pattern.match(raw.strip())
+            if not match:
+                continue
+            source, destination, port, comment = match.groups()
+            if destination != listen or port not in ports:
+                continue
+            if source == client and comment == "node03 metrics":
+                continue
+            entry = {"from": source, "to": destination, "port": port}
+            if comment is not None:
+                entry["comment"] = comment
+            stale.append(entry)
+        print(json.dumps(stale))
+      - "{{ metrics_firewall_listen_address }}"
+      - "{{ metrics_client_address }}"
+      - "{{ metrics_firewall_ports | to_json }}"
+    stdin: "{{ metrics_firewall_ufw_rules.stdout }}"
+  register: metrics_firewall_stale_result
+  check_mode: false
+  changed_when: false
+
+- name: Record stale machine metrics firewall rules
+  ansible.builtin.set_fact:
+    metrics_firewall_stale_rules: "{{ metrics_firewall_stale_result.stdout | from_json }}"
+
+- name: Remove stale machine metrics firewall rules
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ item.from }}"
+    to_ip: "{{ item.to }}"
+    port: "{{ item.port }}"
+    proto: tcp
+    delete: true
+    comment: "{{ item.comment | default(omit) }}"
+  loop: "{{ metrics_firewall_stale_rules }}"
+  loop_control:
+    label: "{{ item.from }} {{ item.port }}"
+
+- name: Allow the metrics client through the firewall
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ metrics_client_address }}"
+    to_ip: "{{ metrics_firewall_listen_address }}"
+    port: "{{ item }}"
+    proto: tcp
+    comment: node03 metrics
+  loop: "{{ metrics_firewall_ports }}"
+  loop_control:
+    label: "{{ item }}"

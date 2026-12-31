@@ -13,6 +13,9 @@ talos_nodes:
   - { name: node02, address: 192.168.0.11, role: worker }
   - { name: node03, address: 192.168.0.12, role: worker }
 kube_api_endpoint: 192.168.0.10
+# The only address admitted to the Standalone VMs' metrics ports
+# (node03, where Prometheus runs).
+metrics_client_address: 192.168.0.12
 lan_cidr: 192.168.0.0/24
 pod_cidr: 10.42.0.0/16
 cilium_version: 1.20.6
