@@ -32,15 +32,15 @@ CONTROL_PLANE_FILE = "node01.yaml"
 OUTPUT_NAMES = (*NODE_FILES, "talosconfig")
 NODES = frozenset({"192.168.0.10/32", "192.168.0.11/32", "192.168.0.12/32"})
 PODS = frozenset({"10.42.0.0/16"})
-TRUSTED_CONTROL_MACHINE = frozenset({"192.168.0.100/32"})
+CONTROL_AND_DEV01 = frozenset({"192.168.0.17/32", "192.168.0.100/32"})
 
 # Port, protocol, where, admitted from. This is the #237 firewall table plus
 # TCP 4244 for Cilium Hubble Relay and TCP 9100 for Node Exporter (ADR 0016 §7).
 # Both admit the Nodes too: Cilium masquerades Pod traffic to another Node, so it
 # arrives from the address of the Node that the Pod runs on.
 FIREWALL_TABLE = (
-    ("tcp", 6443, "control plane", NODES | PODS | TRUSTED_CONTROL_MACHINE),
-    ("tcp", 50000, "both", NODES | TRUSTED_CONTROL_MACHINE),
+    ("tcp", 6443, "control plane", NODES | PODS | CONTROL_AND_DEV01),
+    ("tcp", 50000, "both", NODES | CONTROL_AND_DEV01),
     ("tcp", 50001, "control plane", NODES),
     ("tcp", 10250, "both", NODES | PODS),
     ("tcp", 4244, "both", NODES | PODS),
@@ -496,8 +496,13 @@ class TalosConfigTests(unittest.TestCase):
         control_planes = [
             node["address"] for node in nodes if node["role"] == "controlplane"
         ]
-        # The trusted control machine, and the Pod and Service networks.
-        others = {"192.168.0.100/32", "10.42.0.0/16", "10.43.0.0/16"}
+        # The Control machine, dev01, and the Pod and Service networks.
+        others = {
+            "192.168.0.17/32",
+            "192.168.0.100/32",
+            "10.42.0.0/16",
+            "10.43.0.0/16",
+        }
         for name in ("common.yaml", "controlplane.yaml"):
             text = (PATCHES / name).read_text(encoding="utf-8")
             for address in re.findall(r"(?:\d{1,3}\.){3}\d{1,3}(?:/\d+)?", text):

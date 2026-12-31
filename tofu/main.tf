@@ -9,12 +9,13 @@ locals {
     node03 = { name = "talos-node03", address = "192.168.0.12/24" }
   }
 
-  # The three Nodes, the trusted control machine and the Pod range. Cilium sends
+  # The three Nodes, the Control machine and the Pod range. Cilium sends
   # Pod traffic to another Node's own address outside the tunnel.
   talos_firewall_sources = [
     "192.168.0.10/32",
     "192.168.0.11/32",
     "192.168.0.12/32",
+    "192.168.0.17/32",
     "192.168.0.100/32",
     "10.42.0.0/16",
   ]

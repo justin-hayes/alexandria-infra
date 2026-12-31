@@ -60,8 +60,7 @@ LEFTOVERS = {
     "scripts/issue-postgresql-certificate.sh": 1,
     "scripts/issue-readonly-credential.sh": 1,
     "scripts/setup-bitwarden-authority.sh": 2,
-    "tofu/main.tf": 2,
-    "tofu/modules/talos-vm/variables.tf": 1,
+    "tofu/main.tf": 1,
 }
 
 
