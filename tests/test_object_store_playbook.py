@@ -99,6 +99,7 @@ TEST_SECONDS = {
     "ObjectStorePlaybookTests.test_listed_client_uses_verified_tls": 128,
     "ObjectStorePlaybookTests.test_removed_app_keeps_its_snapshots": 120,
     "ObjectStorePlaybookTests.test_garage_runs_on_loopback_and_is_idempotent": 118,
+    "ObjectStorePlaybookTests.test_garage_metrics_reach_only_the_admitted_address": 200,
     "ObjectStorePlaybookTests.test_snapshots_are_complete_and_encrypted": 116,
     "ObjectStorePlaybookTests.test_removed_app_keeps_its_bucket": 113,
     "ObjectStorePlaybookTests.test_app_key_cannot_change_expiry": 108,
@@ -1332,7 +1333,11 @@ print(len(body))
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
             harness.start_nfs_share(server)
-            extra_vars = self._object_store_vars(harness, disk.device)
+            extra_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                metrics_client_address=harness.client_address,
+            )
 
             first = self._run_object_store(
                 harness, server, extra_vars, verbosity=3
@@ -1363,16 +1368,31 @@ print(len(body))
             )
             self.assertEqual(body, OBJECT_PAYLOAD)
 
-            self.assertTrue(harness.tcp_connect(server, "127.0.0.1", 3900, timeout=2.0))
-            self.assertTrue(harness.tcp_connect(server, "127.0.0.1", 3901, timeout=2.0))
-            for port in (3900, 3901, 3902, 3903):
+            for port in (3900, 3901):
+                self.assertTrue(
+                    harness.tcp_connect(server, "127.0.0.1", port, timeout=2.0),
+                    f"Garage port {port} must listen on loopback",
+                )
+                self.assertFalse(
+                    harness.tcp_connect(
+                        server, harness.server_address, port, timeout=2.0
+                    ),
+                    f"Garage port {port} must listen on loopback only",
+                )
+            for port in (3900, 3901, 3902):
                 self.assertFalse(
                     harness.tcp_connect(client, harness.server_address, port, timeout=2.0),
                     f"Garage port {port} must not answer from another container",
                 )
+            self.assertTrue(
+                harness.tcp_connect(
+                    client, harness.server_address, 3903, timeout=2.0
+                ),
+                "the admitted metrics client must reach the Garage admin API on port 3903",
+            )
             self.assertFalse(
                 harness.tcp_connect(server, "127.0.0.1", 3903, timeout=1.0),
-                "the Garage admin API must not listen without an admin section",
+                "the Garage admin API must not listen on loopback",
             )
 
             second = self._run_object_store(harness, server, extra_vars)
@@ -1384,6 +1404,138 @@ print(len(body))
                 rpc_secret_after,
                 rpc_secret,
                 "the RPC secret must be generated only once",
+            )
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_garage_metrics_reach_only_the_admitted_address(self) -> None:
+        harness = self._harness()
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="garage-data")
+            admitted = harness.start_client(
+                "admitted", address=harness.client_address
+            )
+            refused = harness.start_client("refused", address=harness.address(21))
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
+            extra_vars = self._object_store_vars(
+                harness,
+                disk.device,
+                metrics_client_address=harness.client_address,
+            )
+            first = self._run_object_store(harness, server, extra_vars)
+            self._assert_server_ok(first, server, context="Garage metrics setup")
+            self._wait_for_garage(harness, server)
+            self._install_s3_client_tools(harness, server)
+
+            config = harness.exec_in(server, ["cat", "/etc/garage.toml"]).stdout
+            self.assertIn("[admin]", config)
+            self.assertIn(
+                f'api_bind_addr = "{harness.server_address}:3903"', config
+            )
+            self.assertNotIn("admin_token", config)
+            self.assertNotIn("metrics_token", config)
+
+            scrape_script = (
+                "import sys, urllib.request\n"
+                "with urllib.request.urlopen("
+                "'http://' + sys.argv[1] + ':3903/metrics', timeout=5) as response:\n"
+                "    sys.stdout.write(response.read().decode('utf-8'))\n"
+            )
+
+            def scrape_metrics(timeout: float, ready) -> str:
+                deadline = time.monotonic() + timeout
+                last = ""
+                while time.monotonic() < deadline:
+                    result = harness.exec_in(
+                        admitted,
+                        ["python3", "-c", scrape_script, harness.server_address],
+                        check=False,
+                        timeout=30,
+                    )
+                    last = result.stdout + result.stderr
+                    lines = result.stdout.splitlines()
+                    if result.returncode == 0 and ready(lines):
+                        return result.stdout
+                    time.sleep(1.0)
+                self.fail(f"Garage metrics not readable: {last[:500]}")
+
+            def s3_request_count(lines: list[str]) -> int:
+                total = 0
+                for line in lines:
+                    if not line.startswith("api_s3_request_counter{"):
+                        continue
+                    value = line.rsplit(" ", 1)[-1]
+                    if value.isdigit():
+                        total += int(value)
+                return total
+
+            metrics = scrape_metrics(
+                60.0, lambda lines: "cluster_healthy 1" in lines
+            )
+            self.assertIn("cluster_healthy 1", metrics.splitlines())
+            before_s3 = s3_request_count(metrics.splitlines())
+
+            bucket, access_key, secret_key = self._create_bucket_and_key(
+                harness, server
+            )
+            body = self._s3_object(
+                harness, server, bucket, access_key, secret_key, put=True
+            )
+            self.assertEqual(body, OBJECT_PAYLOAD)
+            after_s3 = scrape_metrics(
+                30.0, lambda lines: s3_request_count(lines) > before_s3
+            )
+            self.assertRegex(
+                after_s3, r"(?m)^api_s3_request_counter\{[^}]*\} [1-9][0-9]*$"
+            )
+
+            self.assertFalse(
+                harness.tcp_connect(
+                    refused, harness.server_address, 3903, timeout=2.0
+                ),
+                "another client must not reach port 3903",
+            )
+
+            admin_script = """
+import http.client
+import json
+import sys
+
+host = sys.argv[1]
+requests = (
+    ("GET", "/v2/GetClusterStatus", None),
+    ("GET", "/v2/ListBuckets", None),
+    ("GET", "/v2/ListKeys", None),
+    ("POST", "/v2/CreateKey", '{"name": "probe"}'),
+)
+statuses = {}
+for method, path, body in requests:
+    connection = http.client.HTTPConnection(host, 3903, timeout=10)
+    headers = {"Content-Type": "application/json"} if body is not None else {}
+    connection.request(method, path, body=body, headers=headers)
+    response = connection.getresponse()
+    response.read()
+    statuses[path] = response.status
+    connection.close()
+print(json.dumps(statuses))
+"""
+            admin = harness.exec_in(
+                admitted,
+                ["python3", "-c", admin_script, harness.server_address],
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(admin.returncode, 0, admin.stdout + admin.stderr)
+            self.assertEqual(
+                json.loads(admin.stdout),
+                {
+                    "/v2/GetClusterStatus": 403,
+                    "/v2/ListBuckets": 403,
+                    "/v2/ListKeys": 403,
+                    "/v2/CreateKey": 403,
+                },
             )
         self.assertEqual(harness.remaining_resources(), [])
 

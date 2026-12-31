@@ -335,3 +335,11 @@ creates owned by `root` with mode `0755`. The firewall admits only
 `ansible/group_vars/all/vars.yml`); the playbook refuses a value that is not one
 exact IPv4 address, and changing the address replaces the old firewall rule on
 the next run.
+
+Garage itself serves its metrics on TCP 3903 at `/metrics` on `obj01`'s own
+address only. The playbook enables Garage's administration API for metrics only,
+without an administration token or a metrics token: every administration call
+under `/v2/` is refused, and only metrics and the health status answer. Garage's
+S3 and internal ports, 3900 and 3901, stay on loopback, and the playbook keeps
+using the local `garage` command line. The firewall admits only
+`metrics_client_address` to port 3903 as well as port 9100.

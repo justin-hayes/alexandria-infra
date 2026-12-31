@@ -992,6 +992,9 @@
           [s3_api]
           s3_region = "garage"
           api_bind_addr = "127.0.0.1:3900"
+
+          [admin]
+          api_bind_addr = "{{ object_store_listen_address }}:3903"
       notify: Restart Garage
 
     - name: Write the Garage systemd service unit
@@ -1898,6 +1901,7 @@
         metrics_firewall_listen_address: "{{ object_store_listen_address }}"
         metrics_firewall_ports:
           - 9100
+          - 3903
 
     - name: Write the object store backup script
       ansible.builtin.copy:
