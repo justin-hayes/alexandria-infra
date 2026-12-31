@@ -43,9 +43,12 @@ SYNTAX_CHECK_COMMAND = (
 
 CONTROL_HOST = "control01"
 WRONG_HOSTNAME = "dev01"
-CONTAINER_REPO = "/root/alexandria"
+OPERATOR = "justin"
+OPERATOR_HOME = f"/home/{OPERATOR}"
+CONTAINER_REPO = f"{OPERATOR_HOME}/alexandria"
 CONTAINER_ANSIBLE = f"{CONTAINER_REPO}/ansible"
-CONTAINER_VENV = "/root/.local/share/alexandria-ansible"
+CONTAINER_VENV = f"{OPERATOR_HOME}/.local/share/alexandria-ansible"
+ROOT_VENV = "/root/.local/share/alexandria-ansible"
 RECOVERY_MOUNT = "/srv/alexandria-recovery"
 TOOLS = ("talosctl", "kubectl", "helm", "argocd", "bws")
 
@@ -147,7 +150,11 @@ def provision_control_fixture(harness: DockerHarness, server: str) -> None:
             "-c",
             "export DEBIAN_FRONTEND=noninteractive; "
             "apt-get update -qq && "
-            "apt-get install -y -qq --no-install-recommends ansible-core",
+            "apt-get install -y -qq --no-install-recommends ansible-core; "
+            f"id -u {OPERATOR} >/dev/null 2>&1 || useradd -m -s /bin/sh {OPERATOR}; "
+            f"printf '{OPERATOR} ALL=(ALL) NOPASSWD:ALL\\n' "
+            f"> /etc/sudoers.d/{OPERATOR}; "
+            f"chmod 0440 /etc/sudoers.d/{OPERATOR}",
         ],
         timeout=900,
     )
@@ -157,7 +164,8 @@ def provision_control_fixture(harness: DockerHarness, server: str) -> None:
             "sh",
             "-c",
             f"rm -rf {CONTAINER_REPO} && mkdir -p {CONTAINER_REPO} && "
-            f"base64 -d | tar -xzf - -C {CONTAINER_REPO}",
+            f"base64 -d | tar -xzf - -C {CONTAINER_REPO} && "
+            f"chown -R {OPERATOR}:{OPERATOR} {CONTAINER_REPO}",
         ],
         input=repo_archive(),
         timeout=120,
@@ -330,6 +338,7 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
         *,
         extra_vars: dict[str, str] | None = None,
         timeout: float = 600,
+        user: str | None = None,
     ) -> Any:
         command = [
             executable,
@@ -341,12 +350,30 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
         ]
         for key, value in (extra_vars or {}).items():
             command.extend(["-e", f"{key}={value}"])
+        home = OPERATOR_HOME if user else "/root"
         script = (
             f"cd {shlex.quote(CONTAINER_ANSIBLE)} && "
-            "export HOME=/root ANSIBLE_NOCOLOR=1 ANSIBLE_RETRY_FILES_ENABLED=0 && "
+            f"export HOME={shlex.quote(home)} ANSIBLE_NOCOLOR=1 "
+            "ANSIBLE_RETRY_FILES_ENABLED=0 && "
             f"exec {shlex.join(command)}"
         )
-        return harness.exec_in(server, ["sh", "-c", script], check=False, timeout=timeout)
+        if user:
+            docker_command = [
+                "runuser",
+                "-u",
+                user,
+                "--",
+                "env",
+                f"HOME={home}",
+                "sh",
+                "-c",
+                script,
+            ]
+        else:
+            docker_command = ["sh", "-c", script]
+        return harness.exec_in(
+            server, docker_command, check=False, timeout=timeout
+        )
 
     def _recap(self, result: Any, host: str) -> dict[str, int]:
         output = result.stdout + result.stderr
@@ -358,7 +385,7 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
             for key, value in re.findall(r"(\w+)=(\d+)", match.group(1))
         }
 
-    def test_first_run_passes_check_mounts_share_and_second_run_changes_nothing(
+    def test_non_root_operator_run_passes_check_mounts_share_and_second_run_changes_nothing(
         self,
     ) -> None:
         harness = DockerHarness(image=self.fixture.name, hostname=CONTROL_HOST)
@@ -377,6 +404,7 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                 CONTROL_HOST,
                 extra_vars=extra,
                 timeout=1800,
+                user=OPERATOR,
             )
             first_output = first.stdout + first.stderr
             self.assertEqual(first.returncode, 0, first_output)
@@ -418,6 +446,10 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
             self.assertEqual(
                 linked, f"{CONTAINER_VENV}/bin/ansible-playbook"
             )
+            owner = harness.exec_in(
+                server, ["stat", "-c", "%U", CONTAINER_VENV]
+            ).stdout.strip()
+            self.assertEqual(owner, OPERATOR)
             for tool in TOOLS:
                 metadata = harness.exec_in(
                     server,
@@ -493,6 +525,7 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                 "control-machine-check.yml",
                 "localhost",
                 timeout=300,
+                user=OPERATOR,
             )
             check_output = check.stdout + check.stderr
             self.assertEqual(check.returncode, 0, check_output)
@@ -507,6 +540,7 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
                 CONTROL_HOST,
                 extra_vars=extra,
                 timeout=600,
+                user=OPERATOR,
             )
             second_output = second.stdout + second.stderr
             self.assertEqual(second.returncode, 0, second_output)
@@ -579,6 +613,7 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
             self.assertNotIn("Install the Debian packages", output)
             for path in (
                 CONTAINER_VENV,
+                ROOT_VENV,
                 "/var/cache/alexandria-control-downloads",
                 "/etc/apt/sources.list.d/opentofu.list",
                 "/etc/apt/sources.list.d/tailscale.list",

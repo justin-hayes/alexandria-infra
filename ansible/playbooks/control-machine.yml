@@ -17,6 +17,7 @@
 
     - name: Gather the control machine facts
       ansible.builtin.setup:
+      become: false
 
     - name: Install the Debian packages for the control machine
       ansible.builtin.apt:
@@ -233,6 +234,7 @@
           - venv
           - "{{ control_ansible_venv }}"
         creates: "{{ control_ansible_venv }}/bin/python"
+      become: false
 
     - name: Install the pinned Ansible Python packages
       ansible.builtin.pip:
@@ -241,6 +243,7 @@
           - "kubernetes=={{ control_kubernetes_python_version }}"
         virtualenv: "{{ control_ansible_venv }}"
         state: present
+      become: false
 
     - name: Ensure the Ansible collections directory exists
       ansible.builtin.file:
