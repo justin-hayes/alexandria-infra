@@ -55,6 +55,6 @@ variable "on_boot" {
 }
 
 variable "firewall_allowed_sources" {
-  description = "Source CIDRs allowed to reach the VM through the Proxmox per-VM firewall; all other ingress is dropped. The switch passes the Nodes, the trusted control machine and the Pod range. Requires the Proxmox datacenter firewall to be enabled separately; this module does not change datacenter-wide firewall settings."
+  description = "Source CIDRs allowed to reach the VM through the Proxmox per-VM firewall; all other ingress is dropped. The switch passes the Nodes, the Control machine and the Pod range. Requires the Proxmox datacenter firewall to be enabled separately; this module does not change datacenter-wide firewall settings."
   type        = list(string)
 }

@@ -1689,6 +1689,7 @@ FIREWALL_SOURCES = (
     "192.168.0.10/32",
     "192.168.0.11/32",
     "192.168.0.12/32",
+    "192.168.0.17/32",
     "192.168.0.100/32",
     "10.42.0.0/16",
 )
@@ -2218,7 +2219,7 @@ class ProxmoxCheckTests(RebuildRunner):
             ("input accepted", {"options": {"enable": 1, "policy_in": "ACCEPT"}}),
             ("no rules", {"rules": []}),
             ("a source is missing", {"rules": good[1:]}),
-            ("a sixth source", {"rules": [*good, {**good[0], "source": "0.0.0.0/0"}]}),
+            ("a seventh source", {"rules": [*good, {**good[0], "source": "0.0.0.0/0"}]}),
             ("a rule is off", {"rules": [{**good[0], "enable": 0}, *good[1:]]}),
             ("pvesh fails", {"options": None}),
         ):
@@ -2228,6 +2229,20 @@ class ProxmoxCheckTests(RebuildRunner):
                 self.assertIn("STOP: talos-node02: ", output)
                 self.assertNotIn("talos-node02: stopped and", output)
                 self.vm("202")
+        with self.subTest("the Control machine source is missing"):
+            self.vm(
+                "202",
+                rules=[
+                    rule for rule in good if rule["source"] != "192.168.0.17/32"
+                ],
+            )
+            output = self.run_blocks(self.check).stdout
+            self.assertIn(
+                "STOP: talos-node02: rules do not admit exactly the six sources",
+                output,
+            )
+            self.assertNotIn("talos-node02: stopped and", output)
+            self.vm("202")
         with self.subTest("the VM is missing"):
             self.list_vms({k: v for k, v in self.ADDRESSES.items() if k != "talos-node02"})
             self.assertIn("STOP: talos-node02: ", self.run_blocks(self.check).stdout)
