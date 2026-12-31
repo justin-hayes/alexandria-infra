@@ -150,6 +150,17 @@
           postgresql_listen_address must be one exact IPv4 address, not a
           hostname, list, wildcard, broadcast, or range
 
+    - name: Require a single exact metrics client address
+      ansible.builtin.assert:
+        that:
+          - metrics_client_address is defined
+          - metrics_client_address is string
+          - metrics_client_address is match(postgresql_ipv4_exact_regex)
+          - metrics_client_address not in ['0.0.0.0', '255.255.255.255']
+        fail_msg: >-
+          metrics_client_address must be one exact IPv4 address, not a
+          hostname, list, wildcard, broadcast, or range
+
     - name: Require a non-empty PostgreSQL client list
       ansible.builtin.assert:
         that:
@@ -398,6 +409,80 @@
           - pgbackrest
         state: present
         install_recommends: false
+
+    - name: Install Prometheus Node Exporter and D-Bus
+      ansible.builtin.apt:
+        name:
+          - dbus
+          - prometheus-node-exporter
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        install_recommends: false
+      register: postgresql_node_exporter_packages
+
+    - name: Reload systemd after installing Prometheus Node Exporter and D-Bus
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: postgresql_node_exporter_packages.changed
+
+    - name: Start the D-Bus system socket for Node Exporter
+      ansible.builtin.systemd_service:
+        name: dbus.socket
+        state: started
+
+    - name: Ensure the machine metrics textfile directory exists
+      ansible.builtin.file:
+        path: /var/lib/alexandria/metrics
+        state: directory
+        owner: postgres
+        group: postgres
+        mode: "0755"
+
+    - name: Configure Prometheus Node Exporter
+      ansible.builtin.copy:
+        dest: /etc/default/prometheus-node-exporter
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          ARGS="--web.listen-address={{ postgresql_listen_address }}:9100 --collector.textfile.directory=/var/lib/alexandria/metrics --collector.systemd.unit-exclude=(alexandria-healthcheck|alexandria-object-store-healthcheck)[.]service|.+[.](automount|device|mount|scope|slice|target)"
+      notify: Restart Prometheus Node Exporter
+
+    - name: Ensure the Prometheus Node Exporter systemd drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/system/prometheus-node-exporter.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Add the Prometheus Node Exporter systemd drop-in waiting for the network
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/prometheus-node-exporter.service.d/alexandria.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Wants=network-online.target
+          After=network-online.target
+      register: postgresql_node_exporter_dropin
+      notify: Restart Prometheus Node Exporter
+
+    - name: Reload systemd after installing the Prometheus Node Exporter drop-in
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: postgresql_node_exporter_dropin.changed
+
+    - name: Enable and start Prometheus Node Exporter
+      ansible.builtin.systemd_service:
+        name: prometheus-node-exporter.service
+        enabled: true
+        state: started
+
+    - name: Apply pending Prometheus Node Exporter handlers
+      ansible.builtin.meta: flush_handlers
 
     - name: Ensure the en_US.UTF-8 locale is configured
       ansible.builtin.lineinfile:
@@ -2529,6 +2614,13 @@
       loop_control:
         label: "{{ item.ip }}"
 
+    - name: Allow the metrics client to reach db01 machine metrics
+      ansible.builtin.include_tasks: tasks/metrics-firewall.yml
+      vars:
+        metrics_firewall_listen_address: "{{ postgresql_listen_address }}"
+        metrics_firewall_ports:
+          - 9100
+
   handlers:
     - name: Reload systemd
       ansible.builtin.systemd_service:
@@ -2545,4 +2637,9 @@
     - name: Restart PostgreSQL
       ansible.builtin.systemd_service:
         name: "{{ postgresql_service }}"
+        state: restarted
+
+    - name: Restart Prometheus Node Exporter
+      ansible.builtin.systemd_service:
+        name: prometheus-node-exporter.service
         state: restarted

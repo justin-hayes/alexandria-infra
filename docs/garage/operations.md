@@ -324,3 +324,14 @@ Rollback: after fixing the cause, rerun the playbook and wait for the next
 five-minute run to ping the base URL with an empty body. Keep the evidence of
 the failing and passing runs under `docs/evidence/`; never include the ping URL,
 key secrets, restic password, or snapshot data.
+
+## Monitoring and capacity
+
+Prometheus on `node03` collects `obj01` machine metrics from Debian's
+`prometheus-node-exporter` on TCP 9100. It listens on `obj01`'s own address only
+and reads extra metrics from `/var/lib/alexandria/metrics`, which the playbook
+creates owned by `root` with mode `0755`. The firewall admits only
+`metrics_client_address` (`192.168.0.12` by default, set in
+`ansible/group_vars/all/vars.yml`); the playbook refuses a value that is not one
+exact IPv4 address, and changing the address replaces the old firewall rule on
+the next run.

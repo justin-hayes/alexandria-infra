@@ -10,6 +10,15 @@ before 80 percent, and never free space by deleting WAL or backups.
   device.
 - Backup share: raise its quota in DSM.
 
+Prometheus on `node03` collects `db01` machine metrics from Debian's
+`prometheus-node-exporter` on TCP 9100. It listens on `db01`'s own address only
+and reads extra metrics from `/var/lib/alexandria/metrics`, which the playbook
+creates owned by `postgres` with mode `0755`. The firewall admits only
+`metrics_client_address` (`192.168.0.12` by default, set in
+`ansible/group_vars/all/vars.yml`); the playbook refuses a value that is not one
+exact IPv4 address, and changing the address replaces the old firewall rule on
+the next run.
+
 ## Reboots
 
 `db01` never reboots itself. Debian security updates install automatically;
