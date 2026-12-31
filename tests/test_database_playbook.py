@@ -4112,21 +4112,30 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
     def _unmount_backup_share(
         self, harness: DockerHarness, server: str, *, check: bool = True
     ) -> None:
+        # An unmounted NFSv4 share can leave its client superblock attached,
+        # which makes a later mount of the same export reuse the old server
+        # address instead of the requested source. Shut that client down so
+        # the tests can mount the share from another source.
+        device = harness.exec_in(
+            server,
+            ["findmnt", "-n", "-o", "MAJ:MIN", "--mountpoint", "/srv/pgbackrest"],
+            check=False,
+        ).stdout.strip()
         result = harness.exec_in(
             server, ["umount", "/srv/pgbackrest"], check=check
         )
-        if result.returncode != 0:
+        if result.returncode != 0 or not device:
             return
         harness.exec_in(
             server,
             [
                 "sh",
                 "-c",
-                "for control in /sys/fs/nfs/*:*/shutdown; do "
-                'if [ -e "$control" ]; then echo 1 > "$control" || true; fi; '
-                "done",
+                'control="/sys/fs/nfs/$1/shutdown"; '
+                'if [ -e "$control" ]; then echo 1 > "$control"; fi',
+                "sh",
+                device,
             ],
-            check=False,
         )
 
     def _pgdata_mount_command(
