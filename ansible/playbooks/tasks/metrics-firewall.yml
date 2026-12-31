@@ -15,54 +15,78 @@
       - python3
       - -c
       - |
-        import json, re, sys
+        import json, re, shlex, sys
         listen = sys.argv[1]
         client = sys.argv[2]
         ports = [str(port) for port in json.loads(sys.argv[3])]
-        from_to_pattern = re.compile(
-            r"^ufw\s+allow\s+from\s+(\S+)\s+to\s+(\S+)\s+port\s+(\S+)\s+proto\s+tcp"
-            r"(?:\s+comment\s+'(.*)')?$"
-        )
-        to_pattern = re.compile(
-            r"^ufw\s+allow\s+to\s+(\S+)\s+port\s+(\S+)\s+proto\s+tcp"
-            r"(?:\s+comment\s+'(.*)')?$"
-        )
-        any_pattern = re.compile(
-            r"^ufw\s+allow\s+(\S+?)(?:/tcp)?(?:\s+comment\s+'(.*)')?$"
-        )
+        desired_comment = "node03 metrics"
         stale = []
         for raw in sys.stdin.read().splitlines():
             line = raw.strip()
-            entry = None
-            match = from_to_pattern.match(line)
-            if match:
-                source, destination, port, comment = match.groups()
-                if destination == listen and port in ports:
-                    if source != client or comment != "node03 metrics":
-                        entry = {"to": destination, "port": port}
-                        if source != "any":
-                            entry["from"] = source
-                        if comment is not None:
-                            entry["comment"] = comment
-            else:
-                match = to_pattern.match(line)
-                if match:
-                    destination, port, comment = match.groups()
-                    if destination == listen and port in ports:
-                        if comment != "node03 metrics":
-                            entry = {"to": destination, "port": port}
-                            if comment is not None:
-                                entry["comment"] = comment
+            if not line.startswith("ufw "):
+                continue
+            try:
+                tokens = shlex.split(line)
+            except ValueError:
+                continue
+            if len(tokens) < 3 or tokens[0] != "ufw" or tokens[1] != "allow":
+                continue
+            index = 2
+            source = "any"
+            destination = "any"
+            port = None
+            proto = None
+            comment = None
+            recognized = True
+            while index < len(tokens):
+                token = tokens[index]
+                if token in ("in", "out"):
+                    index += 1
+                elif token == "from" and index + 1 < len(tokens):
+                    source = tokens[index + 1]
+                    index += 2
+                elif token == "to" and index + 1 < len(tokens):
+                    destination = tokens[index + 1]
+                    index += 2
+                elif token == "port" and index + 1 < len(tokens):
+                    port = tokens[index + 1]
+                    index += 2
+                elif token == "proto" and index + 1 < len(tokens):
+                    proto = tokens[index + 1]
+                    index += 2
+                elif token == "comment" and index + 1 < len(tokens):
+                    comment = tokens[index + 1]
+                    index += 2
+                elif token in ("log", "log-all"):
+                    index += 1
+                elif port is None and re.fullmatch(r"\d+(?:/(?:tcp|udp))?", token):
+                    if "/" in token:
+                        port, proto = token.split("/", 1)
+                    else:
+                        port = token
+                    index += 1
                 else:
-                    match = any_pattern.match(line)
-                    if match:
-                        port, comment = match.groups()
-                        if port in ports and comment != "node03 metrics":
-                            entry = {"port": port}
-                            if comment is not None:
-                                entry["comment"] = comment
-            if entry is not None:
-                stale.append(entry)
+                    recognized = False
+                    break
+            if not recognized or port not in ports:
+                continue
+            if (
+                source == client
+                and destination == listen
+                and proto == "tcp"
+                and comment == desired_comment
+            ):
+                continue
+            entry = {"port": port}
+            if source != "any":
+                entry["from"] = source
+            if destination != "any":
+                entry["to"] = destination
+            if proto is not None:
+                entry["proto"] = proto
+            if comment is not None:
+                entry["comment"] = comment
+            stale.append(entry)
         print(json.dumps(stale))
       - "{{ metrics_firewall_listen_address }}"
       - "{{ metrics_client_address }}"
@@ -82,7 +106,7 @@
     from_ip: "{{ item.from | default(omit) }}"
     to_ip: "{{ item.to | default(omit) }}"
     port: "{{ item.port }}"
-    proto: tcp
+    proto: "{{ item.proto | default(omit) }}"
     delete: true
     comment: "{{ item.comment | default(omit) }}"
   loop: "{{ metrics_firewall_stale_rules }}"

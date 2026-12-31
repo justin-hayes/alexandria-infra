@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -130,7 +131,7 @@ TEST_SECONDS = {
     "ObjectStorePlaybookTests.test_backup_waits_for_restore": 61,
     "ObjectStorePlaybookTests.test_incomplete_copy_takes_no_snapshot": 61,
     "ObjectStorePlaybookTests.test_healthcheck_zero_app_buckets_still_probes_s3": 54,
-    "ObjectStorePlaybookTests.test_healthcheck_reports_bucket_size_and_limit": 135,
+    "ObjectStorePlaybookTests.test_healthcheck_reports_bucket_size_and_limit": 140,
     "ObjectStorePlaybookTests.test_machine_metrics_reach_only_the_admitted_address": 210,
     "ObjectStorePlaybookTests.test_non_exact_client_addresses_are_refused": 31,
     "ObjectStorePlaybookTests.test_invalid_app_configuration_is_refused": 28,
@@ -769,37 +770,34 @@ print(body)
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
             harness.start_nfs_share(server)
-            harness.exec_in(server, ["ufw", "allow", "9100/tcp"], timeout=30)
+            for command in (
+                ["ufw", "allow", "9100/tcp"],
+                ["ufw", "allow", "9100/udp"],
+                ["ufw", "allow", "9100", "comment", "node03 metrics"],
+                [
+                    "ufw",
+                    "allow",
+                    "from",
+                    "203.0.113.50",
+                    "to",
+                    "any",
+                    "port",
+                    "9100",
+                    "proto",
+                    "tcp",
+                ],
+                ["ufw", "allow", "3903"],
+            ):
+                harness.exec_in(server, command, timeout=30)
 
             extra_vars = self._object_store_vars(harness, disk.device)
             extra_vars["metrics_client_address"] = harness.client_address
             first = self._run_object_store(harness, server, extra_vars)
             self._assert_server_ok(first, server, context="machine metrics first run")
 
-            scrape_script = (
-                "import sys, urllib.request\n"
-                "with urllib.request.urlopen("
-                "'http://' + sys.argv[1] + ':9100/metrics', timeout=5) as response:\n"
-                "    sys.stdout.write(response.read().decode('utf-8'))\n"
+            metrics = self._scrape_metrics(
+                harness, admitted, harness.server_address, 9100, "node_uname_info"
             )
-
-            def scrape_node_metrics(timeout: float = 60.0) -> str:
-                deadline = time.monotonic() + timeout
-                last = ""
-                while time.monotonic() < deadline:
-                    result = harness.exec_in(
-                        admitted,
-                        ["python3", "-c", scrape_script, harness.server_address],
-                        check=False,
-                        timeout=30,
-                    )
-                    last = result.stdout + result.stderr
-                    if result.returncode == 0 and "node_uname_info" in result.stdout:
-                        return result.stdout
-                    time.sleep(1.0)
-                self.fail(f"Node Exporter metrics not readable: {last[:500]}")
-
-            metrics = scrape_node_metrics()
             self.assertIn("node_uname_info", metrics)
             self.assertIn('name="prometheus-node-exporter.service"', metrics)
             self.assertNotIn(
@@ -810,6 +808,39 @@ print(body)
                     other, harness.server_address, 9100, timeout=3.0
                 ),
                 "another client must not reach port 9100",
+            )
+
+            metrics_ports = (9100, 3903)
+
+            def metrics_firewall_rules() -> list[str]:
+                added = harness.exec_in(server, ["ufw", "show", "added"]).stdout
+                return sorted(
+                    line
+                    for line in added.splitlines()
+                    if any(
+                        re.search(rf"(?:^|[\s/]){port}(?:[/\s]|$)", line)
+                        for port in metrics_ports
+                    )
+                )
+
+            expected_metrics_rules = sorted(
+                f"ufw allow from {harness.client_address} to {harness.server_address} "
+                f"port {port} proto tcp comment 'node03 metrics'"
+                for port in metrics_ports
+            )
+            self.assertEqual(
+                metrics_firewall_rules(),
+                expected_metrics_rules,
+                "only the exact metrics firewall rules may remain",
+            )
+            repeat = self._run_object_store(harness, server, extra_vars)
+            self._assert_zero_changes(
+                repeat, server, context="machine metrics second run"
+            )
+            self.assertEqual(
+                metrics_firewall_rules(),
+                expected_metrics_rules,
+                "the exact metrics firewall rules must be idempotent",
             )
 
             def app_firewall_rules() -> list[str]:
@@ -838,6 +869,16 @@ print(body)
                 harness.tcp_connect(other, harness.server_address, 9100, timeout=3.0),
                 "the new metrics address must reach port 9100",
             )
+            expected_changed_metrics_rules = sorted(
+                f"ufw allow from {other_address} to {harness.server_address} "
+                f"port {port} proto tcp comment 'node03 metrics'"
+                for port in metrics_ports
+            )
+            self.assertEqual(
+                metrics_firewall_rules(),
+                expected_changed_metrics_rules,
+                "the changed address must replace the metrics firewall rules",
+            )
             self.assertEqual(
                 app_firewall_rules(),
                 app_rules_before,
@@ -847,26 +888,9 @@ print(body)
             harness.stop_nfs_share(server)
             harness.restart_container(server, timeout=120)
             self._wait_for_systemd(harness, server)
-            deadline = time.monotonic() + 90.0
-            after_restart = ""
-            after_metrics = ""
-            while time.monotonic() < deadline:
-                result = harness.exec_in(
-                    other,
-                    ["python3", "-c", scrape_script, harness.server_address],
-                    check=False,
-                    timeout=30,
-                )
-                after_restart = result.stdout + result.stderr
-                if result.returncode == 0 and "node_uname_info" in result.stdout:
-                    after_metrics = result.stdout
-                    break
-                time.sleep(1.0)
-            else:
-                self.fail(
-                    "Node Exporter did not answer after restarting the container: "
-                    f"{after_restart[:500]}"
-                )
+            after_metrics = self._scrape_metrics(
+                harness, other, harness.server_address, 9100, "node_uname_info", 90
+            )
             self.assertIn("node_uname_info", after_metrics)
             after = harness.exec_in(
                 server,
@@ -885,11 +909,14 @@ print(body)
         harness = self._harness()
         with harness:
             server = harness.start_server()
-            variables = self._object_store_vars(harness, "/dev/does-not-exist")
-            variables["metrics_client_address"] = "192.168.0.0/24"
-            result = self._run_object_store(harness, server, variables)
-            self.assertNotEqual(result.returncode, 0, result.diagnostics())
-            self.assertIn("exact IPv4", result.stdout + result.stderr)
+            for address in ("192.168.0.0/24", f"{harness.client_address}\n"):
+                variables = self._object_store_vars(harness, "/dev/does-not-exist")
+                variables["metrics_client_address"] = address
+                result = self._run_object_store(harness, server, variables)
+                self.assertNotEqual(
+                    result.returncode, 0, f"{address!r}\n{result.diagnostics()}"
+                )
+                self.assertIn("exact IPv4", result.stdout + result.stderr)
         self.assertEqual(harness.remaining_resources(), [])
 
     def _write_trusted_ca(self, harness: DockerHarness, client: str) -> None:
@@ -5937,34 +5964,6 @@ for key, payload in payloads.items():
                     )
         return timestamp
 
-    def _scrape_node_metrics(
-        self,
-        harness: DockerHarness,
-        client: str,
-        *,
-        timeout: float = 60.0,
-    ) -> str:
-        script = (
-            "import sys, urllib.request\n"
-            "with urllib.request.urlopen("
-            "'http://' + sys.argv[1] + ':9100/metrics', timeout=5) as response:\n"
-            "    sys.stdout.write(response.read().decode('utf-8'))\n"
-        )
-        deadline = time.monotonic() + timeout
-        last = ""
-        while time.monotonic() < deadline:
-            result = harness.exec_in(
-                client,
-                ["python3", "-c", script, harness.server_address],
-                check=False,
-                timeout=30,
-            )
-            last = result.stdout + result.stderr
-            if result.returncode == 0 and "node_uname_info" in result.stdout:
-                return result.stdout
-            time.sleep(1.0)
-        self.fail(f"Node Exporter metrics not readable: {last[:500]}")
-
     def _write_check_success(
         self, harness: DockerHarness, server: str, when: datetime
     ) -> None:
@@ -6351,6 +6350,43 @@ for key, payload in payloads.items():
                     self._expect_healthcheck_ping(
                         stub, fail=not should_pass, context=context, base_path=base_path
                     )
+                    expected = {
+                        name: 0 if name in expected_failures else 1
+                        for name in HEALTH_CHECK_NAMES
+                    }
+                    if expected_failures:
+                        scrape_needle = (
+                            'alexandria_health_check_ok{check="'
+                            + expected_failures[0]
+                            + '"} 0'
+                        )
+                    else:
+                        scrape_needle = (
+                            'alexandria_health_check_ok{check="'
+                            + HEALTH_CHECK_NAMES[0]
+                            + '"} 1'
+                        )
+                    scraped = self._scrape_metrics(
+                        harness,
+                        admitted,
+                        harness.server_address,
+                        9100,
+                        scrape_needle,
+                        timeout=30,
+                    )
+                    scraped_checks = {}
+                    for line in scraped.splitlines():
+                        match = re.fullmatch(
+                            r'alexandria_health_check_ok\{check="([a-z0-9_]+)"\} ([01])',
+                            line,
+                        )
+                        if match:
+                            scraped_checks[match.group(1)] = int(match.group(2))
+                    self.assertEqual(
+                        scraped_checks,
+                        expected,
+                        f"{context}: scraped health check metrics",
+                    )
                     return result
 
                 harness.exec_in(
@@ -6410,7 +6446,13 @@ for key, payload in payloads.items():
                     ["health.prom"],
                     "no temporary health metrics file may remain",
                 )
-                node_metrics = self._scrape_node_metrics(harness, admitted)
+                node_metrics = self._scrape_metrics(
+                    harness,
+                    admitted,
+                    harness.server_address,
+                    9100,
+                    "node_textfile_scrape_error 0",
+                )
                 node_metric_lines = node_metrics.splitlines()
                 self.assertIn("node_textfile_scrape_error 0", node_metric_lines)
                 self.assertIn(
@@ -6862,7 +6904,11 @@ for key, payload in payloads.items():
                     '  if [ "$arg" = "GetBucketInfo" ]; then\n'
                     "    input=$(cat)\n"
                     '    case "$input" in\n'
-                    f"      *'\"globalAlias\": \"{OTHER_BUCKET}\"'*) exit 1 ;;\n"
+                    f"      *'\"globalAlias\": \"{OTHER_BUCKET}\"'*)\n"
+                    "        sleep 2\n"
+                    "        date +%s > /root/bucket-metrics-slow-marker\n"
+                    "        exit 1\n"
+                    "        ;;\n"
                     "    esac\n"
                     f"    printf '%s' \"$input\" | {real_garage} \"$@\"\n"
                     "    exit $?\n"
@@ -6892,7 +6938,7 @@ for key, payload in payloads.items():
                     )
                     self.assertEqual(failed_lookup.stdout, "")
                     self.assertEqual(failed_lookup.stderr, "")
-                    self._assert_health_metrics(
+                    failed_timestamp = self._assert_health_metrics(
                         harness,
                         server,
                         context="bucket metrics one bucket lookup fails",
@@ -6902,6 +6948,18 @@ for key, payload in payloads.items():
                         expected_bucket_metrics={
                             MOUSEION_BUCKET: (bucket_bytes, 15 * 1024**3),
                         },
+                    )
+                    marker = harness.exec_in(
+                        server, ["cat", "/root/bucket-metrics-slow-marker"]
+                    ).stdout.strip()
+                    self.assertTrue(
+                        marker.isdigit(),
+                        f"slow bucket lookup marker was not written: {marker!r}",
+                    )
+                    self.assertGreaterEqual(
+                        failed_timestamp,
+                        int(marker),
+                        "health timestamp must be written after bucket lookups",
                     )
                     self._expect_healthcheck_ping(
                         stub,

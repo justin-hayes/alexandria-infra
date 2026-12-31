@@ -654,37 +654,34 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             baseline = self._run_baseline(harness, server)
             self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
             harness.start_nfs_share(server)
-            harness.exec_in(server, ["ufw", "allow", "9100/tcp"], timeout=30)
+            for command in (
+                ["ufw", "allow", "9100/tcp"],
+                ["ufw", "allow", "9100/udp"],
+                ["ufw", "allow", "9100", "comment", "node03 metrics"],
+                [
+                    "ufw",
+                    "allow",
+                    "from",
+                    "203.0.113.50",
+                    "to",
+                    "any",
+                    "port",
+                    "9100",
+                    "proto",
+                    "tcp",
+                ],
+                ["ufw", "allow", "9187"],
+            ):
+                harness.exec_in(server, command, timeout=30)
 
             extra_vars = self._database_vars(harness, disk.device)
             extra_vars["metrics_client_address"] = harness.client_address
             first = self._run_database(harness, server, extra_vars)
             self._assert_server_ok(first, server, context="machine metrics first run")
 
-            scrape_script = (
-                "import sys, urllib.request\n"
-                "with urllib.request.urlopen("
-                "'http://' + sys.argv[1] + ':9100/metrics', timeout=5) as response:\n"
-                "    sys.stdout.write(response.read().decode('utf-8'))\n"
+            metrics = self._scrape_metrics(
+                harness, admitted, harness.server_address, 9100, "node_uname_info"
             )
-
-            def scrape_node_metrics(timeout: float = 60.0) -> str:
-                deadline = time.monotonic() + timeout
-                last = ""
-                while time.monotonic() < deadline:
-                    result = harness.exec_in(
-                        admitted,
-                        ["python3", "-c", scrape_script, harness.server_address],
-                        check=False,
-                        timeout=30,
-                    )
-                    last = result.stdout + result.stderr
-                    if result.returncode == 0 and "node_uname_info" in result.stdout:
-                        return result.stdout
-                    time.sleep(1.0)
-                self.fail(f"Node Exporter metrics not readable: {last[:500]}")
-
-            metrics = scrape_node_metrics()
             self.assertIn("node_uname_info", metrics)
             self.assertIn('name="prometheus-node-exporter.service"', metrics)
             self.assertNotIn('name="alexandria-healthcheck.service"', metrics)
@@ -693,6 +690,39 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                     other, harness.server_address, 9100, timeout=3.0
                 ),
                 "another client must not reach port 9100",
+            )
+
+            metrics_ports = (9100, 9187)
+
+            def metrics_firewall_rules() -> list[str]:
+                added = harness.exec_in(server, ["ufw", "show", "added"]).stdout
+                return sorted(
+                    line
+                    for line in added.splitlines()
+                    if any(
+                        re.search(rf"(?:^|[\s/]){port}(?:[/\s]|$)", line)
+                        for port in metrics_ports
+                    )
+                )
+
+            expected_metrics_rules = sorted(
+                f"ufw allow from {harness.client_address} to {harness.server_address} "
+                f"port {port} proto tcp comment 'node03 metrics'"
+                for port in metrics_ports
+            )
+            self.assertEqual(
+                metrics_firewall_rules(),
+                expected_metrics_rules,
+                "only the exact metrics firewall rules may remain",
+            )
+            repeat = self._run_database(harness, server, extra_vars)
+            self._assert_zero_changes(
+                repeat, server, context="machine metrics second run"
+            )
+            self.assertEqual(
+                metrics_firewall_rules(),
+                expected_metrics_rules,
+                "the exact metrics firewall rules must be idempotent",
             )
 
             def app_firewall_rules() -> list[str]:
@@ -721,6 +751,16 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 harness.tcp_connect(other, harness.server_address, 9100, timeout=3.0),
                 "the new metrics address must reach port 9100",
             )
+            expected_changed_metrics_rules = sorted(
+                f"ufw allow from {other_address} to {harness.server_address} "
+                f"port {port} proto tcp comment 'node03 metrics'"
+                for port in metrics_ports
+            )
+            self.assertEqual(
+                metrics_firewall_rules(),
+                expected_changed_metrics_rules,
+                "the changed address must replace the metrics firewall rules",
+            )
             self.assertEqual(
                 app_firewall_rules(),
                 app_rules_before,
@@ -730,26 +770,9 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             harness.stop_nfs_share(server)
             harness.restart_container(server, timeout=120)
             self._wait_for_systemd(harness, server)
-            deadline = time.monotonic() + 90.0
-            after_restart = ""
-            after_metrics = ""
-            while time.monotonic() < deadline:
-                result = harness.exec_in(
-                    other,
-                    ["python3", "-c", scrape_script, harness.server_address],
-                    check=False,
-                    timeout=30,
-                )
-                after_restart = result.stdout + result.stderr
-                if result.returncode == 0 and "node_uname_info" in result.stdout:
-                    after_metrics = result.stdout
-                    break
-                time.sleep(1.0)
-            else:
-                self.fail(
-                    "Node Exporter did not answer after restarting the container: "
-                    f"{after_restart[:500]}"
-                )
+            after_metrics = self._scrape_metrics(
+                harness, other, harness.server_address, 9100, "node_uname_info", 90
+            )
             self.assertIn("node_uname_info", after_metrics)
             after = harness.exec_in(
                 server,
@@ -768,11 +791,14 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
         harness = DockerHarness(image=self.image.name)
         with harness:
             server = harness.start_server()
-            variables = self._database_vars(harness, "/dev/does-not-exist")
-            variables["metrics_client_address"] = "192.168.0.0/24"
-            result = self._run_database(harness, server, variables)
-            self.assertNotEqual(result.returncode, 0, result.diagnostics())
-            self.assertIn("exact IPv4", result.stdout + result.stderr)
+            for address in ("192.168.0.0/24", f"{harness.client_address}\n"):
+                variables = self._database_vars(harness, "/dev/does-not-exist")
+                variables["metrics_client_address"] = address
+                result = self._run_database(harness, server, variables)
+                self.assertNotEqual(
+                    result.returncode, 0, f"{address!r}\n{result.diagnostics()}"
+                )
+                self.assertIn("exact IPv4", result.stdout + result.stderr)
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_postgresql_metrics_reach_only_the_admitted_address(self) -> None:
@@ -800,30 +826,33 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             )
             self._assert_server_ok(first, server, context="postgresql metrics first run")
 
-            scrape_script = (
-                "import sys, urllib.request\n"
-                "with urllib.request.urlopen("
-                "'http://' + sys.argv[1] + ':9187/metrics', timeout=5) as response:\n"
-                "    sys.stdout.write(response.read().decode('utf-8'))\n"
+            metrics = self._scrape_metrics(
+                harness, admitted, harness.server_address, 9187, "pg_up"
             )
 
-            def scrape_postgres_metrics(timeout: float = 60.0) -> str:
-                deadline = time.monotonic() + timeout
-                last = ""
-                while time.monotonic() < deadline:
-                    result = harness.exec_in(
-                        admitted,
-                        ["python3", "-c", scrape_script, harness.server_address],
-                        check=False,
-                        timeout=30,
-                    )
-                    last = result.stdout + result.stderr
-                    if result.returncode == 0 and "pg_up" in result.stdout:
-                        return result.stdout
-                    time.sleep(1.0)
-                self.fail(f"PostgreSQL exporter metrics not readable: {last[:500]}")
-
-            metrics = scrape_postgres_metrics()
+            probe_script = (
+                "import sys, urllib.error, urllib.request\n"
+                "url = 'http://' + sys.argv[1] + ':' + sys.argv[2] + "
+                "'/probe?target=postgresql%3A%2F%2Fprometheus%40127.0.0.1%3A5432%2Fpostgres'\n"
+                "try:\n"
+                "    response = urllib.request.urlopen(url, timeout=5)\n"
+                "except urllib.error.HTTPError as error:\n"
+                "    print(error.code)\n"
+                "    raise SystemExit(0)\n"
+                "print(response.status)\n"
+            )
+            probe = harness.exec_in(
+                admitted,
+                ["python3", "-c", probe_script, harness.server_address, "9187"],
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+            self.assertEqual(
+                probe.stdout.strip(),
+                "404",
+                "the PostgreSQL metrics front must not serve /probe",
+            )
 
             def metric_samples(name: str) -> list[tuple[str, str]]:
                 samples = []
@@ -905,15 +934,37 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 )
 
             self.assertEqual(prometheus_memberships(), "pg_monitor")
-            role_state = self._psql_value(
-                harness,
-                server,
-                "SELECT rolcanlogin || '|' || rolsuper || '|' || rolcreatedb || '|' || "
-                "rolcreaterole || '|' || rolinherit || '|' || rolreplication || '|' || "
-                "rolbypassrls || '|' || rolconnlimit || '|' || "
-                "(rolpassword IS NOT NULL)::text FROM pg_authid WHERE rolname = 'prometheus'",
+            prometheus_attributes = json.loads(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT json_build_object("
+                    "'login', rolcanlogin, "
+                    "'superuser', rolsuper, "
+                    "'createdb', rolcreatedb, "
+                    "'createrole', rolcreaterole, "
+                    "'inherit', rolinherit, "
+                    "'replication', rolreplication, "
+                    "'bypassrls', rolbypassrls, "
+                    "'connection_limit', rolconnlimit, "
+                    "'has_password', rolpassword IS NOT NULL"
+                    ")::text FROM pg_authid WHERE rolname = 'prometheus'",
+                )
             )
-            self.assertEqual(role_state, "true|false|false|false|false|false|false|3|false")
+            self.assertEqual(
+                prometheus_attributes,
+                {
+                    "login": True,
+                    "superuser": False,
+                    "createdb": False,
+                    "createrole": False,
+                    "inherit": False,
+                    "replication": False,
+                    "bypassrls": False,
+                    "connection_limit": 3,
+                    "has_password": False,
+                },
+            )
             self.assertEqual(
                 self._psql_value(
                     harness,
@@ -966,16 +1017,37 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                     "-d",
                     "postgres",
                     "-c",
+                    f"REVOKE pg_read_all_data FROM {MOUSEION_READONLY_LOGIN}; "
                     "CREATE ROLE metricgrantor LOGIN; "
                     "GRANT pg_read_all_data TO metricgrantor WITH ADMIN OPTION; "
                     "SET ROLE metricgrantor; "
                     "GRANT pg_read_all_data TO prometheus; "
                     "RESET ROLE; "
-                    "GRANT pg_read_all_data TO prometheus; "
+                    "GRANT pg_read_all_data TO prometheus WITH ADMIN OPTION; "
+                    "SET ROLE prometheus; "
+                    f"GRANT pg_read_all_data TO {MOUSEION_READONLY_LOGIN}; "
+                    "RESET ROLE; "
                     "ALTER ROLE prometheus CONNECTION LIMIT 7; "
                     "CREATE TYPE prometheus_owned_enum AS ENUM ('a'); "
                     "ALTER TYPE prometheus_owned_enum OWNER TO prometheus",
                 ],
+            )
+            delegated_grantors = self._psql_value(
+                harness,
+                server,
+                "SELECT count(*) FROM pg_auth_members m "
+                "JOIN pg_roles granted ON granted.oid = m.roleid "
+                "JOIN pg_roles member ON member.oid = m.member "
+                "JOIN pg_roles grantor ON grantor.oid = m.grantor "
+                "WHERE granted.rolname = 'pg_read_all_data' "
+                "AND member.rolname = 'mouseion_readonly' "
+                "AND grantor.rolname = 'prometheus'",
+            )
+            self.assertEqual(
+                delegated_grantors,
+                "1",
+                "the drift setup must delegate mouseion_readonly's membership "
+                "through the exporter role",
             )
             self.assertEqual(
                 self._psql_value(
@@ -1008,6 +1080,44 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
             )
             self.assertGreater(corrected.changed, 0, corrected.diagnostics())
             self.assertEqual(prometheus_memberships(), "pg_monitor")
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT pg_has_role('mouseion_readonly', 'pg_read_all_data', 'MEMBER')",
+                ),
+                "t",
+                "one apply must leave mouseion_readonly with pg_read_all_data",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT has_database_privilege('mouseion_readonly', 'mouseion', 'CONNECT')",
+                ),
+                "t",
+            )
+            readonly_config = self._psql_value(
+                harness,
+                server,
+                "SELECT coalesce(array_to_string(rolconfig, ','), '') "
+                "FROM pg_roles WHERE rolname = 'mouseion_readonly'",
+            ).split(",")
+            self.assertIn("default_transaction_read_only=on", readonly_config)
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_auth_members m "
+                    "JOIN pg_roles granted ON granted.oid = m.roleid "
+                    "JOIN pg_roles member ON member.oid = m.member "
+                    "JOIN pg_roles grantor ON grantor.oid = m.grantor "
+                    "WHERE granted.rolname = 'pg_read_all_data' "
+                    "AND member.rolname = 'mouseion_readonly' "
+                    "AND grantor.rolname = 'prometheus'",
+                ),
+                "0",
+            )
             self.assertEqual(
                 self._psql_value(
                     harness,
@@ -1045,39 +1155,60 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 second, server, context="postgresql metrics second run"
             )
 
+            locked_database = "prometheus_locked_ownership"
+            self._psql_value(
+                harness,
+                server,
+                f"CREATE DATABASE {locked_database}",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "CREATE TABLE exporter_owned_table (id integer); "
+                "ALTER TABLE exporter_owned_table OWNER TO prometheus",
+                dbname=locked_database,
+            )
+            self._psql_value(
+                harness,
+                server,
+                f"ALTER DATABASE {locked_database} ALLOW_CONNECTIONS false",
+            )
+            locked = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self.assertNotEqual(locked.returncode, 0, locked.diagnostics())
+            locked_output = locked.stdout + locked.stderr
+            self.assertIn(locked_database, locked_output)
+            self.assertIn("still owns objects", locked_output)
+            self.assertIn("connections disallowed", locked_output)
+
             harness.exec_in(
                 server,
                 ["systemctl", "stop", "postgresql@19-main.service"],
                 timeout=60,
             )
-            deadline = time.monotonic() + 90.0
-            last = ""
+            last = self._scrape_metrics(
+                harness,
+                admitted,
+                harness.server_address,
+                9187,
+                "pg_up 0",
+                timeout=90,
+            )
             pg_down = False
-            while time.monotonic() < deadline:
-                result = harness.exec_in(
-                    admitted,
-                    ["python3", "-c", scrape_script, harness.server_address],
-                    check=False,
-                    timeout=30,
-                )
-                last = result.stdout + result.stderr
-                if result.returncode == 0:
-                    for line in result.stdout.splitlines():
-                        stripped = line.strip()
-                        if not stripped or stripped.startswith("#"):
-                            continue
-                        fields = stripped.split()
-                        if len(fields) < 2:
-                            continue
-                        if (
-                            fields[0].split("{", 1)[0] == "pg_up"
-                            and float(fields[1]) == 0
-                        ):
-                            pg_down = True
-                            break
-                if pg_down:
+            for line in last.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                fields = stripped.split()
+                if len(fields) < 2:
+                    continue
+                if (
+                    fields[0].split("{", 1)[0] == "pg_up"
+                    and float(fields[1]) == 0
+                ):
+                    pg_down = True
                     break
-                time.sleep(1.0)
             self.assertTrue(
                 pg_down,
                 f"PostgreSQL exporter must report pg_up 0 when PostgreSQL is stopped: "
@@ -4555,6 +4686,39 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     if last_timestamp is not None:
                         self.assertGreaterEqual(timestamp, last_timestamp, context)
                     last_timestamp = timestamp
+                    if failed:
+                        scrape_needle = (
+                            'alexandria_health_check_ok{check="'
+                            + sorted(failed)[0]
+                            + '"} 0'
+                        )
+                    else:
+                        scrape_needle = (
+                            'alexandria_health_check_ok{check="'
+                            + HEALTH_CHECK_NAMES[0]
+                            + '"} 1'
+                        )
+                    scraped = self._scrape_metrics(
+                        harness,
+                        admitted,
+                        harness.server_address,
+                        9100,
+                        scrape_needle,
+                        timeout=30,
+                    )
+                    scraped_checks = {}
+                    for line in scraped.splitlines():
+                        match = re.fullmatch(
+                            r'alexandria_health_check_ok\{check="([a-z0-9_]+)"\} ([01])',
+                            line,
+                        )
+                        if match:
+                            scraped_checks[match.group(1)] = int(match.group(2))
+                    self.assertEqual(
+                        scraped_checks,
+                        expected,
+                        f"{context}: scraped health check metrics",
+                    )
 
                 self._wait_for_archive_idle(harness, server)
                 stub.clear()
@@ -5087,36 +5251,13 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 checks, metrics_timestamp = self._read_health_metrics(
                     harness, server
                 )
-                scrape_script = (
-                    "import sys, urllib.request\n"
-                    "with urllib.request.urlopen("
-                    "'http://' + sys.argv[1] + ':9100/metrics', timeout=5) as response:\n"
-                    "    sys.stdout.write(response.read().decode('utf-8'))\n"
-                )
-                deadline = time.monotonic() + 30.0
-                last_scrape = ""
-                scraped = ""
-                while time.monotonic() < deadline:
-                    scrape = harness.exec_in(
-                        admitted,
-                        ["python3", "-c", scrape_script, harness.server_address],
-                        check=False,
-                        timeout=30,
-                    )
-                    last_scrape = scrape.stdout + scrape.stderr
-                    if (
-                        scrape.returncode == 0
-                        and "node_textfile_scrape_error 0" in scrape.stdout
-                        and 'alexandria_health_check_ok{check="tls"} 1'
-                        in scrape.stdout
-                    ):
-                        scraped = scrape.stdout
-                        break
-                    time.sleep(1.0)
-                self.assertTrue(
-                    scraped,
-                    "Node Exporter did not serve the health metrics: "
-                    f"{last_scrape[:500]}",
+                scraped = self._scrape_metrics(
+                    harness,
+                    admitted,
+                    harness.server_address,
+                    9100,
+                    'alexandria_health_check_ok{check="tls"} 1',
+                    timeout=30,
                 )
                 self.assertIn("node_textfile_scrape_error 0", scraped)
                 for name in HEALTH_CHECK_NAMES:

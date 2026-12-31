@@ -6,7 +6,7 @@
 
   vars:
     object_store_ipv4_exact_regex: >-
-      ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$
+      ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\Z
     object_store_client_ipv4_regex: >-
       ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/32)?$
     object_store_healthchecks_url_regex: >-
@@ -730,6 +730,7 @@
         update_cache: true
         cache_valid_time: 3600
         install_recommends: false
+        policy_rc_d: 101
       register: object_store_node_exporter_packages
 
     - name: Reload systemd after installing Prometheus Node Exporter and D-Bus
@@ -742,55 +743,14 @@
         name: dbus.socket
         state: started
 
-    - name: Ensure the machine metrics textfile directory exists
-      ansible.builtin.file:
-        path: /var/lib/alexandria/metrics
-        state: directory
-        owner: root
-        group: root
-        mode: "0755"
-
-    - name: Configure Prometheus Node Exporter
-      ansible.builtin.copy:
-        dest: /etc/default/prometheus-node-exporter
-        owner: root
-        group: root
-        mode: "0644"
-        content: |
-          ARGS="--web.listen-address={{ object_store_listen_address }}:9100 --collector.textfile.directory=/var/lib/alexandria/metrics --collector.systemd.unit-exclude=(alexandria-healthcheck|alexandria-object-store-healthcheck)[.]service|.+[.](automount|device|mount|scope|slice|target)"
-      notify: Restart Prometheus Node Exporter
-
-    - name: Ensure the Prometheus Node Exporter systemd drop-in directory exists
-      ansible.builtin.file:
-        path: /etc/systemd/system/prometheus-node-exporter.service.d
-        state: directory
-        owner: root
-        group: root
-        mode: "0755"
-
-    - name: Add the Prometheus Node Exporter systemd drop-in waiting for the network
-      ansible.builtin.copy:
-        dest: /etc/systemd/system/prometheus-node-exporter.service.d/alexandria.conf
-        owner: root
-        group: root
-        mode: "0644"
-        content: |
-          [Unit]
-          Wants=network-online.target
-          After=network-online.target
-      register: object_store_node_exporter_dropin
-      notify: Restart Prometheus Node Exporter
-
-    - name: Reload systemd after installing the Prometheus Node Exporter drop-in
-      ansible.builtin.systemd_service:
-        daemon_reload: true
-      when: object_store_node_exporter_dropin.changed
-
-    - name: Enable and start Prometheus Node Exporter
-      ansible.builtin.systemd_service:
-        name: prometheus-node-exporter.service
-        enabled: true
-        state: started
+    - name: Configure Prometheus Node Exporter and machine metrics admission
+      ansible.builtin.include_tasks: tasks/prometheus-node-exporter.yml
+      vars:
+        prometheus_node_exporter_listen_address: "{{ object_store_listen_address }}"
+        prometheus_node_exporter_textfile_owner: root
+        prometheus_node_exporter_firewall_ports:
+          - 9100
+          - 3903
 
     - name: Apply pending Prometheus Node Exporter handlers
       ansible.builtin.meta: flush_handlers
@@ -1894,14 +1854,6 @@
       loop: "{{ object_store_firewall_rules }}"
       loop_control:
         label: "{{ item.ip }}"
-
-    - name: Allow the metrics client to reach obj01 machine metrics
-      ansible.builtin.include_tasks: tasks/metrics-firewall.yml
-      vars:
-        metrics_firewall_listen_address: "{{ object_store_listen_address }}"
-        metrics_firewall_ports:
-          - 9100
-          - 3903
 
     - name: Write the object store backup script
       ansible.builtin.copy:
@@ -4648,12 +4600,14 @@
                       + '"} '
                       + str(value)
                   )
-              lines.append(
-                  "alexandria_health_check_timestamp_seconds " + str(int(time.time()))
-              )
               temporary = None
               try:
-                  lines.extend(bucket_metric_lines())
+                  bucket_lines = bucket_metric_lines()
+                  lines.append(
+                      "alexandria_health_check_timestamp_seconds "
+                      + str(int(time.time()))
+                  )
+                  lines.extend(bucket_lines)
                   content = "\n".join(lines) + "\n"
                   with tempfile.NamedTemporaryFile(
                       mode="w",

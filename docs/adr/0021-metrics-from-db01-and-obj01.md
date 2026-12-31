@@ -21,7 +21,7 @@ section numbers.
 
 ### §1 Record
 
-The decisions are §2 to §8, with the dashboard in §9 and the order of work in §10.
+The decisions are §2 to §8.
 They add to [ADR 0016](0016-prometheus-monitoring.md) and change one sentence of
 [ADR 0007](0007-garage-on-obj01.md) §2: Garage's administration API is now
 enabled, for metrics only.
@@ -120,23 +120,6 @@ five-minute wait for a failed service again and again. The first alert replaces 
 
 One fault can cause a message from both Healthchecks.io and Telegram. This is
 accepted.
-
-### §9 Dashboard
-
-One dashboard of our own, "Data services", is kept in the **Desired-state
-repository**. It shows:
-
-- the state of each check;
-- PostgreSQL's connections, transactions, database sizes and WAL archiving;
-- bucket sizes against their limits;
-- Garage's requests, errors and blocks.
-
-The chart's Node Exporter dashboard shows the machines.
-
-### §10 Order
-
-Both VMs are configured first. The platform change is merged after that, or
-`TargetDown` fires at once.
 
 ## Consequences
 
