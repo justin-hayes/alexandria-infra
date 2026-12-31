@@ -1,0 +1,68 @@
+---
+# Configure Debian's Prometheus Node Exporter on the metrics address.
+#
+# Inputs:
+#   prometheus_node_exporter_listen_address: VM IPv4 address to listen on
+#   prometheus_node_exporter_textfile_owner: owner and group of the metrics directory
+#   prometheus_node_exporter_firewall_ports: TCP ports admitted for metrics
+#
+# The caller installs prometheus-node-exporter with policy_rc_d: 101 first so
+# the package postinst cannot start the service with its default configuration,
+# defines the "Restart Prometheus Node Exporter" handler, and flushes handlers
+# after including this task.
+
+- name: Ensure the machine metrics textfile directory exists
+  ansible.builtin.file:
+    path: /var/lib/alexandria/metrics
+    state: directory
+    owner: "{{ prometheus_node_exporter_textfile_owner }}"
+    group: "{{ prometheus_node_exporter_textfile_owner }}"
+    mode: "0755"
+
+- name: Configure Prometheus Node Exporter
+  ansible.builtin.copy:
+    dest: /etc/default/prometheus-node-exporter
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      ARGS="--web.listen-address={{ prometheus_node_exporter_listen_address }}:9100 --collector.textfile.directory=/var/lib/alexandria/metrics --collector.systemd.unit-exclude=(alexandria-healthcheck|alexandria-object-store-healthcheck)[.]service|.+[.](automount|device|mount|scope|slice|target)"
+  notify: Restart Prometheus Node Exporter
+
+- name: Ensure the Prometheus Node Exporter systemd drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/system/prometheus-node-exporter.service.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Add the Prometheus Node Exporter systemd drop-in waiting for the network
+  ansible.builtin.copy:
+    dest: /etc/systemd/system/prometheus-node-exporter.service.d/alexandria.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      [Unit]
+      Wants=network-online.target
+      After=network-online.target
+  register: prometheus_node_exporter_dropin
+  notify: Restart Prometheus Node Exporter
+
+- name: Reload systemd after installing the Prometheus Node Exporter drop-in
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: prometheus_node_exporter_dropin.changed
+
+- name: Allow the metrics client to reach the VM metrics ports
+  ansible.builtin.include_tasks: "{{ playbook_dir }}/tasks/metrics-firewall.yml"
+  vars:
+    metrics_firewall_listen_address: "{{ prometheus_node_exporter_listen_address }}"
+    metrics_firewall_ports: "{{ prometheus_node_exporter_firewall_ports }}"
+
+- name: Enable and start Prometheus Node Exporter
+  ansible.builtin.systemd_service:
+    name: prometheus-node-exporter.service
+    enabled: true
+    state: started

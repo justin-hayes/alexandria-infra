@@ -131,7 +131,7 @@ TEST_SECONDS = {
     "ObjectStorePlaybookTests.test_backup_waits_for_restore": 61,
     "ObjectStorePlaybookTests.test_incomplete_copy_takes_no_snapshot": 61,
     "ObjectStorePlaybookTests.test_healthcheck_zero_app_buckets_still_probes_s3": 54,
-    "ObjectStorePlaybookTests.test_healthcheck_reports_bucket_size_and_limit": 135,
+    "ObjectStorePlaybookTests.test_healthcheck_reports_bucket_size_and_limit": 140,
     "ObjectStorePlaybookTests.test_machine_metrics_reach_only_the_admitted_address": 210,
     "ObjectStorePlaybookTests.test_non_exact_client_addresses_are_refused": 31,
     "ObjectStorePlaybookTests.test_invalid_app_configuration_is_refused": 28,
@@ -6904,7 +6904,11 @@ for key, payload in payloads.items():
                     '  if [ "$arg" = "GetBucketInfo" ]; then\n'
                     "    input=$(cat)\n"
                     '    case "$input" in\n'
-                    f"      *'\"globalAlias\": \"{OTHER_BUCKET}\"'*) exit 1 ;;\n"
+                    f"      *'\"globalAlias\": \"{OTHER_BUCKET}\"'*)\n"
+                    "        sleep 2\n"
+                    "        date +%s > /root/bucket-metrics-slow-marker\n"
+                    "        exit 1\n"
+                    "        ;;\n"
                     "    esac\n"
                     f"    printf '%s' \"$input\" | {real_garage} \"$@\"\n"
                     "    exit $?\n"
@@ -6934,7 +6938,7 @@ for key, payload in payloads.items():
                     )
                     self.assertEqual(failed_lookup.stdout, "")
                     self.assertEqual(failed_lookup.stderr, "")
-                    self._assert_health_metrics(
+                    failed_timestamp = self._assert_health_metrics(
                         harness,
                         server,
                         context="bucket metrics one bucket lookup fails",
@@ -6944,6 +6948,18 @@ for key, payload in payloads.items():
                         expected_bucket_metrics={
                             MOUSEION_BUCKET: (bucket_bytes, 15 * 1024**3),
                         },
+                    )
+                    marker = harness.exec_in(
+                        server, ["cat", "/root/bucket-metrics-slow-marker"]
+                    ).stdout.strip()
+                    self.assertTrue(
+                        marker.isdigit(),
+                        f"slow bucket lookup marker was not written: {marker!r}",
+                    )
+                    self.assertGreaterEqual(
+                        failed_timestamp,
+                        int(marker),
+                        "health timestamp must be written after bucket lookups",
                     )
                     self._expect_healthcheck_ping(
                         stub,

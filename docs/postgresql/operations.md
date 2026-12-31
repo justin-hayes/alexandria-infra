@@ -20,14 +20,16 @@ exact IPv4 address, and changing the address replaces the old firewall rule on
 the next run.
 
 Prometheus also collects PostgreSQL metrics from Debian's
-`prometheus-postgres-exporter` on TCP 9187. It listens on
-`postgresql_listen_address` only (set in `ansible/group_vars/database.yml`) and
-waits for `network-online.target` through a systemd drop-in. The playbook
-writes `/etc/default/prometheus-postgres-exporter` owned by
-`prometheus:prometheus` with mode `0640`, setting
+`prometheus-postgres-exporter` on TCP 9187. The Debian exporter listens on
+loopback only (`127.0.0.1:19187`) and waits for `network-online.target` through
+a systemd drop-in. The playbook writes `/etc/default/prometheus-postgres-exporter`
+owned by `prometheus:prometheus` with mode `0640`, setting
 `DATA_SOURCE_NAME='host=/run/postgresql user=prometheus dbname=postgres'` and
-`ARGS="--web.listen-address=<postgresql_listen_address>:9187"`. TCP 9187 uses
-the same `metrics_client_address` admission as port 9100.
+`ARGS="--web.listen-address=127.0.0.1:19187"`. On `postgresql_listen_address`
+(set in `ansible/group_vars/database.yml`), port 9187 is served by the
+`alexandria-postgres-metrics-proxy` service, which forwards only `/metrics` to
+the Debian exporter and returns 404 for other paths such as `/probe`. TCP 9187
+uses the same `metrics_client_address` admission as port 9100.
 
 The exporter signs in over the local socket as the role `prometheus`, matching
 the system user through the existing `local all all peer` rule in

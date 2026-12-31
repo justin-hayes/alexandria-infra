@@ -830,6 +830,30 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                 harness, admitted, harness.server_address, 9187, "pg_up"
             )
 
+            probe_script = (
+                "import sys, urllib.error, urllib.request\n"
+                "url = 'http://' + sys.argv[1] + ':' + sys.argv[2] + "
+                "'/probe?target=postgresql%3A%2F%2Fprometheus%40127.0.0.1%3A5432%2Fpostgres'\n"
+                "try:\n"
+                "    response = urllib.request.urlopen(url, timeout=5)\n"
+                "except urllib.error.HTTPError as error:\n"
+                "    print(error.code)\n"
+                "    raise SystemExit(0)\n"
+                "print(response.status)\n"
+            )
+            probe = harness.exec_in(
+                admitted,
+                ["python3", "-c", probe_script, harness.server_address, "9187"],
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+            self.assertEqual(
+                probe.stdout.strip(),
+                "404",
+                "the PostgreSQL metrics front must not serve /probe",
+            )
+
             def metric_samples(name: str) -> list[tuple[str, str]]:
                 samples = []
                 for line in metrics.splitlines():
