@@ -22,7 +22,12 @@ variable "datastore_id" {
 }
 
 variable "ssh_public_key" {
-  description = "Public key seeded into VMs via cloud-init"
+  description = "Public key seeded into the Standalone VMs other than control01 via cloud-init"
+  type        = string
+}
+
+variable "control_ssh_public_key" {
+  description = "Public key seeded into control01 via cloud-init"
   type        = string
 }
 
@@ -82,6 +87,14 @@ variable "standalone_vms" {
       disk_size      = 32
       data_disk_size = 50
       protection     = true
+    }
+    control01 = {
+      name       = "control01"
+      ipv4       = "192.168.0.17"
+      cores      = 2
+      memory     = 4096
+      disk_size  = 32
+      protection = true
     }
   }
 }

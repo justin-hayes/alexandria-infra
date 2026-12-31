@@ -14,8 +14,9 @@ mock_provider "proxmox" {
 }
 
 variables {
-  proxmox_endpoint = "https://pve.invalid:8006/"
-  ssh_public_key   = "ssh-ed25519 test-only"
+  proxmox_endpoint       = "https://pve.invalid:8006/"
+  ssh_public_key         = "ssh-ed25519 test-only"
+  control_ssh_public_key = "ssh-ed25519 control-only"
 }
 
 run "the_nodes_are_three_running_talos_vms" {
@@ -51,9 +52,34 @@ run "the_nodes_are_three_running_talos_vms" {
   }
   assert {
     condition = { for k, vm in module.standalone_vm : k => [vm.planned.name, vm.planned.started, vm.planned.on_boot, vm.planned.clone_vm_id, vm.planned.disks] } == {
-      db01  = ["db01", true, true, 9000, [["scsi0", 32], ["scsi1", 50]]]
-      obj01 = ["obj01", true, true, 9000, [["scsi0", 32], ["scsi1", 50]]]
+      db01      = ["db01", true, true, 9000, [["scsi0", 32], ["scsi1", 50]]]
+      obj01     = ["obj01", true, true, 9000, [["scsi0", 32], ["scsi1", 50]]]
+      control01 = ["control01", true, true, 9000, [["scsi0", 32]]]
     }
-    error_message = "The Standalone VMs must not change."
+    error_message = "The Standalone VMs must be db01, obj01 and control01 with their disks."
+  }
+  assert {
+    condition = { for k, vm in module.standalone_vm : k => [vm.planned.cores, vm.planned.memory, vm.planned.protection] } == {
+      db01      = [2, 4096, true]
+      obj01     = [1, 2048, true]
+      control01 = [2, 4096, true]
+    }
+    error_message = "The Standalone VMs must have their sizes and protection."
+  }
+  assert {
+    condition = output.standalone_vms == {
+      db01      = { name = "db01", ip = "192.168.0.15" }
+      obj01     = { name = "obj01", ip = "192.168.0.16" }
+      control01 = { name = "control01", ip = "192.168.0.17" }
+    }
+    error_message = "The Standalone VMs must have their addresses."
+  }
+  assert {
+    condition = { for k, vm in module.standalone_vm : k => one(vm.planned.keys) } == {
+      db01      = "ssh-ed25519 test-only"
+      obj01     = "ssh-ed25519 test-only"
+      control01 = "ssh-ed25519 control-only"
+    }
+    error_message = "control01 must be seeded with control_ssh_public_key and the others with ssh_public_key."
   }
 }

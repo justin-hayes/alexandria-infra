@@ -65,5 +65,5 @@ module "standalone_vm" {
   gateway        = var.standalone_gateway
   dns_servers    = var.dns_servers
   ci_user        = var.ci_user
-  ssh_key        = var.ssh_public_key
+  ssh_key        = each.key == "control01" ? var.control_ssh_public_key : var.ssh_public_key
 }
