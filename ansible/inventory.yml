@@ -5,6 +5,11 @@ all:
       ansible_connection: local
       ansible_python_interpreter: "{{ ansible_playbook_python }}"
   children:
+    control:
+      hosts:
+        control01:
+          ansible_connection: local
+          ansible_python_interpreter: "{{ ansible_playbook_python }}"
     standalone:
       children:
         database:
