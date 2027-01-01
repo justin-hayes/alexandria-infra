@@ -37,11 +37,16 @@ automatic security updates cover them:
 | `db01` | `prometheus-postgres-exporter` | 9187 |
 | `obj01` | Garage itself | 3903 |
 
-Each listens on the VM's own address only.
+Each port answers on the VM's own address only.
 
-The services of both Debian exporters do not wait for the network. Because they
-listen on the VM's own address, the playbooks add a systemd drop-in to each, with
-`Wants=network-online.target` and `After=network-online.target`.
+The PostgreSQL exporter itself listens on loopback, at `127.0.0.1:19187`. The
+service `alexandria-postgres-metrics-proxy` answers on port 9187 and forwards only
+`/metrics`, so the exporter's other paths, such as `/probe`, cannot be reached from
+the network.
+
+The services of both Debian exporters do not wait for the network. The playbooks
+add a systemd drop-in to each, with `Wants=network-online.target` and
+`After=network-online.target`.
 
 ### §3 Access
 

@@ -5,9 +5,8 @@ Live evidence for [justin-hayes/alexandria-infra#429](https://github.com/justin-
 [#421](https://github.com/justin-hayes/alexandria-infra/issues/421) §10). All times are
 UTC on 2027-01-01. Run from the control machine at revision `36b6509`.
 
-**Result:** `db01` and `obj01` serve their metrics, and the control machine is refused.
-Two observations are still open: the state shown by Healthchecks.io, and Mouseion
-opening a Book.
+**Result:** pass. `db01` and `obj01` serve their metrics, the control machine is
+refused, and the health checks and Mouseion work as before.
 
 **How it was run:** an agent applied the playbooks and read the results. The operator
 unlocked the SSH key and Ansible Vault for the run.
@@ -44,10 +43,9 @@ of `db01`; the last was on 2026-12-23 at 16:00:44. Archiving has worked since.
   9187 and 3903.
 - Garage's ports 3900 and 3901 listen on loopback only.
 - On `db01`, the Debian PostgreSQL exporter listens on `127.0.0.1:19187`, and
-  `alexandria-postgres-metrics-proxy` serves port 9187 on the VM's own address. This
-  differs from ADR 0021 §2, which has the exporter itself listen on that address. The
-  proxy forwards only `/metrics`, as
-  [operations.md](../../postgresql/operations.md) describes.
+  `alexandria-postgres-metrics-proxy` serves port 9187 on the VM's own address. The
+  proxy forwards only `/metrics`. ADR 0021 §2 had the exporter itself listen on that
+  address, and was corrected with this record.
 
 ## After 10 minutes
 
@@ -56,5 +54,5 @@ of `db01`; the last was on 2026-12-23 at 16:00:44. Archiving has worked since.
 | Health check services on both VMs, runs at 15:55 and 16:00 | success |
 | Object backup at 16:00, after the Garage restart | success |
 | Failed systemd services on either VM | none |
-| Both Healthchecks.io checks are green | **open**, for the operator |
-| Mouseion opens a Book | **open**, for the operator |
+| Both Healthchecks.io checks are green | yes, confirmed by the operator |
+| Mouseion opens a Book | yes, confirmed by the operator |
