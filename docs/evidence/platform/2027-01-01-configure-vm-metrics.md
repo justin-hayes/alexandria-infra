@@ -40,7 +40,7 @@ of `db01`; the last was on 2026-12-23 at 16:00:44. Archiving has worked since.
 
 - From the control machine, `curl --max-time 5` timed out (exit 28) on all four
   endpoints.
-- `ufw status` on both VMs shows `metrics_client_address` as the only source for 9100,
+- `ufw status` on both VMs shows `192.168.0.12` (`node03`) as the only source for 9100,
   9187 and 3903.
 - Garage's ports 3900 and 3901 listen on loopback only.
 - On `db01`, the Debian PostgreSQL exporter listens on `127.0.0.1:19187`, and
