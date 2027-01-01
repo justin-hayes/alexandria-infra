@@ -39,11 +39,15 @@ of `db01`; the last was on 2026-12-23 at 16:00:44. Archiving has worked since.
 ## Access
 
 - From the control machine, `curl --max-time 5` timed out (exit 28) on all four
-  addresses.
+  endpoints.
 - `ufw status` on both VMs shows `metrics_client_address` as the only source for 9100,
   9187 and 3903.
-- The Debian PostgreSQL exporter, and Garage's ports 3900 and 3901, listen on loopback
-  only.
+- Garage's ports 3900 and 3901 listen on loopback only.
+- On `db01`, the Debian PostgreSQL exporter listens on `127.0.0.1:19187`, and
+  `alexandria-postgres-metrics-proxy` serves port 9187 on the VM's own address. This
+  differs from ADR 0021 §2, which has the exporter itself listen on that address. The
+  proxy forwards only `/metrics`, as
+  [operations.md](../../postgresql/operations.md) describes.
 
 ## After 10 minutes
 
