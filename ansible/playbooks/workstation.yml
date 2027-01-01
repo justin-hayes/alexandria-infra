@@ -1,0 +1,944 @@
+---
+# Wake the Workstation first, then configure it over SSH from the trusted
+# control machine. It is never part of the site playbook.
+- name: Wake the Workstation before configuring it
+  ansible.builtin.import_playbook: workstation-wake.yml
+
+- name: Configure the Workstation
+  hosts: workstation
+  become: true
+  gather_facts: true
+  vars_files:
+    - ../group_vars/workstation.yml
+    - ../group_vars/all/vars.yml
+
+  tasks:
+    - name: Set the Workstation time zone
+      community.general.timezone:
+        name: "{{ workstation_timezone }}"
+
+    - name: Read the network device status
+      ansible.builtin.command:
+        argv:
+          - nmcli
+          - -t
+          - -f
+          - DEVICE,TYPE,STATE
+          - device
+          - status
+      register: workstation_nmcli_device_status
+      changed_when: false
+
+    - name: Find the active wired device
+      ansible.builtin.set_fact:
+        workstation_wired_device: >-
+          {{ workstation_nmcli_device_status.stdout_lines
+             | map('trim')
+             | select('match', '^[^:]+:ethernet:connected$')
+             | map('regex_replace', ':ethernet:connected$', '')
+             | list | first | default('', true) }}
+
+    - name: Require an active wired device
+      ansible.builtin.assert:
+        that:
+          - (workstation_wired_device | length) > 0
+        fail_msg: no active wired (ethernet) device is connected on the Workstation
+        quiet: true
+
+    - name: Read the active wired connection name
+      ansible.builtin.command:
+        argv:
+          - nmcli
+          - -g
+          - GENERAL.CONNECTION
+          - device
+          - show
+          - "{{ workstation_wired_device }}"
+      register: workstation_wired_connection_result
+      changed_when: false
+
+    - name: Record the active wired connection name
+      ansible.builtin.set_fact:
+        workstation_wired_connection: >-
+          {{ workstation_wired_connection_result.stdout | trim }}
+
+    - name: Require an active wired connection
+      ansible.builtin.assert:
+        that:
+          - (workstation_wired_connection | length) > 0
+        fail_msg: the active wired device has no connection name
+        quiet: true
+
+    - name: Read Wake-on-LAN for the active wired connection
+      ansible.builtin.command:
+        argv:
+          - nmcli
+          - -g
+          - 802-3-ethernet.wake-on-lan
+          - connection
+          - show
+          - "{{ workstation_wired_connection }}"
+      register: workstation_wol_current
+      changed_when: false
+
+    - name: Check whether Wake-on-LAN is already armed for magic packets
+      ansible.builtin.set_fact:
+        workstation_wol_armed: >-
+          {{ (workstation_wol_current.stdout | trim) is search('magic')
+             or (workstation_wol_current.stdout | trim) in ['64', '0x40'] }}
+
+    - name: Arm Wake-on-LAN for magic packets on the active wired connection
+      ansible.builtin.command:
+        argv:
+          - nmcli
+          - connection
+          - modify
+          - "{{ workstation_wired_connection }}"
+          - 802-3-ethernet.wake-on-lan
+          - magic
+      when: not workstation_wol_armed
+      changed_when: true
+
+    - name: Reapply the active wired connection
+      ansible.builtin.command:
+        argv:
+          - nmcli
+          - device
+          - reapply
+          - "{{ workstation_wired_device }}"
+      when: not workstation_wol_armed
+      changed_when: false
+
+    - name: Install firewalld
+      ansible.builtin.dnf:
+        name: firewalld
+        state: present
+
+    - name: Start and enable firewalld
+      ansible.builtin.systemd_service:
+        name: firewalld
+        state: started
+        enabled: true
+
+    - name: Initialize the desired LAN firewall rich rules
+      ansible.builtin.set_fact:
+        workstation_desired_rich_rules: []
+
+    - name: Compute every allowed LAN firewall rich rule
+      ansible.builtin.set_fact:
+        workstation_desired_rich_rules: >-
+          {{ workstation_desired_rich_rules + [rich_rule] }}
+      loop: "{{ workstation_allowed_ports }}"
+      vars:
+        rich_rule: >-
+          rule family="ipv4" source address="{{ lan_cidr }}"
+          port port="{{ item.split('/')[0] }}" protocol="{{ item.split('/')[1] }}" accept
+
+    - name: Add every allowed LAN firewall rich rule
+      ansible.posix.firewalld:
+        rich_rule: >-
+          rule family="ipv4" source address="{{ lan_cidr }}"
+          port port="{{ item.split('/')[0] }}" protocol="{{ item.split('/')[1] }}" accept
+        permanent: true
+        immediate: true
+        state: enabled
+      loop: "{{ workstation_allowed_ports }}"
+
+    - name: Read the active firewalld services
+      ansible.builtin.command:
+        argv:
+          - firewall-cmd
+          - --list-services
+      register: workstation_firewalld_active_services
+      changed_when: false
+
+    - name: Read the permanent firewalld services
+      ansible.builtin.command:
+        argv:
+          - firewall-cmd
+          - --permanent
+          - --list-services
+      register: workstation_firewalld_permanent_services
+      changed_when: false
+
+    - name: Record the firewalld services to remove
+      ansible.builtin.set_fact:
+        workstation_services_to_remove: >-
+          {{ ((workstation_firewalld_active_services.stdout.split())
+              + (workstation_firewalld_permanent_services.stdout.split()))
+             | unique | list }}
+
+    - name: Read the active firewalld ports
+      ansible.builtin.command:
+        argv:
+          - firewall-cmd
+          - --list-ports
+      register: workstation_firewalld_active_ports
+      changed_when: false
+
+    - name: Read the permanent firewalld ports
+      ansible.builtin.command:
+        argv:
+          - firewall-cmd
+          - --permanent
+          - --list-ports
+      register: workstation_firewalld_permanent_ports
+      changed_when: false
+
+    - name: Record the firewalld ports to remove
+      ansible.builtin.set_fact:
+        workstation_ports_to_remove: >-
+          {{ ((workstation_firewalld_active_ports.stdout.split())
+              + (workstation_firewalld_permanent_ports.stdout.split()))
+             | unique | list }}
+
+    - name: Read the active firewalld rich rules
+      ansible.builtin.command:
+        argv:
+          - firewall-cmd
+          - --list-rich-rules
+      register: workstation_firewalld_active_rich_rules
+      changed_when: false
+
+    - name: Read the permanent firewalld rich rules
+      ansible.builtin.command:
+        argv:
+          - firewall-cmd
+          - --permanent
+          - --list-rich-rules
+      register: workstation_firewalld_permanent_rich_rules
+      changed_when: false
+
+    - name: Record the stale firewalld rich rules to remove
+      ansible.builtin.set_fact:
+        workstation_stale_rich_rules: >-
+          {{ ((workstation_firewalld_active_rich_rules.stdout_lines
+               + workstation_firewalld_permanent_rich_rules.stdout_lines)
+              | map('trim') | reject('equalto', '') | unique | list)
+             | reject('in', workstation_desired_rich_rules) | list }}
+
+    - name: Remove every general firewalld service from the default zone
+      ansible.posix.firewalld:
+        service: "{{ item }}"
+        permanent: true
+        immediate: true
+        state: disabled
+      loop: "{{ workstation_services_to_remove }}"
+
+    - name: Remove every firewalld port from the default zone
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        permanent: true
+        immediate: true
+        state: disabled
+      loop: "{{ workstation_ports_to_remove }}"
+
+    - name: Remove every stale firewalld rich rule from the default zone
+      ansible.posix.firewalld:
+        rich_rule: "{{ item }}"
+        permanent: true
+        immediate: true
+        state: disabled
+      loop: "{{ workstation_stale_rich_rules }}"
+
+    # Put the Workstation to sleep after the configured idle period.
+    - name: Create the Workstation idle sleep configuration directory
+      ansible.builtin.file:
+        path: /etc/workstation
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the Workstation idle sleep program
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-idle-sleep.py"
+        dest: /usr/local/bin/workstation-idle-sleep
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write the Workstation idle sleep configuration
+      ansible.builtin.copy:
+        dest: /etc/workstation/idle-sleep.conf
+        content: |
+          WORKSTATION_IDLE_MINUTES={{ workstation_idle_minutes }}
+          WORKSTATION_IDLE_ACTION={{ workstation_idle_action }}
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the Workstation idle sleep service
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-idle-sleep.service"
+        dest: /etc/systemd/system/workstation-idle-sleep.service
+        owner: root
+        group: root
+        mode: "0644"
+      register: workstation_idle_sleep_service_unit
+
+    - name: Install the Workstation idle sleep timer
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-idle-sleep.timer"
+        dest: /etc/systemd/system/workstation-idle-sleep.timer
+        owner: root
+        group: root
+        mode: "0644"
+      register: workstation_idle_sleep_timer_unit
+
+    - name: Reload systemd for the Workstation idle sleep timer
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: >-
+        workstation_idle_sleep_service_unit is changed
+        or workstation_idle_sleep_timer_unit is changed
+
+    - name: Enable and start the Workstation idle sleep timer
+      ansible.builtin.systemd_service:
+        name: workstation-idle-sleep.timer
+        enabled: true
+        state: started
+
+    # Install RPM Fusion from Fedora's packaged signing keys, then the NVIDIA
+    # driver for the running kernel and the kernel that starts next.
+    - name: Install distribution-gpg-keys
+      ansible.builtin.dnf:
+        name: distribution-gpg-keys
+        state: present
+
+    - name: Import the RPM Fusion free and nonfree signing keys
+      ansible.builtin.rpm_key:
+        key: "{{ item }}"
+        state: present
+      loop:
+        - "/usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-free-fedora-{{ workstation_fedora_release }}"
+        - "/usr/share/distribution-gpg-keys/rpmfusion/RPM-GPG-KEY-rpmfusion-nonfree-fedora-{{ workstation_fedora_release }}"
+
+    - name: Install the RPM Fusion free and nonfree release packages
+      ansible.builtin.dnf:
+        name:
+          - "https://mirrors.rpmfusion.org/free/fedora/rpmfusion-free-release-{{ workstation_fedora_release }}.noarch.rpm"
+          - "https://mirrors.rpmfusion.org/nonfree/fedora/rpmfusion-nonfree-release-{{ workstation_fedora_release }}.noarch.rpm"
+        state: present
+        disable_gpg_check: false
+
+    - name: Install the NVIDIA driver packages
+      ansible.builtin.dnf:
+        name:
+          - akmod-nvidia
+          - xorg-x11-drv-nvidia
+          - xorg-x11-drv-nvidia-cuda
+          - xorg-x11-drv-nvidia-power
+          - "kernel-devel-{{ ansible_kernel }}"
+        state: present
+
+    - name: Enable the NVIDIA suspend and resume services
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        enabled: true
+      loop:
+        - nvidia-suspend.service
+        - nvidia-resume.service
+
+    - name: Read the kernel that will start next
+      ansible.builtin.command:
+        argv:
+          - grubby
+          - --default-kernel
+      register: workstation_default_kernel
+      changed_when: false
+
+    - name: Record the kernel that will start next
+      ansible.builtin.set_fact:
+        workstation_next_kernel: >-
+          {{ workstation_default_kernel.stdout
+             | trim
+             | regex_replace('^/boot/vmlinuz-', '') }}
+
+    - name: Install kernel-devel for the kernel that starts next
+      ansible.builtin.dnf:
+        name: "kernel-devel-{{ workstation_next_kernel }}"
+        state: present
+
+    - name: Read the installed NVIDIA module for the kernel that starts next
+      ansible.builtin.command:
+        argv:
+          - modinfo
+          - -k
+          - "{{ workstation_next_kernel }}"
+          - -F
+          - version
+          - nvidia
+      register: workstation_nvidia_next_module_version
+      failed_when: false
+      changed_when: false
+
+    - name: Read the installed akmod-nvidia version
+      ansible.builtin.command:
+        argv:
+          - rpm
+          - -q
+          - --qf
+          - "%{VERSION}"
+          - akmod-nvidia
+      register: workstation_akmod_nvidia_version
+      failed_when: false
+      changed_when: false
+
+    - name: Record whether the NVIDIA module must be built for the kernel that starts next
+      ansible.builtin.set_fact:
+        workstation_nvidia_needs_build: >-
+          {{ (workstation_nvidia_next_module_version.rc | int) != 0
+             or ((workstation_nvidia_next_module_version.stdout | trim)
+                 != (workstation_akmod_nvidia_version.stdout | trim)) }}
+
+    - name: Build the NVIDIA module for the kernel that starts next
+      ansible.builtin.command:
+        argv:
+          - akmods
+          - --force
+          - --kernels
+          - "{{ workstation_next_kernel }}"
+      when: workstation_nvidia_needs_build
+      failed_when: false
+      changed_when: true
+
+    - name: Re-read the NVIDIA module for the kernel that starts next
+      ansible.builtin.command:
+        argv:
+          - modinfo
+          - -k
+          - "{{ workstation_next_kernel }}"
+          - nvidia
+      register: workstation_nvidia_next_module
+      failed_when: false
+      changed_when: false
+
+    - name: Fail when the NVIDIA module is missing for the kernel that starts next
+      ansible.builtin.fail:
+        msg: "The NVIDIA module was not built for kernel {{ workstation_next_kernel }}"
+      when: (workstation_nvidia_next_module.rc | int) != 0
+
+    - name: Check whether the NVIDIA module is loaded
+      ansible.builtin.stat:
+        path: "{{ workstation_nvidia_module_path | default('/sys/module/nvidia') }}"
+      register: workstation_nvidia_module_loaded
+
+    - name: Restart the Workstation when the NVIDIA module is not loaded
+      ansible.builtin.reboot:
+        msg: "Restarting to load the NVIDIA driver"
+      when: not workstation_nvidia_module_loaded.stat.exists
+
+    # Install KDE Plasma, create the locked desktop account, and start Plasma
+    # Login Manager with an automatic Wayland session at boot.
+    - name: Install the KDE Plasma desktop packages
+      ansible.builtin.dnf:
+        name:
+          - "@kde-desktop-environment"
+          - plasma-login-manager
+        state: present
+
+    - name: Create the desktop account
+      ansible.builtin.user:
+        name: desktop
+        password_lock: true
+        groups:
+          - input
+        append: false
+        create_home: true
+        shell: /bin/bash
+        home: /home/desktop
+        state: present
+
+    - name: Remove any sudoers entry for the desktop account
+      ansible.builtin.file:
+        path: /etc/sudoers.d/desktop
+        state: absent
+
+    - name: Read whether lingering is enabled for the desktop account
+      ansible.builtin.command:
+        argv:
+          - loginctl
+          - show-user
+          - desktop
+          - -p
+          - Linger
+          - --value
+      register: workstation_desktop_linger
+      failed_when: false
+      changed_when: false
+
+    - name: Disable lingering for the desktop account
+      ansible.builtin.command:
+        argv:
+          - loginctl
+          - disable-linger
+          - desktop
+      when: (workstation_desktop_linger.stdout | trim) != 'no'
+      changed_when: true
+
+    - name: Create the desktop configuration directory
+      ansible.builtin.file:
+        path: /home/desktop/.config
+        state: directory
+        owner: desktop
+        group: desktop
+        mode: "0755"
+
+    - name: Disable screen locking in kscreenlockerrc
+      community.general.ini_file:
+        path: /home/desktop/.config/kscreenlockerrc
+        section: Daemon
+        option: Autolock
+        value: "false"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Keep the screen unlocked on resume in kscreenlockerrc
+      community.general.ini_file:
+        path: /home/desktop/.config/kscreenlockerrc
+        section: Daemon
+        option: LockOnResume
+        value: "false"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Keep the display on when idle in powerdevilrc
+      community.general.ini_file:
+        path: /home/desktop/.config/powerdevilrc
+        section: AC][Display
+        option: TurnOffDisplayWhenIdle
+        value: "false"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Disable display dimming when idle in powerdevilrc
+      community.general.ini_file:
+        path: /home/desktop/.config/powerdevilrc
+        section: AC][Display
+        option: DimDisplayWhenIdle
+        value: "false"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Disable automatic suspend in powerdevilrc
+      community.general.ini_file:
+        path: /home/desktop/.config/powerdevilrc
+        section: AC][SuspendAndShutdown
+        option: AutoSuspendAction
+        value: "0"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Disable KWallet in kwalletrc
+      community.general.ini_file:
+        path: /home/desktop/.config/kwalletrc
+        section: Wallet
+        option: Enabled
+        value: "false"
+        create: true
+        no_extra_spaces: true
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Create the Plasma Login Manager configuration directory
+      ansible.builtin.file:
+        path: /etc/plasmalogin.conf.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Write the Plasma Login Manager autologin configuration
+      ansible.builtin.copy:
+        dest: /etc/plasmalogin.conf.d/workstation-autologin.conf
+        content: |
+          [Autologin]
+          User=desktop
+          Session=plasma.desktop
+          Relogin=true
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Check whether SDDM is installed
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - cat
+          - sddm.service
+      register: workstation_sddm_unit
+      failed_when: false
+      changed_when: false
+
+    - name: Stop and disable SDDM when it is installed
+      ansible.builtin.systemd_service:
+        name: sddm.service
+        state: stopped
+        enabled: false
+      when: (workstation_sddm_unit.rc | default(1)) == 0
+
+    - name: Read the display manager alias
+      ansible.builtin.stat:
+        path: /etc/systemd/system/display-manager.service
+      register: workstation_display_manager_alias
+
+    - name: Point the display manager alias at Plasma Login Manager
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - enable
+          - --force
+          - plasmalogin.service
+      when: >-
+        not ('plasmalogin.service' in
+             (workstation_display_manager_alias.stat.lnk_source | default('')))
+      changed_when: true
+
+    - name: Enable and start Plasma Login Manager
+      ansible.builtin.systemd_service:
+        name: plasmalogin.service
+        enabled: true
+        state: started
+
+    - name: Read the default systemd target
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - get-default
+      register: workstation_default_target
+      changed_when: false
+
+    - name: Set the default systemd target to graphical.target
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - set-default
+          - graphical.target
+      when: (workstation_default_target.stdout | trim) != 'graphical.target'
+      changed_when: true
+
+    # Provide the desktop's virtual display and keep it as the only output.
+    - name: Install the virtual display packages
+      ansible.builtin.dnf:
+        name:
+          - krfb
+          - kscreen
+        state: present
+
+    - name: Install the virtual display configure helper
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-display-configure"
+        dest: /usr/local/bin/workstation-display-configure
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create the desktop systemd user directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: desktop
+        group: desktop
+        mode: "0755"
+      loop:
+        - /home/desktop/.config/systemd
+        - /home/desktop/.config/systemd/user
+        - /home/desktop/.config/systemd/user/graphical-session.target.wants
+
+    - name: Write the virtual display user service
+      ansible.builtin.copy:
+        dest: /home/desktop/.config/systemd/user/workstation-display.service
+        content: |
+          [Unit]
+          After=graphical-session.target
+          PartOf=graphical-session.target
+          StartLimitIntervalSec=0
+
+          [Service]
+          Type=simple
+          ExecStart=/usr/bin/krfb-virtualmonitor --name workstation --resolution 1920x1080
+          ExecStartPost=/usr/local/bin/workstation-display-configure
+          Restart=always
+          RestartSec=2
+
+          [Install]
+          WantedBy=graphical-session.target
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Enable the virtual display user service
+      ansible.builtin.file:
+        src: ../workstation-display.service
+        dest: /home/desktop/.config/systemd/user/graphical-session.target.wants/workstation-display.service
+        state: link
+        owner: desktop
+        group: desktop
+
+    - name: Read the desktop user id
+      ansible.builtin.command:
+        argv:
+          - id
+          - -u
+          - desktop
+      register: workstation_desktop_uid_result
+      changed_when: false
+
+    - name: Record the desktop user id
+      ansible.builtin.set_fact:
+        workstation_desktop_uid: "{{ workstation_desktop_uid_result.stdout | trim }}"
+
+    - name: Check whether the desktop user bus exists
+      ansible.builtin.stat:
+        path: "/run/user/{{ workstation_desktop_uid }}/bus"
+      register: workstation_desktop_bus
+
+    - name: Reload the desktop systemd user manager
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - daemon-reload
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      changed_when: false
+      when: workstation_desktop_bus.stat.exists
+
+    - name: Read whether the virtual display service is active
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - is-active
+          - workstation-display.service
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      register: workstation_display_service_state
+      failed_when: false
+      changed_when: false
+      when: workstation_desktop_bus.stat.exists
+
+    - name: Start the virtual display user service
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - start
+          - workstation-display.service
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      when:
+        - workstation_desktop_bus.stat.exists
+        - (workstation_display_service_state.stdout | trim) != 'active'
+      changed_when: true
+
+    # Install Sunshine pinned by version and checksum, run it as the desktop
+    # user's service after the virtual display exists, and write its settings
+    # on every run.
+    - name: Download the pinned Sunshine RPM
+      ansible.builtin.get_url:
+        url: "{{ workstation_sunshine_rpm_url }}"
+        dest: "/var/tmp/Sunshine-{{ workstation_sunshine_version }}-1.fc{{ workstation_fedora_release }}.x86_64.rpm"
+        checksum: "sha256:{{ workstation_sunshine_rpm_sha256 }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the Sunshine RPM
+      ansible.builtin.dnf:
+        name: "/var/tmp/Sunshine-{{ workstation_sunshine_version }}-1.fc{{ workstation_fedora_release }}.x86_64.rpm"
+        state: present
+        disable_gpg_check: true
+
+    - name: Install Steam
+      ansible.builtin.dnf:
+        name: steam
+        state: present
+
+    - name: Install the Sunshine wait-for-display helper
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-wait-for-display"
+        dest: /usr/local/bin/workstation-wait-for-display
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the Sunshine stream mode script
+      ansible.builtin.copy:
+        src: "{{ playbook_dir }}/../files/workstation-stream-mode"
+        dest: /usr/local/bin/workstation-stream-mode
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Create the Sunshine user directories
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: directory
+        owner: desktop
+        group: desktop
+        mode: "0755"
+      loop:
+        - /home/desktop/.config/systemd/user/app-dev.lizardbyte.app.Sunshine.service.d
+        - /home/desktop/.config/sunshine
+
+    - name: Write the Sunshine user service drop-in
+      ansible.builtin.copy:
+        dest: /home/desktop/.config/systemd/user/app-dev.lizardbyte.app.Sunshine.service.d/workstation.conf
+        content: |
+          [Unit]
+          After=workstation-display.service
+          Wants=workstation-display.service
+
+          [Service]
+          Restart=on-failure
+          RestartSec=5
+          ExecStartPre=/usr/local/bin/workstation-wait-for-display
+          Environment=WORKSTATION_DISPLAY_OUTPUT={{ workstation_display_output_name }}
+        owner: desktop
+        group: desktop
+        mode: "0644"
+
+    - name: Enable the Sunshine user service
+      ansible.builtin.file:
+        src: /usr/lib/systemd/user/app-dev.lizardbyte.app.Sunshine.service
+        dest: /home/desktop/.config/systemd/user/graphical-session.target.wants/app-dev.lizardbyte.app.Sunshine.service
+        state: link
+        owner: desktop
+        group: desktop
+
+    - name: Write the Sunshine configuration
+      ansible.builtin.copy:
+        dest: /home/desktop/.config/sunshine/sunshine.conf
+        content: |
+          capture = kwin
+          encoder = nvenc
+          output_name = {{ workstation_display_output_name }}
+          global_prep_cmd = [{"do":"/usr/local/bin/workstation-stream-mode","undo":""}]
+        owner: desktop
+        group: desktop
+        mode: "0644"
+      register: workstation_sunshine_config_result
+
+    - name: Write the Sunshine applications
+      ansible.builtin.copy:
+        dest: /home/desktop/.config/sunshine/apps.json
+        content: |
+          {
+            "apps": [
+              {
+                "name": "Desktop",
+                "image-path": "desktop.png"
+              },
+              {
+                "name": "Steam Big Picture",
+                "image-path": "steam.png",
+                "detached": ["setsid steam steam://open/bigpicture"],
+                "prep-cmd": [
+                  {
+                    "do": "",
+                    "undo": "setsid steam steam://close/bigpicture"
+                  }
+                ]
+              }
+            ]
+          }
+        owner: desktop
+        group: desktop
+        mode: "0644"
+      register: workstation_sunshine_apps_result
+
+    - name: Record the Sunshine credentials digest
+      ansible.builtin.copy:
+        dest: /home/desktop/.config/sunshine/.workstation-credentials-sha256
+        content: "{{ (workstation_sunshine_username ~ ':' ~ vault_workstation_sunshine_password) | hash('sha256') }}"
+        owner: desktop
+        group: desktop
+        mode: "0600"
+      no_log: true
+      register: workstation_sunshine_credentials_digest_result
+
+    - name: Set the Sunshine administration credentials
+      ansible.builtin.command:
+        argv:
+          - sunshine
+          - --creds
+          - "{{ workstation_sunshine_username }}"
+          - "{{ vault_workstation_sunshine_password }}"
+      become_user: desktop
+      environment:
+        HOME: /home/desktop
+      no_log: true
+      changed_when: false
+
+    - name: Reload the desktop systemd user manager for Sunshine
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - daemon-reload
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      when: workstation_desktop_bus.stat.exists
+      changed_when: false
+
+    - name: Read whether the Sunshine user service is active
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - is-active
+          - app-dev.lizardbyte.app.Sunshine.service
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      register: workstation_sunshine_service_state
+      failed_when: false
+      changed_when: false
+      when: workstation_desktop_bus.stat.exists
+
+    - name: Start or restart the Sunshine user service
+      ansible.builtin.command:
+        argv:
+          - systemctl
+          - --user
+          - "{{ 'start' if (workstation_sunshine_service_state.stdout | default('') | trim) != 'active' else 'restart' }}"
+          - app-dev.lizardbyte.app.Sunshine.service
+      become_user: desktop
+      environment:
+        XDG_RUNTIME_DIR: "/run/user/{{ workstation_desktop_uid }}"
+        DBUS_SESSION_BUS_ADDRESS: "unix:path=/run/user/{{ workstation_desktop_uid }}/bus"
+      when:
+        - workstation_desktop_bus.stat.exists
+        - >-
+          (workstation_sunshine_config_result is changed)
+          or (workstation_sunshine_apps_result is changed)
+          or (workstation_sunshine_credentials_digest_result is changed)
+          or (workstation_sunshine_service_state.stdout | default('') | trim) != 'active'
+      changed_when: true

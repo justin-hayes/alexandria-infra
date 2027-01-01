@@ -1,0 +1,10 @@
+[Unit]
+Description=Check whether the Workstation is idle every minute
+
+[Timer]
+OnCalendar=*-*-* *:*:00
+AccuracySec=1s
+Persistent=false
+
+[Install]
+WantedBy=timers.target

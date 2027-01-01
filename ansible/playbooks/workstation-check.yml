@@ -1,0 +1,1194 @@
+---
+# Read-only check of the Workstation from the trusted control machine.
+# It never wakes or changes the machine. Each gate prints one report line and
+# every gate runs even when an earlier gate fails.
+- name: Check the Workstation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../group_vars/workstation.yml
+    - ../group_vars/all/vars.yml
+
+  vars:
+    workstation_ssh_target: "{{ workstation_ssh_user }}@{{ workstation_address }}"
+    workstation_ssh_options:
+      - ssh
+      - -o
+      - BatchMode=yes
+      - -o
+      - ConnectTimeout=5
+      - -o
+      - StrictHostKeyChecking=no
+      - -o
+      - UserKnownHostsFile=/dev/null
+    workstation_tcp_probe_timeout: 3
+
+  tasks:
+    # Gate ssh: the trusted control machine can log in.
+    - name: Check SSH access to the Workstation
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'true'] }}"
+      register: workstation_ssh_check
+      failed_when: false
+      changed_when: false
+
+    - name: Record the SSH gate result
+      ansible.builtin.set_fact:
+        workstation_ssh_ok: "{{ (workstation_ssh_check.rc | default(1)) == 0 }}"
+        workstation_ssh_gate_line: >-
+          {{ 'ssh: PASS' if (workstation_ssh_check.rc | default(1)) == 0
+             else 'ssh: FAIL (cannot log in)' }}
+
+    - name: Report the SSH gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_ssh_gate_line }}"
+
+    # Gate ports: firewall rules equal the allowed list, and the port probes
+    # from the trusted control machine answer or stay silent as required.
+    - name: Initialize the expected LAN firewall rich rules
+      ansible.builtin.set_fact:
+        workstation_expected_rich_rules: []
+
+    - name: Compute the expected LAN firewall rich rules
+      ansible.builtin.set_fact:
+        workstation_expected_rich_rules: >-
+          {{ workstation_expected_rich_rules + [rich_rule] }}
+      loop: "{{ workstation_allowed_ports }}"
+      vars:
+        rich_rule: >-
+          rule family="ipv4" source address="{{ lan_cidr }}"
+          port port="{{ item.split('/')[0] }}" protocol="{{ item.split('/')[1] }}" accept
+
+    - name: Start the firewall query results as failed
+      ansible.builtin.set_fact:
+        workstation_firewall_rich_rules_query_rc: 1
+        workstation_firewall_rich_rules_query_stdout: ""
+        workstation_firewall_services_query_rc: 1
+        workstation_firewall_services_query_stdout: ""
+        workstation_firewall_ports_query_rc: 1
+        workstation_firewall_ports_query_stdout: ""
+
+    - name: Read the default zone firewalld rich rules over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'firewall-cmd', '--list-rich-rules'] }}"
+      register: workstation_firewall_rich_rules_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Read the default zone firewalld services over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'firewall-cmd', '--list-services'] }}"
+      register: workstation_firewall_services_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Read the default zone firewalld ports over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'firewall-cmd', '--list-ports'] }}"
+      register: workstation_firewall_ports_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the firewalld query results
+      ansible.builtin.set_fact:
+        workstation_firewall_rich_rules_query_rc: >-
+          {{ workstation_firewall_rich_rules_query.rc | default(1) }}
+        workstation_firewall_rich_rules_query_stdout: >-
+          {{ workstation_firewall_rich_rules_query.stdout | default('') }}
+        workstation_firewall_services_query_rc: >-
+          {{ workstation_firewall_services_query.rc | default(1) }}
+        workstation_firewall_services_query_stdout: >-
+          {{ workstation_firewall_services_query.stdout | default('') }}
+        workstation_firewall_ports_query_rc: >-
+          {{ workstation_firewall_ports_query.rc | default(1) }}
+        workstation_firewall_ports_query_stdout: >-
+          {{ workstation_firewall_ports_query.stdout | default('') }}
+      when: workstation_ssh_ok
+
+    - name: Probe the allowed TCP ports from the control machine
+      ansible.builtin.wait_for:
+        host: "{{ workstation_address }}"
+        port: "{{ item | int }}"
+        timeout: "{{ workstation_tcp_probe_timeout | int }}"
+        state: started
+      loop: >-
+        {{ workstation_allowed_ports
+           | select('match', '^[0-9]+/tcp$')
+           | map('regex_replace', '/tcp$', '')
+           | map('int') | list }}
+      register: workstation_allowed_port_probes
+      failed_when: false
+      changed_when: false
+
+    - name: Probe the forbidden TCP ports from the control machine
+      ansible.builtin.wait_for:
+        host: "{{ workstation_address }}"
+        port: "{{ item | int }}"
+        timeout: "{{ workstation_tcp_probe_timeout | int }}"
+        state: started
+      loop: "{{ workstation_forbidden_tcp_ports }}"
+      register: workstation_forbidden_port_probes
+      failed_when: false
+      changed_when: false
+
+    - name: Record the local TCP probe failures
+      ansible.builtin.set_fact:
+        workstation_closed_allowed_ports: >-
+          {{ workstation_allowed_port_probes.results
+             | selectattr('msg', 'defined')
+             | map(attribute='item') | list }}
+        workstation_open_forbidden_ports: >-
+          {{ workstation_forbidden_port_probes.results
+             | rejectattr('msg', 'defined')
+             | map(attribute='item') | list }}
+
+    - name: Compare the Workstation firewall with the allowed list
+      ansible.builtin.set_fact:
+        workstation_firewall_query_ok: >-
+          {{ (workstation_firewall_rich_rules_query_rc | int) == 0
+             and (workstation_firewall_services_query_rc | int) == 0
+             and (workstation_firewall_ports_query_rc | int) == 0 }}
+        workstation_firewall_matches: >-
+          {{ (workstation_firewall_rich_rules_query_rc | int) == 0
+             and (workstation_firewall_services_query_rc | int) == 0
+             and (workstation_firewall_ports_query_rc | int) == 0
+             and ((workstation_firewall_rich_rules_query_stdout.splitlines()
+                   | map('trim') | reject('equalto', '') | sort)
+                  == (workstation_expected_rich_rules | sort))
+             and (workstation_firewall_services_query_stdout.split() | length) == 0
+             and (workstation_firewall_ports_query_stdout.split() | length) == 0 }}
+
+    - name: Start the ports gate failure reasons
+      ansible.builtin.set_fact:
+        workstation_ports_fail_reasons: []
+
+    - name: Record a firewall failure reason
+      ansible.builtin.set_fact:
+        workstation_ports_fail_reasons: >-
+          {{ workstation_ports_fail_reasons + [firewall_reason] }}
+      vars:
+        firewall_reason: >-
+          {{ 'firewall query failed' if not workstation_firewall_query_ok
+             else 'firewall rules differ from the allowed list' }}
+      when:
+        - workstation_ssh_ok
+        - not workstation_firewall_matches
+
+    - name: Record closed allowed ports
+      ansible.builtin.set_fact:
+        workstation_ports_fail_reasons: >-
+          {{ workstation_ports_fail_reasons + [
+               'allowed port(s) closed: '
+               ~ (workstation_closed_allowed_ports | join(', '))
+             ] }}
+      when: (workstation_closed_allowed_ports | length) > 0
+
+    - name: Record open forbidden ports
+      ansible.builtin.set_fact:
+        workstation_ports_fail_reasons: >-
+          {{ workstation_ports_fail_reasons + [
+               'forbidden port(s) open: '
+               ~ (workstation_open_forbidden_ports | map('string') | join(', '))
+             ] }}
+      when: (workstation_open_forbidden_ports | length) > 0
+
+    - name: Record the ports gate result
+      ansible.builtin.set_fact:
+        workstation_ports_ok: >-
+          {{ workstation_ssh_ok and workstation_firewall_matches
+             and (workstation_closed_allowed_ports | length) == 0
+             and (workstation_open_forbidden_ports | length) == 0 }}
+        workstation_ports_gate_line: >-
+          {{ 'ports: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('ports: FAIL ('
+                   ~ (workstation_ports_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_ports_fail_reasons | length) > 0
+                   else 'ports: PASS') }}
+
+    - name: Report the ports gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_ports_gate_line }}"
+
+    # Gate wake-armed: the active wired device reports Wake-on: g.
+    - name: Start the Wake-on-LAN query results as failed
+      ansible.builtin.set_fact:
+        workstation_nmcli_rc: 1
+        workstation_wired_device: ""
+        workstation_ethtool_rc: 1
+        workstation_ethtool_stdout: ""
+
+    - name: Read the network device status over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'nmcli', '-t', '-f', 'DEVICE,TYPE,STATE', 'device', 'status'] }}"
+      register: workstation_wired_device_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the network device status
+      ansible.builtin.set_fact:
+        workstation_nmcli_rc: "{{ workstation_wired_device_query.rc | default(1) }}"
+        workstation_wired_device: >-
+          {{ (workstation_wired_device_query.stdout | default('')).splitlines()
+             | map('trim')
+             | select('match', '^[^:]+:ethernet:connected$')
+             | map('regex_replace', ':ethernet:connected$', '')
+             | list | first | default('', true) }}
+      when: workstation_ssh_ok
+
+    - name: Read the Wake-on-LAN setting over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'ethtool', workstation_wired_device] }}"
+      register: workstation_ethtool_query
+      when:
+        - workstation_ssh_ok
+        - (workstation_nmcli_rc | int) == 0
+        - (workstation_wired_device | length) > 0
+      failed_when: false
+      changed_when: false
+
+    - name: Record the Wake-on-LAN setting
+      ansible.builtin.set_fact:
+        workstation_ethtool_rc: "{{ workstation_ethtool_query.rc | default(1) }}"
+        workstation_ethtool_stdout: "{{ workstation_ethtool_query.stdout | default('') }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_nmcli_rc | int) == 0
+        - (workstation_wired_device | length) > 0
+
+    - name: Record the wake-armed gate result
+      ansible.builtin.set_fact:
+        workstation_wake_armed_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_nmcli_rc | int) == 0
+             and (workstation_wired_device | length) > 0
+             and (workstation_ethtool_rc | int) == 0
+             and 'Wake-on: g' in workstation_ethtool_stdout }}
+        workstation_wake_armed_gate_line: >-
+          {%- if not workstation_ssh_ok -%}
+          wake-armed: FAIL (no SSH)
+          {%- elif (workstation_nmcli_rc | int) != 0 -%}
+          wake-armed: FAIL (cannot read network devices)
+          {%- elif (workstation_wired_device | length) == 0 -%}
+          wake-armed: FAIL (no active wired device)
+          {%- elif (workstation_ethtool_rc | int) != 0 -%}
+          wake-armed: FAIL (ethtool failed)
+          {%- elif 'Wake-on: g' not in workstation_ethtool_stdout -%}
+          wake-armed: FAIL (Wake-on not armed)
+          {%- else -%}
+          wake-armed: PASS
+          {%- endif -%}
+
+    - name: Report the wake-armed gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_wake_armed_gate_line }}"
+
+    # Gate nvidia: the NVIDIA module is loaded for the running kernel, the GPU
+    # is the expected model, and the power services are enabled.
+    - name: Start the NVIDIA query results as failed
+      ansible.builtin.set_fact:
+        workstation_nvidia_lsmod_rc: 1
+        workstation_nvidia_lsmod_stdout: ""
+        workstation_nvidia_modinfo_rc: 1
+        workstation_nvidia_smi_rc: 1
+        workstation_nvidia_smi_stdout: ""
+        workstation_nvidia_services_rc: 1
+        workstation_nvidia_services_stdout: ""
+
+    - name: Read the loaded kernel modules over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'lsmod'] }}"
+      register: workstation_nvidia_lsmod_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Read the NVIDIA module information for the running kernel over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'modinfo -k $(uname -r) nvidia'] }}"
+      register: workstation_nvidia_modinfo_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Read the NVIDIA GPU name over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'nvidia-smi', '--query-gpu=name', '--format=csv,noheader'] }}"
+      register: workstation_nvidia_smi_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Read whether the NVIDIA power services are enabled over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'systemctl', 'is-enabled', 'nvidia-suspend.service', 'nvidia-resume.service'] }}"
+      register: workstation_nvidia_services_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the NVIDIA query results
+      ansible.builtin.set_fact:
+        workstation_nvidia_lsmod_rc: "{{ workstation_nvidia_lsmod_query.rc | default(1) }}"
+        workstation_nvidia_lsmod_stdout: "{{ workstation_nvidia_lsmod_query.stdout | default('') }}"
+        workstation_nvidia_modinfo_rc: "{{ workstation_nvidia_modinfo_query.rc | default(1) }}"
+        workstation_nvidia_smi_rc: "{{ workstation_nvidia_smi_query.rc | default(1) }}"
+        workstation_nvidia_smi_stdout: "{{ workstation_nvidia_smi_query.stdout | default('') }}"
+        workstation_nvidia_services_rc: "{{ workstation_nvidia_services_query.rc | default(1) }}"
+        workstation_nvidia_services_stdout: "{{ workstation_nvidia_services_query.stdout | default('') }}"
+      when: workstation_ssh_ok
+
+    - name: Start the nvidia gate failure reasons
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: []
+
+    - name: Record a missing loaded NVIDIA module reason
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: >-
+          {{ workstation_nvidia_fail_reasons + ['NVIDIA module not loaded'] }}
+      when: >-
+        workstation_ssh_ok
+        and ((workstation_nvidia_lsmod_rc | int) != 0
+             or (workstation_nvidia_lsmod_stdout.splitlines()
+                 | map('trim') | select('match', '^nvidia ') | list | length) == 0)
+
+    - name: Record a missing kernel module reason
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: >-
+          {{ workstation_nvidia_fail_reasons + ['NVIDIA module missing for the running kernel'] }}
+      when: >-
+        workstation_ssh_ok
+        and (workstation_nvidia_modinfo_rc | int) != 0
+
+    - name: Record an nvidia-smi failure reason
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: >-
+          {{ workstation_nvidia_fail_reasons + ['nvidia-smi failed'] }}
+      when: >-
+        workstation_ssh_ok
+        and (workstation_nvidia_smi_rc | int) != 0
+
+    - name: Record an unexpected GPU reason
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: >-
+          {{ workstation_nvidia_fail_reasons + ['GPU does not name ' ~ workstation_gpu_name] }}
+      when: >-
+        workstation_ssh_ok
+        and (workstation_nvidia_smi_rc | int) == 0
+        and workstation_gpu_name not in workstation_nvidia_smi_stdout
+
+    - name: Record disabled NVIDIA power services reason
+      ansible.builtin.set_fact:
+        workstation_nvidia_fail_reasons: >-
+          {{ workstation_nvidia_fail_reasons + ['NVIDIA power services not enabled'] }}
+      when: >-
+        workstation_ssh_ok
+        and ((workstation_nvidia_services_rc | int) != 0
+             or (workstation_nvidia_services_stdout.splitlines()
+                 | map('trim') | reject('equalto', '') | list) != ['enabled', 'enabled'])
+
+    - name: Record the nvidia gate result
+      ansible.builtin.set_fact:
+        workstation_nvidia_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_nvidia_lsmod_rc | int) == 0
+             and (workstation_nvidia_lsmod_stdout.splitlines()
+                  | map('trim') | select('match', '^nvidia ') | list | length) > 0
+             and (workstation_nvidia_modinfo_rc | int) == 0
+             and (workstation_nvidia_smi_rc | int) == 0
+             and workstation_gpu_name in workstation_nvidia_smi_stdout
+             and (workstation_nvidia_services_rc | int) == 0
+             and (workstation_nvidia_services_stdout.splitlines()
+                  | map('trim') | reject('equalto', '') | list) == ['enabled', 'enabled'] }}
+        workstation_nvidia_gate_line: >-
+          {{ 'nvidia: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('nvidia: FAIL ('
+                   ~ (workstation_nvidia_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_nvidia_fail_reasons | length) > 0
+                   else 'nvidia: PASS') }}
+
+    - name: Report the nvidia gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_nvidia_gate_line }}"
+
+    # Gate desktop-session: an active Wayland session of desktop is on seat0
+    # and kwin_wayland runs as desktop.
+    - name: Start the desktop session query results as failed
+      ansible.builtin.set_fact:
+        workstation_desktop_sessions_rc: 1
+        workstation_desktop_sessions_stdout: ""
+        workstation_desktop_session_ids: []
+        workstation_desktop_matching_sessions: []
+        workstation_desktop_has_named_session: false
+        workstation_desktop_pgrep_rc: 1
+        workstation_desktop_session_fail_reasons: []
+
+    - name: Read the loginctl sessions over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'loginctl', 'list-sessions', '--json=short'] }}"
+      register: workstation_desktop_sessions_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the loginctl sessions
+      ansible.builtin.set_fact:
+        workstation_desktop_sessions_rc: "{{ workstation_desktop_sessions_query.rc | default(1) }}"
+        workstation_desktop_sessions_stdout: "{{ workstation_desktop_sessions_query.stdout | default('') }}"
+      when: workstation_ssh_ok
+
+    - name: Parse the loginctl session identifiers
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_sessions_rc | int) == 0
+        - (workstation_desktop_sessions_stdout | trim | length) > 0
+      block:
+        - name: Parse the loginctl sessions JSON
+          ansible.builtin.set_fact:
+            workstation_desktop_session_ids: >-
+              {{ (workstation_desktop_sessions_stdout | from_json)
+                 | map(attribute='session') | map('string') | list }}
+      rescue:
+        - name: Record an unreadable loginctl session list
+          ansible.builtin.set_fact:
+            workstation_desktop_sessions_rc: 1
+
+    - name: Read each login session's properties over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'loginctl', 'show-session', item, '-p', 'Name', '-p', 'Type', '-p', 'Seat', '-p', 'State'] }}"
+      loop: "{{ workstation_desktop_session_ids }}"
+      register: workstation_desktop_session_queries
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_sessions_rc | int) == 0
+        - (workstation_desktop_session_ids | length) > 0
+      failed_when: false
+      changed_when: false
+
+    - name: Record a matching desktop session
+      ansible.builtin.set_fact:
+        workstation_desktop_matching_sessions: >-
+          {{ workstation_desktop_matching_sessions + [item.item] }}
+      loop: "{{ (workstation_desktop_session_queries | default({})).results | default([]) }}"
+      when:
+        - (item.rc | default(1) | int) == 0
+        - "'Name=desktop' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'Type=wayland' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'Seat=seat0' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'State=active' in (item.stdout_lines | default([]) | map('trim') | list)"
+
+    - name: Record whether a desktop session exists
+      ansible.builtin.set_fact:
+        workstation_desktop_has_named_session: true
+      loop: "{{ (workstation_desktop_session_queries | default({})).results | default([]) }}"
+      when:
+        - (item.rc | default(1) | int) == 0
+        - "'Name=desktop' in (item.stdout_lines | default([]) | map('trim') | list)"
+
+    - name: Record a loginctl sessions query failure reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['cannot read sessions'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_sessions_rc | int) != 0
+
+    - name: Record a missing desktop session reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['no desktop session'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_sessions_rc | int) == 0
+        - not workstation_desktop_has_named_session
+
+    - name: Record a non-Wayland desktop session reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['desktop session is not Wayland'] }}
+      loop: "{{ (workstation_desktop_session_queries | default({})).results | default([]) }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_matching_sessions | length) == 0
+        - (item.rc | default(1) | int) == 0
+        - "'Name=desktop' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'Type=wayland' not in (item.stdout_lines | default([]) | map('trim') | list)"
+
+    - name: Record a desktop session seat reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['desktop session is not on seat0'] }}
+      loop: "{{ (workstation_desktop_session_queries | default({})).results | default([]) }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_matching_sessions | length) == 0
+        - (item.rc | default(1) | int) == 0
+        - "'Name=desktop' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'Seat=seat0' not in (item.stdout_lines | default([]) | map('trim') | list)"
+
+    - name: Record an inactive desktop session reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['desktop session is not active'] }}
+      loop: "{{ (workstation_desktop_session_queries | default({})).results | default([]) }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_matching_sessions | length) == 0
+        - (item.rc | default(1) | int) == 0
+        - "'Name=desktop' in (item.stdout_lines | default([]) | map('trim') | list)"
+        - "'State=active' not in (item.stdout_lines | default([]) | map('trim') | list)"
+
+    - name: Read whether kwin_wayland runs as desktop over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'pgrep', '-u', 'desktop', '-x', 'kwin_wayland'] }}"
+      register: workstation_desktop_pgrep_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the kwin_wayland query result
+      ansible.builtin.set_fact:
+        workstation_desktop_pgrep_rc: "{{ workstation_desktop_pgrep_query.rc | default(1) }}"
+      when: workstation_ssh_ok
+
+    - name: Record a missing kwin_wayland reason
+      ansible.builtin.set_fact:
+        workstation_desktop_session_fail_reasons: >-
+          {{ workstation_desktop_session_fail_reasons + ['kwin_wayland is not running as desktop'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_desktop_pgrep_rc | int) != 0
+
+    - name: Record the desktop-session gate result
+      ansible.builtin.set_fact:
+        workstation_desktop_session_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_desktop_sessions_rc | int) == 0
+             and (workstation_desktop_matching_sessions | length) > 0
+             and (workstation_desktop_pgrep_rc | int) == 0 }}
+        workstation_desktop_session_gate_line: >-
+          {{ 'desktop-session: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('desktop-session: FAIL ('
+                   ~ (workstation_desktop_session_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_desktop_session_fail_reasons | length) > 0
+                   else 'desktop-session: PASS') }}
+
+    - name: Report the desktop-session gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_desktop_session_gate_line }}"
+
+    # Gate display: the virtual display service is active for desktop, the
+    # virtual output exists, and it is the only enabled output.
+    - name: Start the display query results as failed
+      ansible.builtin.set_fact:
+        workstation_display_uid_rc: 1
+        workstation_display_uid: ""
+        workstation_display_service_rc: 1
+        workstation_display_service_stdout: ""
+        workstation_display_outputs_rc: 1
+        workstation_display_outputs_stdout: ""
+        workstation_display_output_names: []
+        workstation_display_enabled_outputs: []
+        workstation_display_fail_reasons: []
+
+    - name: Read the desktop user id over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'id', '-u', 'desktop'] }}"
+      register: workstation_display_uid_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the desktop user id over SSH
+      ansible.builtin.set_fact:
+        workstation_display_uid_rc: "{{ workstation_display_uid_query.rc | default(1) }}"
+        workstation_display_uid: "{{ workstation_display_uid_query.stdout | default('') | trim }}"
+      when: workstation_ssh_ok
+
+    - name: Read the virtual display service state over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'sudo', '-u', 'desktop', 'env',
+             'XDG_RUNTIME_DIR=/run/user/' ~ (workstation_display_uid | string),
+             'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' ~ (workstation_display_uid | string) ~ '/bus',
+             'systemctl', '--user', 'is-active', 'workstation-display.service'] }}
+      register: workstation_display_service_query
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+      failed_when: false
+      changed_when: false
+
+    - name: Record the virtual display service state
+      ansible.builtin.set_fact:
+        workstation_display_service_rc: "{{ workstation_display_service_query.rc | default(1) }}"
+        workstation_display_service_stdout: "{{ workstation_display_service_query.stdout | default('') }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+
+    - name: Read the KScreen outputs over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'sudo', '-u', 'desktop', 'env',
+             'XDG_RUNTIME_DIR=/run/user/' ~ (workstation_display_uid | string),
+             'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' ~ (workstation_display_uid | string) ~ '/bus',
+             'WAYLAND_DISPLAY=wayland-0',
+             'kscreen-doctor', '-o'] }}
+      register: workstation_display_outputs_query
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+      failed_when: false
+      changed_when: false
+
+    - name: Record the KScreen outputs
+      ansible.builtin.set_fact:
+        workstation_display_outputs_rc: "{{ workstation_display_outputs_query.rc | default(1) }}"
+        workstation_display_outputs_stdout: "{{ workstation_display_outputs_query.stdout | default('') }}"
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+
+    - name: Parse the KScreen output names and enabled outputs
+      ansible.builtin.set_fact:
+        workstation_display_output_names: >-
+          {{ workstation_display_outputs_stdout
+             | regex_replace('\x1b\[[0-9;]*m', '')
+             | regex_findall('(?m)^[ \t]*Output:[ \t]+\S+[ \t]+(\S+)') }}
+        workstation_display_enabled_outputs: >-
+          {{ workstation_display_outputs_stdout
+             | regex_replace('\x1b\[[0-9;]*m', '')
+             | regex_findall('(?m)^[ \t]*Output:[ \t]+\S+[ \t]+(\S+)[^\n]*\n[ \t]*enabled[ \t]*\r?$') }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - (workstation_display_outputs_rc | int) == 0
+
+    - name: Record a desktop user id failure reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + ['cannot read desktop user id'] }}
+      when:
+        - workstation_ssh_ok
+        - >-
+          (workstation_display_uid_rc | int) != 0
+          or (workstation_display_uid | length) == 0
+
+    - name: Record an inactive display service reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + ['workstation-display.service is not active'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - >-
+          (workstation_display_service_rc | int) != 0
+          or (workstation_display_service_stdout | trim) != 'active'
+
+    - name: Record an unreadable display outputs reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + ['cannot read display outputs'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - (workstation_display_outputs_rc | int) != 0
+
+    - name: Record a missing virtual output reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + [
+               'output ' ~ workstation_display_output_name ~ ' missing'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - (workstation_display_outputs_rc | int) == 0
+        - workstation_display_output_name not in workstation_display_output_names
+
+    - name: Record a disabled virtual output reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + [
+               'output ' ~ workstation_display_output_name ~ ' is not enabled'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - (workstation_display_outputs_rc | int) == 0
+        - workstation_display_output_name in workstation_display_output_names
+        - workstation_display_output_name not in workstation_display_enabled_outputs
+
+    - name: Record other enabled outputs reason
+      ansible.builtin.set_fact:
+        workstation_display_fail_reasons: >-
+          {{ workstation_display_fail_reasons + [
+               'other output(s) enabled: ' ~ (other_outputs | join(', '))
+             ] }}
+      vars:
+        other_outputs: >-
+          {{ workstation_display_enabled_outputs
+             | reject('equalto', workstation_display_output_name)
+             | list }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_display_uid_rc | int) == 0
+        - (workstation_display_uid | length) > 0
+        - (workstation_display_outputs_rc | int) == 0
+        - >-
+          (workstation_display_enabled_outputs
+           | reject('equalto', workstation_display_output_name)
+           | list | length) > 0
+
+    - name: Record the display gate result
+      ansible.builtin.set_fact:
+        workstation_display_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_display_fail_reasons | length) == 0 }}
+        workstation_display_gate_line: >-
+          {{ 'display: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('display: FAIL ('
+                   ~ (workstation_display_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_display_fail_reasons | length) > 0
+                   else 'display: PASS') }}
+
+    - name: Report the display gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_display_gate_line }}"
+
+    # Gate sunshine: the Sunshine user service is active for desktop and the
+    # binary reports the pinned version.
+    - name: Start the sunshine query results as failed
+      ansible.builtin.set_fact:
+        workstation_sunshine_uid_rc: 1
+        workstation_sunshine_uid: ""
+        workstation_sunshine_service_rc: 1
+        workstation_sunshine_service_stdout: ""
+        workstation_sunshine_version_rc: 1
+        workstation_sunshine_version_stdout: ""
+        workstation_sunshine_fail_reasons: []
+
+    - name: Read the desktop user id for Sunshine over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'id', '-u', 'desktop'] }}"
+      register: workstation_sunshine_uid_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the desktop user id for Sunshine over SSH
+      ansible.builtin.set_fact:
+        workstation_sunshine_uid_rc: >-
+          {{ workstation_sunshine_uid_query.rc | default(1) }}
+        workstation_sunshine_uid: >-
+          {{ workstation_sunshine_uid_query.stdout | default('') | trim }}
+      when: workstation_ssh_ok
+
+    - name: Read the Sunshine user service state over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'sudo', '-u', 'desktop', 'env',
+             'XDG_RUNTIME_DIR=/run/user/' ~ (workstation_sunshine_uid | string),
+             'DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/' ~ (workstation_sunshine_uid | string) ~ '/bus',
+             'systemctl', '--user', 'is-active', 'app-dev.lizardbyte.app.Sunshine.service'] }}
+      register: workstation_sunshine_service_query
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_uid_rc | int) == 0
+        - (workstation_sunshine_uid | length) > 0
+      failed_when: false
+      changed_when: false
+
+    - name: Record the Sunshine user service state
+      ansible.builtin.set_fact:
+        workstation_sunshine_service_rc: >-
+          {{ workstation_sunshine_service_query.rc | default(1) }}
+        workstation_sunshine_service_stdout: >-
+          {{ workstation_sunshine_service_query.stdout | default('') }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_uid_rc | int) == 0
+        - (workstation_sunshine_uid | length) > 0
+
+    - name: Read the Sunshine version over SSH
+      ansible.builtin.command:
+        argv: "{{ workstation_ssh_options + [workstation_ssh_target, 'sunshine', '--version'] }}"
+      register: workstation_sunshine_version_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the Sunshine version
+      ansible.builtin.set_fact:
+        workstation_sunshine_version_rc: >-
+          {{ workstation_sunshine_version_query.rc | default(1) }}
+        workstation_sunshine_version_stdout: >-
+          {{ workstation_sunshine_version_query.stdout | default('') }}
+      when: workstation_ssh_ok
+
+    - name: Record a Sunshine desktop user id failure reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + ['cannot read desktop user id'] }}
+      when:
+        - workstation_ssh_ok
+        - >-
+          (workstation_sunshine_uid_rc | int) != 0
+          or (workstation_sunshine_uid | length) == 0
+
+    - name: Record an inactive Sunshine service reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + ['Sunshine service is not active'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_uid_rc | int) == 0
+        - (workstation_sunshine_uid | length) > 0
+        - >-
+          (workstation_sunshine_service_rc | int) != 0
+          or (workstation_sunshine_service_stdout | trim) != 'active'
+
+    - name: Record an unreadable Sunshine version reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + ['cannot read Sunshine version'] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_version_rc | int) != 0
+
+    - name: Record a Sunshine version mismatch reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + [
+               'Sunshine version does not match ' ~ workstation_sunshine_version
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_version_rc | int) == 0
+        - workstation_sunshine_version not in workstation_sunshine_version_stdout
+
+    - name: Start the Sunshine applications results as failed
+      ansible.builtin.set_fact:
+        workstation_sunshine_apps_rc: 1
+        workstation_sunshine_apps_stdout: ""
+        workstation_sunshine_app_names: []
+
+    - name: Read the Sunshine applications over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'sudo', '-u', 'desktop', 'cat',
+             '/home/desktop/.config/sunshine/apps.json'] }}
+      register: workstation_sunshine_apps_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the Sunshine applications
+      ansible.builtin.set_fact:
+        workstation_sunshine_apps_rc: >-
+          {{ workstation_sunshine_apps_query.rc | default(1) }}
+        workstation_sunshine_apps_stdout: >-
+          {{ workstation_sunshine_apps_query.stdout | default('') }}
+      when: workstation_ssh_ok
+
+    - name: Parse the Sunshine applications
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_apps_rc | int) == 0
+        - (workstation_sunshine_apps_stdout | trim | length) > 0
+      block:
+        - name: Parse the Sunshine applications JSON
+          ansible.builtin.set_fact:
+            workstation_sunshine_app_names: >-
+              {{ (workstation_sunshine_apps_stdout | from_json)['apps']
+                 | map(attribute='name') | list }}
+      rescue:
+        - name: Record an unreadable Sunshine applications file
+          ansible.builtin.set_fact:
+            workstation_sunshine_apps_rc: 1
+
+    - name: Record an unreadable Sunshine applications reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + ['cannot read Sunshine applications'] }}
+      when:
+        - workstation_ssh_ok
+        - >-
+          (workstation_sunshine_apps_rc | int) != 0
+          or (workstation_sunshine_apps_stdout | trim | length) == 0
+
+    - name: Record a Sunshine applications mismatch reason
+      ansible.builtin.set_fact:
+        workstation_sunshine_fail_reasons: >-
+          {{ workstation_sunshine_fail_reasons + [
+               'Sunshine applications are not Desktop and Steam Big Picture'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_sunshine_apps_rc | int) == 0
+        - (workstation_sunshine_apps_stdout | trim | length) > 0
+        - >-
+          (workstation_sunshine_app_names | map('string') | sort)
+          != (['Desktop', 'Steam Big Picture'] | sort)
+
+    - name: Record the sunshine gate result
+      ansible.builtin.set_fact:
+        workstation_sunshine_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_sunshine_fail_reasons | length) == 0 }}
+        workstation_sunshine_gate_line: >-
+          {{ 'sunshine: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('sunshine: FAIL ('
+                   ~ (workstation_sunshine_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_sunshine_fail_reasons | length) > 0
+                   else 'sunshine: PASS') }}
+
+    - name: Report the sunshine gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_sunshine_gate_line }}"
+
+    # Gate idle-sleep: the idle sleep timer is active and its last run
+    # succeeded less than two minutes ago.
+    - name: Start the idle sleep query results as failed
+      ansible.builtin.set_fact:
+        workstation_idle_timer_rc: 1
+        workstation_idle_timer_stdout: ""
+        workstation_idle_service_rc: 1
+        workstation_idle_service_stdout: ""
+        workstation_idle_uptime_rc: 1
+        workstation_idle_uptime_stdout: ""
+        workstation_idle_service_result: ""
+        workstation_idle_service_status: ""
+        workstation_idle_service_exit_timestamp: ""
+        workstation_idle_uptime_seconds: ""
+        workstation_idle_fail_reasons: []
+
+    - name: Read the idle sleep timer state over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'systemctl', 'is-active', 'workstation-idle-sleep.timer'] }}
+      register: workstation_idle_timer_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the idle sleep timer state
+      ansible.builtin.set_fact:
+        workstation_idle_timer_rc: "{{ workstation_idle_timer_query.rc | default(1) }}"
+        workstation_idle_timer_stdout: "{{ workstation_idle_timer_query.stdout | default('') | trim }}"
+      when: workstation_ssh_ok
+
+    - name: Read the idle sleep service status over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'systemctl', 'show', 'workstation-idle-sleep.service',
+             '-p', 'Result', '-p', 'ExecMainStatus',
+             '-p', 'ExecMainExitTimestampMonotonic'] }}
+      register: workstation_idle_service_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the idle sleep service status
+      ansible.builtin.set_fact:
+        workstation_idle_service_rc: "{{ workstation_idle_service_query.rc | default(1) }}"
+        workstation_idle_service_stdout: "{{ workstation_idle_service_query.stdout | default('') }}"
+      when: workstation_ssh_ok
+
+    - name: Read the system uptime over SSH
+      ansible.builtin.command:
+        argv: >-
+          {{ workstation_ssh_options + [
+             workstation_ssh_target,
+             'cut', "-d' '", '-f1', '/proc/uptime'] }}
+      register: workstation_idle_uptime_query
+      when: workstation_ssh_ok
+      failed_when: false
+      changed_when: false
+
+    - name: Record the system uptime
+      ansible.builtin.set_fact:
+        workstation_idle_uptime_rc: "{{ workstation_idle_uptime_query.rc | default(1) }}"
+        workstation_idle_uptime_stdout: "{{ workstation_idle_uptime_query.stdout | default('') | trim }}"
+      when: workstation_ssh_ok
+
+    - name: Parse the idle sleep service status
+      ansible.builtin.set_fact:
+        workstation_idle_service_result: >-
+          {{ (workstation_idle_service_stdout
+              | regex_findall('(?m)^Result=(.*)$') | first | default('')) | trim }}
+        workstation_idle_service_status: >-
+          {{ (workstation_idle_service_stdout
+              | regex_findall('(?m)^ExecMainStatus=(.*)$') | first | default('')) | trim }}
+        workstation_idle_service_exit_timestamp: >-
+          {{ (workstation_idle_service_stdout
+              | regex_findall('(?m)^ExecMainExitTimestampMonotonic=(.*)$')
+              | first | default('')) | trim }}
+        workstation_idle_uptime_seconds: >-
+          {{ workstation_idle_uptime_stdout
+             | regex_findall('^[0-9]+(?:\.[0-9]+)?') | first | default('') }}
+      when: workstation_ssh_ok
+
+    - name: Record an inactive idle sleep timer reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'workstation-idle-sleep.timer is not active'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - >-
+          (workstation_idle_timer_rc | int) != 0
+          or workstation_idle_timer_stdout != 'active'
+
+    - name: Record an unreadable idle sleep service reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'cannot read idle sleep service status'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) != 0
+
+    - name: Record an unsuccessful idle sleep service result reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'idle sleep service result is not success'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) == 0
+        - workstation_idle_service_result != 'success'
+
+    - name: Record a non-zero idle sleep exit status reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'idle sleep service exit status is not 0'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) == 0
+        - >-
+          workstation_idle_service_status is not match('^[0-9]+$')
+          or (workstation_idle_service_status | int) != 0
+
+    - name: Record an unreadable idle sleep exit time reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'cannot read idle sleep service exit time'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) == 0
+        - workstation_idle_service_exit_timestamp is not match('^[0-9]+$')
+
+    - name: Record a never-run idle sleep service reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'idle sleep service has not run yet'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) == 0
+        - workstation_idle_service_exit_timestamp is match('^[0-9]+$')
+        - (workstation_idle_service_exit_timestamp | int) <= 0
+
+    - name: Record an unreadable system uptime reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'cannot read system uptime'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - >-
+          (workstation_idle_uptime_rc | int) != 0
+          or workstation_idle_uptime_seconds is not match('^[0-9]+(\.[0-9]+)?$')
+
+    - name: Record a stale idle sleep run reason
+      ansible.builtin.set_fact:
+        workstation_idle_fail_reasons: >-
+          {{ workstation_idle_fail_reasons + [
+               'idle sleep service did not run in the last two minutes'
+             ] }}
+      when:
+        - workstation_ssh_ok
+        - (workstation_idle_service_rc | int) == 0
+        - workstation_idle_service_exit_timestamp is match('^[0-9]+$')
+        - (workstation_idle_service_exit_timestamp | int) > 0
+        - (workstation_idle_uptime_rc | int) == 0
+        - workstation_idle_uptime_seconds is match('^[0-9]+(\.[0-9]+)?$')
+        - >-
+          (workstation_idle_uptime_seconds | float)
+          - ((workstation_idle_service_exit_timestamp | int) / 1000000.0)
+          >= 120
+
+    - name: Record the idle-sleep gate result
+      ansible.builtin.set_fact:
+        workstation_idle_sleep_ok: >-
+          {{ workstation_ssh_ok
+             and (workstation_idle_fail_reasons | length) == 0 }}
+        workstation_idle_sleep_gate_line: >-
+          {{ 'idle-sleep: FAIL (no SSH)' if not workstation_ssh_ok
+             else ('idle-sleep: FAIL ('
+                   ~ (workstation_idle_fail_reasons | join('; '))
+                   ~ ')'
+                   if (workstation_idle_fail_reasons | length) > 0
+                   else 'idle-sleep: PASS') }}
+
+    - name: Report the idle-sleep gate
+      ansible.builtin.debug:
+        msg: "{{ workstation_idle_sleep_gate_line }}"
+
+    - name: Collect the failed Workstation gates
+      ansible.builtin.set_fact:
+        workstation_failed_gates: >-
+          {{ ([ 'ssh' ] if not workstation_ssh_ok else [])
+             + ([ 'ports' ] if not workstation_ports_ok else [])
+             + ([ 'wake-armed' ] if not workstation_wake_armed_ok else [])
+             + ([ 'nvidia' ] if not workstation_nvidia_ok else [])
+             + ([ 'desktop-session' ] if not workstation_desktop_session_ok else [])
+             + ([ 'display' ] if not workstation_display_ok else [])
+             + ([ 'sunshine' ] if not workstation_sunshine_ok else [])
+             + ([ 'idle-sleep' ] if not workstation_idle_sleep_ok else []) }}
+
+    - name: Fail when any Workstation gate failed
+      ansible.builtin.fail:
+        msg: "Workstation check failed: {{ workstation_failed_gates | join(', ') }}"
+      when: (workstation_failed_gates | length) > 0

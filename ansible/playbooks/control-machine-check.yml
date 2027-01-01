@@ -118,9 +118,19 @@
           The control machine needs the Ansible collection {{ item }}. See the
           prerequisites in docs/platform/rebuild-from-empty-nodes.md.
 
-    - name: Require every tool, Python package and collection
+    - name: Require every tool, Python package, collection and Ansible version
       ansible.builtin.assert:
         that:
           - control_machine_missing | length == 0
-        fail_msg: "{{ control_machine_missing | join('\n') }}"
+          - ansible_version.full is version('2.22.1', '>=')
+        fail_msg: >-
+          {{ (control_machine_missing
+              + ([] if ansible_version.full is version('2.22.1', '>=')
+                 else [unsupported_ansible_message]))
+             | join('\n') }}
         quiet: true
+      vars:
+        unsupported_ansible_message: >-
+          The control machine needs ansible-core 2.22.1 or newer. It is running
+          {{ ansible_version.full }}. See the prerequisites in
+          docs/platform/rebuild-from-empty-nodes.md.

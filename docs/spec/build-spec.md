@@ -8,7 +8,7 @@ VMs: to rebuild the cluster use
 ## 0. Prereqs on the control machine
 
 - OpenTofu 1.13.13
-- `ansible-core==2.19.2` and `kubernetes==32.0.1` Python packages
+- `ansible-core==2.22.1` and `kubernetes==32.0.1` Python packages
 - The other tools in the
   [rebuild prerequisites](../platform/rebuild-from-empty-nodes.md#prerequisites)
 - Proxmox API token with the permissions below

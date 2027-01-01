@@ -1,6 +1,6 @@
 # Fedora KDE guest for the Workstation VM
 
-**Status:** withdrawn on 2026-12-22, never implemented. The Workstation VM was cancelled in favour of an operating system installed directly on a separate machine, so nothing in this repo should follow this decision. See [#84](https://github.com/justin-hayes/alexandria-infra/issues/84).
+**Status:** withdrawn on 2026-12-22, never implemented. The Workstation VM was cancelled in favour of an operating system installed directly on a separate machine, so nothing in this repo should follow this decision. [ADR 0014](0014-the-workstation-is-a-physical-machine-that-sleeps.md) records the machine that replaced it. See [#84](https://github.com/justin-hayes/alexandria-infra/issues/84).
 
 The Workstation VM runs Fedora KDE (Plasma 6 Wayland) instead of the Debian 13 Template that every other VM uses. It is built from the pinned Fedora Cloud Base qcow2, imported straight into the VM by OpenTofu with no second Template, and then configured by Ansible: the NVIDIA driver from RPM Fusion, the official Sunshine RPM, Steam and Blender. Fedora was the only candidate that met every requirement: an NVIDIA driver new enough for Blender OptiX (575 or later), Sunshine packaged by its upstream, a cloud image that fits the repo's cloud-init + Ansible pattern, and a Plasma 6 desktop that supports the KWin virtual-display path for headless streaming.
 

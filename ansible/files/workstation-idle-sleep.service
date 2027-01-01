@@ -1,0 +1,7 @@
+[Unit]
+Description=Put the Workstation to sleep when it is idle
+
+[Service]
+Type=oneshot
+EnvironmentFile=/etc/workstation/idle-sleep.conf
+ExecStart=/usr/local/bin/workstation-idle-sleep

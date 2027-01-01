@@ -25,12 +25,14 @@ flowchart TB
     obj01["obj01: Object store VM, Garage"]
   end
 
+  Workstation["workstation01: Workstation (physical machine, sleeps when idle)"]
   Synology["Synology NAS: backups and recovery bundles"]
   Bitwarden["Bitwarden Secrets Manager: runtime secrets"]
   PlatformRepo["alexandria-platform Desired-state repository"]
   dev01["dev01: trusted control machine"]
   Mouseion["Mouseion on the cluster"]
 
+  dev01 -->|"Ansible over SSH"| Workstation
   PlatformRepo -->|"desired state"| ArgoCD
   ArgoCD -->|"reconciles"| Reconciled
   Bootstrap -->|"installs and configures"| ArgoCD
@@ -43,9 +45,10 @@ flowchart TB
   Bitwarden -.->|"runtime secrets"| Mouseion
 ```
 
-This repository owns the Bootstrap substrate and the Standalone VMs `db01` and
-`obj01`. `alexandria-platform`, the Desired-state repository, owns the
-Reconciled platform that Argo CD reconciles.
+This repository owns the Bootstrap substrate, the Standalone VMs `db01` and
+`obj01`, and the physical Workstation `workstation01`, which `dev01` manages over
+SSH and which is neither a Node nor a Standalone VM. `alexandria-platform`, the
+Desired-state repository, owns the Reconciled platform that Argo CD reconciles.
 
 ## Highlights
 
@@ -94,8 +97,10 @@ In progress:
   and Standalone VMs `db01` and `obj01`, cloned from Template `9000` with
   Cloud-init static IPs and sizing.
 - `ansible/` — Ansible: Standalone VM baseline, Bootstrap substrate (Talos,
-  Gateway API CRDs, Cilium/Hubble, Argo CD), and the `db01` and `obj01`
-  playbooks.
+  Gateway API CRDs, Cilium/Hubble, Argo CD), the `db01` and `obj01` playbooks,
+  and the Workstation playbooks (`workstation-kickstart.yml`,
+  `workstation-wake.yml`, `workstation.yml`, `workstation-check.yml`, and
+  `workstation-update.yml`).
 - `scripts/` — readiness command, Bitwarden authority wizard, recovery bundle,
   certificate issuance, certificate limit check, repository policy checks and ownership helper, CI
   result check, and validation runner.
@@ -109,6 +114,8 @@ In progress:
   index.
 - `docs/postgresql/` — PostgreSQL deployment and recovery contract for `db01`.
 - `docs/garage/` — Garage object storage contract for `obj01`.
+- `docs/workstation/` — [Workstation runbook](docs/workstation/README.md):
+  firmware, rebuild, pairing, wake and sleep, update, recovery.
 - `docs/bitwarden/` — Bitwarden runtime secret authority runbook.
 - `docs/validation/` — pull-request validation procedure, readiness command, and
   ownership policy.

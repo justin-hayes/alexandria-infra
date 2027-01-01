@@ -1,0 +1,47 @@
+---
+# Wake the Workstation from the trusted control machine and wait for SSH.
+- name: Wake the Workstation
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars_files:
+    - ../group_vars/workstation.yml
+    - ../group_vars/all/vars.yml
+
+  pre_tasks:
+    - name: Initialize missing Workstation wake secret variable facts
+      ansible.builtin.set_fact:
+        missing_workstation_wake_secret_vars: []
+      no_log: true
+
+    - name: Find the missing Workstation hardware address
+      ansible.builtin.set_fact:
+        missing_workstation_wake_secret_vars: >-
+          {{ missing_workstation_wake_secret_vars + ['vault_workstation_mac'] }}
+      when: >-
+        'vault_workstation_mac' not in vars or
+        vars['vault_workstation_mac'] is none or
+        (vars['vault_workstation_mac'] | string | trim | length) == 0
+      no_log: true
+
+    - name: Require the Workstation hardware address
+      ansible.builtin.fail:
+        msg: >-
+          Missing required Ansible Vault variable(s):
+          {{ missing_workstation_wake_secret_vars | unique | join(', ') }}
+      when: missing_workstation_wake_secret_vars | length > 0
+
+  tasks:
+    - name: Send the Wake-on-LAN magic packet
+      community.general.wakeonlan:
+        mac: "{{ vault_workstation_mac }}"
+        broadcast: "{{ workstation_wake_broadcast }}"
+        port: "{{ workstation_wake_port }}"
+      no_log: true
+
+    - name: Wait for the Workstation to accept SSH
+      ansible.builtin.wait_for:
+        host: "{{ workstation_address }}"
+        port: "{{ workstation_ssh_port }}"
+        delay: 2
+        timeout: "{{ workstation_ssh_timeout }}"

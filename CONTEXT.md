@@ -20,6 +20,10 @@ A VM managed independently from the Kubernetes cluster. Standalone VMs are clone
 _Examples_: `db01`, `obj01`
 _Avoid_: node, host, server
 
+**Workstation**:
+The physical desktop machine `workstation01`, which sleeps when idle. It is neither a **Node** nor a **Standalone VM**.
+_Avoid_: desktop, PC, gaming machine
+
 **Database VM**:
 The **Standalone VM** `db01`, which runs the shared PostgreSQL server and nothing else. It holds every **App database**.
 _Avoid_: database server, Postgres host

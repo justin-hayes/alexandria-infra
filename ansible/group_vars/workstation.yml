@@ -1,0 +1,41 @@
+# Shared settings for the Workstation (`workstation01`).
+# The Kickstart playbook runs on localhost and loads this file with vars_files.
+workstation_fedora_release: 45
+workstation_address: 192.168.0.19
+workstation_prefix: 24
+workstation_netmask: "255.255.255.0"
+workstation_gateway: 192.168.0.1
+workstation_nameserver: 192.168.0.1
+workstation_hostname: workstation01
+workstation_admin_user: justin
+workstation_ssh_user: justin
+workstation_kickstart_server_address: 192.168.0.100
+workstation_kickstart_server_port: 8080
+workstation_kickstart_directory: "{{ lookup('env', 'HOME') }}/.cache/workstation-kickstart"
+workstation_kickstart_file: "{{ workstation_kickstart_directory }}/{{ workstation_hostname }}.ks"
+workstation_ssh_public_key_path: "{{ lookup('env', 'HOME') }}/.ssh/id_ed25519.pub"
+workstation_timezone: "{{ vault_workstation_timezone | default('Etc/UTC') }}"
+workstation_wake_broadcast: 192.168.0.255
+workstation_wake_port: 9
+workstation_ssh_port: 22
+workstation_ssh_timeout: 180
+workstation_allowed_ports:
+  - "22/tcp"
+  - "47984/tcp"
+  - "47989/tcp"
+  - "48010/tcp"
+  - "47998-48000/udp"
+workstation_forbidden_tcp_ports:
+  - 111
+  - 631
+  - 3389
+  - 5900
+  - 47990
+workstation_gpu_name: "RTX 3080"
+workstation_display_output_name: "Virtual-workstation"
+workstation_sunshine_version: "2026.914.233613"
+workstation_sunshine_rpm_url: "https://github.com/SunshineStream/Sunshine/releases/download/v{{ workstation_sunshine_version }}/Sunshine-{{ workstation_sunshine_version }}-1.fc{{ workstation_fedora_release }}.x86_64.rpm"
+workstation_sunshine_rpm_sha256: "a46b83e8c8e6c8fc2e0601464b43e9c3fd2f67907a23b537ea64ff58ba4fadf3"
+workstation_sunshine_username: "sunshine"
+workstation_idle_minutes: 30
+workstation_idle_action: suspend
