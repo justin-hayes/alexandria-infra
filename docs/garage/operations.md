@@ -324,3 +324,22 @@ Rollback: after fixing the cause, rerun the playbook and wait for the next
 five-minute run to ping the base URL with an empty body. Keep the evidence of
 the failing and passing runs under `docs/evidence/`; never include the ping URL,
 key secrets, restic password, or snapshot data.
+
+## Monitoring and capacity
+
+Prometheus on `node03` collects `obj01` machine metrics from Debian's
+`prometheus-node-exporter` on TCP 9100. It listens on `obj01`'s own address only
+and reads extra metrics from `/var/lib/alexandria/metrics`, which the playbook
+creates owned by `root` with mode `0755`. The firewall admits only
+`metrics_client_address` (`192.168.0.12` by default, set in
+`ansible/group_vars/all/vars.yml`); the playbook refuses a value that is not one
+exact IPv4 address, and changing the address replaces the old firewall rule on
+the next run.
+
+Garage itself serves its metrics on TCP 3903 at `/metrics` on `obj01`'s own
+address only. The playbook enables Garage's administration API for metrics only,
+without an administration token or a metrics token: every administration call
+under `/v2/` is refused, and only metrics and the health status answer. Garage's
+S3 and internal ports, 3900 and 3901, stay on loopback, and the playbook keeps
+using the local `garage` command line. The firewall admits only
+`metrics_client_address` to port 3903 as well as port 9100.

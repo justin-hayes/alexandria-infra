@@ -14,6 +14,8 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from docker_harness import NFS_EXPORT_ROOT, NFS_SHARE_DIRECTORY
+
 if TYPE_CHECKING:
     from docker_harness import DockerHarness
 
@@ -273,6 +275,38 @@ class PlaybookTestSupport:
             time.sleep(0.5)
         self.fail(f"systemd in {server} did not become ready: {last}")
 
+    def _scrape_metrics(
+        self,
+        harness: DockerHarness,
+        container: str,
+        host: str,
+        port: int,
+        expect_substring: str,
+        timeout: float = 60.0,
+    ) -> str:
+        script = (
+            "import sys, urllib.request\n"
+            "url = 'http://' + sys.argv[1] + ':' + sys.argv[2] + '/metrics'\n"
+            "with urllib.request.urlopen(url, timeout=5) as response:\n"
+            "    sys.stdout.write(response.read().decode('utf-8'))\n"
+        )
+        deadline = time.monotonic() + timeout
+        last = ""
+        while time.monotonic() < deadline:
+            result = harness.exec_in(
+                container,
+                ["python3", "-c", script, host, str(port)],
+                check=False,
+                timeout=30,
+            )
+            last = result.stdout + result.stderr
+            if result.returncode == 0 and expect_substring in result.stdout:
+                return result.stdout
+            time.sleep(1.0)
+        self.fail(
+            f"metrics on {host}:{port} not readable: {last[:500]}"
+        )
+
     def _install_client_tools(self, harness: DockerHarness, client: str) -> None:
         harness.exec_in(
             client,
@@ -358,6 +392,29 @@ class PlaybookTestSupport:
                 "otherapp.database-readonly.password": OTHER_READONLY_PASSWORD,
             },
         }
+
+    def _mount_wrong_backup_share(
+        self, harness: DockerHarness, server: str, mount_path: str
+    ) -> None:
+        """Mount a copy of the unmounted backup share from another export path.
+
+        The path differs from the expected source, not the address: the kernel can
+        reuse an earlier NFS mount's client and report that client's address. The
+        copy keeps the share's content, so only the mount source is wrong.
+        """
+        wrong_path = "/wrong-share"
+        wrong_directory = NFS_EXPORT_ROOT + wrong_path
+        harness.exec_in(server, ["rm", "-rf", wrong_directory])
+        harness.exec_in(server, ["cp", "-a", NFS_SHARE_DIRECTORY, wrong_directory])
+        source = f"{harness.server_address}:{wrong_path}"
+        harness.exec_in(
+            server,
+            ["mount", "-t", "nfs4", "-o", "vers=4.1,hard,noatime", source, mount_path],
+        )
+        mounted = harness.exec_in(
+            server, ["findmnt", "-n", "-o", "FSTYPE,SOURCE", mount_path]
+        ).stdout.split()
+        self.assertEqual(mounted, ["nfs4", source])
 
     def _write_bws_stub(
         self,

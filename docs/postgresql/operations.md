@@ -10,6 +10,36 @@ before 80 percent, and never free space by deleting WAL or backups.
   device.
 - Backup share: raise its quota in DSM.
 
+Prometheus on `node03` collects `db01` machine metrics from Debian's
+`prometheus-node-exporter` on TCP 9100. It listens on `db01`'s own address only
+and reads extra metrics from `/var/lib/alexandria/metrics`, which the playbook
+creates owned by `postgres` with mode `0755`. The firewall admits only
+`metrics_client_address` (`192.168.0.12` by default, set in
+`ansible/group_vars/all/vars.yml`); the playbook refuses a value that is not one
+exact IPv4 address, and changing the address replaces the old firewall rule on
+the next run.
+
+Prometheus also collects PostgreSQL metrics from Debian's
+`prometheus-postgres-exporter` on TCP 9187. The Debian exporter listens on
+loopback only (`127.0.0.1:19187`) and waits for `network-online.target` through
+a systemd drop-in. The playbook writes `/etc/default/prometheus-postgres-exporter`
+owned by `prometheus:prometheus` with mode `0640`, setting
+`DATA_SOURCE_NAME='host=/run/postgresql user=prometheus dbname=postgres'` and
+`ARGS="--web.listen-address=127.0.0.1:19187"`. On `postgresql_listen_address`
+(set in `ansible/group_vars/database.yml`), port 9187 is served by the
+`alexandria-postgres-metrics-proxy` service, which forwards only `/metrics` to
+the Debian exporter and returns 404 for other paths such as `/probe`. TCP 9187
+uses the same `metrics_client_address` admission as port 9100.
+
+The exporter signs in over the local socket as the role `prometheus`, matching
+the system user through the existing `local all all peer` rule in
+`pg_hba.conf`, so no password or remote login is added. The playbook keeps the
+role at `LOGIN` with no other attribute, `CONNECTION LIMIT 3`, no password,
+membership in `pg_monitor` only, and ownership of nothing. It connects to the
+`postgres` database, not to an App database, and reports `pg_up`, WAL archiver
+failures in `pg_stat_archiver_failed_count`, and `pg_database_size_bytes` for
+each database, including App databases the role cannot connect to.
+
 ## Reboots
 
 `db01` never reboots itself. Debian security updates install automatically;

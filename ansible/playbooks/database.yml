@@ -9,7 +9,7 @@
     postgresql_service: postgresql@19-main.service
     postgresql_data_size_bytes: "53687091200"
     postgresql_ipv4_exact_regex: >-
-      ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])$
+      ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\Z
     postgresql_client_ipv4_regex: >-
       ^((25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])\.){3}(25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])(/32)?$
     postgresql_healthchecks_url_regex: >-
@@ -150,6 +150,17 @@
           postgresql_listen_address must be one exact IPv4 address, not a
           hostname, list, wildcard, broadcast, or range
 
+    - name: Require a single exact metrics client address
+      ansible.builtin.assert:
+        that:
+          - metrics_client_address is defined
+          - metrics_client_address is string
+          - metrics_client_address is match(postgresql_ipv4_exact_regex)
+          - metrics_client_address not in ['0.0.0.0', '255.255.255.255']
+        fail_msg: >-
+          metrics_client_address must be one exact IPv4 address, not a
+          hostname, list, wildcard, broadcast, or range
+
     - name: Require a non-empty PostgreSQL client list
       ansible.builtin.assert:
         that:
@@ -172,14 +183,15 @@
           - item.login is defined and item.login is string
           - item.login is match('^[a-z_][a-z0-9_]*$')
           - item.login is not match('^pg_')
-          - item.login not in (postgresql_hba_reserved_tokens + ['postgres'])
+          - item.login not in (postgresql_hba_reserved_tokens + ['postgres', 'prometheus'])
           - item.address.split('/')[0] not in ['0.0.0.0', '255.255.255.255']
         fail_msg: >-
           postgresql_clients entries must name a client and use an exact IPv4
           address (or /32), exact safe database, and exact safe login;
           address ranges are refused, as are unspecified and broadcast
           addresses, PostgreSQL HBA reserved tokens and maintenance databases
-          are refused, and the postgres administrator is never exposed over TCP
+          are refused, and the postgres administrator and prometheus exporter
+          role are never exposed over TCP
       loop: "{{ postgresql_clients }}"
       loop_control:
         label: "{{ item.name | default('client') }}"
@@ -215,7 +227,7 @@
           - item.login is defined and item.login is string
           - item.login is match('^[a-z_][a-z0-9_]*$')
           - item.login is not match('^pg_')
-          - item.login not in (postgresql_hba_reserved_tokens + ['postgres'])
+          - item.login not in (postgresql_hba_reserved_tokens + ['postgres', 'prometheus'])
           - item.password_key is defined and item.password_key is string
           - item.password_key | trim | length > 0
           - item.connection_limit is defined and (item.connection_limit | string) is match('^[1-9][0-9]*$')
@@ -225,7 +237,7 @@
           - item.read_only.login is defined and item.read_only.login is string
           - item.read_only.login is match('^[a-z_][a-z0-9_]*$')
           - item.read_only.login is not match('^pg_')
-          - item.read_only.login not in (postgresql_hba_reserved_tokens + ['postgres'])
+          - item.read_only.login not in (postgresql_hba_reserved_tokens + ['postgres', 'prometheus'])
           - item.read_only.login != item.login
           - item.read_only.password_key is defined and item.read_only.password_key is string
           - item.read_only.password_key | trim | length > 0
@@ -237,8 +249,8 @@
           password key, connection limit, token_var, and read_only login,
           password key, and connection limit; identifiers must be safe
           PostgreSQL names, maintenance/template databases and HBA reserved
-          tokens are refused, and the postgres administrator is never an app
-          login
+          tokens are refused, and the postgres administrator and prometheus
+          exporter role are never app logins
       loop: "{{ postgresql_apps }}"
       loop_control:
         label: "{{ item.name | default('app') }}"
@@ -398,6 +410,232 @@
           - pgbackrest
         state: present
         install_recommends: false
+
+    - name: Install Prometheus exporters and D-Bus
+      ansible.builtin.apt:
+        name:
+          - dbus
+          - prometheus-node-exporter
+          - prometheus-postgres-exporter
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        install_recommends: false
+        policy_rc_d: 101
+      register: postgresql_node_exporter_packages
+
+    - name: Reload systemd after installing Prometheus exporters and D-Bus
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: postgresql_node_exporter_packages.changed
+
+    - name: Start the D-Bus system socket for Node Exporter
+      ansible.builtin.systemd_service:
+        name: dbus.socket
+        state: started
+
+    - name: Configure Prometheus Node Exporter and machine metrics admission
+      ansible.builtin.include_tasks: tasks/prometheus-node-exporter.yml
+      vars:
+        prometheus_node_exporter_listen_address: "{{ postgresql_listen_address }}"
+        prometheus_node_exporter_textfile_owner: postgres
+        prometheus_node_exporter_firewall_ports:
+          - 9100
+          - 9187
+
+    - name: Configure Prometheus PostgreSQL Exporter
+      ansible.builtin.copy:
+        dest: /etc/default/prometheus-postgres-exporter
+        owner: prometheus
+        group: prometheus
+        mode: "0640"
+        content: |
+          DATA_SOURCE_NAME='host=/run/postgresql user=prometheus dbname=postgres'
+          ARGS="--web.listen-address=127.0.0.1:19187"
+      notify: Restart Prometheus PostgreSQL Exporter
+
+    - name: Ensure the Prometheus PostgreSQL Exporter systemd drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/systemd/system/prometheus-postgres-exporter.service.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Add the Prometheus PostgreSQL Exporter systemd drop-in waiting for the network
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/prometheus-postgres-exporter.service.d/alexandria.conf
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Wants=network-online.target
+          After=network-online.target
+      register: postgresql_postgres_exporter_dropin
+      notify: Restart Prometheus PostgreSQL Exporter
+
+    - name: Write the PostgreSQL metrics front script
+      ansible.builtin.copy:
+        dest: /usr/local/sbin/alexandria-postgres-metrics-proxy
+        owner: root
+        group: root
+        mode: "0755"
+        content: |
+          #!/usr/bin/python3
+          import http.client
+          import sys
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from urllib.parse import urlsplit
+
+          LISTEN_ADDRESS = {{ postgresql_listen_address | to_json }}
+          LISTEN_PORT = 9187
+          UPSTREAM_ADDRESS = "127.0.0.1"
+          UPSTREAM_PORT = 19187
+
+
+          class MetricsHandler(BaseHTTPRequestHandler):
+              protocol_version = "HTTP/1.1"
+              server_version = "alexandria-postgres-metrics"
+              sys_version = ""
+
+              def log_message(self, format, *args):
+                  return
+
+              def send_body(self, status, content_type, body):
+                  self.send_response(status)
+                  self.send_header("Content-Type", content_type)
+                  self.send_header("Content-Length", str(len(body)))
+                  self.end_headers()
+                  if self.command != "HEAD":
+                      self.wfile.write(body)
+
+              def not_found(self):
+                  self.send_body(404, "text/plain; charset=utf-8", b"Not Found\n")
+
+              def proxy_metrics(self):
+                  if urlsplit(self.path).path != "/metrics":
+                      self.not_found()
+                      return
+                  if self.command not in ("GET", "HEAD"):
+                      self.not_found()
+                      return
+                  connection = None
+                  try:
+                      connection = http.client.HTTPConnection(
+                          UPSTREAM_ADDRESS, UPSTREAM_PORT, timeout=30
+                      )
+                      connection.request(
+                          "GET",
+                          "/metrics",
+                          headers={"Accept": self.headers.get("Accept", "*/*")},
+                      )
+                      response = connection.getresponse()
+                      status = response.status
+                      content_type = response.getheader(
+                          "Content-Type",
+                          "text/plain; version=0.0.4; charset=utf-8",
+                      )
+                      body = response.read()
+                  except Exception:
+                      self.send_body(
+                          502,
+                          "text/plain; charset=utf-8",
+                          b"PostgreSQL metrics upstream unavailable\n",
+                      )
+                      return
+                  finally:
+                      if connection is not None:
+                          connection.close()
+                  self.send_body(status, content_type, body)
+
+              do_GET = proxy_metrics
+              do_HEAD = proxy_metrics
+
+              def do_POST(self):
+                  self.not_found()
+
+              def do_PUT(self):
+                  self.not_found()
+
+              def do_DELETE(self):
+                  self.not_found()
+
+              def do_PATCH(self):
+                  self.not_found()
+
+              def do_OPTIONS(self):
+                  self.not_found()
+
+
+          class MetricsServer(ThreadingHTTPServer):
+              allow_reuse_address = True
+              daemon_threads = True
+
+
+          def main():
+              server = MetricsServer((LISTEN_ADDRESS, LISTEN_PORT), MetricsHandler)
+              try:
+                  server.serve_forever()
+              except KeyboardInterrupt:
+                  pass
+              finally:
+                  server.server_close()
+              return 0
+
+
+          if __name__ == "__main__":
+              sys.exit(main())
+      notify: Restart PostgreSQL metrics proxy
+
+    - name: Write the PostgreSQL metrics front service unit
+      ansible.builtin.copy:
+        dest: /etc/systemd/system/alexandria-postgres-metrics-proxy.service
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          [Unit]
+          Description=PostgreSQL metrics front for Prometheus
+          Wants=network-online.target
+          After=network-online.target
+          Wants=prometheus-postgres-exporter.service
+          After=prometheus-postgres-exporter.service
+
+          [Service]
+          Type=simple
+          User=prometheus
+          Group=prometheus
+          ExecStart=/usr/local/sbin/alexandria-postgres-metrics-proxy
+          Restart=on-failure
+          NoNewPrivileges=true
+
+          [Install]
+          WantedBy=multi-user.target
+      register: postgresql_postgres_metrics_proxy_unit
+      notify: Restart PostgreSQL metrics proxy
+
+    - name: Reload systemd after installing the Prometheus PostgreSQL Exporter drop-in
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: >-
+        postgresql_postgres_exporter_dropin.changed or
+        postgresql_postgres_metrics_proxy_unit.changed
+
+    - name: Enable and start Prometheus PostgreSQL Exporter
+      ansible.builtin.systemd_service:
+        name: prometheus-postgres-exporter.service
+        enabled: true
+        state: started
+
+    - name: Enable and start the PostgreSQL metrics front
+      ansible.builtin.systemd_service:
+        name: alexandria-postgres-metrics-proxy.service
+        enabled: true
+        state: started
+
+    - name: Apply pending Prometheus exporter handlers
+      ansible.builtin.meta: flush_handlers
 
     - name: Ensure the en_US.UTF-8 locale is configured
       ansible.builtin.lineinfile:
@@ -1032,6 +1270,7 @@
           import struct
           import subprocess
           import sys
+          import tempfile
           import time
           import urllib.parse
 
@@ -1046,6 +1285,16 @@
           LOGICAL_DUMP_ROOT = "/srv/pgbackrest/logical"
           NFS_SERVER = {{ postgresql_backup_share_server | to_json }}
           URL_FILE = "/etc/alexandria/healthchecks-url"
+          METRICS_FILE = "/var/lib/alexandria/metrics/health.prom"
+          CHECK_NAMES = [
+              "mounts",
+              "postgresql",
+              "archive",
+              "backup",
+              "logical_dump",
+              "capacity",
+              "tls",
+          ]
 
           PG_ARCHIVE_STATUS_DIR = os.path.join(PGDATA_DIR, "pg_wal", "archive_status")
           ARCHIVE_MAX_AGE_SECONDS = 15 * 60
@@ -1450,27 +1699,58 @@
               except Exception:
                   return False
 
+          def write_metrics(results):
+              timestamp = int(time.time())
+              lines = []
+              for name in CHECK_NAMES:
+                  value = 1 if results.get(name) else 0
+                  lines.append('alexandria_health_check_ok{check="%s"} %d\n' % (name, value))
+              lines.append("alexandria_health_check_timestamp_seconds %d\n" % timestamp)
+              content = "".join(lines)
+              temporary = None
+              try:
+                  directory = os.path.dirname(METRICS_FILE)
+                  with tempfile.NamedTemporaryFile(
+                      mode="w",
+                      encoding="utf-8",
+                      dir=directory,
+                      prefix=".health.",
+                      delete=False,
+                  ) as handle:
+                      temporary = handle.name
+                      handle.write(content)
+                  os.chmod(temporary, 0o644)
+                  os.replace(temporary, METRICS_FILE)
+                  temporary = None
+              except BaseException:
+                  pass
+              finally:
+                  if temporary is not None:
+                      try:
+                          os.unlink(temporary)
+                      except Exception:
+                          pass
+
           def main():
               try:
                   url = read_url()
               except Exception:
                   sys.stderr.write("alexandria-healthcheck: invalid Healthchecks.io ping URL\n")
                   return 2
+              results = {name: False for name in CHECK_NAMES}
               try:
                   nfs_ok = safe(nfs_reachable)
-                  healthy = all(
-                      [
-                          safe(lambda: mounts_ok(nfs_ok)),
-                          safe(postgresql_ok),
-                          safe(archive_ok),
-                          safe(backup_ok) if nfs_ok else False,
-                          safe(logical_dump_ok) if nfs_ok else False,
-                          safe(lambda: capacity_ok(nfs_ok)),
-                          safe(tls_ok),
-                      ]
-                  )
+                  results["mounts"] = safe(lambda: mounts_ok(nfs_ok))
+                  results["postgresql"] = safe(postgresql_ok)
+                  results["archive"] = safe(archive_ok)
+                  results["backup"] = safe(backup_ok) if nfs_ok else False
+                  results["logical_dump"] = safe(logical_dump_ok) if nfs_ok else False
+                  results["capacity"] = safe(lambda: capacity_ok(nfs_ok))
+                  results["tls"] = safe(tls_ok)
+                  healthy = all(results.values())
               except BaseException:
                   healthy = False
+              write_metrics(results)
               try:
                   send_ping(url, bool(healthy))
               except Exception:
@@ -1991,6 +2271,485 @@
         loop_var: connect_state
         label: "{{ connect_state.app.database }}"
       when: connect_state.stdout | trim == 'needs_reconcile'
+
+    - name: Read existing Prometheus exporter role attributes
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - |
+            SELECT CASE
+              WHEN NOT EXISTS (
+                SELECT 1 FROM pg_authid WHERE rolname = 'prometheus'
+              ) THEN 'missing'
+              WHEN EXISTS (
+                SELECT 1 FROM pg_authid
+                WHERE rolname = 'prometheus'
+                  AND rolcanlogin
+                  AND NOT rolsuper
+                  AND NOT rolcreatedb
+                  AND NOT rolcreaterole
+                  AND NOT rolinherit
+                  AND NOT rolreplication
+                  AND NOT rolbypassrls
+                  AND rolconnlimit = 3
+                  AND rolpassword IS NULL
+              ) THEN 'ok'
+              ELSE 'needs_reconcile'
+            END
+      become_user: postgres
+      register: postgresql_prometheus_role_state
+      check_mode: false
+      changed_when: false
+      no_log: true
+
+    - name: Create the Prometheus exporter role
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            CREATE ROLE prometheus LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+            NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 3
+      become_user: postgres
+      when: postgresql_prometheus_role_state.stdout | trim == 'missing'
+
+    - name: Reconcile Prometheus exporter role attributes and connection limit
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            ALTER ROLE prometheus LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE
+            NOINHERIT NOREPLICATION NOBYPASSRLS CONNECTION LIMIT 3 PASSWORD NULL
+      become_user: postgres
+      when: postgresql_prometheus_role_state.stdout | trim == 'needs_reconcile'
+
+    - name: Read conflicting Prometheus exporter role memberships
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - |
+            SELECT CASE WHEN EXISTS (
+              SELECT 1 FROM pg_auth_members m
+              JOIN pg_roles granted ON granted.oid = m.roleid
+              JOIN pg_roles member ON member.oid = m.member
+              WHERE member.rolname = 'prometheus'
+                AND granted.rolname <> 'pg_monitor'
+            ) THEN 'needs_revoke' ELSE 'ok' END
+      become_user: postgres
+      register: postgresql_prometheus_membership_states
+      check_mode: false
+      changed_when: false
+
+    - name: Revoke conflicting Prometheus exporter role memberships
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - |
+            DO $do$
+            DECLARE
+              r record;
+            BEGIN
+              FOR r IN
+                SELECT
+                  granted.rolname AS granted_name,
+                  grantor.rolname AS grantor_name
+                FROM pg_auth_members m
+                JOIN pg_roles granted ON granted.oid = m.roleid
+                JOIN pg_roles member ON member.oid = m.member
+                JOIN pg_roles grantor ON grantor.oid = m.grantor
+                WHERE member.rolname = 'prometheus'
+                  AND granted.rolname <> 'pg_monitor'
+              LOOP
+                EXECUTE format(
+                  'REVOKE %I FROM %I GRANTED BY %I CASCADE',
+                  r.granted_name,
+                  'prometheus',
+                  r.grantor_name
+                );
+              END LOOP;
+            END
+            $do$;
+      become_user: postgres
+      when: postgresql_prometheus_membership_states.stdout | trim == 'needs_revoke'
+
+    - name: Read Prometheus exporter pg_monitor membership
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - |
+            SELECT CASE WHEN (
+              SELECT count(*)
+              FROM pg_auth_members m
+              JOIN pg_roles granted ON granted.oid = m.roleid
+              JOIN pg_roles member ON member.oid = m.member
+              WHERE granted.rolname = 'pg_monitor'
+                AND member.rolname = 'prometheus'
+            ) = 1 AND EXISTS (
+              SELECT 1
+              FROM pg_auth_members m
+              JOIN pg_roles granted ON granted.oid = m.roleid
+              JOIN pg_roles member ON member.oid = m.member
+              JOIN pg_roles grantor ON grantor.oid = m.grantor
+              WHERE granted.rolname = 'pg_monitor'
+                AND member.rolname = 'prometheus'
+                AND grantor.rolname = 'postgres'
+                AND m.inherit_option
+                AND m.set_option
+                AND NOT m.admin_option
+            ) THEN 'ok' ELSE 'needs_reconcile' END
+      become_user: postgres
+      register: postgresql_prometheus_pg_monitor_state
+      check_mode: false
+      changed_when: false
+
+    - name: Revoke non-conforming Prometheus exporter pg_monitor memberships
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - |
+            DO $do$
+            DECLARE
+              r record;
+            BEGIN
+              FOR r IN
+                SELECT grantor.rolname AS grantor_name
+                FROM pg_auth_members m
+                JOIN pg_roles granted ON granted.oid = m.roleid
+                JOIN pg_roles member ON member.oid = m.member
+                JOIN pg_roles grantor ON grantor.oid = m.grantor
+                WHERE granted.rolname = 'pg_monitor'
+                  AND member.rolname = 'prometheus'
+                  AND NOT (
+                    grantor.rolname = 'postgres'
+                    AND m.inherit_option
+                    AND m.set_option
+                    AND NOT m.admin_option
+                  )
+              LOOP
+                EXECUTE format(
+                  'REVOKE pg_monitor FROM prometheus GRANTED BY %I CASCADE',
+                  r.grantor_name
+                );
+              END LOOP;
+            END
+            $do$;
+      become_user: postgres
+      when: postgresql_prometheus_pg_monitor_state.stdout | trim == 'needs_reconcile'
+
+    - name: Grant pg_monitor to the Prometheus exporter role
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - >-
+            GRANT pg_monitor TO prometheus
+            WITH INHERIT TRUE, SET TRUE, ADMIN FALSE
+      become_user: postgres
+      when: postgresql_prometheus_pg_monitor_state.stdout | trim == 'needs_reconcile'
+
+    - name: Read databases owned by the Prometheus exporter role
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - |
+            SELECT coalesce(string_agg(datname, E'\n' ORDER BY datname), '')
+            FROM pg_database
+            WHERE datdba = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus')
+      become_user: postgres
+      register: postgresql_prometheus_owned_databases
+      check_mode: false
+      changed_when: false
+
+    - name: Reassign databases owned by the Prometheus exporter role to postgres
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - |
+            DO $do$
+            DECLARE
+              r record;
+            BEGIN
+              FOR r IN
+                SELECT datname
+                FROM pg_database
+                WHERE datdba = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus')
+              LOOP
+                EXECUTE format('ALTER DATABASE %I OWNER TO postgres', r.datname);
+              END LOOP;
+            END
+            $do$;
+      become_user: postgres
+      when: postgresql_prometheus_owned_databases.stdout | trim != ''
+
+    - name: Read tablespaces owned by the Prometheus exporter role
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - |
+            SELECT coalesce(string_agg(spcname, E'\n' ORDER BY spcname), '')
+            FROM pg_tablespace
+            WHERE spcowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus')
+      become_user: postgres
+      register: postgresql_prometheus_owned_tablespaces
+      check_mode: false
+      changed_when: false
+
+    - name: Reassign tablespaces owned by the Prometheus exporter role to postgres
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -c
+          - |
+            DO $do$
+            DECLARE
+              r record;
+            BEGIN
+              FOR r IN
+                SELECT spcname
+                FROM pg_tablespace
+                WHERE spcowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus')
+              LOOP
+                EXECUTE format('ALTER TABLESPACE %I OWNER TO postgres', r.spcname);
+              END LOOP;
+            END
+            $do$;
+      become_user: postgres
+      when: postgresql_prometheus_owned_tablespaces.stdout | trim != ''
+
+    - name: Read connectable databases for Prometheus exporter ownership reconciliation
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - |
+            SELECT datname
+            FROM pg_database
+            WHERE datallowconn
+            ORDER BY datname
+      become_user: postgres
+      register: postgresql_prometheus_connectable_databases
+      check_mode: false
+      changed_when: false
+
+    - name: Initialize Prometheus exporter object ownership targets
+      ansible.builtin.set_fact:
+        postgresql_prometheus_reassign_targets: []
+
+    - name: Add databases to Prometheus exporter object ownership targets
+      ansible.builtin.set_fact:
+        postgresql_prometheus_reassign_targets: >-
+          {{ postgresql_prometheus_reassign_targets + [{
+            'database': item,
+            'owner': (
+              postgresql_apps
+              | selectattr('database', 'equalto', item)
+              | map(attribute='login')
+              | list
+              | first
+              | default('postgres')
+            )
+          }] }}
+      loop: "{{ postgresql_prometheus_connectable_databases.stdout_lines }}"
+      loop_control:
+        label: "{{ item }}"
+      when: item | trim | length > 0
+
+    - name: Read objects owned by the Prometheus exporter role
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - "{{ reassign_target.database }}"
+          - -Atc
+          - |
+            SELECT CASE WHEN EXISTS (
+              SELECT 1 FROM pg_shdepend d
+              JOIN pg_roles r ON r.oid = d.refobjid
+              WHERE d.refclassid = 'pg_authid'::regclass
+                AND d.deptype = 'o'
+                AND r.rolname = 'prometheus'
+                AND d.dbid = (
+                  SELECT oid FROM pg_database WHERE datname = current_database()
+                )
+            ) OR EXISTS (
+              SELECT 1 FROM pg_namespace n
+              WHERE n.nspowner = r.oid
+                AND n.nspname NOT LIKE 'pg_%'
+                AND n.nspname <> 'information_schema'
+            ) OR EXISTS (
+              SELECT 1
+              FROM pg_class c
+              JOIN pg_namespace n ON n.oid = c.relnamespace
+              WHERE c.relowner = r.oid
+                AND n.nspname NOT LIKE 'pg_%'
+                AND n.nspname <> 'information_schema'
+                AND c.relkind IN ('r', 'p', 'v', 'm', 'S', 'f')
+            ) OR EXISTS (
+              SELECT 1
+              FROM pg_proc p
+              JOIN pg_namespace n ON n.oid = p.pronamespace
+              WHERE p.proowner = r.oid
+                AND n.nspname NOT LIKE 'pg_%'
+                AND n.nspname <> 'information_schema'
+            ) OR EXISTS (
+              SELECT 1
+              FROM pg_type t
+              JOIN pg_namespace n ON n.oid = t.typnamespace
+              WHERE t.typowner = r.oid
+                AND n.nspname NOT LIKE 'pg_%'
+                AND n.nspname <> 'information_schema'
+            ) OR EXISTS (
+              SELECT 1 FROM pg_largeobject_metadata l
+              WHERE l.lomowner = r.oid
+            ) THEN 'needs_reconcile' ELSE 'ok' END
+            FROM pg_roles r
+            WHERE r.rolname = 'prometheus'
+      become_user: postgres
+      register: postgresql_prometheus_owned_objects
+      check_mode: false
+      changed_when: false
+      loop: "{{ postgresql_prometheus_reassign_targets }}"
+      loop_control:
+        loop_var: reassign_target
+        label: "{{ reassign_target.database }}"
+
+    - name: Reassign objects owned by the Prometheus exporter role
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - "{{ owned_object_state.reassign_target.database }}"
+          - -c
+          - >-
+            REASSIGN OWNED BY prometheus TO
+            "{{ owned_object_state.reassign_target.owner }}"
+      become_user: postgres
+      loop: "{{ postgresql_prometheus_owned_objects.results }}"
+      loop_control:
+        loop_var: owned_object_state
+        label: "{{ owned_object_state.reassign_target.database }}"
+      when: owned_object_state.stdout | trim == 'needs_reconcile'
+
+    - name: Read remaining Prometheus exporter object ownership across all databases
+      ansible.builtin.command:
+        argv:
+          - psql
+          - -X
+          - -v
+          - ON_ERROR_STOP=1
+          - -d
+          - postgres
+          - -Atc
+          - |
+            SELECT coalesce(string_agg(name, ', ' ORDER BY name), '')
+            FROM (
+              SELECT DISTINCT
+                d.datname || CASE
+                  WHEN d.datallowconn THEN ''
+                  ELSE ' (connections disallowed)'
+                END AS name
+              FROM pg_shdepend s
+              JOIN pg_database d ON d.oid = s.dbid
+              WHERE s.refclassid = 'pg_authid'::regclass
+                AND s.refobjid = (
+                  SELECT oid FROM pg_roles WHERE rolname = 'prometheus'
+                )
+                AND s.deptype = 'o'
+                AND s.dbid <> 0
+            ) remaining
+      become_user: postgres
+      register: postgresql_prometheus_remaining_owned_databases
+      check_mode: false
+      changed_when: false
+
+    - name: Fail when the Prometheus exporter role still owns objects in unrepaired databases
+      ansible.builtin.fail:
+        msg: >-
+          The prometheus exporter role still owns objects in database(s)
+          {{ postgresql_prometheus_remaining_owned_databases.stdout | trim }}.
+          Those databases could not be connected to for ownership repair; assign
+          their objects away from prometheus manually.
+      when: postgresql_prometheus_remaining_owned_databases.stdout | trim != ''
 
     - name: Read read-only login role memberships
       ansible.builtin.command:
@@ -2545,4 +3304,19 @@
     - name: Restart PostgreSQL
       ansible.builtin.systemd_service:
         name: "{{ postgresql_service }}"
+        state: restarted
+
+    - name: Restart Prometheus Node Exporter
+      ansible.builtin.systemd_service:
+        name: prometheus-node-exporter.service
+        state: restarted
+
+    - name: Restart Prometheus PostgreSQL Exporter
+      ansible.builtin.systemd_service:
+        name: prometheus-postgres-exporter.service
+        state: restarted
+
+    - name: Restart PostgreSQL metrics proxy
+      ansible.builtin.systemd_service:
+        name: alexandria-postgres-metrics-proxy.service
         state: restarted
