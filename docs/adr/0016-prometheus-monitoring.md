@@ -109,4 +109,5 @@ Alertmanager have no sign-in and are reached by port-forward.
   non-goal, and `alexandria-platform` owns the monitoring stack.
 - Hubble metrics, logs, and metrics from `db01` and `obj01` are not part of this
   decision. [ADR 0021](0021-metrics-from-db01-and-obj01.md) adds the metrics from
-  `db01` and `obj01`. `NET-03` is unchanged.
+  `db01` and `obj01`. [ADR 0022](0022-hubble-metrics.md) adds Hubble metrics and
+  changes `NET-03`.
