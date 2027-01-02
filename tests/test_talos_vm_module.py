@@ -188,7 +188,7 @@ class TalosVmModuleTests(unittest.TestCase):
         self.assertNotIn("0.0.0.0/0", self.module_main)
         self.assertNotIn("::/0", self.module_main)
 
-    def test_root_passes_exactly_five_firewall_sources(self) -> None:
+    def test_root_passes_exactly_six_firewall_sources(self) -> None:
         root = without_comments(read(ROOT_MAIN))
         module = block(root, 'module "talos_vm"')
         self.assertEqual(
@@ -207,6 +207,7 @@ class TalosVmModuleTests(unittest.TestCase):
                     "192.168.0.10/32",
                     "192.168.0.11/32",
                     "192.168.0.12/32",
+                    "192.168.0.17/32",
                     "192.168.0.100/32",
                     "10.42.0.0/16",
                 ]

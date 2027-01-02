@@ -1,0 +1,532 @@
+---
+- name: Install the Control machine tools
+  hosts: control
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: Refuse to run on any machine other than control01 or control01-temp
+      ansible.builtin.assert:
+        that:
+          - "(lookup('pipe', 'hostname') | trim) in control_machine_allowed_hostnames"
+        fail_msg: >-
+          Refusing to run: this playbook is only for
+          {{ control_machine_allowed_hostnames | join(' or ') }};
+          the hostname is {{ lookup('pipe', 'hostname') | trim }}.
+        quiet: true
+
+    - name: Gather the control machine facts
+      ansible.builtin.setup:
+      become: false
+
+    - name: Install the Debian packages for the control machine
+      ansible.builtin.apt:
+        name: "{{ control_debian_packages }}"
+        state: present
+        update_cache: true
+        cache_valid_time: 3600
+        install_recommends: false
+
+    - name: Ensure the tool download directory exists
+      ansible.builtin.file:
+        path: "{{ control_download_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Download the pinned direct binaries
+      ansible.builtin.get_url:
+        url: "{{ item.url }}"
+        dest: "{{ control_download_dir }}/{{ item.name }}"
+        checksum: "sha256:{{ item.sha256 }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: "{{ control_direct_binaries }}"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Download the pinned Helm archive
+      ansible.builtin.get_url:
+        url: "{{ control_helm_download_url }}"
+        dest: "{{ control_download_dir }}/helm-v{{ control_helm_version }}-linux-amd64.tar.gz"
+        checksum: "sha256:{{ control_helm_sha256 }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Download the pinned Bitwarden Secrets Manager archive
+      ansible.builtin.get_url:
+        url: "{{ control_bws_download_url }}"
+        dest: "{{ control_download_dir }}/bws-x86_64-unknown-linux-gnu-{{ control_bws_version }}.zip"
+        checksum: "sha256:{{ control_bws_sha256 }}"
+        owner: root
+        group: root
+        mode: "0644"
+
+    # Always unpack the freshly checksum-verified archives, never an earlier
+    # extraction. The final copy step stays idempotent because it compares the
+    # installed binary with the newly extracted one.
+    - name: Remove the previous Helm extraction
+      ansible.builtin.file:
+        path: "{{ control_helm_extract_dir }}"
+        state: absent
+      changed_when: false
+
+    - name: Ensure the Helm extraction directory exists
+      ansible.builtin.file:
+        path: "{{ control_helm_extract_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      changed_when: false
+
+    - name: Extract the pinned Helm binary from the verified archive
+      ansible.builtin.unarchive:
+        src: "{{ control_download_dir }}/helm-v{{ control_helm_version }}-linux-amd64.tar.gz"
+        dest: "{{ control_helm_extract_dir }}"
+        remote_src: true
+      changed_when: false
+
+    - name: Remove the previous Bitwarden Secrets Manager extraction
+      ansible.builtin.file:
+        path: "{{ control_bws_extract_dir }}"
+        state: absent
+      changed_when: false
+
+    - name: Ensure the Bitwarden Secrets Manager extraction directory exists
+      ansible.builtin.file:
+        path: "{{ control_bws_extract_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+      changed_when: false
+
+    - name: Extract the pinned Bitwarden Secrets Manager binary from the verified archive
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -m
+          - zipfile
+          - -e
+          - "{{ control_download_dir }}/bws-x86_64-unknown-linux-gnu-{{ control_bws_version }}.zip"
+          - "{{ control_bws_extract_dir }}"
+      changed_when: false
+
+    - name: Install the verified tools in /usr/local/bin
+      ansible.builtin.copy:
+        src: "{{ item.src }}"
+        dest: "{{ control_tool_install_dir }}/{{ item.name }}"
+        remote_src: true
+        owner: root
+        group: root
+        mode: "0755"
+      loop:
+        - name: talosctl
+          src: "{{ control_download_dir }}/talosctl"
+        - name: kubectl
+          src: "{{ control_download_dir }}/kubectl"
+        - name: helm
+          src: "{{ control_helm_extract_dir }}/linux-amd64/helm"
+        - name: argocd
+          src: "{{ control_download_dir }}/argocd"
+        - name: bws
+          src: "{{ control_bws_extract_dir }}/bws"
+      loop_control:
+        label: "{{ item.name }}"
+
+    - name: Inspect whether the recovery share is mounted
+      ansible.builtin.command:
+        argv:
+          - findmnt
+          - --mountpoint
+          - "{{ control_recovery_share_mount_path }}"
+          - --noheadings
+          - --output
+          - SOURCE,FSTYPE
+      register: control_recovery_mount
+      changed_when: false
+      failed_when: false
+
+    - name: Record the active recovery share mount fields
+      ansible.builtin.set_fact:
+        control_recovery_mount_fields: >-
+          {{ control_recovery_mount.stdout.split()
+             if control_recovery_mount.rc == 0 else [] }}
+
+    - name: Require an existing recovery mount to match the configured export
+      ansible.builtin.assert:
+        that:
+          - control_recovery_mount_fields | length == 2
+          - >-
+            control_recovery_mount_fields[0] ==
+            control_recovery_share_server ~ ':' ~ control_recovery_share_path
+          - control_recovery_mount_fields[1] == control_recovery_share_fstype
+        fail_msg: >-
+          Refusing to continue: {{ control_recovery_share_mount_path }} is
+          mounted from a different source or filesystem type. Found
+          {{ control_recovery_mount.stdout | trim or 'unreadable output' }}; the
+          configured recovery export is
+          {{ control_recovery_share_server }}:{{ control_recovery_share_path }}
+          with filesystem type {{ control_recovery_share_fstype }}. Unmount or
+          correct the existing mount, then run this playbook again. The
+          firewall has not been changed.
+        quiet: true
+      when: control_recovery_mount.rc == 0
+
+    - name: Ensure the recovery share mountpoint exists
+      ansible.builtin.file:
+        path: "{{ control_recovery_share_mount_path }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0700"
+      when: control_recovery_mount.rc != 0
+
+    - name: Persist the recovery share mount in /etc/fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        regexp: '^\S+\s+{{ control_recovery_share_mount_path | regex_escape }}\s+'
+        line: >-
+          {{ control_recovery_share_server }}:{{ control_recovery_share_path }}
+          {{ control_recovery_share_mount_path }}
+          {{ control_recovery_share_fstype }}
+          {{ control_recovery_share_options }} 0 0
+        owner: root
+        group: root
+        mode: "0644"
+        create: true
+
+    - name: Mount the recovery share
+      ansible.builtin.command:
+        argv:
+          - mount
+          - "{{ control_recovery_share_mount_path }}"
+      when: control_recovery_mount.rc != 0
+
+    - name: Ensure the APT keyring directory exists
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Install the OpenTofu archive signing key
+      ansible.builtin.get_url:
+        url: https://get.opentofu.org/opentofu.gpg
+        dest: /etc/apt/keyrings/opentofu.gpg
+        owner: root
+        group: root
+        mode: "0644"
+      register: control_opentofu_archive_key
+
+    - name: Install the OpenTofu repository signing key
+      ansible.builtin.get_url:
+        url: https://packages.opentofu.org/opentofu/tofu/gpgkey
+        dest: /etc/apt/keyrings/opentofu-repo.asc
+        owner: root
+        group: root
+        mode: "0644"
+      register: control_opentofu_repository_key
+
+    - name: Add the OpenTofu APT repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/opentofu.list
+        content: |
+          deb [signed-by=/etc/apt/keyrings/opentofu.gpg,/etc/apt/keyrings/opentofu-repo.asc] https://packages.opentofu.org/opentofu/tofu/any/ any main
+        owner: root
+        group: root
+        mode: "0644"
+      register: control_opentofu_repository
+
+    - name: Install the Tailscale repository signing key
+      ansible.builtin.get_url:
+        url: https://pkgs.tailscale.com/stable/debian/trixie.noarmor.gpg
+        dest: /usr/share/keyrings/tailscale-archive-keyring.gpg
+        owner: root
+        group: root
+        mode: "0644"
+      register: control_tailscale_key
+
+    - name: Add the Tailscale APT repository
+      ansible.builtin.copy:
+        dest: /etc/apt/sources.list.d/tailscale.list
+        content: |
+          deb [signed-by=/usr/share/keyrings/tailscale-archive-keyring.gpg] https://pkgs.tailscale.com/stable/debian trixie main
+        owner: root
+        group: root
+        mode: "0644"
+      register: control_tailscale_repository
+
+    - name: Refresh the APT cache after adding package repositories
+      ansible.builtin.apt:
+        update_cache: true
+      when: >-
+        control_opentofu_archive_key.changed or
+        control_opentofu_repository_key.changed or
+        control_opentofu_repository.changed or
+        control_tailscale_key.changed or
+        control_tailscale_repository.changed
+
+    - name: Read the installed OpenTofu package version
+      ansible.builtin.command:
+        argv:
+          - dpkg-query
+          - -W
+          - -f=${Version}
+          - tofu
+      register: control_tofu_installed
+      changed_when: false
+      failed_when: false
+
+    - name: Allow replacing a different OpenTofu version
+      ansible.builtin.dpkg_selections:
+        name: tofu
+        selection: install
+      when:
+        - control_tofu_installed.rc == 0
+        - (control_tofu_installed.stdout | trim) != control_tofu_version
+
+    - name: Install the pinned OpenTofu package
+      ansible.builtin.apt:
+        name: "tofu={{ control_tofu_version }}"
+        state: present
+        allow_downgrade: true
+        install_recommends: false
+      when: >-
+        control_tofu_installed.rc != 0 or
+        (control_tofu_installed.stdout | trim) != control_tofu_version
+
+    - name: Hold the pinned OpenTofu package
+      ansible.builtin.dpkg_selections:
+        name: tofu
+        selection: hold
+
+    - name: Install Tailscale
+      ansible.builtin.apt:
+        name: tailscale
+        state: present
+        install_recommends: false
+
+    - name: Create the Ansible virtual environment
+      ansible.builtin.command:
+        argv:
+          - python3
+          - -m
+          - venv
+          - "{{ control_ansible_venv }}"
+        creates: "{{ control_ansible_venv }}/bin/python"
+      become: false
+
+    - name: Install the pinned Ansible Python packages
+      ansible.builtin.pip:
+        name:
+          - "ansible-core=={{ control_ansible_core_version }}"
+          - "kubernetes=={{ control_kubernetes_python_version }}"
+        virtualenv: "{{ control_ansible_venv }}"
+        state: present
+      become: false
+
+    - name: Ensure the Ansible collections directory exists
+      ansible.builtin.file:
+        path: "{{ control_ansible_collections }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Read the Ansible requirements checksum
+      ansible.builtin.stat:
+        path: "{{ control_ansible_requirements }}"
+        checksum_algorithm: sha256
+      register: control_ansible_requirements_checksum
+
+    - name: Check for the installed Ansible collections marker
+      ansible.builtin.stat:
+        path: "{{ control_ansible_collections_marker }}"
+      register: control_ansible_collections_marker_file
+
+    - name: Read the installed Ansible collections marker
+      ansible.builtin.slurp:
+        src: "{{ control_ansible_collections_marker }}"
+      register: control_ansible_collections_marker_content
+      when: control_ansible_collections_marker_file.stat.exists
+
+    - name: Install the pinned Ansible collections
+      ansible.builtin.command:
+        argv:
+          - "{{ control_ansible_venv }}/bin/ansible-galaxy"
+          - collection
+          - install
+          - --no-deps
+          - --requirements-file
+          - "{{ control_ansible_requirements }}"
+          - --collections-path
+          - "{{ control_ansible_collections }}"
+      when: >-
+        not control_ansible_collections_marker_file.stat.exists or
+        ((control_ansible_collections_marker_content.content | default('')
+          | b64decode | trim) != control_ansible_requirements_checksum.stat.checksum)
+
+    - name: Record the installed Ansible collections requirements checksum
+      ansible.builtin.copy:
+        dest: "{{ control_ansible_collections_marker }}"
+        content: "{{ control_ansible_requirements_checksum.stat.checksum }}\n"
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Link the Ansible commands in /usr/local/bin
+      ansible.builtin.file:
+        src: "{{ control_ansible_venv }}/bin/{{ item }}"
+        dest: "{{ control_tool_install_dir }}/{{ item }}"
+        state: link
+        force: true
+      loop: "{{ control_ansible_commands }}"
+      loop_control:
+        label: "{{ item }}"
+
+    - name: Read the tailscale backend state
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - status
+          - --json
+      register: control_tailscale_status
+      changed_when: false
+      failed_when: false
+
+    - name: Assume tailscale is not running until its status is parsed
+      ansible.builtin.set_fact:
+        control_tailscale_backend_state: ""
+
+    - name: Read the tailscale backend state name
+      block:
+        - name: Parse the tailscale status JSON
+          ansible.builtin.set_fact:
+            control_tailscale_backend_state: >-
+              {{ (control_tailscale_status.stdout | from_json).BackendState
+                 | default('') }}
+          when: control_tailscale_status.rc == 0
+      rescue:
+        - name: Treat unreadable tailscale status output as not running
+          ansible.builtin.set_fact:
+            control_tailscale_backend_state: ""
+
+    - name: Require tailscale to be running before closing the LAN
+      ansible.builtin.assert:
+        that:
+          - control_tailscale_backend_state == 'Running'
+        fail_msg: >-
+          Tailscale is not running (BackendState is
+          {{ control_tailscale_backend_state or 'unknown' }}). Join the tailnet
+          and run this playbook again. The firewall has not been changed.
+        quiet: true
+
+    - name: Read the tailscale IPv4 addresses
+      ansible.builtin.command:
+        argv:
+          - tailscale
+          - ip
+          - -4
+      register: control_tailscale_ipv4
+      changed_when: false
+      failed_when: false
+
+    - name: Record the SSH connection that invoked the playbook
+      ansible.builtin.set_fact:
+        control_ssh_connection_fields: >-
+          {{ (lookup('env', 'SSH_CONNECTION') | default('', true)).split() }}
+
+    - name: Require the playbook to run from a tailnet SSH session
+      ansible.builtin.assert:
+        that:
+          - control_tailscale_ipv4.rc == 0
+          - control_ssh_connection_fields | length == 4
+          - >-
+            control_ssh_connection_fields[2] in
+            control_tailscale_ipv4.stdout.split()
+        fail_msg: >-
+          Refusing to close the LAN: this playbook must be run from an SSH
+          session that reached this machine over the tailnet, so a working
+          operator route exists. Open a tailnet SSH session and run this
+          playbook again from it. The firewall has not been changed.
+        quiet: true
+
+    - name: Install the firewall and unattended-upgrades
+      ansible.builtin.apt:
+        name:
+          - ufw
+          - unattended-upgrades
+        state: present
+        install_recommends: false
+
+    - name: Ensure the sshd configuration drop-in directory exists
+      ansible.builtin.file:
+        path: /etc/ssh/sshd_config.d
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Configure SSH to accept keys only
+      ansible.builtin.copy:
+        dest: "{{ control_sshd_config }}"
+        content: |
+          PasswordAuthentication no
+          KbdInteractiveAuthentication no
+          PermitRootLogin no
+          PubkeyAuthentication yes
+          AllowTcpForwarding yes
+        owner: root
+        group: root
+        mode: "0644"
+      notify: Reload sshd
+
+    - name: Validate the sshd configuration
+      ansible.builtin.command:
+        argv:
+          - sshd
+          - -t
+      changed_when: false
+
+    - name: Reload sshd after validating its configuration
+      ansible.builtin.meta: flush_handlers
+
+    - name: Enable periodic security updates
+      ansible.builtin.copy:
+        dest: /etc/apt/apt.conf.d/20auto-upgrades
+        content: |
+          APT::Periodic::Update-Package-Lists "1";
+          APT::Periodic::Unattended-Upgrade "1";
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Disable automatic restarts for unattended upgrades
+      ansible.builtin.copy:
+        dest: "{{ control_unattended_reboot_config }}"
+        content: |
+          Unattended-Upgrade::Automatic-Reboot "false";
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Enable the unattended-upgrades timer
+      ansible.builtin.systemd_service:
+        name: apt-daily-upgrade.timer
+        enabled: true
+        state: started
+
+    - name: Apply the tailnet-only firewall
+      ansible.builtin.include_tasks: tasks/control-machine-firewall.yml
+
+  handlers:
+    - name: Reload sshd
+      ansible.builtin.systemd_service:
+        name: ssh
+        state: reloaded

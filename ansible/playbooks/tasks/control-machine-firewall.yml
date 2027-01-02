@@ -1,0 +1,59 @@
+---
+- name: Read the existing UFW rules
+  ansible.builtin.command:
+    argv:
+      - ufw
+      - show
+      - added
+  register: control_ufw_existing_rules
+  changed_when: false
+
+- name: List the existing UFW rule lines
+  ansible.builtin.set_fact:
+    control_ufw_rule_lines: >-
+      {{ control_ufw_existing_rules.stdout_lines
+         | reject('match', '^(Added user rules.*|\(None\)|)$') | list }}
+
+- name: Check whether any existing UFW rule is not the tailnet SSH rule
+  ansible.builtin.set_fact:
+    control_ufw_rules_need_reset: >-
+      {{ (control_ufw_rule_lines | length) > 1 or
+         ((control_ufw_rule_lines | length) == 1 and
+          not (control_ufw_rule_lines[0] is search(
+            '^ufw (allow|limit) in on tailscale0 to any port 22 proto tcp$'
+          ))) }}
+
+- name: Remove stale or pre-existing UFW rules
+  community.general.ufw:
+    state: reset
+  when: control_ufw_rules_need_reset | bool
+
+- name: Deny unsolicited inbound traffic
+  community.general.ufw:
+    direction: incoming
+    default: deny
+
+- name: Allow outbound traffic
+  community.general.ufw:
+    direction: outgoing
+    default: allow
+
+- name: Allow SSH through the tailnet interface only
+  community.general.ufw:
+    rule: allow
+    direction: in
+    interface: "{{ control_tailscale_interface }}"
+    port: "22"
+    proto: tcp
+
+- name: Disable Tailscale's own firewall rules so UFW controls inbound traffic
+  ansible.builtin.command:
+    argv:
+      - tailscale
+      - set
+      - --netfilter-mode=off
+  changed_when: false
+
+- name: Enable the firewall
+  community.general.ufw:
+    state: enabled

@@ -1,0 +1,97 @@
+# Settings for the Control machine playbook.
+#
+# Pinning policy (parent spec #393 Implementation Decisions "The playbook", as
+# clarified by final-review C3):
+# - The five direct downloads (talosctl, kubectl, argocd, helm, bws) are pinned
+#   by version and checked against the SHA-256 values below before installation.
+# - Repository-managed packages have no artifact SHA-256 pin here:
+#   tofu is installed at the exact version in tofu/versions.tofu from the
+#   signed OpenTofu repository and held with apt-mark; tailscale comes from the
+#   signed Tailscale repository; jq, gpg, git, openssl, curl, python3-venv and
+#   nfs-common come from Debian.
+# - ansible-core and kubernetes are pinned to exact versions in the Python
+#   virtual environment; Ansible collections are pinned to Git commits in
+#   ansible/requirements.yml.
+control_machine_allowed_hostnames:
+  - control01
+  - control01-temp
+
+control_debian_packages:
+  - ca-certificates
+  - curl
+  - git
+  - gpg
+  - jq
+  - nfs-common
+  - openssl
+  - python3-venv
+
+control_download_dir: /var/cache/alexandria-control-downloads
+control_tool_install_dir: /usr/local/bin
+control_extract_dir: /usr/local/lib/alexandria-control
+
+control_talosctl_download_url: "https://github.com/siderolabs/talos/releases/download/v{{ talos_version }}/talosctl-linux-amd64"
+# Renovate cannot update this SHA-256; change it by hand with the version.
+control_talosctl_sha256: 609de34d0484df86edd70c75b6718e5de7260f11ca7b55cd68bc629d8fccd8da
+
+control_kubectl_download_url: "https://dl.k8s.io/release/v{{ kubernetes_version }}/bin/linux/amd64/kubectl"
+# Renovate cannot update this SHA-256; change it by hand with the version.
+control_kubectl_sha256: ce77dd448bc306a1dee7b5913fa805b2dd1d6039340b8032b17be1b1c0c79f4d
+
+control_helm_version: "3.22.2"
+control_helm_download_url: "https://get.helm.sh/helm-v{{ control_helm_version }}-linux-amd64.tar.gz"
+# Renovate cannot update this SHA-256; change it by hand with the version.
+control_helm_sha256: ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+control_helm_extract_dir: "{{ control_extract_dir }}/helm-{{ control_helm_version }}"
+
+control_argocd_download_url: "https://github.com/argoproj/argo-cd/releases/download/{{ argocd_version }}/argocd-linux-amd64"
+# Renovate cannot update this SHA-256; change it by hand with the version.
+control_argocd_sha256: ba0626c66c1edb9f2e0b19ed3bae641c9994c915abb586e3ff226a58bd19034b
+
+control_bws_version: "2.1.0"
+control_bws_download_url: "https://github.com/bitwarden/sdk-sm/releases/download/bws-v{{ control_bws_version }}/bws-x86_64-unknown-linux-gnu-{{ control_bws_version }}.zip"
+# Renovate cannot update this SHA-256; change it by hand with the version.
+control_bws_sha256: ba8233c3a4aee5d43e3c73bbd04d99e9bc5aba13bbbfd06d89b073abe732b860
+control_bws_extract_dir: "{{ control_extract_dir }}/bws-{{ control_bws_version }}"
+
+control_direct_binaries:
+  - name: talosctl
+    url: "{{ control_talosctl_download_url }}"
+    sha256: "{{ control_talosctl_sha256 }}"
+  - name: kubectl
+    url: "{{ control_kubectl_download_url }}"
+    sha256: "{{ control_kubectl_sha256 }}"
+  - name: argocd
+    url: "{{ control_argocd_download_url }}"
+    sha256: "{{ control_argocd_sha256 }}"
+
+control_tofu_versions_file: "{{ playbook_dir }}/../../tofu/versions.tofu"
+control_tofu_version: |-
+  {{ lookup('file', control_tofu_versions_file) | regex_findall('required_version = "([0-9.]+)"') | first }}
+
+control_ansible_core_version: "2.19.2"
+control_kubernetes_python_version: "32.0.1"
+control_ansible_venv: "{{ ansible_env.HOME }}/.local/share/alexandria-ansible"
+control_ansible_collections: /usr/share/ansible/collections
+control_ansible_requirements: "{{ playbook_dir }}/../requirements.yml"
+control_ansible_collections_marker: "{{ control_ansible_collections }}/.alexandria-requirements.sha256"
+control_ansible_commands:
+  - ansible
+  - ansible-config
+  - ansible-connection
+  - ansible-doc
+  - ansible-galaxy
+  - ansible-inventory
+  - ansible-playbook
+  - ansible-vault
+
+control_recovery_share_server: 192.168.0.189
+control_recovery_share_path: /volume1/alexandria-recovery
+control_recovery_share_mount_path: /srv/alexandria-recovery
+control_recovery_share_fstype: nfs4
+control_recovery_share_options: vers=4.1,_netdev,nofail,hard,noatime
+
+# Tailnet-only access, SSH hardening, and automatic security updates.
+control_tailscale_interface: tailscale0
+control_sshd_config: /etc/ssh/sshd_config.d/50-alexandria-control.conf
+control_unattended_reboot_config: /etc/apt/apt.conf.d/51alexandria-control-unattended-upgrades

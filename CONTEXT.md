@@ -17,8 +17,12 @@ A Node that runs no control plane. Two per cluster.
 
 **Standalone VM**:
 A VM managed independently from the Kubernetes cluster. Standalone VMs are cloned from the Template and configured over SSH, and do not join the cluster. Not a Node.
-_Examples_: `db01`, `obj01`
+_Examples_: `db01`, `obj01`, `control01`
 _Avoid_: node, host, server
+
+**Control machine**:
+The **Standalone VM** `control01`, which holds the authority to build and recover the homelab.
+_Avoid_: trusted control machine, admin box
 
 **Database VM**:
 The **Standalone VM** `db01`, which runs the shared PostgreSQL server and nothing else. It holds every **App database**.

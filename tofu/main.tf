@@ -9,12 +9,15 @@ locals {
     node03 = { name = "talos-node03", address = "192.168.0.12/24" }
   }
 
-  # The three Nodes, the trusted control machine and the Pod range. Cilium sends
-  # Pod traffic to another Node's own address outside the tunnel.
+  # The three Nodes, the Control machine, the retained old source and the Pod
+  # range. The old source is intentionally kept beside control01 until #404
+  # removes it. Cilium sends Pod traffic to another Node's own address outside
+  # the tunnel.
   talos_firewall_sources = [
     "192.168.0.10/32",
     "192.168.0.11/32",
     "192.168.0.12/32",
+    "192.168.0.17/32",
     "192.168.0.100/32",
     "10.42.0.0/16",
   ]
@@ -65,5 +68,5 @@ module "standalone_vm" {
   gateway        = var.standalone_gateway
   dns_servers    = var.dns_servers
   ci_user        = var.ci_user
-  ssh_key        = var.ssh_public_key
+  ssh_key        = each.key == "control01" ? var.control_ssh_public_key : var.ssh_public_key
 }
