@@ -7,8 +7,8 @@
 # - Repository-managed packages have no artifact SHA-256 pin here:
 #   tofu is installed at the exact version in tofu/versions.tofu from the
 #   signed OpenTofu repository and held with apt-mark; tailscale comes from the
-#   signed Tailscale repository; jq, gpg, git, openssl, curl, python3-venv and
-#   nfs-common come from Debian.
+#   signed Tailscale repository; jq, gpg, gpg-agent, git, openssl, curl,
+#   python3-venv and nfs-common come from Debian.
 # - ansible-core and kubernetes are pinned to exact versions in the Python
 #   virtual environment; Ansible collections are pinned to Git commits in
 #   ansible/requirements.yml.
@@ -21,6 +21,8 @@ control_debian_packages:
   - curl
   - git
   - gpg
+  # gpg only recommends it, but cannot encrypt a recovery bundle without it.
+  - gpg-agent
   - jq
   - nfs-common
   - openssl
