@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import ssl
 import subprocess
@@ -21,6 +22,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from docker_harness import (  # noqa: E402
     NFS_EXPORT_PATH,
+    NFS_EXPORT_ROOT,
     NFS_SHARE_DIRECTORY,
     DockerHarness,
     HttpStub,
@@ -72,6 +74,16 @@ LOGICAL_DUMP_EXTRA_SUFFIX = "-second-table"
 HEALTHCHECK_PATH_ID = "hc-check-id-78d3a1"
 HEALTHCHECK_PATH = f"/{HEALTHCHECK_PATH_ID}"
 HEALTHCHECK_DEFAULT_URL = "http://healthchecks.invalid/token"
+HEALTH_METRICS_PATH = "/var/lib/alexandria/metrics/health.prom"
+HEALTH_CHECK_NAMES = (
+    "mounts",
+    "postgresql",
+    "archive",
+    "backup",
+    "logical_dump",
+    "capacity",
+    "tls",
+)
 
 # Approximate seconds per test, used only to balance CI shards and to start the
 # longest tests first. A test missing here still runs; it is just assumed to be of
@@ -86,8 +98,11 @@ TEST_SECONDS = {
     "test_labelled_pgdata_disk_is_mounted_without_formatting": 137,
     "test_healthcheck_nfs_unreachable_finishes_and_fails": 109,
     "test_bad_pgdata_mount_and_absent_disk_keep_postgres_stopped": 79,
+    "test_machine_metrics_reach_only_the_admitted_address": 197,
+    "test_postgresql_metrics_reach_only_the_admitted_address": 378,
     "test_non_exact_client_addresses_are_refused": 48,
     "test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere": 43,
+    "test_non_exact_metrics_address_is_refused": 37,
     "test_missing_backup_share_and_cipher_variables_are_named": 29,
     "test_missing_certificate_vault_variables_are_named": 6,
     "test_client_admission_gives_dev01_only_the_readonly_login": 1,
@@ -624,6 +639,581 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                     check=False,
                 )
                 self.assertEqual(untouched.returncode, 0, path)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_machine_metrics_reach_only_the_admitted_address(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            admitted = harness.start_client(
+                "admitted", address=harness.client_address
+            )
+            other_address = harness.address(21)
+            other = harness.start_client("other", address=other_address)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
+            for command in (
+                ["ufw", "allow", "9100/tcp"],
+                ["ufw", "allow", "9100/udp"],
+                ["ufw", "allow", "9100", "comment", "node03 metrics"],
+                [
+                    "ufw",
+                    "allow",
+                    "from",
+                    "203.0.113.50",
+                    "to",
+                    "any",
+                    "port",
+                    "9100",
+                    "proto",
+                    "tcp",
+                ],
+                ["ufw", "allow", "9187"],
+            ):
+                harness.exec_in(server, command, timeout=30)
+
+            extra_vars = self._database_vars(harness, disk.device)
+            extra_vars["metrics_client_address"] = harness.client_address
+            first = self._run_database(harness, server, extra_vars)
+            self._assert_server_ok(first, server, context="machine metrics first run")
+
+            metrics = self._scrape_metrics(
+                harness, admitted, harness.server_address, 9100, "node_uname_info"
+            )
+            self.assertIn("node_uname_info", metrics)
+            self.assertIn('name="prometheus-node-exporter.service"', metrics)
+            self.assertNotIn('name="alexandria-healthcheck.service"', metrics)
+            self.assertFalse(
+                harness.tcp_connect(
+                    other, harness.server_address, 9100, timeout=3.0
+                ),
+                "another client must not reach port 9100",
+            )
+
+            metrics_ports = (9100, 9187)
+
+            def metrics_firewall_rules() -> list[str]:
+                added = harness.exec_in(server, ["ufw", "show", "added"]).stdout
+                return sorted(
+                    line
+                    for line in added.splitlines()
+                    if any(
+                        re.search(rf"(?:^|[\s/]){port}(?:[/\s]|$)", line)
+                        for port in metrics_ports
+                    )
+                )
+
+            expected_metrics_rules = sorted(
+                f"ufw allow from {harness.client_address} to {harness.server_address} "
+                f"port {port} proto tcp comment 'node03 metrics'"
+                for port in metrics_ports
+            )
+            self.assertEqual(
+                metrics_firewall_rules(),
+                expected_metrics_rules,
+                "only the exact metrics firewall rules may remain",
+            )
+            repeat = self._run_database(harness, server, extra_vars)
+            self._assert_zero_changes(
+                repeat, server, context="machine metrics second run"
+            )
+            self.assertEqual(
+                metrics_firewall_rules(),
+                expected_metrics_rules,
+                "the exact metrics firewall rules must be idempotent",
+            )
+
+            def app_firewall_rules() -> list[str]:
+                added = harness.exec_in(server, ["ufw", "show", "added"]).stdout
+                return sorted(
+                    line for line in added.splitlines() if "port 5432" in line
+                )
+
+            app_rules_before = app_firewall_rules()
+            self.assertTrue(app_rules_before, "the app client firewall rule must exist")
+
+            changed_vars = dict(extra_vars)
+            changed_vars["metrics_client_address"] = other_address
+            second = self._run_database(harness, server, changed_vars)
+            self._assert_server_ok(
+                second, server, context="machine metrics address change"
+            )
+            self.assertGreater(second.changed, 0, second.diagnostics())
+            self.assertFalse(
+                harness.tcp_connect(
+                    admitted, harness.server_address, 9100, timeout=3.0
+                ),
+                "the old metrics address must be refused after the address changes",
+            )
+            self.assertTrue(
+                harness.tcp_connect(other, harness.server_address, 9100, timeout=3.0),
+                "the new metrics address must reach port 9100",
+            )
+            expected_changed_metrics_rules = sorted(
+                f"ufw allow from {other_address} to {harness.server_address} "
+                f"port {port} proto tcp comment 'node03 metrics'"
+                for port in metrics_ports
+            )
+            self.assertEqual(
+                metrics_firewall_rules(),
+                expected_changed_metrics_rules,
+                "the changed address must replace the metrics firewall rules",
+            )
+            self.assertEqual(
+                app_firewall_rules(),
+                app_rules_before,
+                "changing metrics_client_address must not change app client rules",
+            )
+
+            harness.stop_nfs_share(server)
+            harness.restart_container(server, timeout=120)
+            self._wait_for_systemd(harness, server)
+            after_metrics = self._scrape_metrics(
+                harness, other, harness.server_address, 9100, "node_uname_info", 90
+            )
+            self.assertIn("node_uname_info", after_metrics)
+            after = harness.exec_in(
+                server,
+                [
+                    "systemctl",
+                    "show",
+                    "-p",
+                    "After",
+                    "prometheus-node-exporter.service",
+                ],
+            ).stdout
+            self.assertIn("network-online.target", after)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_non_exact_metrics_address_is_refused(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            for address in ("192.168.0.0/24", f"{harness.client_address}\n"):
+                variables = self._database_vars(harness, "/dev/does-not-exist")
+                variables["metrics_client_address"] = address
+                result = self._run_database(harness, server, variables)
+                self.assertNotEqual(
+                    result.returncode, 0, f"{address!r}\n{result.diagnostics()}"
+                )
+                self.assertIn("exact IPv4", result.stdout + result.stderr)
+        self.assertEqual(harness.remaining_resources(), [])
+
+    def test_postgresql_metrics_reach_only_the_admitted_address(self) -> None:
+        harness = DockerHarness(image=self.image.name)
+        with harness:
+            server = harness.start_server()
+            disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            admitted = harness.start_client(
+                "admitted", address=harness.client_address
+            )
+            other_address = harness.address(21)
+            other = harness.start_client("other", address=other_address)
+            baseline = self._run_baseline(harness, server)
+            self.assertEqual(baseline.returncode, 0, baseline.diagnostics())
+            harness.start_nfs_share(server)
+
+            token_secrets = self._app_token_secrets()
+            stub, tokens_file, call_log = self._write_bws_stub(harness, token_secrets)
+            extra_vars = self._app_extra_vars(harness, disk.device, stub)
+            extra_vars["metrics_client_address"] = harness.client_address
+            extra_env = self._bws_env(tokens_file, call_log)
+
+            first = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self._assert_server_ok(first, server, context="postgresql metrics first run")
+
+            metrics = self._scrape_metrics(
+                harness, admitted, harness.server_address, 9187, "pg_up"
+            )
+
+            probe_script = (
+                "import sys, urllib.error, urllib.request\n"
+                "url = 'http://' + sys.argv[1] + ':' + sys.argv[2] + "
+                "'/probe?target=postgresql%3A%2F%2Fprometheus%40127.0.0.1%3A5432%2Fpostgres'\n"
+                "try:\n"
+                "    response = urllib.request.urlopen(url, timeout=5)\n"
+                "except urllib.error.HTTPError as error:\n"
+                "    print(error.code)\n"
+                "    raise SystemExit(0)\n"
+                "print(response.status)\n"
+            )
+            probe = harness.exec_in(
+                admitted,
+                ["python3", "-c", probe_script, harness.server_address, "9187"],
+                check=False,
+                timeout=30,
+            )
+            self.assertEqual(probe.returncode, 0, probe.stdout + probe.stderr)
+            self.assertEqual(
+                probe.stdout.strip(),
+                "404",
+                "the PostgreSQL metrics front must not serve /probe",
+            )
+
+            def metric_samples(name: str) -> list[tuple[str, str]]:
+                samples = []
+                for line in metrics.splitlines():
+                    stripped = line.strip()
+                    if not stripped or stripped.startswith("#"):
+                        continue
+                    fields = stripped.split()
+                    if len(fields) < 2:
+                        continue
+                    sample = fields[0]
+                    metric_name = sample.split("{", 1)[0]
+                    if metric_name == name:
+                        samples.append((sample[len(metric_name) :], fields[1]))
+                return samples
+
+            pg_up = metric_samples("pg_up")
+            self.assertTrue(pg_up, metrics)
+            self.assertTrue(
+                all(float(value) == 1 for _, value in pg_up),
+                f"pg_up must be 1 while PostgreSQL is running: {pg_up}",
+            )
+            archiver = metric_samples("pg_stat_archiver_failed_count")
+            self.assertTrue(
+                archiver,
+                "pg_stat_archiver_failed_count must be exported",
+            )
+            app_sizes = [
+                (labels, value)
+                for labels, value in metric_samples("pg_database_size_bytes")
+                if f'"{MOUSEION_DB}"' in labels
+            ]
+            self.assertTrue(
+                app_sizes,
+                f"pg_database_size_bytes must report the App database: "
+                f"{metric_samples('pg_database_size_bytes')}",
+            )
+            self.assertGreater(float(app_sizes[0][1]), 0)
+
+            self.assertFalse(
+                harness.tcp_connect(other, harness.server_address, 9187, timeout=3.0),
+                "another client must not reach port 9187",
+            )
+
+            refused_psql = harness.exec_in(
+                server,
+                [
+                    "sudo",
+                    "-u",
+                    "prometheus",
+                    "psql",
+                    "-X",
+                    "-d",
+                    MOUSEION_DB,
+                    "-Atqc",
+                    "SELECT 1",
+                ],
+                check=False,
+                timeout=30,
+            )
+            self.assertNotEqual(
+                refused_psql.returncode,
+                0,
+                refused_psql.stdout + refused_psql.stderr,
+            )
+            refused_output = refused_psql.stdout + refused_psql.stderr
+            self.assertIn("permission denied for database", refused_output)
+            self.assertIn(MOUSEION_DB, refused_output)
+
+            def prometheus_memberships() -> str:
+                return self._psql_value(
+                    harness,
+                    server,
+                    "SELECT coalesce(string_agg(granted.rolname, ',' ORDER BY granted.rolname), '') "
+                    "FROM pg_auth_members m "
+                    "JOIN pg_roles granted ON granted.oid = m.roleid "
+                    "JOIN pg_roles member ON member.oid = m.member "
+                    "WHERE member.rolname = 'prometheus'",
+                )
+
+            self.assertEqual(prometheus_memberships(), "pg_monitor")
+            prometheus_attributes = json.loads(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT json_build_object("
+                    "'login', rolcanlogin, "
+                    "'superuser', rolsuper, "
+                    "'createdb', rolcreatedb, "
+                    "'createrole', rolcreaterole, "
+                    "'inherit', rolinherit, "
+                    "'replication', rolreplication, "
+                    "'bypassrls', rolbypassrls, "
+                    "'connection_limit', rolconnlimit, "
+                    "'has_password', rolpassword IS NOT NULL"
+                    ")::text FROM pg_authid WHERE rolname = 'prometheus'",
+                )
+            )
+            self.assertEqual(
+                prometheus_attributes,
+                {
+                    "login": True,
+                    "superuser": False,
+                    "createdb": False,
+                    "createrole": False,
+                    "inherit": False,
+                    "replication": False,
+                    "bypassrls": False,
+                    "connection_limit": 3,
+                    "has_password": False,
+                },
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_database "
+                    "WHERE datdba = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus')",
+                ),
+                "0",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_class c "
+                    "JOIN pg_namespace n ON n.oid = c.relnamespace "
+                    "WHERE c.relowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus') "
+                    "AND n.nspname NOT LIKE 'pg_%' AND n.nspname <> 'information_schema'",
+                    dbname=MOUSEION_DB,
+                ),
+                "0",
+            )
+
+            env_stat = harness.exec_in(
+                server,
+                ["stat", "-c", "%U:%G %a", "/etc/default/prometheus-postgres-exporter"],
+            ).stdout.strip()
+            self.assertEqual(env_stat, "prometheus:prometheus 640")
+            after = harness.exec_in(
+                server,
+                [
+                    "systemctl",
+                    "show",
+                    "-p",
+                    "After",
+                    "prometheus-postgres-exporter.service",
+                ],
+            ).stdout
+            self.assertIn("network-online.target", after)
+
+            harness.exec_in(
+                server,
+                [
+                    "sudo",
+                    "-u",
+                    "postgres",
+                    "psql",
+                    "-X",
+                    "-v",
+                    "ON_ERROR_STOP=1",
+                    "-d",
+                    "postgres",
+                    "-c",
+                    f"REVOKE pg_read_all_data FROM {MOUSEION_READONLY_LOGIN}; "
+                    "CREATE ROLE metricgrantor LOGIN; "
+                    "GRANT pg_read_all_data TO metricgrantor WITH ADMIN OPTION; "
+                    "SET ROLE metricgrantor; "
+                    "GRANT pg_read_all_data TO prometheus; "
+                    "RESET ROLE; "
+                    "GRANT pg_read_all_data TO prometheus WITH ADMIN OPTION; "
+                    "SET ROLE prometheus; "
+                    f"GRANT pg_read_all_data TO {MOUSEION_READONLY_LOGIN}; "
+                    "RESET ROLE; "
+                    "ALTER ROLE prometheus CONNECTION LIMIT 7; "
+                    "CREATE TYPE prometheus_owned_enum AS ENUM ('a'); "
+                    "ALTER TYPE prometheus_owned_enum OWNER TO prometheus",
+                ],
+            )
+            delegated_grantors = self._psql_value(
+                harness,
+                server,
+                "SELECT count(*) FROM pg_auth_members m "
+                "JOIN pg_roles granted ON granted.oid = m.roleid "
+                "JOIN pg_roles member ON member.oid = m.member "
+                "JOIN pg_roles grantor ON grantor.oid = m.grantor "
+                "WHERE granted.rolname = 'pg_read_all_data' "
+                "AND member.rolname = 'mouseion_readonly' "
+                "AND grantor.rolname = 'prometheus'",
+            )
+            self.assertEqual(
+                delegated_grantors,
+                "1",
+                "the drift setup must delegate mouseion_readonly's membership "
+                "through the exporter role",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT rolconnlimit FROM pg_roles WHERE rolname = 'prometheus'",
+                ),
+                "7",
+            )
+            self.assertIn("pg_read_all_data", prometheus_memberships())
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_type t "
+                    "JOIN pg_namespace n ON n.oid = t.typnamespace "
+                    "WHERE t.typowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus') "
+                    "AND t.typname = 'prometheus_owned_enum' "
+                    "AND n.nspname NOT LIKE 'pg_%' "
+                    "AND n.nspname <> 'information_schema'",
+                ),
+                "1",
+            )
+
+            corrected = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self._assert_server_ok(
+                corrected, server, context="postgresql metrics role correction"
+            )
+            self.assertGreater(corrected.changed, 0, corrected.diagnostics())
+            self.assertEqual(prometheus_memberships(), "pg_monitor")
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT pg_has_role('mouseion_readonly', 'pg_read_all_data', 'MEMBER')",
+                ),
+                "t",
+                "one apply must leave mouseion_readonly with pg_read_all_data",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT has_database_privilege('mouseion_readonly', 'mouseion', 'CONNECT')",
+                ),
+                "t",
+            )
+            readonly_config = self._psql_value(
+                harness,
+                server,
+                "SELECT coalesce(array_to_string(rolconfig, ','), '') "
+                "FROM pg_roles WHERE rolname = 'mouseion_readonly'",
+            ).split(",")
+            self.assertIn("default_transaction_read_only=on", readonly_config)
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_auth_members m "
+                    "JOIN pg_roles granted ON granted.oid = m.roleid "
+                    "JOIN pg_roles member ON member.oid = m.member "
+                    "JOIN pg_roles grantor ON grantor.oid = m.grantor "
+                    "WHERE granted.rolname = 'pg_read_all_data' "
+                    "AND member.rolname = 'mouseion_readonly' "
+                    "AND grantor.rolname = 'prometheus'",
+                ),
+                "0",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT rolconnlimit FROM pg_roles WHERE rolname = 'prometheus'",
+                ),
+                "3",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_namespace "
+                    "WHERE nspowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus')",
+                ),
+                "0",
+            )
+            self.assertEqual(
+                self._psql_value(
+                    harness,
+                    server,
+                    "SELECT count(*) FROM pg_type t "
+                    "JOIN pg_namespace n ON n.oid = t.typnamespace "
+                    "WHERE t.typowner = (SELECT oid FROM pg_roles WHERE rolname = 'prometheus') "
+                    "AND n.nspname NOT LIKE 'pg_%' "
+                    "AND n.nspname <> 'information_schema'",
+                ),
+                "0",
+            )
+
+            second = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self._assert_zero_changes(
+                second, server, context="postgresql metrics second run"
+            )
+
+            locked_database = "prometheus_locked_ownership"
+            self._psql_value(
+                harness,
+                server,
+                f"CREATE DATABASE {locked_database}",
+            )
+            self._psql_value(
+                harness,
+                server,
+                "CREATE TABLE exporter_owned_table (id integer); "
+                "ALTER TABLE exporter_owned_table OWNER TO prometheus",
+                dbname=locked_database,
+            )
+            self._psql_value(
+                harness,
+                server,
+                f"ALTER DATABASE {locked_database} ALLOW_CONNECTIONS false",
+            )
+            locked = self._run_database(
+                harness, server, extra_vars, extra_env=extra_env
+            )
+            self.assertNotEqual(locked.returncode, 0, locked.diagnostics())
+            locked_output = locked.stdout + locked.stderr
+            self.assertIn(locked_database, locked_output)
+            self.assertIn("still owns objects", locked_output)
+            self.assertIn("connections disallowed", locked_output)
+
+            harness.exec_in(
+                server,
+                ["systemctl", "stop", "postgresql@19-main.service"],
+                timeout=60,
+            )
+            last = self._scrape_metrics(
+                harness,
+                admitted,
+                harness.server_address,
+                9187,
+                "pg_up 0",
+                timeout=90,
+            )
+            pg_down = False
+            for line in last.splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                fields = stripped.split()
+                if len(fields) < 2:
+                    continue
+                if (
+                    fields[0].split("{", 1)[0] == "pg_up"
+                    and float(fields[1]) == 0
+                ):
+                    pg_down = True
+                    break
+            self.assertTrue(
+                pg_down,
+                f"PostgreSQL exporter must report pg_up 0 when PostgreSQL is stopped: "
+                f"{last[:500]}",
+            )
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_disk_guard_refuses_wrong_size_unrecognized_and_mounted_elsewhere(self) -> None:
@@ -2461,23 +3051,12 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                     )
                 finally:
                     harness.exec_in(server, ["umount", "/srv/pgbackrest"], check=False)
-                harness.exec_in(
-                    server,
-                    [
-                        "mount",
-                        "-t",
-                        "nfs4",
-                        "-o",
-                        "vers=4.1,hard,noatime",
-                        f"127.0.0.1:{NFS_EXPORT_PATH}",
-                        "/srv/pgbackrest",
-                    ],
-                )
+                self._mount_wrong_backup_share(harness, server, "/srv/pgbackrest")
                 try:
                     wrong_nfs = self._run_database(harness, server, extra_vars)
                     self.assertNotEqual(wrong_nfs.returncode, 0, wrong_nfs.diagnostics())
                     self.assertIn(
-                        "127.0.0.1",
+                        f"{harness.server_address}:/wrong-share",
                         wrong_nfs.stdout + wrong_nfs.stderr,
                     )
                     for unit in (
@@ -2497,6 +3076,8 @@ class DatabasePlaybookTests(PlaybookTestSupport, unittest.TestCase):
                         )
                 finally:
                     harness.exec_in(server, ["umount", "/srv/pgbackrest"], check=False)
+                    # A later check allows no other repository copy on the system disk.
+                    harness.exec_in(server, ["rm", "-rf", f"{NFS_EXPORT_ROOT}/wrong-share"])
             finally:
                 harness.exec_in(
                     server,
@@ -3609,6 +4190,77 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
         )
         return result.stdout + result.stderr
 
+    def _read_health_metrics(
+        self, harness: DockerHarness, server: str
+    ) -> tuple[dict[str, int], int]:
+        result = harness.exec_in(server, ["cat", HEALTH_METRICS_PATH], check=False)
+        self.assertEqual(
+            result.returncode,
+            0,
+            f"health metrics file missing: {result.stdout}{result.stderr}",
+        )
+        self.assertTrue(
+            result.stdout.endswith("\n"),
+            "health metrics file must be newline-terminated",
+        )
+        checks: dict[str, int] = {}
+        timestamp: int | None = None
+        for line in result.stdout.splitlines():
+            match = re.fullmatch(
+                r'alexandria_health_check_ok\{check="([a-z_]+)"\} ([01])', line
+            )
+            if match:
+                name, value = match.groups()
+                self.assertNotIn(
+                    name, checks, f"duplicate health check line: {line!r}"
+                )
+                checks[name] = int(value)
+                continue
+            match = re.fullmatch(
+                r"alexandria_health_check_timestamp_seconds (\d+)", line
+            )
+            if match:
+                self.assertIsNone(timestamp, "duplicate health timestamp line")
+                timestamp = int(match.group(1))
+                continue
+            self.fail(f"unexpected health metrics line: {line!r}")
+        self.assertIsNotNone(timestamp, "health metrics file has no timestamp")
+        self.assertEqual(
+            list(checks),
+            list(HEALTH_CHECK_NAMES),
+            "health checks must appear once each in the documented order",
+        )
+        return checks, timestamp
+
+    def _unmount_backup_share(
+        self, harness: DockerHarness, server: str, *, check: bool = True
+    ) -> None:
+        # An unmounted NFSv4 share can leave its client superblock attached,
+        # which makes a later mount of the same export reuse the old server
+        # address instead of the requested source. Shut that client down so
+        # the tests can mount the share from another source.
+        device = harness.exec_in(
+            server,
+            ["findmnt", "-n", "-o", "MAJ:MIN", "--mountpoint", "/srv/pgbackrest"],
+            check=False,
+        ).stdout.strip()
+        result = harness.exec_in(
+            server, ["umount", "/srv/pgbackrest"], check=check
+        )
+        if result.returncode != 0 or not device:
+            return
+        harness.exec_in(
+            server,
+            [
+                "sh",
+                "-c",
+                'control="/sys/fs/nfs/$1/shutdown"; '
+                'if [ -e "$control" ]; then echo 1 > "$control"; fi',
+                "sh",
+                device,
+            ],
+        )
+
     def _pgdata_mount_command(
         self, harness: DockerHarness, server: str, command: list[str]
     ) -> None:
@@ -3866,6 +4518,9 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
         with harness:
             server = harness.start_server()
             disk = harness.attach_loop_disk(size_gib=50, name="pgdata")
+            admitted = harness.start_client(
+                "admitted", address=harness.client_address
+            )
             baseline = self._run_baseline(harness, server)
             self._assert_server_ok(baseline, server, context="healthcheck baseline")
             harness.start_nfs_share(server)
@@ -3882,6 +4537,7 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
             with HttpStub(harness) as stub:
                 healthcheck_url = f"{stub.base_url}{HEALTHCHECK_PATH}"
                 extra_vars = self._database_vars(harness, disk.device)
+                extra_vars["metrics_client_address"] = harness.client_address
                 extra_vars.update(
                     {
                         "postgresql_healthchecks_url": healthcheck_url,
@@ -3980,16 +4636,30 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     server, ["systemctl", "stop", "alexandria-healthcheck.timer"]
                 )
 
+                last_timestamp: int | None = None
+
                 def expect_run(
                     context: str,
                     should_pass: bool,
                     *,
+                    failed: set[str] | frozenset[str] = frozenset(),
                     timeout: float = 60,
                 ) -> None:
+                    nonlocal last_timestamp
+                    if should_pass:
+                        self.assertFalse(
+                            failed, f"{context}: a passing run has no failed checks"
+                        )
+                    else:
+                        self.assertTrue(
+                            failed, f"{context}: a failing run names its failed checks"
+                        )
                     stub.clear()
+                    started = int(time.time())
                     result, _ = self._run_healthcheck(
                         harness, server, timeout=timeout
                     )
+                    finished = int(time.time())
                     if should_pass:
                         if result.returncode != 0:
                             self.fail(
@@ -4005,14 +4675,61 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     self._expect_healthcheck_ping(
                         stub, fail=not should_pass, context=context
                     )
+                    checks, timestamp = self._read_health_metrics(harness, server)
+                    expected = {
+                        name: 0 if name in failed else 1
+                        for name in HEALTH_CHECK_NAMES
+                    }
+                    self.assertEqual(checks, expected, context)
+                    self.assertGreaterEqual(timestamp, started, context)
+                    self.assertLessEqual(timestamp, finished, context)
+                    if last_timestamp is not None:
+                        self.assertGreaterEqual(timestamp, last_timestamp, context)
+                    last_timestamp = timestamp
+                    if failed:
+                        scrape_needle = (
+                            'alexandria_health_check_ok{check="'
+                            + sorted(failed)[0]
+                            + '"} 0'
+                        )
+                    else:
+                        scrape_needle = (
+                            'alexandria_health_check_ok{check="'
+                            + HEALTH_CHECK_NAMES[0]
+                            + '"} 1'
+                        )
+                    scraped = self._scrape_metrics(
+                        harness,
+                        admitted,
+                        harness.server_address,
+                        9100,
+                        scrape_needle,
+                        timeout=30,
+                    )
+                    scraped_checks = {}
+                    for line in scraped.splitlines():
+                        match = re.fullmatch(
+                            r'alexandria_health_check_ok\{check="([a-z0-9_]+)"\} ([01])',
+                            line,
+                        )
+                        if match:
+                            scraped_checks[match.group(1)] = int(match.group(2))
+                    self.assertEqual(
+                        scraped_checks,
+                        expected,
+                        f"{context}: scraped health check metrics",
+                    )
 
+                self._wait_for_archive_idle(harness, server)
                 stub.clear()
+                service_started = int(time.time())
                 service_start = harness.exec_in(
                     server,
                     ["systemctl", "start", "alexandria-healthcheck.service"],
                     check=False,
                     timeout=60,
                 )
+                service_finished = int(time.time())
                 self.assertNotEqual(
                     service_start.returncode,
                     0,
@@ -4021,6 +4738,18 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 self._expect_healthcheck_ping(
                     stub, fail=True, context="service missing backups and dumps"
                 )
+                checks, timestamp = self._read_health_metrics(harness, server)
+                self.assertEqual(
+                    checks,
+                    {
+                        name: 0 if name in {"backup", "logical_dump"} else 1
+                        for name in HEALTH_CHECK_NAMES
+                    },
+                    "service missing backups and dumps",
+                )
+                self.assertGreaterEqual(timestamp, service_started)
+                self.assertLessEqual(timestamp, service_finished)
+                last_timestamp = timestamp
 
                 full = harness.exec_in(
                     server,
@@ -4030,7 +4759,9 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 )
                 self.assertEqual(full.returncode, 0, full.stdout + full.stderr)
                 self._wait_for_archive_idle(harness, server)
-                expect_run("logical dump missing", False)
+                expect_run(
+                    "logical dump missing", False, failed={"logical_dump"}
+                )
 
                 dump = harness.exec_in(
                     server,
@@ -4053,6 +4784,15 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     ready, "", "idle database must have no waiting .ready WAL files"
                 )
                 expect_run("baseline idle database pass", True)
+                metrics_meta = harness.exec_in(
+                    server,
+                    ["stat", "-c", "%U:%G %a", HEALTH_METRICS_PATH],
+                ).stdout.strip()
+                self.assertEqual(metrics_meta, "postgres:postgres 644")
+                metrics_entries = harness.exec_in(
+                    server, ["ls", "-A", "/var/lib/alexandria/metrics"]
+                ).stdout.splitlines()
+                self.assertEqual(metrics_entries, ["health.prom"])
 
                 # Archive: fresh waiting WAL passes; older than 15 minutes fails.
                 ready_file = (
@@ -4076,7 +4816,7 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                             f"touch -d '20 minutes ago' {ready_file}",
                         ],
                     )
-                    expect_run("archive old ready WAL", False)
+                    expect_run("archive old ready WAL", False, failed={"archive"})
                 finally:
                     harness.exec_in(
                         server,
@@ -4120,7 +4860,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 )
                 self.assertGreater(now - last_success, 26 * 3600)
                 self.assertLess(now - last_full, 8 * 86400)
-                expect_run("backup last success older than 26 hours", False)
+                expect_run(
+                    "backup last success older than 26 hours",
+                    False,
+                    failed={"backup"},
+                )
 
                 self._reset_pgbackrest_repo(harness, server)
                 self._fake_time_backup(harness, server, "-9 days", "full")
@@ -4139,7 +4883,9 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 )
                 self.assertLess(now - last_success, 26 * 3600)
                 self.assertGreater(now - last_full, 8 * 86400)
-                expect_run("backup last full older than 8 days", False)
+                expect_run(
+                    "backup last full older than 8 days", False, failed={"backup"}
+                )
 
                 self._reset_pgbackrest_repo(harness, server)
                 recent_full = harness.exec_in(
@@ -4158,35 +4904,25 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 expect_run("backup recent restored", True)
 
                 # Mounts: wrong NFS source (NFS filesystem, wrong source), then absent.
-                harness.exec_in(server, ["umount", "/srv/pgbackrest"])
-                harness.exec_in(
-                    server,
-                    [
-                        "mount",
-                        "-t",
-                        "nfs4",
-                        "-o",
-                        "vers=4.1,hard,noatime",
-                        f"127.0.0.1:{NFS_EXPORT_PATH}",
-                        "/srv/pgbackrest",
-                    ],
-                )
-                wrong_mount = harness.exec_in(
-                    server, ["findmnt", "-n", "-o", "FSTYPE,SOURCE", "/srv/pgbackrest"]
-                ).stdout
-                self.assertIn("nfs4", wrong_mount)
-                self.assertIn("127.0.0.1", wrong_mount)
+                self._unmount_backup_share(harness, server)
+                self._mount_wrong_backup_share(harness, server, "/srv/pgbackrest")
                 try:
-                    expect_run("mounts pgbackrest wrong NFS source", False)
-                finally:
-                    harness.exec_in(
-                        server, ["umount", "/srv/pgbackrest"], check=False
+                    expect_run(
+                        "mounts pgbackrest wrong NFS source",
+                        False,
+                        failed={"mounts"},
                     )
+                finally:
+                    self._unmount_backup_share(harness, server, check=False)
                     harness.exec_in(server, ["mount", "/srv/pgbackrest"])
                 expect_run("mounts pgbackrest restored", True)
-                harness.exec_in(server, ["umount", "/srv/pgbackrest"])
+                self._unmount_backup_share(harness, server)
                 try:
-                    expect_run("mounts pgbackrest absent", False)
+                    expect_run(
+                        "mounts pgbackrest absent",
+                        False,
+                        failed={"mounts", "backup", "logical_dump"},
+                    )
                 finally:
                     harness.exec_in(server, ["mount", "/srv/pgbackrest"])
                 expect_run("mounts pgbackrest remounted", True)
@@ -4211,7 +4947,9 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     "active",
                 )
                 try:
-                    expect_run("mounts pgdata absent", False)
+                    expect_run(
+                        "mounts pgdata absent", False, failed={"mounts"}
+                    )
                 finally:
                     self._pgdata_mount_command(
                         harness, server, ["mount", "/srv/pgdata"]
@@ -4239,7 +4977,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                         server, ["mount", other_disk.device, "/srv/pgdata"]
                     )
                     try:
-                        expect_run("mounts pgdata wrong identity", False)
+                        expect_run(
+                            "mounts pgdata wrong identity",
+                            False,
+                            failed={"mounts"},
+                        )
                     finally:
                         self._pgdata_mount_command(
                             harness, server, ["umount", "/srv/pgdata"]
@@ -4317,7 +5059,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 )
                 self.assertTrue(self._served_cert_fingerprint(harness, server))
                 try:
-                    expect_run("postgresql rejecting connections", False)
+                    expect_run(
+                        "postgresql rejecting connections",
+                        False,
+                        failed={"postgresql"},
+                    )
                 finally:
                     harness.exec_in(
                         server, ["sh", "-c", f"kill -INT {postmaster}"], check=False
@@ -4372,7 +5118,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     ],
                 )
                 try:
-                    expect_run("logical dump older than 8 days", False)
+                    expect_run(
+                        "logical dump older than 8 days",
+                        False,
+                        failed={"logical_dump"},
+                    )
                     harness.exec_in(
                         server,
                         [
@@ -4413,7 +5163,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     ],
                 )
                 try:
-                    expect_run("capacity at least 70 percent full", False)
+                    expect_run(
+                        "capacity at least 70 percent full",
+                        False,
+                        failed={"capacity"},
+                    )
                 finally:
                     harness.exec_in(server, ["rm", "-f", "/mnt/hc-cap/fill"])
                 expect_run("capacity below 70 percent", True)
@@ -4466,7 +5220,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 else:
                     self.fail("PostgreSQL did not reload the short-lived certificate")
                 try:
-                    expect_run("TLS certificate expires within 30 days", False)
+                    expect_run(
+                        "TLS certificate expires within 30 days",
+                        False,
+                        failed={"tls"},
+                    )
                 finally:
                     harness.exec_in(
                         server,
@@ -4489,6 +5247,74 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                         self.fail("PostgreSQL did not restore the original certificate")
                 self._wait_for_archive_idle(harness, server)
                 expect_run("TLS certificate restored", True)
+
+                checks, metrics_timestamp = self._read_health_metrics(
+                    harness, server
+                )
+                scraped = self._scrape_metrics(
+                    harness,
+                    admitted,
+                    harness.server_address,
+                    9100,
+                    'alexandria_health_check_ok{check="tls"} 1',
+                    timeout=30,
+                )
+                self.assertIn("node_textfile_scrape_error 0", scraped)
+                for name in HEALTH_CHECK_NAMES:
+                    self.assertIn(
+                        f'alexandria_health_check_ok{{check="{name}"}} 1',
+                        scraped,
+                    )
+                scraped_timestamp = re.search(
+                    r"^alexandria_health_check_timestamp_seconds ([\d.e+]+)$",
+                    scraped,
+                    re.MULTILINE,
+                )
+                self.assertIsNotNone(
+                    scraped_timestamp,
+                    "Node Exporter did not serve the health timestamp",
+                )
+                self.assertEqual(
+                    float(scraped_timestamp.group(1)),
+                    float(metrics_timestamp),
+                )
+
+                # Write failure: the metrics directory is replaced by a file.
+                harness.exec_in(
+                    server,
+                    [
+                        "sh",
+                        "-c",
+                        "mv /var/lib/alexandria/metrics "
+                        "/var/lib/alexandria/metrics.saved && "
+                        ": > /var/lib/alexandria/metrics",
+                    ],
+                )
+                try:
+                    stub.clear()
+                    result, _ = self._run_healthcheck(harness, server)
+                    self.assertEqual(
+                        result.returncode,
+                        0,
+                        "health check must stay healthy when the metrics file "
+                        "cannot be written",
+                    )
+                    self._expect_healthcheck_ping(
+                        stub,
+                        fail=False,
+                        context="metrics directory replaced by a file",
+                    )
+                finally:
+                    harness.exec_in(
+                        server,
+                        [
+                            "sh",
+                            "-c",
+                            "rm -f /var/lib/alexandria/metrics && "
+                            "mv /var/lib/alexandria/metrics.saved "
+                            "/var/lib/alexandria/metrics",
+                        ],
+                    )
         self.assertEqual(harness.remaining_resources(), [])
 
     def test_healthcheck_nfs_unreachable_finishes_and_fails(self) -> None:
@@ -4521,6 +5347,7 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                 )
                 first = self._run_database(harness, server, extra_vars)
                 self._assert_server_ok(first, server, context="nfs healthcheck first run")
+                self._wait_for_archive_idle(harness, server)
                 harness.exec_in(
                     server, ["systemctl", "stop", "alexandria-healthcheck.timer"]
                 )
@@ -4541,9 +5368,11 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     "NFS server port 2049 must be closed for the unreachable test",
                 )
                 stub.clear()
+                started = int(time.time())
                 result, elapsed = self._run_healthcheck(
                     harness, server, timeout=65
                 )
+                finished = int(time.time())
                 self.assertLess(
                     elapsed,
                     60.0,
@@ -4558,6 +5387,17 @@ for name in ("pgbackrest_mounted", "capacity_ok"):
                     context="NFS unreachable",
                     base_path=base_path,
                 )
+                checks, timestamp = self._read_health_metrics(harness, server)
+                self.assertEqual(
+                    checks,
+                    {
+                        name: 0 if name in {"mounts", "backup", "logical_dump"} else 1
+                        for name in HEALTH_CHECK_NAMES
+                    },
+                    "NFS unreachable",
+                )
+                self.assertGreaterEqual(timestamp, started)
+                self.assertLessEqual(timestamp, finished)
 
                 for unit in (
                     "pgbackrest-full.service",

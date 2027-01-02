@@ -396,7 +396,8 @@ to the stable requirement IDs defined here.
 - **DATA-11:** A five-minute systemd check reports disk, mount, PostgreSQL,
   archive, backup, repository, capacity, and TLS state through Healthchecks.io.
   Disk and repository alert at 70 percent and require expansion before 80
-  percent.
+  percent. Each result is also a metric
+  ([ADR 0021](../adr/0021-metrics-from-db01-and-obj01.md) §6).
 - **DATA-12:** This specification deploys no PostgreSQL. Deployment and
   Mouseion's cutover follow ADR 0004 and do not wait for `PlatformReady`.
 

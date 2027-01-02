@@ -1,0 +1,126 @@
+---
+- name: Read current ufw rules
+  ansible.builtin.command:
+    argv:
+      - ufw
+      - show
+      - added
+  register: metrics_firewall_ufw_rules
+  check_mode: false
+  changed_when: false
+
+- name: Find stale machine metrics firewall rules
+  ansible.builtin.command:
+    argv:
+      - python3
+      - -c
+      - |
+        import json, re, shlex, sys
+        listen = sys.argv[1]
+        client = sys.argv[2]
+        ports = [str(port) for port in json.loads(sys.argv[3])]
+        desired_comment = "node03 metrics"
+        stale = []
+        for raw in sys.stdin.read().splitlines():
+            line = raw.strip()
+            if not line.startswith("ufw "):
+                continue
+            try:
+                tokens = shlex.split(line)
+            except ValueError:
+                continue
+            if len(tokens) < 3 or tokens[0] != "ufw" or tokens[1] != "allow":
+                continue
+            index = 2
+            source = "any"
+            destination = "any"
+            port = None
+            proto = None
+            comment = None
+            recognized = True
+            while index < len(tokens):
+                token = tokens[index]
+                if token in ("in", "out"):
+                    index += 1
+                elif token == "from" and index + 1 < len(tokens):
+                    source = tokens[index + 1]
+                    index += 2
+                elif token == "to" and index + 1 < len(tokens):
+                    destination = tokens[index + 1]
+                    index += 2
+                elif token == "port" and index + 1 < len(tokens):
+                    port = tokens[index + 1]
+                    index += 2
+                elif token == "proto" and index + 1 < len(tokens):
+                    proto = tokens[index + 1]
+                    index += 2
+                elif token == "comment" and index + 1 < len(tokens):
+                    comment = tokens[index + 1]
+                    index += 2
+                elif token in ("log", "log-all"):
+                    index += 1
+                elif port is None and re.fullmatch(r"\d+(?:/(?:tcp|udp))?", token):
+                    if "/" in token:
+                        port, proto = token.split("/", 1)
+                    else:
+                        port = token
+                    index += 1
+                else:
+                    recognized = False
+                    break
+            if not recognized or port not in ports:
+                continue
+            if (
+                source == client
+                and destination == listen
+                and proto == "tcp"
+                and comment == desired_comment
+            ):
+                continue
+            entry = {"port": port}
+            if source != "any":
+                entry["from"] = source
+            if destination != "any":
+                entry["to"] = destination
+            if proto is not None:
+                entry["proto"] = proto
+            if comment is not None:
+                entry["comment"] = comment
+            stale.append(entry)
+        print(json.dumps(stale))
+      - "{{ metrics_firewall_listen_address }}"
+      - "{{ metrics_client_address }}"
+      - "{{ metrics_firewall_ports | to_json }}"
+    stdin: "{{ metrics_firewall_ufw_rules.stdout }}"
+  register: metrics_firewall_stale_result
+  check_mode: false
+  changed_when: false
+
+- name: Record stale machine metrics firewall rules
+  ansible.builtin.set_fact:
+    metrics_firewall_stale_rules: "{{ metrics_firewall_stale_result.stdout | from_json }}"
+
+- name: Remove stale machine metrics firewall rules
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ item.from | default(omit) }}"
+    to_ip: "{{ item.to | default(omit) }}"
+    port: "{{ item.port }}"
+    proto: "{{ item.proto | default(omit) }}"
+    delete: true
+    comment: "{{ item.comment | default(omit) }}"
+  loop: "{{ metrics_firewall_stale_rules }}"
+  loop_control:
+    label: "{{ item.from | default('any') }} {{ item.port }}"
+
+- name: Allow the metrics client through the firewall
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ metrics_client_address }}"
+    to_ip: "{{ metrics_firewall_listen_address }}"
+    port: "{{ item }}"
+    proto: tcp
+    comment: node03 metrics
+  loop: "{{ metrics_firewall_ports }}"
+  loop_control:
+    label: "{{ item }}"

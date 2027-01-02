@@ -102,14 +102,17 @@ applied by rerunning this same command.
 `/etc/garage.toml` sets metadata in `/srv/garage/meta`, data in
 `/srv/garage/data`, SQLite metadata, replication factor 1, metadata and data
 flushing on, a six-hour metadata snapshot interval, region `garage`, S3 on
-`127.0.0.1:3900`, and RPC on `127.0.0.1:3901`. No admin HTTP API is enabled.
+`127.0.0.1:3900`, and RPC on `127.0.0.1:3901`. The administration API
+listens on `192.168.0.16:3903` for metrics only, without a token, so every
+administration call is refused (ADR 0021 §5).
 The RPC secret is generated once on `obj01` and readable only by `garage` and
 root. The unit requires the data disk mount, waits for the network, and runs
 `/usr/local/sbin/alexandria-garage-disk-check` as root before starting.
 
 Expected observation: `systemctl is-active garage.service` is `active`,
 `garage health` exits 0, and a second run of the playbook reports `changed=0`.
-No Garage port answers from another host.
+From another host, Garage answers only on port 3903, and only to
+`metrics_client_address`.
 
 Hard stops: a checksum mismatch, an absent or unrecognized data disk, or a
 failed guard. Do not start Garage against a different disk. If the checksum does

@@ -1,6 +1,8 @@
 # Garage on a dedicated VM, `obj01`
 
-**Status: accepted.**
+**Status: partly superseded by
+[ADR 0021](0021-metrics-from-db01-and-obj01.md) §5.** Garage's administration API
+is now enabled, for metrics only. The rest of this record stands.
 
 Mouseion's book files and covers live in a Garage container on `dev01` with no
 scheduled backup. Its database on `db01` is backed up, but holds only references
@@ -38,8 +40,10 @@ on `db01` does not change.
 One Garage v2.6.0 server runs as its own user under systemd from the upstream
 static binary at a pinned version and SHA-256. It has one node, replication
 factor 1, SQLite metadata, and region `garage`. Its S3 and internal ports listen
-on loopback only; the HTTP administration API is not enabled and the playbook
-uses the local command line.
+on loopback only. The HTTP administration API is enabled for metrics only,
+without a token, on the VM's own address
+([ADR 0021](0021-metrics-from-db01-and-obj01.md) §5). The playbook uses the local
+command line.
 
 One app list drives buckets, keys, limits, firewall rules, and backups. Each
 entry has a bucket name, a size limit, exact client addresses, and the
