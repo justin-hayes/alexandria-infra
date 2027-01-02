@@ -35,7 +35,8 @@ Cilium's chart, which `alexandria-infra` owns, enables three groups:
 | `drop` | namespace and workload of both sides, or Cilium's reserved name such as `reserved:world`; direction |
 | `dns` | namespace of both sides |
 
-As values:
+As values (`drop` is tested; the other two are shortened from what was tested to
+load):
 
 ```yaml
 - "httpV2:labelsContext=source_namespace,destination_namespace"
