@@ -118,7 +118,8 @@ to the stable requirement IDs defined here.
   LAN.
 - **NET-03:** One Cilium agent and one standalone Envoy run per Node; one
   Cilium operator and one Hubble Relay run for this homelab-sized platform.
-  Hubble UI, persistent flows, and metrics without a collector are excluded.
+  Hubble UI and persistent flows are excluded. Hubble's metrics are collected
+  ([ADR 0022](../adr/0022-hubble-metrics.md)).
 - **NET-04:** Ansible owns an LB-IPAM pool spanning `192.168.0.240` through
   `192.168.0.247`, restricted by namespace and generated Service identity. BGP
   and L2 announcements remain disabled.
