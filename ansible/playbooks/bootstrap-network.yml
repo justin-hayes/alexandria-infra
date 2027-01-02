@@ -60,6 +60,7 @@
       enableIPv4: true
       enableIPv6: false
       l7Proxy: true
+      rollOutCiliumPods: true
       envoy:
         enabled: true
         rollOutPods: true
@@ -81,7 +82,10 @@
         ui:
           enabled: false
         metrics:
-          enabled: []
+          enabled:
+            - "httpV2:labelsContext=source_namespace,destination_namespace"
+            - "drop:sourceContext=workload-name|reserved-identity;destinationContext=workload-name|reserved-identity;labelsContext=source_namespace,destination_namespace,traffic_direction"
+            - "dns:labelsContext=source_namespace,destination_namespace"
       operator:
         replicas: 1
         rollOutPods: true

@@ -95,7 +95,8 @@ ingress:
 apiVersion: v1alpha1
 kind: NetworkRuleConfig
 # Cilium masquerades Pod traffic to another Node, so Hubble Relay and Prometheus
-# (ingress-node-exporter) arrive there from the address of their own Node.
+# (ingress-node-exporter, ingress-hubble-metrics) arrive there from the address
+# of their own Node.
 name: ingress-hubble-peer
 portSelector:
   ports:
@@ -113,6 +114,19 @@ name: ingress-node-exporter
 portSelector:
   ports:
     - 9100
+  protocol: tcp
+ingress:
+  - subnet: 192.168.0.10/32
+  - subnet: 192.168.0.11/32
+  - subnet: 192.168.0.12/32
+  - subnet: 10.42.0.0/16
+---
+apiVersion: v1alpha1
+kind: NetworkRuleConfig
+name: ingress-hubble-metrics
+portSelector:
+  ports:
+    - 9965
   protocol: tcp
 ingress:
   - subnet: 192.168.0.10/32

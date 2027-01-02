@@ -114,13 +114,13 @@ COMPONENT_PINS = (
 NODE_FIREWALL_PROBE_TIMEOUT = 3.0
 _TALOS_WORKER_RULES: dict[str, tuple[int, ...]] = {
     "required": (50000,),
-    "forbidden": (2379, 4240, 4244, 6443, 9100, 10250, 50001),
+    "forbidden": (2379, 4240, 4244, 6443, 9100, 9965, 10250, 50001),
 }
 # The TCP ports each Node must and must not answer, by address.
 NODE_FIREWALL_RULES: dict[str, dict[str, tuple[int, ...]]] = {
     "192.168.0.10": {
         "required": (6443, 50000),
-        "forbidden": (2379, 4240, 4244, 9100, 10250, 50001),
+        "forbidden": (2379, 4240, 4244, 9100, 9965, 10250, 50001),
     },
     "192.168.0.11": _TALOS_WORKER_RULES,
     "192.168.0.12": _TALOS_WORKER_RULES,

@@ -153,9 +153,18 @@ STORAGE_CLASSES_PATH = "GET /apis/storage.k8s.io/v1/storageclasses"
 UNREACHABLE_FIXTURE = FIXTURE_DIR / "unreachable-answers.json"
 # The ports each Node must and must not answer, by Node address.
 NODE_FIREWALL_TABLE = {
-    "192.168.0.10": ((6443, 50000), (2379, 4240, 4244, 9100, 10250, 50001)),
-    "192.168.0.11": ((50000,), (2379, 4240, 4244, 6443, 9100, 10250, 50001)),
-    "192.168.0.12": ((50000,), (2379, 4240, 4244, 6443, 9100, 10250, 50001)),
+    "192.168.0.10": (
+        (6443, 50000),
+        (2379, 4240, 4244, 9100, 9965, 10250, 50001),
+    ),
+    "192.168.0.11": (
+        (50000,),
+        (2379, 4240, 4244, 6443, 9100, 9965, 10250, 50001),
+    ),
+    "192.168.0.12": (
+        (50000,),
+        (2379, 4240, 4244, 6443, 9100, 9965, 10250, 50001),
+    ),
 }
 PLAYBOOK = ROOT / "ansible/playbooks/bootstrap-network.yml"
 ALLOWLIST = ROOT / "docs/validation/readiness-allowlist.json"
