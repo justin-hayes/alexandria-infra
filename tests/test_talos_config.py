@@ -35,9 +35,10 @@ PODS = frozenset({"10.42.0.0/16"})
 CONTROL_AND_DEV01 = frozenset({"192.168.0.17/32", "192.168.0.100/32"})
 
 # Port, protocol, where, admitted from. This is the #237 firewall table plus
-# TCP 4244 for Cilium Hubble Relay and TCP 9100 for Node Exporter (ADR 0016 §7).
-# Both admit the Nodes too: Cilium masquerades Pod traffic to another Node, so it
-# arrives from the address of the Node that the Pod runs on.
+# TCP 4244 for Cilium Hubble Relay, TCP 9100 for Node Exporter (ADR 0016 §7)
+# and TCP 9965 for Hubble metrics (ADR 0022 §4).
+# All three admit the Nodes too: Cilium masquerades Pod traffic to another Node,
+# so it arrives from the address of the Node that the Pod runs on.
 FIREWALL_TABLE = (
     ("tcp", 6443, "control plane", NODES | PODS | CONTROL_AND_DEV01),
     ("tcp", 50000, "both", NODES | CONTROL_AND_DEV01),
@@ -45,6 +46,7 @@ FIREWALL_TABLE = (
     ("tcp", 10250, "both", NODES | PODS),
     ("tcp", 4244, "both", NODES | PODS),
     ("tcp", 9100, "both", NODES | PODS),
+    ("tcp", 9965, "both", NODES | PODS),
     # TCP 443 from Pods: the tailnet connector reaches the Gateway address, which
     # is outside the Pod and Service ranges that Talos admits (#63).
     ("tcp", 443, "both", PODS),
@@ -335,7 +337,11 @@ class TalosConfigTests(unittest.TestCase):
 
     def test_pod_to_node_rules_admit_masqueraded_pods_on_all_nodes(self) -> None:
         output = self.generate()
-        for name, port in (("ingress-hubble-peer", 4244), ("ingress-node-exporter", 9100)):
+        for name, port in (
+            ("ingress-hubble-peer", 4244),
+            ("ingress-node-exporter", 9100),
+            ("ingress-hubble-metrics", 9965),
+        ):
             for filename in NODE_FILES:
                 with self.subTest(name=name, filename=filename):
                     rules = [
