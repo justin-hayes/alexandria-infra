@@ -130,5 +130,6 @@ accepted.
 
 - Hubble metrics, the logs of `db01` and `obj01`, statistics of single queries
   (`pg_stat_statements`), and metrics from Proxmox, the Synology, `dev01` and
-  `control01` are not part of this decision.
+  `control01` are not part of this decision. [ADR 0022](0022-hubble-metrics.md)
+  adds Hubble metrics.
 - What the health checks test, and their Healthchecks.io checks, do not change.
