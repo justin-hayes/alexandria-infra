@@ -760,6 +760,20 @@ class ControlMachinePlaybookIntegrationTests(unittest.TestCase):
             self.assertEqual(first_recap.get("unreachable"), 0, first_output)
             self.assertGreater(first_recap.get("changed", 0), 0, first_output)
 
+            # As scripts/recovery_bundle.py does: gpg can decrypt without its
+            # agent, but cannot encrypt with a passphrase.
+            harness.exec_in(
+                server,
+                [
+                    "sh",
+                    "-c",
+                    "set -e; home=$(mktemp -d); echo bundle > \"$home/in\"; "
+                    "echo passphrase | gpg --homedir \"$home\" --batch --no-tty "
+                    "--pinentry-mode loopback --passphrase-fd 0 "
+                    "--symmetric --output \"$home/out\" \"$home/in\"",
+                ],
+            )
+
             self.assertFalse(
                 harness.tcp_connect(
                     client, harness.server_address, 22, timeout=3.0
