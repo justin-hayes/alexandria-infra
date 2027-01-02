@@ -987,6 +987,22 @@ class PlatformRunbookTests(unittest.TestCase):
         self.assertIn("set -euo pipefail", flat)
         self.assertIn("stop if `create` fails before verifying", flat)
 
+    def test_control_machine_runs_platform_gates_with_the_pinned_python(self) -> None:
+        # Debian's python3 has no kubernetes package; the playbook installs it
+        # only in this virtual environment.
+        text = self.runbook_texts["control-machine.md"]
+        path_line = (
+            'export PATH="$HOME/.local/share/alexandria-ansible/bin:$PATH"'
+        )
+        blocks = re.findall(r"```bash\n(.*?)```", text, re.DOTALL)
+        gate_blocks = [b for b in blocks if "scripts/verify_platform.py" in b]
+        self.assertTrue(gate_blocks)
+        for block in gate_blocks:
+            self.assertIn(path_line, block)
+            self.assertLess(
+                block.index(path_line), block.index("scripts/verify_platform.py")
+            )
+
     def test_control_machine_uses_no_deps_and_boundary_command(self) -> None:
         text = self.runbook_texts["control-machine.md"]
         step3 = text[text.index("#### 3.") : text.index("#### 4.")]

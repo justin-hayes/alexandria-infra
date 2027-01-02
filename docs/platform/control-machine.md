@@ -399,8 +399,13 @@ kubeconfig on `control01`, mirroring `ansible/playbooks/talos.yml`, with mode
 `scripts/issue-readonly-credential.sh`; do not run `site.yml` against the Nodes
 from this runbook.
 
+`scripts/verify_platform.py` needs the Python package `kubernetes`, which the
+playbook installs only in `~/.local/share/alexandria-ansible`. Put that
+environment first on `PATH` in every session that runs the readiness command:
+
 ```bash
 cd /home/justin/Code/alexandria-infra
+export PATH="$HOME/.local/share/alexandria-ansible/bin:$PATH"
 install -d -m 0700 "$HOME/.config/alexandria/talos" "$HOME/.kube"
 (
   set -euo pipefail
