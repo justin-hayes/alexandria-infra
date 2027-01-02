@@ -994,8 +994,7 @@ class PlatformRunbookTests(unittest.TestCase):
         path_line = (
             'export PATH="$HOME/.local/share/alexandria-ansible/bin:$PATH"'
         )
-        blocks = re.findall(r"```bash\n(.*?)```", text, re.DOTALL)
-        gate_blocks = [b for b in blocks if "scripts/verify_platform.py" in b]
+        gate_blocks = [b for b in bash_blocks(text) if "scripts/verify_platform.py" in b]
         self.assertTrue(gate_blocks)
         for block in gate_blocks:
             self.assertIn(path_line, block)
